@@ -1294,6 +1294,34 @@ async fn run_loop(
                 }
                 return TurnOutcome::ok(TurnStatus::Done);
             }
+            // Bonk `fix` rules: a file change that tripped one landed; the
+            // turn does not settle while the flagged text is still there.
+            let unfixed = {
+                let session = core.session.lock().expect("session lock");
+                crate::bonk::outstanding(&session, turn_start.as_deref(), &core.paths.cwd)
+            };
+            if !unfixed.is_empty() {
+                if progress.can_continue_settle() {
+                    progress.settle_continuations += 1;
+                    let message = crate::bonk::fix_gate_message(&unfixed);
+                    if let Err(err) = append_user(&core.session, &message) {
+                        return TurnOutcome::error("session_write", err.to_string());
+                    }
+                    let _ = tx.send(AgentEvent::Notice(message));
+                    continue;
+                }
+                let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
+                let message = format!(
+                    "settled with text the bonk rules flag still in place ({})",
+                    rules.join(", ")
+                );
+                append_custom(
+                    &core.session,
+                    "guard-trip",
+                    json!({"code": "bonk_unfixed", "message": message}),
+                );
+                let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
+            }
             // Auto-settle: run verify and review here instead of asking the
             // model to relay them. Clean results settle on the answer the
             // model already wrote; a failure or a flagged review continues

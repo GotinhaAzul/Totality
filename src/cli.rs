@@ -227,6 +227,12 @@ pub enum Command {
         #[command(subcommand)]
         action: HooksCommand,
     },
+    /// Record a correction ("bonk"), distill corrections into rules the
+    /// harness enforces on tool calls, and check those rules. See docs/bonk.md.
+    Bonk {
+        #[command(subcommand)]
+        action: BonkCommand,
+    },
     /// Serve the Agent Client Protocol v1 on stdio for editor integrations.
     Acp,
     /// Serve a local HTTP API (sessions, turns, SSE events, cancel) for
@@ -347,6 +353,54 @@ pub enum HooksCommand {
         /// Emit one stable JSON object.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum BonkCommand {
+    /// Record a complaint about what the agent did. The last prompt and tool
+    /// calls of this project's latest session are attached as evidence.
+    Add {
+        /// What went wrong and what to do instead.
+        #[arg(required = true, num_args = 1..)]
+        complaint: Vec<String>,
+        /// Do not attach the latest session's calls.
+        #[arg(long)]
+        no_context: bool,
+    },
+    /// List bonks (pending ones unless --all).
+    List {
+        /// Include distilled and dismissed bonks.
+        #[arg(long)]
+        all: bool,
+        /// Emit one JSON object with the bonks and the file paths.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the model, on a fresh context with no tools, to turn pending
+    /// bonks into rules. Shows the proposal; writes only with --apply.
+    Distill {
+        /// Write the proposed rules and mark the bonks.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Validate the rule files and list the rules in force. With files,
+    /// lint them as if they were being written; exits 1 on a hit.
+    Check { files: Vec<PathBuf> },
+    /// Mark bonks as handled, for an agent or person who wrote the rules by
+    /// hand or with another tool.
+    Resolve {
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Rule ids made from these bonks (repeatable).
+        #[arg(long)]
+        rule: Vec<String>,
+        /// Dismiss instead of marking distilled.
+        #[arg(long)]
+        dismiss: bool,
+        /// Why, kept with each bonk.
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -583,6 +637,21 @@ pub async fn run(cli: Cli) -> Result<i32> {
         }
         let accept = *init || matches!(action, Some(VerifyCommand::Accept));
         return run_verify(&config, &paths, accept);
+    }
+    if let Some(Command::Bonk { action }) = &cli.command {
+        if let BonkCommand::Distill { apply } = action {
+            let options = RuntimeOptions {
+                path_jail: cli.path_jail,
+                engagement: None,
+                no_session: true,
+                no_redact: false,
+                resume: None,
+                continue_last: false,
+                approver: None,
+            };
+            return run_bonk_distill(config, paths, options, *apply).await;
+        }
+        return run_bonk(&config, &paths, action);
     }
     if let Some(Command::Init { apply, only }) = &cli.command {
         let options = RuntimeOptions {
@@ -836,6 +905,172 @@ async fn run_init(
     match crate::init::apply(&cwd, &chosen) {
         Ok(written) => {
             println!("wrote {}", written.join(", "));
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+/// `tot bonk` without a model: add, list, check, resolve.
+fn run_bonk(config: &Config, paths: &Paths, action: &BonkCommand) -> Result<i32> {
+    use crate::bonk::{self, rules};
+    let log = bonk::log_path(paths);
+    match action {
+        BonkCommand::Add {
+            complaint,
+            no_context,
+        } => {
+            let session = if *no_context {
+                None
+            } else {
+                Session::latest_path(paths)
+                    .ok()
+                    .flatten()
+                    .and_then(|path| Session::open(&path).ok())
+            };
+            let entry = bonk::Bonk::new(&complaint.join(" "), &paths.cwd, session.as_ref())
+                .map_err(anyhow::Error::msg)?;
+            let pending = bonk::append(&log, &entry).map_err(anyhow::Error::msg)?;
+            let context = match (&entry.session, entry.context.calls.len()) {
+                (Some(id), calls) if calls > 0 => format!(" with {calls} call(s) from {id}"),
+                _ => String::new(),
+            };
+            println!(
+                "bonked {}{context}. {pending} pending; `tot bonk distill` turns them into rules.",
+                entry.id
+            );
+            Ok(0)
+        }
+        BonkCommand::List { all, json } => {
+            let bonks: Vec<bonk::Bonk> = bonk::load(&log)
+                .into_iter()
+                .filter(|entry| *all || entry.status == bonk::Status::Pending)
+                .collect();
+            if *json {
+                let value = json!({
+                    "log": log.display().to_string(),
+                    "rule_files": rules::files(paths, config.trust)
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>(),
+                    "bonks": bonks,
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else if bonks.is_empty() {
+                println!(
+                    "no {}bonks in {}",
+                    if *all { "" } else { "pending " },
+                    log.display()
+                );
+            } else {
+                print!("{}", bonk::render_list(&bonks));
+            }
+            Ok(0)
+        }
+        BonkCommand::Check { files } => {
+            let set = rules::load(paths, config.trust);
+            print!("{}", rules::render(&set));
+            let mut hits = 0;
+            for file in files {
+                let text = std::fs::read_to_string(file)
+                    .with_context(|| format!("cannot read {}", file.display()))?;
+                let shown = file
+                    .strip_prefix(&paths.cwd)
+                    .unwrap_or(file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                for hit in rules::lint_text(&set, &shown, &text) {
+                    hits += 1;
+                    println!(
+                        "{shown}:{}: [{}] {}: {}",
+                        hit.line,
+                        hit.action.label(),
+                        hit.rule,
+                        hit.message
+                    );
+                }
+            }
+            Ok(if !set.errors.is_empty() || hits > 0 {
+                1
+            } else {
+                0
+            })
+        }
+        BonkCommand::Resolve {
+            ids,
+            rule,
+            dismiss,
+            note,
+        } => {
+            let status = if *dismiss {
+                bonk::Status::Dismissed
+            } else {
+                bonk::Status::Distilled
+            };
+            let resolutions: Vec<bonk::Resolution> = ids
+                .iter()
+                .map(|id| bonk::Resolution {
+                    id: id.clone(),
+                    status,
+                    rules: rule.clone(),
+                    note: note.clone(),
+                })
+                .collect();
+            let missing = bonk::resolve(&log, &resolutions).map_err(anyhow::Error::msg)?;
+            let done = ids.len() - missing.len();
+            println!("marked {done} bonk(s) {}", status.label());
+            if !missing.is_empty() {
+                eprintln!("not in the log: {}", missing.join(", "));
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        BonkCommand::Distill { .. } => unreachable!("handled with a runtime"),
+    }
+}
+
+/// `tot bonk distill [--apply]`.
+async fn run_bonk_distill(
+    config: Config,
+    paths: Paths,
+    options: RuntimeOptions,
+    apply: bool,
+) -> Result<i32> {
+    let log = crate::bonk::log_path(&paths);
+    let pending = crate::bonk::pending(&log).len();
+    if pending == 0 {
+        println!("no pending bonks; `tot bonk add <complaint>` records one");
+        return Ok(0);
+    }
+    let runtime = crate::app::create_runtime(config, paths, options).await?;
+    eprintln!(
+        "distill: asking {} to turn {pending} bonk(s) into rules (fresh context, no tools)…",
+        runtime.core.provider.model()
+    );
+    let proposal = match crate::bonk::distill::draft(&runtime.core, CancellationToken::new()).await
+    {
+        Ok(proposal) => proposal,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+    };
+    print!("{}", crate::bonk::distill::report(&proposal));
+    if proposal.is_empty() {
+        return Ok(0);
+    }
+    if !apply {
+        println!(
+            "dry run: nothing was written. Re-run with --apply to write the rules and mark the bonks."
+        );
+        return Ok(0);
+    }
+    match crate::bonk::distill::apply(&proposal, &log) {
+        Ok(message) => {
+            println!("{message}");
             Ok(0)
         }
         Err(error) => {

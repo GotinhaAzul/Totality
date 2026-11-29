@@ -396,7 +396,7 @@ fn the_reply_schema_lowers_for_every_engine() {
         Engine::Vllm,
         Engine::Ollama,
     ] {
-        let format = reply_format(engine);
+        let format = reply_format(engine, "init_proposal", &reply_schema());
         if let Some(format) = format {
             let parsed =
                 format.validate_response(r#"{"agents_md": "x", "verify_steps": [], "notes": []}"#);
@@ -404,7 +404,7 @@ fn the_reply_schema_lowers_for_every_engine() {
         }
     }
     assert!(
-        reply_format(Engine::LlamaCpp).is_some(),
+        reply_format(Engine::LlamaCpp, "init_proposal", &reply_schema()).is_some(),
         "llama.cpp gets a grammar or schema"
     );
 }

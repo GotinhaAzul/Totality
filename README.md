@@ -105,6 +105,11 @@ language-server diagnostics after edits; `verify` with a target that runs one
 test and returns the first failure, not ten thousand lines. Oversized output
 is archived and recalled by exact range.
 
+**Corrections that stick.** `/bonk <complaint>` when the agent gets something
+wrong. Bonks are distilled into regex rules, and from then on the harness checks
+every tool call against them: a flagged line in a write is kept but must be
+fixed before the turn can end. See [bonk](docs/bonk.md).
+
 **Hunk review.** Before a risky or multi-file change lands, Totality shows you
 the hunks. Accept, reject, or edit each one; only what you accept is written.
 
@@ -162,7 +167,7 @@ TOML. See [themes](docs/themes.md).
 | [Configuration](docs/configuration.md) | Every key, precedence, permissions, environment variables |
 | [Model setup](docs/model-setup.md) | llama.cpp, Ollama, vLLM, model profiles, `tot doctor` |
 | [Skills and workflows](docs/skills-workflows.md) | Skill format, bundled playbooks, workflow steps |
-| [MCP servers](docs/mcp.md) · [Hooks](docs/hooks.md) · [External tools](docs/external-tools.md) | Extending Totality |
+| [MCP servers](docs/mcp.md) · [Hooks](docs/hooks.md) · [External tools](docs/external-tools.md) · [Bonk rules](docs/bonk.md) | Extending Totality |
 | [Editors (ACP)](docs/acp.md) · [HTTP API](docs/serve.md) | Running it from other programs |
 | [Security](docs/security.md) · [Images](docs/images.md) · [Themes](docs/themes.md) | Everything else |
 | [Architecture](ARCHITECTURE.md) | Implementation specification and design decisions |

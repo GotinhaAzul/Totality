@@ -7136,3 +7136,219 @@ async fn the_native_tool_note_is_left_out_when_the_tool_is_not_active() {
     let result = last_tool_result(&harness.session);
     assert!(!result.contains("note: this command"), "{result}");
 }
+
+fn bonk_hits(session: &SessionHandle) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    let session = session.lock().unwrap();
+    session
+        .customs_on_path("bonk-hit")
+        .into_iter()
+        .filter_map(|entry| match &entry.kind {
+            totality::session::EntryKind::Custom(data) => Some(data.payload.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_block_bonk_rule_stops_the_call_and_tells_the_model_why() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/bonk-rules.toml"),
+        r#"
+[[rule]]
+id = "no-touch"
+message = "Do not create marker files with touch."
+pattern = '\btouch\b'
+tools = ["bash"]
+"#,
+    )
+    .unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "touch bonked.txt"})),
+            text_script("done"),
+        ],
+        config,
+    );
+    let (outcome, events) = run(&harness, "run it").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(
+        !dir.path().join("bonked.txt").exists(),
+        "the blocked command must not run"
+    );
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(is_error);
+    assert!(content.contains("bonk_rule"), "{content}");
+    assert!(
+        content.contains("Do not create marker files with touch."),
+        "{content}"
+    );
+    assert!(content.contains("did not run"), "{content}");
+    assert!(events.iter().any(
+        |event| matches!(event, AgentEvent::Notice(text) if text.contains("[bonk] blocked bash"))
+    ));
+    let hits = bonk_hits(&harness.session);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["rule"], "no-touch");
+    assert_eq!(hits[0]["action"], "fix");
+    assert_eq!(
+        hits[0]["pending_fix"], false,
+        "a command is denied, not fixed"
+    );
+}
+
+#[tokio::test]
+async fn a_warn_bonk_rule_lets_the_call_run_with_the_advice_in_front() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/bonk-rules.toml"),
+        r#"
+[[rule]]
+id = "prefer-printf"
+message = "Prefer printf over echo in scripts."
+pattern = '\becho\b'
+tools = ["bash"]
+action = "warn"
+"#,
+    )
+    .unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "echo hi > out.txt"})),
+            text_script("done"),
+        ],
+        config,
+    );
+    let (outcome, _) = run(&harness, "run it").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(
+        dir.path().join("out.txt").exists(),
+        "a warn rule runs the call"
+    );
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(!is_error, "{content}");
+    assert!(
+        content.contains("[bonk rule \"prefer-printf\": Prefer printf over echo"),
+        "{content}"
+    );
+    assert_eq!(bonk_hits(&harness.session)[0]["action"], "warn");
+}
+
+const INPUT_FIX_RULE: &str = r#"
+[[rule]]
+id = "py-input-str"
+message = "input() already returns str; drop the str() around it."
+pattern = 'str\(\s*input\s*\('
+paths = ["*.py"]
+"#;
+
+fn bonk_rule_harness(dir: &std::path::Path, rules: &str, scripts: Vec<Script>) -> Harness {
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/bonk-rules.toml"), rules).unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools =
+        vec!["read".into(), "write".into(), "edit".into()];
+    harness_config(dir, scripts, config)
+}
+
+const BAD_SCRIPT: &str = "import sys\n\nname = str(input(\"name? \"))\nprint(f\"hi {name}\")\n";
+
+#[tokio::test]
+async fn a_fix_bonk_rule_keeps_the_write_and_sends_the_model_back_to_fix_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = bonk_rule_harness(
+        dir.path(),
+        INPUT_FIX_RULE,
+        vec![
+            tool_script("write", json!({"path": "hello.py", "content": BAD_SCRIPT})),
+            text_script("done"),
+            tool_script(
+                "edit",
+                json!({"path": "hello.py", "old": "str(input(\"name? \"))", "new": "input(\"name? \")"}),
+            ),
+            text_script("fixed"),
+        ],
+    );
+    let (outcome, _) = run(&harness, "write hello.py").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    // The write landed: nothing else in it was thrown away.
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(!is_error, "{content}");
+    assert!(
+        content.contains("must be fixed before you finish"),
+        "{content}"
+    );
+    // The first "done" did not settle: the gate named the line to fix.
+    let gate = user_messages(&harness.session)
+        .into_iter()
+        .find(|text| text.contains("bonk rules"))
+        .expect("a fix gate message");
+    assert!(gate.contains("hello.py:3 rule \"py-input-str\""), "{gate}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hello.py")).unwrap(),
+        "import sys\n\nname = input(\"name? \")\nprint(f\"hi {name}\")\n"
+    );
+    assert_eq!(last_assistant(&harness.session), "fixed");
+    assert_eq!(bonk_hits(&harness.session)[0]["pending_fix"], true);
+}
+
+#[tokio::test]
+async fn an_unfixed_bonk_hit_settles_after_the_reminders_and_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = bonk_rule_harness(
+        dir.path(),
+        INPUT_FIX_RULE,
+        vec![
+            tool_script("write", json!({"path": "hello.py", "content": BAD_SCRIPT})),
+            text_script("done"),
+            text_script("still done"),
+            text_script("really done"),
+        ],
+    );
+    let (outcome, _) = run(&harness, "write hello.py").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    let reminders = user_messages(&harness.session)
+        .into_iter()
+        .filter(|text| text.contains("bonk rules"))
+        .count();
+    assert_eq!(reminders, 2);
+    let session = harness.session.lock().unwrap();
+    let trip = session
+        .latest_custom_on_path("guard-trip")
+        .expect("a guard trip");
+    let totality::session::EntryKind::Custom(data) = &trip.kind else {
+        unreachable!()
+    };
+    assert_eq!(data.payload["code"], "bonk_unfixed");
+}
+
+#[tokio::test]
+async fn an_explicit_block_rule_still_refuses_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = INPUT_FIX_RULE.replace(
+        "paths = [\"*.py\"]",
+        "paths = [\"*.py\"]\naction = \"block\"",
+    );
+    let harness = bonk_rule_harness(
+        dir.path(),
+        &rules,
+        vec![
+            tool_script("write", json!({"path": "hello.py", "content": BAD_SCRIPT})),
+            text_script("done"),
+        ],
+    );
+    let (outcome, _) = run(&harness, "write hello.py").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(!dir.path().join("hello.py").exists());
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(is_error);
+    assert!(content.contains("bonk_rule"), "{content}");
+}

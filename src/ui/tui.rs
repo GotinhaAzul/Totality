@@ -77,6 +77,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("tree", "browse the session tree and jump to any step"),
     (
+        "bonk",
+        "record what the agent did wrong; distill complaints into enforced rules",
+    ),
+    (
         "rewind",
         "pick a message to rewind files and the conversation to",
     ),
@@ -131,6 +135,8 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     };
     match name {
         "help" | "quit" | "debug" | "copy" => true,
+        // Recording a complaint only appends to a log; the turn keeps going.
+        "bonk" => !matches!(rest, "distill" | "apply"),
         "permissions" => matches!(rest, "approve" | "why" | "rules") || rest.starts_with("forget"),
         "trust" => rest != "confirm",
         _ => false,
@@ -159,6 +165,9 @@ fn command_usage(name: &str) -> &'static str {
             "/sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)"
         }
         "trust" => "/trust [confirm]",
+        "bonk" => {
+            "/bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)"
+        }
         "verify" => "/verify [accept]   (accept: save the detected steps for this project)",
         "commit" => "/commit [confirm|cancel|edit <message>]   (no argument: show or draft)",
         "pr" => "/pr [confirm|cancel]   (no argument: show the pending action)",
@@ -179,6 +188,7 @@ Commands: /help [command] /quit /login [endpoint] [model] [api-key] /model [name
 /commit [confirm|cancel|edit <message>] /pr [confirm|cancel] /plan [approve|exit]
 /permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget]
 /skill [name] /workflow [name] /sec [...] /trust [confirm] /export [path]
+/bonk <complaint>|list|rules|distill|apply|discard
 /clear /debug /copy [code] /scrollback
 A command that chooses from a list opens a picker when run without an
 argument: type to filter, arrows to move, Enter to pick.
@@ -224,6 +234,8 @@ enum BgEvent {
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
     Init(crate::init::Proposal),
+    /// A `/bonk distill` draft finished.
+    BonkDistill(std::result::Result<crate::bonk::distill::Proposal, String>),
 }
 
 /// A config switch running in the background.
@@ -513,6 +525,10 @@ struct App {
     switching: Option<Switch>,
     /// An `/init` draft in flight; Esc cancels it.
     init_job: Option<tokio_util::sync::CancellationToken>,
+    /// A `/bonk distill` draft in flight; Esc cancels it.
+    bonk_job: Option<tokio_util::sync::CancellationToken>,
+    /// The last distill proposal, waiting for `/bonk apply`.
+    bonk_proposal: Option<crate::bonk::distill::Proposal>,
     /// The theme to restore when a `/theme` picker previewing others is
     /// dismissed.
     theme_before_preview: Option<String>,
@@ -630,6 +646,8 @@ impl App {
             bg_rx: Some(bg_rx),
             switching: None,
             init_job: None,
+            bonk_job: None,
+            bonk_proposal: None,
             theme_before_preview: None,
             settings_return: false,
             reviewer,
@@ -796,6 +814,7 @@ impl App {
             }
             BgEvent::Permission(pending) => self.show_permission_request(pending),
             BgEvent::Init(proposal) => self.show_init_proposal(proposal),
+            BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
             BgEvent::Rebuilt { switch, result } => {
                 self.switching = None;
                 let core = match result {

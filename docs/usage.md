@@ -95,6 +95,15 @@ Commit both files to share them. A model that is down still gives you the
 deterministic proposal. `tot doctor` flags a step whose `make` target or
 package script no longer exists.
 
+### Correct the agent once with `/bonk`
+
+When the agent does something you do not want, `/bonk <complaint>` records it,
+along with the agent's last tool calls as evidence. `/bonk distill` later turns
+pending bonks into regex rules on a fresh context, and `/bonk apply` writes them.
+From then on, a file change that adds the flagged text lands with your advice
+attached, and the turn cannot finish until that line is fixed. A command that
+matches a rule is refused, and the agent reruns it. See [bonk](bonk.md).
+
 ## Tools that know the codebase
 
 Twenty-six built-ins in three packs. `coding` (core + coding) is the default; `full` adds the security pack. `security` and `minimal` narrow it further; `strict` and `shell` are weak-model presets (see [configuration](configuration.md#weak-model-profiles)). `patch` is the hash-anchored editor and is selected only when the model profile sets `edit_mode = "hash"`; text mode exposes `edit` alone.
@@ -193,7 +202,7 @@ Write `@path` in a prompt to attach a file: `fix the panic in @src/parser.rs`. T
 
 `/settings` shows every configurable key with its current value, in tabs and sections (Left/Right switch tabs, Tab jumps sections, typing searches): Enter toggles a boolean, picks from a fixed choice, or prefills `/settings <key> <value>` to edit; the change applies to the session and is saved to the global config. `/settings where` shows the config files, directories, and the collections (profiles, MCP servers, hooks, rules, verify steps). See [configuration.md](configuration.md#settings).
 
-Slash commands: `/help /quit /login /model /profile /theme /settings /tree /rewind /fork /init /new /resume /sessions /compact /tools /mcp /skill /workflow /sec /trust /commit /pr /plan /permissions /export /clear /debug /copy /scrollback`.
+Slash commands: `/help /quit /login /model /profile /theme /settings /tree /bonk /rewind /fork /init /new /resume /sessions /compact /tools /mcp /skill /workflow /sec /trust /commit /pr /plan /permissions /export /clear /debug /copy /scrollback`.
 
 Every tool call passes a permission policy first. The default level `normal` runs read-only calls and asks before edits and commands, showing the exact command or path and a diff; **yes** approves exactly that call for the session, **session** allows a pattern such as `cargo test *` until you quit, and typing a message before Enter denies the call and tells the model what to do instead (see [configuration.md](configuration.md#permissions)). `/permissions rules` lists saved rules and session patterns; `/permissions forget <n|all>` drops patterns. `/permissions` opens a picker with one line per level — `normal`, `accept-edits` (edits run, commands ask), `deny-all` (anything that would ask is denied), `skip-ask` (no approvals; deny rules and destructive-command guards still apply), and `yolo` (no restrictions: no approvals, deny rules, provenance approval, or destructive git guard) — and `/permissions <level>` sets one directly. The footer spells out a non-default level (`deny-all: anything that would ask is denied`), `skip-ask` and `yolo` need a one-key confirmation and are never written to the config, and `/plan` keeps its own command: mutating tools are removed and refused at dispatch until `/plan approve`. Modes, rules, and `--yolo` are in [configuration.md](configuration.md#permissions).
 
