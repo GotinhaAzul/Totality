@@ -13,15 +13,19 @@ the model remembering a prompt.
 /bonk apply        # written to the rule file; enforced from the next call
 ```
 
-Next time the agent writes `name = str(input("name? "))` into a `.py` file, the
-call is stopped and the model gets this:
+The next time the agent writes a 200-line `.py` file containing
+`name = str(input("name? "))`, the file is written and the model sees this at
+the top of the result:
 
 ```text
-the user's rules stopped this write call; it did not run.
-- bonk rule "py-input-str": input() already returns str; drop the str() around
-  it. (matched at line 1: `name = str(input("name? "))`)
-Redo the call without the flagged text. …
+[bonk rule "py-input-str": input() already returns str; drop the str() around
+it. (matched at line 42: `name = str(input("name? "))`)]
+This change was applied, but the flagged text must be fixed before you finish:
+make a small edit to app/main.py now; keep the rest of the file.
 ```
+
+If the model tries to finish with that line still in the file, the harness sends
+it back with the file and line. The other 199 lines are kept.
 
 ## 1. Bonk
 
@@ -100,13 +104,23 @@ A match whose text is already in the file (or in an edit's `old`) is ignored, so
 a rule fires when the mistake is made, not on existing code the agent happens to
 touch.
 
-- `action = "block"` (the default) denies the call with code `bonk_rule`. The
-  model reads the rule's message and redoes the call.
+- `action = "fix"` (the default):
+  - **File changes** (`write`, `edit`, `patch`) land. The rule's message goes in
+    front of the result, and the turn **does not finish while the flagged text
+    is still in the file**: the model is sent back with each `file:line` to fix,
+    up to two times per turn, the same budget the verify gate uses. If the text is
+    still there after that, the turn ends anyway and a `bonk_unfixed` guard trip
+    is recorded in the session, so you can see it. A mistake on one line never
+    throws away the rest of a large write.
+  - **Commands and other tools** are denied with code `bonk_rule`, because there
+    is nothing to fix once a command has run, and a rerun loses nothing.
+- `action = "block"` denies any call outright, file changes included. Use it
+  only for text that must never reach disk, such as a credential pattern.
 - `action = "warn"` lets the call run and puts the message in front of its
-  result.
+  result. Nothing is enforced.
 
 Every hit is recorded in the session as a `bonk-hit` entry (rule, action, tool,
-call id, line, excerpt), and the transcript shows a `[bonk]` notice. Rule files
+call id, file, line, matched text, and whether a fix is pending), and the transcript shows a `[bonk]` notice. Rule files
 are re-read when they change, so a rule you apply mid-session is enforced on the
 next call.
 
@@ -127,7 +141,7 @@ message = "input() already returns str; drop the str() around it."
 pattern = 'str\(\s*input\s*\('      # Rust regex, multi-line mode
 paths = ["*.py"]                    # optional; globs on the target file
 tools = ["write", "edit", "patch"]  # optional; this is the default; "*" = all
-action = "block"                    # block (default) or warn
+action = "fix"                      # fix (default), block, or warn
 bonks = ["b261129-212452-0637"]     # optional; where the rule came from
 
 [[rule]]

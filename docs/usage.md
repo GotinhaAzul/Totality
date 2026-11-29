@@ -100,8 +100,9 @@ package script no longer exists.
 When the agent does something you do not want, `/bonk <complaint>` records it,
 along with the agent's last tool calls as evidence. `/bonk distill` later turns
 pending bonks into regex rules on a fresh context, and `/bonk apply` writes them.
-From then on, a call that adds the flagged text is blocked with your advice (or
-runs with a warning), before it runs. See [bonk](bonk.md).
+From then on, a file change that adds the flagged text lands with your advice
+attached, and the turn cannot finish until that line is fixed. A command that
+matches a rule is refused, and the agent reruns it. See [bonk](bonk.md).
 
 ## Tools that know the codebase
 

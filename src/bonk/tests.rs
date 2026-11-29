@@ -128,7 +128,7 @@ fn input_reply(bonk: &str) -> ModelReply {
             pattern: r"str\(\s*input\s*\(".into(),
             tools: Vec::new(),
             paths: vec!["*.py".into()],
-            action: "block".into(),
+            action: "fix".into(),
             bonks: vec![bonk.into()],
         }],
         skipped: Vec::new(),
@@ -166,7 +166,7 @@ fn a_distilled_rule_is_checked_replayed_and_rendered() {
     assert!(set.errors.is_empty(), "{:?}", set.errors);
     assert_eq!(set.rules[0].spec, rule.spec);
     assert!(proposal.after.contains("# bonk "));
-    assert!(distill::report(&proposal).contains("py-input-str [block]"));
+    assert!(distill::report(&proposal).contains("py-input-str [fix]"));
 
     // Apply writes the file and marks the bonk.
     let log = dir.path().join("bonks.jsonl");

@@ -10,7 +10,7 @@
 //! pattern = 'str\(\s*input\s*\('
 //! paths = ["*.py"]          # optional; globs on the target file
 //! tools = ["write", "edit"] # optional; default write, edit, patch
-//! action = "block"          # block (default) or warn
+//! action = "fix"            # fix (default), block, or warn
 //! bonks = ["b260101-120000-ab12"]
 //! ```
 //!
@@ -53,21 +53,31 @@ const BEFORE_LIMIT: u64 = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
-    /// Deny the call; the model gets the message and retries.
+    /// A file change lands with the message in front of its result, and the
+    /// turn cannot settle while the flagged text is still in the file, so
+    /// one bad line never costs the rest of a write. A command has nothing
+    /// to fix after it ran, so it is denied instead (a retry loses nothing).
     #[default]
+    Fix,
+    /// Deny the call outright, file changes included.
     Block,
-    /// Run the call; the message goes in front of its result.
+    /// Run the call; the message goes in front of its result. Nothing is
+    /// enforced.
     Warn,
 }
 
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
+            Action::Fix => "fix",
             Action::Block => "block",
             Action::Warn => "warn",
         }
     }
 }
+
+/// Tools whose change [`Action::Fix`] lets land and then requires fixed.
+pub const FIXABLE_TOOLS: &[&str] = &["write", "edit", "patch"];
 
 /// One rule as written in the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +333,10 @@ pub struct Hit {
     pub line: usize,
     /// The matching line, clipped.
     pub excerpt: String,
+    /// The exact text the pattern matched.
+    pub matched: String,
+    /// The target file, relative to the working directory.
+    pub path: Option<String>,
 }
 
 impl Hit {
@@ -479,6 +493,8 @@ fn first_new_match(rule: &Rule, subject: &Subject) -> Option<Hit> {
             action: rule.spec.action,
             line,
             excerpt,
+            matched: found.as_str().to_string(),
+            path: subject.path.clone(),
         });
     }
     None
@@ -567,8 +583,10 @@ paths = ["*.py"]
             dir.path(),
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].action, Action::Block);
+        assert_eq!(hits[0].action, Action::Fix);
         assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[0].matched, "str(input(");
+        assert_eq!(hits[0].path.as_deref(), Some("app/main.py"));
         assert_eq!(hits[0].excerpt, "name = str(input(\"name? \"))");
         assert!(hits[0].advice().contains("input() already returns str"));
     }

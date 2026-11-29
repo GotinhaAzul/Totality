@@ -128,12 +128,13 @@ impl Proposal {
 
 const SYSTEM_PROMPT: &str = "You turn a developer's complaints about a coding agent (\"bonks\") into lint rules that a harness enforces on the agent's future tool calls. \
 Reply with ONE JSON object and nothing else, shaped exactly like:\n\
-{\"rules\": [{\"id\": \"py-input-str\", \"message\": \"...\", \"pattern\": \"...\", \"tools\": [\"write\", \"edit\", \"patch\"], \"paths\": [\"*.py\"], \"action\": \"block\", \"bonks\": [\"<bonk id>\"]}], \"skipped\": [{\"bonk\": \"<bonk id>\", \"reason\": \"...\"}], \"notes\": []}\n\n\
+{\"rules\": [{\"id\": \"py-input-str\", \"message\": \"...\", \"pattern\": \"...\", \"tools\": [\"write\", \"edit\", \"patch\"], \"paths\": [\"*.py\"], \"action\": \"fix\", \"bonks\": [\"<bonk id>\"]}], \"skipped\": [{\"bonk\": \"<bonk id>\", \"reason\": \"...\"}], \"notes\": []}\n\n\
 How rules are enforced: before a tool call runs, `pattern` (a Rust `regex` crate expression: no lookaround, no backreferences; multi-line mode, so ^ and $ match at line ends) is searched in the text the call adds. \
 For write that is the new file content, for edit the `new` text, for patch the replacement text, for bash and bg the shell command; for any other tool, every string argument. \
 Matches the file already contained are ignored. `tools` lists the tool names the rule checks (omit it for the default write, edit, patch); `paths` optionally limits file tools to glob patterns such as \"*.py\" or \"src/**/*.ts\". \
-action \"block\" denies the call and shows `message` to the agent so it redoes the call correctly; action \"warn\" lets the call run and shows `message` next to the result. \
-Use block for an unambiguous mistake, warn when the pattern can also match legitimate code.\n\n\
+action \"fix\" (use this for almost every rule) lets a file change land with `message` next to the result and keeps the agent from finishing until the flagged text is gone; for a command it denies the call so the agent reruns it correctly. \
+action \"warn\" only shows `message` next to the result, for a pattern that can also match legitimate code. \
+action \"block\" denies any call outright, file changes included; use it only for text that must never be written at all, such as a secret.\n\n\
 Write rules that are narrow: match the mistake, not the surrounding language. Prefer one precise rule per bonk. A pattern must never match empty text. \
 `message` speaks to the agent in one or two sentences: what is wrong and exactly what to do instead. \
 `id` is short kebab-case. `bonks` lists the ids of the bonks the rule comes from. \
@@ -202,7 +203,7 @@ pub fn reply_schema() -> serde_json::Value {
                         "pattern": string,
                         "tools": strings,
                         "paths": strings,
-                        "action": {"type": "string", "enum": ["block", "warn"]},
+                        "action": {"type": "string", "enum": ["fix", "block", "warn"]},
                         "bonks": strings
                     },
                     "required": ["id", "message", "pattern", "action", "bonks"]
@@ -327,7 +328,8 @@ fn check_rule(
     }
     let action = match drafted.action.trim().to_ascii_lowercase().as_str() {
         "warn" => Action::Warn,
-        _ => Action::Block,
+        "block" => Action::Block,
+        _ => Action::Fix,
     };
     let base: String = drafted
         .id

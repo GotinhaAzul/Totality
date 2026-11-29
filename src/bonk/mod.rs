@@ -19,10 +19,13 @@
 //!    `tot bonk check` validates it, and `tot bonk resolve` marks bonks done.
 //! 3. **Enforce.** Before a tool call runs, [`rules::check`] matches the text
 //!    the call would add (file content, an edit's replacement, a command)
-//!    against every rule. A `block` rule denies the call with the rule's
-//!    advice, so the model fixes the mistake and retries; a `warn` rule lets
-//!    it run and puts the advice in front of the result. Text the file
-//!    already contained never trips a rule, so old code does not nag.
+//!    against every rule. A `fix` rule (the default) lets a file change land
+//!    with the advice in front of its result, and the turn does not settle
+//!    while the flagged text is still in the file ([`outstanding`]), so one
+//!    bad line never throws away the rest of a write; a command is denied
+//!    instead, since a rerun loses nothing. `block` denies any call
+//!    outright; `warn` only adds the advice. Text the file already contained
+//!    never trips a rule, so old code does not nag.
 
 pub mod distill;
 pub mod rules;
@@ -329,6 +332,92 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(&temporary, text)
         .and_then(|_| std::fs::rename(&temporary, path))
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// A `fix` rule hit whose flagged text is still in its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outstanding {
+    pub rule: String,
+    pub message: String,
+    pub path: String,
+    /// 1-based line where the text is now.
+    pub line: usize,
+    pub matched: String,
+}
+
+/// `fix` hits recorded since `since` (this turn) whose matched text is still
+/// in the file. A file that was changed back, deleted, or never written
+/// (another gate refused the call) has nothing outstanding.
+pub fn outstanding(session: &Session, since: Option<&str>, cwd: &Path) -> Vec<Outstanding> {
+    let branch = session.branch_entries();
+    let start = match since.and_then(|id| branch.iter().position(|entry| entry.id == id)) {
+        Some(index) => index + 1,
+        None => branch
+            .iter()
+            .rposition(|entry| matches!(entry.kind, EntryKind::User(_)))
+            .map(|index| index + 1)
+            .unwrap_or(0),
+    };
+    let mut out: Vec<Outstanding> = Vec::new();
+    for entry in &branch[start..] {
+        let EntryKind::Custom(custom) = &entry.kind else {
+            continue;
+        };
+        if custom.kind != "bonk-hit"
+            || custom.payload.get("pending_fix").and_then(Value::as_bool) != Some(true)
+        {
+            continue;
+        }
+        let field = |key: &str| {
+            custom
+                .payload
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (rule, path, matched) = (field("rule"), field("path"), field("matched"));
+        if path.is_empty()
+            || matched.is_empty()
+            || out
+                .iter()
+                .any(|o| o.rule == rule && o.path == path && o.matched == matched)
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(cwd.join(&path)) else {
+            continue;
+        };
+        let Some(at) = text.find(&matched) else {
+            continue;
+        };
+        out.push(Outstanding {
+            rule,
+            message: field("message"),
+            line: text[..at].matches('\n').count() + 1,
+            path,
+            matched,
+        });
+    }
+    out
+}
+
+/// The settle message that sends the model back to fix what is outstanding.
+pub fn fix_gate_message(outstanding: &[Outstanding]) -> String {
+    let mut out = String::from(
+        "[totality] bonk rules: your changes landed, but they still contain text the user's rules flag. Fix each one with a small edit (keep the rest of the file), then finish:\n",
+    );
+    for item in outstanding {
+        out.push_str(&format!(
+            "- {}:{} rule {:?}: {} (flagged: `{}`)\n",
+            item.path,
+            item.line,
+            item.rule,
+            item.message,
+            crate::text::clip(&item.matched, 120)
+        ));
+    }
+    out
 }
 
 /// One line per bonk, for `/bonk list` and `tot bonk list`.

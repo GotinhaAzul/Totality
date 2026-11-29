@@ -107,7 +107,8 @@ is archived and recalled by exact range.
 
 **Corrections that stick.** `/bonk <complaint>` when the agent gets something
 wrong. Bonks are distilled into regex rules, and from then on the harness checks
-every tool call against them before it runs. See [bonk](docs/bonk.md).
+every tool call against them: a flagged line in a write is kept but must be
+fixed before the turn can end. See [bonk](docs/bonk.md).
 
 **Hunk review.** Before a risky or multi-file change lands, Totality shows you
 the hunks. Accept, reject, or edit each one; only what you accept is written.

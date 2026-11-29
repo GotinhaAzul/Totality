@@ -7,7 +7,8 @@
 //! 1. the permission policy (mode, rules, plan mode): allow, ask with the
 //!    exact subject, or deny with a code and reason;
 //! 2. `pre_tool` lifecycle hooks, which may block or add context;
-//! 3. bonk rules ([`crate::bonk::rules`]), which may block or add advice;
+//! 3. bonk rules ([`crate::bonk::rules`]), which may deny a call or add
+//!    advice (a file change with a `fix` hit lands and is checked at settle);
 //! 4. instruction provenance, which gates a sensitive call while an untrusted
 //!    warning is pending (off under `yolo`, which only records the bypass).
 //!
@@ -193,9 +194,18 @@ pub async fn decide(core: &Core, tool: &dyn Tool, call: &ToolCall, args: &Value)
     verdict
 }
 
-/// Match the call against the bonk rules in force. Records every hit in the
-/// session (`bonk-hit`), adds warn advice to `verdict`, and returns the
-/// denied verdict when a `block` rule matched.
+/// Match the call against the bonk rules in force and record every hit in
+/// the session (`bonk-hit`).
+///
+/// - `warn`: the advice goes in front of the result.
+/// - `fix` on a file tool: the change lands with the advice in front, and the
+///   hit is marked `pending_fix`, so the settle gate sends the model back
+///   while the flagged text is still in the file. One bad line never costs
+///   the rest of a write.
+/// - `fix` on any other tool, and `block`: the call is denied (a command has
+///   nothing to fix once it ran, and a rerun loses nothing).
+///
+/// Returns the denied verdict when the call must not run.
 fn apply_bonk_rules(
     core: &Core,
     tool: &dyn Tool,
@@ -203,6 +213,7 @@ fn apply_bonk_rules(
     args: &Value,
     verdict: &mut Verdict,
 ) -> Option<Verdict> {
+    use crate::bonk::rules::{Action, FIXABLE_TOOLS};
     let set = crate::bonk::rules::load(&core.paths, core.config.trust);
     if set.is_empty() {
         return None;
@@ -211,41 +222,61 @@ fn apply_bonk_rules(
     if hits.is_empty() {
         return None;
     }
+    let fixable = FIXABLE_TOOLS.contains(&call.name.as_str());
+    let mut denials = Vec::new();
     for hit in &hits {
-        let data = crate::session::CustomData::new("bonk-hit")
+        let pending_fix = hit.action == Action::Fix && fixable && hit.path.is_some();
+        let mut data = crate::session::CustomData::new("bonk-hit")
             .with("rule", hit.rule.clone())
             .with("action", hit.action.label())
             .with("tool", call.name.clone())
             .with("call_id", call.id.clone())
             .with("line", hit.line)
-            .with("excerpt", hit.excerpt.clone());
+            .with("excerpt", hit.excerpt.clone())
+            .with("matched", hit.matched.clone())
+            .with("message", hit.message.clone())
+            .with("pending_fix", pending_fix);
+        if let Some(path) = &hit.path {
+            data = data.with("path", path.clone());
+        }
         if let Ok(mut session) = core.session.lock()
             && let Err(error) = session.append(crate::session::EntryKind::Custom(data))
         {
             tracing::warn!(%error, "cannot record a bonk rule hit");
         }
+        match hit.action {
+            Action::Warn => {
+                verdict.notices.push(format!("[bonk] {}", hit.advice()));
+                verdict.notes.push(format!("[{}]", hit.advice()));
+            }
+            Action::Fix if pending_fix => {
+                verdict.notices.push(format!(
+                    "[bonk] {} landed with a flagged line; the model must fix it: {}",
+                    call.name,
+                    hit.advice()
+                ));
+                verdict.notes.push(format!(
+                    "[{}]\nThis change was applied, but the flagged text must be fixed before you finish: make a small edit to {} now; keep the rest of the file.",
+                    hit.advice(),
+                    hit.path.as_deref().unwrap_or("the file")
+                ));
+            }
+            Action::Fix | Action::Block => denials.push(hit),
+        }
     }
-    let (blocks, warns): (Vec<_>, Vec<_>) = hits
-        .iter()
-        .partition(|hit| hit.action == crate::bonk::rules::Action::Block);
-    for hit in &warns {
-        verdict.notices.push(format!("[bonk] {}", hit.advice()));
-        verdict.notes.push(format!("[{}]", hit.advice()));
-    }
-    if blocks.is_empty() {
+    if denials.is_empty() {
         return None;
     }
-    let advice: Vec<String> = blocks.iter().map(|hit| hit.advice()).collect();
     let message = format!(
         "the user's rules stopped this {} call; it did not run.\n{}\nRedo the call without the flagged text. These rules come from the user correcting this mistake before; do not work around them.",
         call.name,
-        advice
+        denials
             .iter()
-            .map(|line| format!("- {line}"))
+            .map(|hit| format!("- {}", hit.advice()))
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let ids: Vec<&str> = blocks.iter().map(|hit| hit.rule.as_str()).collect();
+    let ids: Vec<&str> = denials.iter().map(|hit| hit.rule.as_str()).collect();
     verdict
         .notices
         .push(format!("[bonk] blocked {}: {}", call.name, ids.join(", ")));
