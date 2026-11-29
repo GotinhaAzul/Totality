@@ -294,7 +294,6 @@ fn base_config() -> Config {
             model_profile: Some("default".into()),
             prompt: None,
             description: None,
-            theme: None,
         },
     );
     config.profile_name = "test".into();
