@@ -184,12 +184,7 @@ async fn run_turn_inner(
             "hook {:?} blocked session start: {}. Nothing ran.",
             block.hook, block.reason
         );
-        append_error(&core.session, "hook_block", &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: "hook_block".into(),
-            message: message.clone(),
-            recoverable: false,
-        });
+        report_error(&core, &tx, "hook_block", &message, false);
         return TurnOutcome::ok(TurnStatus::Blocked);
     }
 
@@ -232,24 +227,10 @@ async fn run_turn_inner(
     )
     .await;
     if !mentions.attachments.is_empty() {
-        let names: Vec<String> = mentions
-            .attachments
-            .iter()
-            .map(
-                |attachment| match (&attachment.image, &attachment.described_by) {
-                    (Some(image), Some(model)) => {
-                        format!(
-                            "{} ({}, described by {model})",
-                            attachment.path,
-                            image.summary()
-                        )
-                    }
-                    (Some(image), None) => format!("{} ({})", attachment.path, image.summary()),
-                    _ => attachment.path.clone(),
-                },
-            )
-            .collect();
-        let _ = tx.send(AgentEvent::Notice(format!("attached {}", names.join(", "))));
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "attached {}",
+            attachment_names(&mentions.attachments).join(", ")
+        )));
     }
     for skipped in &mentions.skipped {
         let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
@@ -276,12 +257,7 @@ async fn run_turn_inner(
             "hook {:?} blocked this prompt: {}. The model was not called.",
             block.hook, block.reason
         );
-        append_error(&core.session, "hook_block", &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: "hook_block".into(),
-            message: message.clone(),
-            recoverable: false,
-        });
+        report_error(&core, &tx, "hook_block", &message, false);
         return TurnOutcome::ok(TurnStatus::Blocked);
     }
 
@@ -415,6 +391,70 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     }
 }
 
+/// One phase's verdict: keep going in this iteration, restart the loop, or
+/// end the turn. `Restart` is the original `continue`; `Done` carries the
+/// outcome the orchestrator returns.
+enum Step<T = ()> {
+    Next(T),
+    Restart,
+    Done(TurnOutcome),
+}
+
+/// One turn's threaded state: the budget and prompt resolved before the loop,
+/// the progress ledgers, and the flags each phase reads and writes.
+struct TurnState<'a> {
+    core: &'a std::sync::Arc<Core>,
+    tx: &'a UnboundedSender<AgentEvent>,
+    cancel: &'a CancellationToken,
+    turn_start: Option<String>,
+    budget: TokenBudget,
+    static_prompt: StaticPrompt,
+    tool_specs_cost: ToolSpecCost,
+    tokenize: bool,
+    progress: RunProgress,
+    loop_guard: LoopGuard,
+    verify_configured: bool,
+    gate_tools: gates::GateTools,
+    read_available: bool,
+    /// The next assembly must compact, even under the threshold: a provider
+    /// rejected the prompt or the exact count did not fit.
+    pending_compaction: bool,
+    cache_watch: CacheWatch,
+    call_ledger: CallLedger,
+    compacted_since_model_call: bool,
+    invalid_tool_calls: u32,
+    one_call_reminded: bool,
+    /// One request with the profile's thinking control merged in, after a
+    /// length stop showed reasoning is eating the output budget. It is turned
+    /// back off as soon as that request is sent.
+    force_thinking_off: bool,
+    /// Probe the served window once per turn while it is still a guess.
+    window_probe_pending: bool,
+    /// The prompt prefix of the request in flight, for the cache watch.
+    request_prefix: Option<context::PromptPrefix>,
+}
+
+/// The names of attached files as the transcript notice shows them.
+fn attachment_names(attachments: &[crate::session::Attachment]) -> Vec<String> {
+    attachments
+        .iter()
+        .map(
+            |attachment| match (&attachment.image, &attachment.described_by) {
+                (Some(image), Some(model)) => format!(
+                    "{} ({}, described by {model})",
+                    attachment.path,
+                    image.summary()
+                ),
+                (Some(image), None) => format!("{} ({})", attachment.path, image.summary()),
+                _ => attachment.path.clone(),
+            },
+        )
+        .collect()
+}
+
+/// The turn loop: prepare, stream, route the model output, execute or settle,
+/// and finish. Every phase returns a [`Step`], so an early end is visible here
+/// and nowhere buried inside a branch.
 async fn run_loop(
     core: &std::sync::Arc<Core>,
     tx: &UnboundedSender<AgentEvent>,
@@ -422,56 +462,163 @@ async fn run_loop(
     turn_start: Option<String>,
     turn: TurnContext,
 ) -> TurnOutcome {
-    let mut progress = RunProgress::new(core.limits.clone());
-    let TurnContext {
-        mut budget,
-        static_prompt,
-        tool_specs_cost,
-        tokenize,
-        notice: _,
-        window_guessed,
-    } = turn;
-    let detected = core
-        .detected_window
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if detected > 0 && detected != budget.context_window {
-        budget = budget.resized_to(detected, core.budget.max_output_tokens);
-    }
-    // Probe the served window once per turn while it is still a guess.
-    let mut window_probe_pending = !core.window_source.is_reliable() && detected == 0;
-    let known_window = core
-        .server_window
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if known_window > 0 && known_window < budget.context_window {
-        budget = budget.shrunk_to(known_window);
-    }
-    if let Some((code, message)) = static_prompt_failure(&static_prompt, &budget, window_guessed) {
-        append_error(&core.session, &code, &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: code.clone(),
-            message: message.clone(),
-            recoverable: false,
-        });
-        return TurnOutcome::budget(&code, message);
-    }
-    record_prompt_prefix(core);
-    let mut loop_guard = LoopGuard::new();
-    let verify_configured = !core.config.verify.steps.is_empty();
-    let gate_tools = gates::GateTools::from_names(core.tools.iter().map(|tool| tool.name()));
-    let read_available = core.tools.iter().any(|tool| tool.name() == "read");
-    let mut pending_compaction = false;
-    let mut cache_watch = CacheWatch::default();
-    let mut call_ledger = CallLedger::from_session(&core.session.lock().expect("session lock"));
-    let mut compacted_since_model_call = false;
-    let mut invalid_tool_calls = 0u32;
-    let mut one_call_reminded = false;
-    // One request with the profile's thinking control merged in, after a
-    // length stop showed reasoning is eating the output budget. It is turned
-    // back off as soon as that request is sent.
-    let mut force_thinking_off = false;
-
+    let mut state = match TurnState::begin(core, tx, cancel, turn_start, turn) {
+        Ok(state) => state,
+        Err(outcome) => return outcome,
+    };
     loop {
-        if cancel.is_cancelled() {
+        match state.check_guards().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let assembled = match state.assemble_prompt().await {
+            Step::Next(assembled) => assembled,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        match state.check_prompt_fits(&assembled).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let request = match state.build_request(&assembled) {
+            Step::Next(request) => request,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+
+        let (result, partial) = state.stream_request(&request, &assembled).await;
+        let mut assistant = match state.handle_stream_result(result, partial).await {
+            Step::Next(assistant) => assistant,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        state.note_reasoning_and_window(&assistant).await;
+        match state.check_truncation(&assistant, &assembled).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        state.watch_cache(&assistant);
+        match state.recover_and_retry(&mut assistant).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+
+        let has_calls = match state.record_assistant(&assistant) {
+            Step::Next(has_calls) => has_calls,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        if !has_calls {
+            // A settle either continues with one message or ends the turn.
+            match state.settle().await {
+                Step::Done(outcome) => return outcome,
+                _ => continue,
+            }
+        }
+
+        let calls = assistant.tool_calls.clone().unwrap_or_default();
+        match state.tool_checkpoint(&calls).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let batch = state.execute_tools(&calls).await;
+        match state.note_invalid_calls(&batch) {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.finish_batch(&batch).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.apply_steering().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.stall_step().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+    }
+}
+
+impl<'a> TurnState<'a> {
+    /// Build the turn's state, applying the pre-loop window and budget checks.
+    fn begin(
+        core: &'a std::sync::Arc<Core>,
+        tx: &'a UnboundedSender<AgentEvent>,
+        cancel: &'a CancellationToken,
+        turn_start: Option<String>,
+        turn: TurnContext,
+    ) -> Result<Self, TurnOutcome> {
+        let TurnContext {
+            mut budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            notice: _,
+            window_guessed,
+        } = turn;
+        let detected = core
+            .detected_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if detected > 0 && detected != budget.context_window {
+            budget = budget.resized_to(detected, core.budget.max_output_tokens);
+        }
+        // Probe the served window once per turn while it is still a guess.
+        let window_probe_pending = !core.window_source.is_reliable() && detected == 0;
+        let known_window = core
+            .server_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if known_window > 0 && known_window < budget.context_window {
+            budget = budget.shrunk_to(known_window);
+        }
+        if let Some((code, message)) =
+            static_prompt_failure(&static_prompt, &budget, window_guessed)
+        {
+            report_error(core, tx, &code, &message, false);
+            return Err(TurnOutcome::budget(&code, message));
+        }
+        record_prompt_prefix(core);
+        Ok(Self {
+            core,
+            tx,
+            cancel,
+            turn_start,
+            budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            progress: RunProgress::new(core.limits.clone()),
+            loop_guard: LoopGuard::new(),
+            verify_configured: !core.config.verify.steps.is_empty(),
+            gate_tools: gates::GateTools::from_names(core.tools.iter().map(|tool| tool.name())),
+            read_available: core.tools.iter().any(|tool| tool.name() == "read"),
+            pending_compaction: false,
+            cache_watch: CacheWatch::default(),
+            call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
+            compacted_since_model_call: false,
+            invalid_tool_calls: 0,
+            one_call_reminded: false,
+            force_thinking_off: false,
+            window_probe_pending,
+            request_prefix: None,
+        })
+    }
+
+    /// Cancellation, the model-call budget checkpoint, and the stall check.
+    async fn check_guards(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.cancel.is_cancelled() {
             append_error(
                 &core.session,
                 StopReason::Cancelled.code(),
@@ -482,48 +629,54 @@ async fn run_loop(
                 code: "cancelled".into(),
                 message: StopReason::Cancelled.message().into(),
             });
-            return TurnOutcome::ok(TurnStatus::Cancelled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
-        match progress.model_checkpoint() {
+        match self.progress.model_checkpoint() {
             BudgetCheck::Ok => {}
-            BudgetCheck::Renewed(reason) => report_renewal(core.as_ref(), tx, &progress, reason),
-            BudgetCheck::Exhausted(reason) if progress.try_pivot() => {
-                if let Err(err) = request_pivot(core.as_ref(), tx, &progress, reason) {
-                    return TurnOutcome::error("session_write", err.to_string());
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(core.as_ref(), tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, reason) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
             }
             BudgetCheck::Exhausted(reason) => {
-                let message = progress.checkpoint_message(reason);
+                let message = self.progress.checkpoint_message(reason);
                 finish_with_summary(
-                    core,
+                    core.as_ref(),
                     tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "the budget checkpoint found no progress",
                 )
                 .await;
-                append_error(&core.session, reason.code(), &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: reason.code().into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Budget);
+                report_error(core, tx, reason.code(), &message, true);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
-        if progress.stalled() && progress.try_pivot() {
-            if let Err(err) = request_pivot(core.as_ref(), tx, &progress, StopReason::Stalled) {
-                return TurnOutcome::error("session_write", err.to_string());
+        self.stall_step().await
+    }
+
+    /// Pivot or end the turn when the run stopped making progress. The same
+    /// check runs before a model call and after a tool batch.
+    async fn stall_step(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.progress.stalled() && self.progress.try_pivot() {
+            if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, StopReason::Stalled)
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-        } else if progress.stalled() {
-            let message = progress.stall_message();
+        } else if self.progress.stalled() {
+            let message = self.progress.stall_message();
             finish_with_summary(
-                core,
+                core.as_ref(),
                 tx,
-                cancel,
-                &budget,
-                tool_specs_cost,
+                self.cancel,
+                &self.budget,
+                self.tool_specs_cost,
                 "the run stopped making progress",
             )
             .await;
@@ -532,199 +685,260 @@ async fn run_loop(
                 code: "stalled".into(),
                 message,
             });
-            return TurnOutcome::ok(TurnStatus::Stalled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
         }
+        Step::Next(())
+    }
 
-        // Assemble context, compacting deterministically at 80% of the usable
-        // prompt (or after a provider context error).
-        let _ = tx.send(AgentEvent::State(AgentState::AssembleContext));
-        let findings = core.findings_summary();
-        let mut assembled = assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
+    /// Assemble the context and compact deterministically at 80% of the usable
+    /// prompt (or after a provider context error).
+    async fn assemble_prompt(&mut self) -> Step<crate::context::AssembledContext> {
+        let _ = self.tx.send(AgentEvent::State(AgentState::AssembleContext));
+        let findings = self.core.findings_summary();
+        let mut assembled = assemble_context(
+            self.core.as_ref(),
+            &self.budget,
+            findings.as_ref(),
+            self.tool_specs_cost,
+        );
 
-        let force_compact = pending_compaction;
-        pending_compaction = false;
-        if force_compact || budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-            let _ = tx.send(AgentEvent::State(AgentState::Compact));
-            // A provider rejection or an exact over-count means the estimate
-            // was wrong: keep no tail there, only on a routine compaction.
-            let reason = if force_compact {
-                "context_error"
-            } else {
-                "auto"
-            };
-            // Lifecycle hook: pre_compact may add context or veto the
-            // compaction. It cannot change the budget.
-            let compact_hooks =
-                crate::hooks::pre_compact(&hook_env(core), reason, assembled.estimated_tokens)
-                    .await;
-            hook_notices(tx, &compact_hooks);
-            if let Some(block) = compact_hooks.blocked {
-                let message = format!(
-                    "hook {:?} blocked compaction: {}. The prompt was not compacted.",
-                    block.hook, block.reason
-                );
-                append_error(&core.session, "hook_block", &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "hook_block".into(),
-                    message,
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Blocked);
-            }
-            let system_before_compaction = leading_system(&assembled).to_string();
-            let mut result = compact_session(
-                &core.session,
-                findings.as_ref(),
-                reason,
-                &budget,
-                !force_compact,
+        let force_compact = self.pending_compaction;
+        self.pending_compaction = false;
+        if !force_compact
+            && !self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            return Step::Next(assembled);
+        }
+        match self
+            .compact_prompt(&mut assembled, findings.as_ref(), force_compact)
+            .await
+        {
+            Step::Next(()) => Step::Next(assembled),
+            Step::Restart => Step::Restart,
+            Step::Done(outcome) => Step::Done(outcome),
+        }
+    }
+
+    /// Compact the assembled prompt in place: the `pre_compact` hook, the
+    /// summary entry, and the two convergence gates. Returns the prompt in
+    /// `assembled` when it may still be sent.
+    async fn compact_prompt(
+        &mut self,
+        assembled: &mut crate::context::AssembledContext,
+        findings: Option<&FindingSummary>,
+        force_compact: bool,
+    ) -> Step {
+        let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
+        // A provider rejection or an exact over-count means the estimate was
+        // wrong: keep no tail there, only on a routine compaction.
+        let reason = if force_compact {
+            "context_error"
+        } else {
+            "auto"
+        };
+        // Lifecycle hook: pre_compact may add context or veto the compaction.
+        // It cannot change the budget.
+        let compact_hooks =
+            crate::hooks::pre_compact(&hook_env(self.core), reason, assembled.estimated_tokens)
+                .await;
+        hook_notices(self.tx, &compact_hooks);
+        if let Some(block) = compact_hooks.blocked {
+            let message = format!(
+                "hook {:?} blocked compaction: {}. The prompt was not compacted.",
+                block.hook, block.reason
             );
-            if let Ok(compacted) = &result {
-                // A tail-less compaction starts the context path at the new
-                // compaction entry. Re-record the hook's context after it so
-                // the promise that hook context reaches the model still holds.
-                if !compacted.kept_tail {
+            report_error(self.core.as_ref(), self.tx, "hook_block", &message, true);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        let system_before_compaction = leading_system(assembled).to_string();
+        let mut result = compact_session(
+            &self.core.session,
+            findings,
+            reason,
+            &self.budget,
+            !force_compact,
+        );
+        if let Ok(compacted) = &result {
+            // A tail-less compaction starts the context path at the new
+            // compaction entry. Re-record the hook's context after it so the
+            // promise that hook context reaches the model still holds.
+            if !compacted.kept_tail {
+                crate::hooks::record_contexts(
+                    &hook_env(self.core),
+                    crate::config::HookEvent::PreCompact,
+                    &compact_hooks,
+                );
+            }
+            *assembled = assemble_context(
+                self.core.as_ref(),
+                &self.budget,
+                findings,
+                self.tool_specs_cost,
+            );
+            // The kept exchange is optional; drop it before declaring that
+            // compaction cannot converge.
+            if compacted.kept_tail
+                && self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+            {
+                result = compact_session(&self.core.session, findings, reason, &self.budget, false);
+                if result.is_ok() {
                     crate::hooks::record_contexts(
-                        &hook_env(core),
+                        &hook_env(self.core),
                         crate::config::HookEvent::PreCompact,
                         &compact_hooks,
                     );
-                }
-                assembled = assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
-                // The kept exchange is optional; drop it before declaring
-                // that compaction cannot converge.
-                if compacted.kept_tail
-                    && budget.exceeds_compaction_threshold(assembled.estimated_tokens)
-                {
-                    result =
-                        compact_session(&core.session, findings.as_ref(), reason, &budget, false);
-                    if result.is_ok() {
-                        crate::hooks::record_contexts(
-                            &hook_env(core),
-                            crate::config::HookEvent::PreCompact,
-                            &compact_hooks,
-                        );
-                        assembled =
-                            assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
-                    }
-                }
-            }
-            match result {
-                Ok(compacted) => {
-                    compacted_since_model_call = true;
-                    let system_after_compaction = leading_system(&assembled);
-                    let reuse = context::common_prefix_chars(
-                        &system_before_compaction,
-                        system_after_compaction,
+                    *assembled = assemble_context(
+                        self.core.as_ref(),
+                        &self.budget,
+                        findings,
+                        self.tool_specs_cost,
                     );
-                    let reprefill = system_after_compaction
-                        .chars()
-                        .count()
-                        .saturating_sub(reuse);
-                    append_custom(
-                        &core.session,
-                        "cache-boundary",
-                        json!({
-                            "reason": reason,
-                            "reuse_prefix_chars": reuse,
-                            "reprefill_chars": reprefill,
-                            "chars_before": system_before_compaction.chars().count(),
-                            "chars_after": system_after_compaction.chars().count(),
-                        }),
-                    );
-                    let _ = tx.send(AgentEvent::Compacted {
-                        summary: compacted.summary,
-                        tokens_before: compacted.tokens_before,
-                    });
-                    // The exact count is the hard gate; check it before
-                    // declaring the compaction unable to converge.
-                    if tokenize
-                        && let Some(exact) = exact_prompt_tokens(core, &assembled).await
-                        && exact > budget.usable_prompt()
-                    {
-                        return end_context_truncated(core, tx, &budget, exact);
-                    }
-                    // A compaction that still leaves the fixed prompt and the
-                    // trimmed summary over the threshold cannot converge by
-                    // rewriting the same bytes. Running out of room again
-                    // later, after new work, is allowed to compact again.
-                    if budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-                        return end_budget_context(core, tx, &budget, &assembled, static_prompt);
-                    }
-                }
-                Err(err) => {
-                    let message = format!("compaction failed: {err}");
-                    append_error(&core.session, "compaction", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "compaction".into(),
-                        message: message.clone(),
-                        recoverable: true,
-                    });
                 }
             }
         }
+        match result {
+            Ok(compacted) => {
+                self.compacted_since_model_call = true;
+                let system_after_compaction = leading_system(assembled);
+                let reuse = context::common_prefix_chars(
+                    &system_before_compaction,
+                    system_after_compaction,
+                );
+                let reprefill = system_after_compaction
+                    .chars()
+                    .count()
+                    .saturating_sub(reuse);
+                append_custom(
+                    &self.core.session,
+                    "cache-boundary",
+                    json!({
+                        "reason": reason,
+                        "reuse_prefix_chars": reuse,
+                        "reprefill_chars": reprefill,
+                        "chars_before": system_before_compaction.chars().count(),
+                        "chars_after": system_after_compaction.chars().count(),
+                    }),
+                );
+                let _ = self.tx.send(AgentEvent::Compacted {
+                    summary: compacted.summary,
+                    tokens_before: compacted.tokens_before,
+                });
+                // The exact count is the hard gate; check it before declaring
+                // the compaction unable to converge.
+                if self.tokenize
+                    && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), assembled).await
+                    && exact > self.budget.usable_prompt()
+                {
+                    return Step::Done(end_context_truncated(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        exact,
+                    ));
+                }
+                // A compaction that still leaves the fixed prompt and the
+                // trimmed summary over the threshold cannot converge by
+                // rewriting the same bytes. Running out of room again later,
+                // after new work, is allowed to compact again.
+                if self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+                {
+                    return Step::Done(end_budget_context(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        assembled,
+                        self.static_prompt,
+                    ));
+                }
+            }
+            Err(err) => {
+                let message = format!("compaction failed: {err}");
+                report_error(self.core.as_ref(), self.tx, "compaction", &message, true);
+            }
+        }
+        Step::Next(())
+    }
 
-        // Every call must have exactly one result before history is replayed.
+    /// Every call must have exactly one result before history is replayed, and
+    /// the exact tokenizer count is the hard pre-send gate.
+    async fn check_prompt_fits(&mut self, assembled: &crate::context::AssembledContext) -> Step {
+        let core = self.core;
         // A missing or duplicate pair would silently attach another call's
         // output; fail the turn before the request is sent instead.
         let pairs = context::validate_tool_pairs(&core.session.lock().expect("session lock"));
         if let Err(err) = pairs {
             let code = err.code().to_string();
             let message = err.message;
-            append_error(&core.session, &code, &message, false);
-            let _ = tx.send(AgentEvent::Error {
-                code: code.clone(),
-                message: message.clone(),
-                recoverable: false,
-            });
-            return TurnOutcome::error(&code, message);
+            report_error(core.as_ref(), self.tx, &code, &message, false);
+            return Step::Done(TurnOutcome::error(&code, message));
         }
-
-        // When the engine exposes /tokenize, measure the rendered prompt
-        // exactly before sending. The estimate is only a calibration guard;
-        // this is the hard gate that keeps a fitting request from being cut.
-        if tokenize && budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-            let exact = exact_prompt_tokens(core, &assembled).await;
+        // The estimate is only a calibration guard; this is the hard gate that
+        // keeps a fitting request from being cut.
+        if self.tokenize
+            && self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            let exact = exact_prompt_tokens(core.as_ref(), assembled).await;
             if let Some(exact) = exact
-                && exact > budget.usable_prompt()
+                && exact > self.budget.usable_prompt()
             {
-                if !progress.presend_compaction_used && !compacted_since_model_call {
-                    progress.presend_compaction_used = true;
-                    pending_compaction = true;
-                    let _ = tx.send(AgentEvent::Notice(format!(
+                if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
+                    self.progress.presend_compaction_used = true;
+                    self.pending_compaction = true;
+                    let _ = self.tx.send(AgentEvent::Notice(format!(
                         "the exact tokenizer count is {exact} tokens, but only {} fit the {} token window; compacting before sending.",
-                        budget.usable_prompt(),
-                        budget.context_window
+                        self.budget.usable_prompt(),
+                        self.budget.context_window
                     )));
-                    continue;
+                    return Step::Restart;
                 }
-                return end_context_truncated(core, tx, &budget, exact);
+                return Step::Done(end_context_truncated(
+                    core.as_ref(),
+                    self.tx,
+                    &self.budget,
+                    exact,
+                ));
             }
         }
+        Step::Next(())
+    }
 
-        // Pixels go only to a model with vision input on an allowed
-        // endpoint; anything else sees a placeholder (for example after a
-        // switch to a text-only model mid-session).
+    /// Build the request: vision-stripped messages, thinking control, and the
+    /// sampler settings. Records the prefix the cache watch compares.
+    fn build_request(&mut self, assembled: &crate::context::AssembledContext) -> Step<ChatRequest> {
+        let core = self.core;
+        // Pixels go only to a model with vision input on an allowed endpoint;
+        // anything else sees a placeholder (for example after a switch to a
+        // text-only model mid-session).
         let mut messages = assembled.messages.clone();
         if !core.vision.native {
             ChatMessage::strip_images(&mut messages, "the current model has no vision input");
         } else if let Some(reason) = &core.vision.blocked {
             ChatMessage::strip_images(&mut messages, reason);
         }
-        let request_prefix =
-            context::prompt_prefix(leading_system(&assembled), &core.tool_specs_json);
-        let extra_body = if force_thinking_off {
+        self.request_prefix = Some(context::prompt_prefix(
+            leading_system(assembled),
+            &core.tool_specs_json,
+        ));
+        let extra_body = if self.force_thinking_off {
             match core.model_profile.request_extra_body_thinking_off() {
                 Some(body) => Some(body),
-                None => {
-                    match core
-                        .model_profile
-                        .request_extra_body(!core.tool_specs.is_empty())
-                    {
-                        Ok(body) => body,
-                        Err(message) => return thinking_policy_error(core, tx, message),
+                None => match core
+                    .model_profile
+                    .request_extra_body(!core.tool_specs.is_empty())
+                {
+                    Ok(body) => body,
+                    Err(message) => {
+                        return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
                     }
-                }
+                },
             }
         } else {
             match core
@@ -732,7 +946,9 @@ async fn run_loop(
                 .request_extra_body(!core.tool_specs.is_empty())
             {
                 Ok(body) => body,
-                Err(message) => return thinking_policy_error(core, tx, message),
+                Err(message) => {
+                    return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
+                }
             }
         };
         let request = ChatRequest {
@@ -753,38 +969,43 @@ async fn run_loop(
             response_schema: core.structured.clone(),
             // The budget's reservation, capped to the window: asking for more
             // than the window holds makes some servers reject the request.
-            max_tokens: budget.max_output_tokens,
+            max_tokens: self.budget.max_output_tokens,
             stop: core.model_profile.stop.clone(),
             extra_body,
             include_usage: true,
             reasoning_field: core.model_profile.reasoning_field.clone(),
         };
-
-        progress.model_call_started();
-        let _ = tx.send(AgentEvent::State(AgentState::StreamModel));
-        let _ = tx.send(AgentEvent::Context {
+        self.progress.model_call_started();
+        let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));
+        let _ = self.tx.send(AgentEvent::Context {
             used: assembled.estimated_tokens,
-            window: budget.context_window,
+            window: self.budget.context_window,
         });
+        Step::Next(request)
+    }
 
-        // A transient failure (dropped connection, 5xx, 429, stalled
-        // stream) sends the same request again: nothing from the failed reply
-        // was appended and none of its tools ran. The partial text is logged,
-        // not replayed to the model. Retries do not count as model calls.
-        let mut retry = RetryState::new(&core.config.model);
-        let (result, mut partial) = loop {
+    /// Stream one reply, retrying transient failures. Nothing from a failed
+    /// reply is appended and none of its tools ran; the partial text is logged,
+    /// not replayed to the model. Retries do not count as model calls.
+    async fn stream_request(
+        &mut self,
+        request: &ChatRequest,
+        assembled: &crate::context::AssembledContext,
+    ) -> (Result<AssistantData, ProviderError>, Option<AssistantData>) {
+        let mut retry = RetryState::new(&self.core.config.model);
+        let (result, partial) = loop {
             let mut partial = None;
             let result = stream_assistant(
-                core,
+                self.core.as_ref(),
                 request.clone(),
-                tx,
-                cancel,
-                &mut budget,
+                self.tx,
+                self.cancel,
+                &mut self.budget,
                 assembled.estimated_tokens,
                 assembled.char_count,
-                tool_specs_cost,
+                self.tool_specs_cost,
                 &mut partial,
-                &mut call_ledger,
+                &mut self.call_ledger,
             )
             .await;
             let err = match result {
@@ -800,12 +1021,12 @@ async fn run_loop(
                 .map(|text| text.chars().count())
                 .unwrap_or(0);
             if partial_chars > 0 {
-                let _ = tx.send(AgentEvent::Discard {
+                let _ = self.tx.send(AgentEvent::Discard {
                     chars: partial_chars,
                 });
             }
             append_custom(
-                &core.session,
+                &self.core.session,
                 "model-retry",
                 json!({
                     "attempt": retry.attempts,
@@ -816,7 +1037,7 @@ async fn run_loop(
                     "discarded_chars": partial_chars,
                 }),
             );
-            let _ = tx.send(AgentEvent::Notice(format!(
+            let _ = self.tx.send(AgentEvent::Notice(format!(
                 "[retry {}/{}] model call failed ({}): {}; retrying in {:.1}s",
                 retry.attempts,
                 retry.max,
@@ -825,7 +1046,7 @@ async fn run_loop(
                 delay.as_secs_f64()
             )));
             tokio::select! {
-                _ = cancel.cancelled() => {
+                _ = self.cancel.cancelled() => {
                     break (
                         Err(ProviderError::new(ErrorClass::Cancelled, "generation cancelled")),
                         None,
@@ -834,9 +1055,20 @@ async fn run_loop(
                 _ = tokio::time::sleep(delay) => {}
             }
         };
-        progress.model_call_finished();
+        self.progress.model_call_finished();
+        (result, partial)
+    }
 
-        force_thinking_off = false;
+    /// Route a failed stream: cancellation, a too-small context window, a cut
+    /// tool call, or a plain error.
+    async fn handle_stream_result(
+        &mut self,
+        result: Result<AssistantData, ProviderError>,
+        mut partial: Option<AssistantData>,
+    ) -> Step<AssistantData> {
+        let core = self.core;
+        let tx = self.tx;
+        self.force_thinking_off = false;
         let assistant = match result {
             Ok(assistant) => assistant,
             Err(err) if err.class == ErrorClass::Cancelled => {
@@ -850,27 +1082,28 @@ async fn run_loop(
                     code: "cancelled".into(),
                     message: "generation cancelled".into(),
                 });
-                return TurnOutcome::ok(TurnStatus::Cancelled);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }
             Err(err)
-                if err.class == ErrorClass::ContextTooSmall && !progress.context_retry_used =>
+                if err.class == ErrorClass::ContextTooSmall
+                    && !self.progress.context_retry_used =>
             {
                 if let Some(partial) = partial.take()
                     && let Err(error) = append_assistant(&core.session, partial)
                 {
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
-                progress.context_retry_used = true;
-                pending_compaction = true;
+                self.progress.context_retry_used = true;
+                self.pending_compaction = true;
                 // llama.cpp names its real window in the rejection.
                 if let Some(window) = crate::provider::probe::window_from_overflow(&err.message)
-                    && window < budget.context_window
+                    && window < self.budget.context_window
                 {
                     core.remember_window(window);
                     core.server_window
                         .store(window, std::sync::atomic::Ordering::Relaxed);
-                    budget = budget.shrunk_to(window);
-                    window_probe_pending = false;
+                    self.budget = self.budget.shrunk_to(window);
+                    self.window_probe_pending = false;
                     let _ = tx.send(AgentEvent::WindowDetected {
                         window,
                         source: "the server's overflow error".into(),
@@ -878,9 +1111,9 @@ async fn run_loop(
                 }
                 let _ = tx.send(AgentEvent::Notice(format!(
                     "context window exceeded; compacting to fit {} tokens before retrying",
-                    budget.context_window
+                    self.budget.context_window
                 )));
-                continue;
+                return Step::Restart;
             }
             // The output limit cut a tool call before its JSON closed, so the
             // call was dropped and nothing ran. It has no id to pair with a
@@ -902,45 +1135,45 @@ async fn run_loop(
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
                 let code = err.class.code().to_string();
-                if progress.output_recoveries == 0 && !progress.output_raised {
-                    // A cut tool call is the same signal as a cut answer:
-                    // the reservation was small for this model.
-                    let target = budget.max_output_tokens.saturating_mul(2);
+                if self.progress.output_recoveries == 0 && !self.progress.output_raised {
+                    // A cut tool call is the same signal as a cut answer: the
+                    // reservation was small for this model.
+                    let target = self.budget.max_output_tokens.saturating_mul(2);
                     apply_output_raise(
-                        core,
-                        &mut budget,
-                        &mut progress,
-                        &static_prompt,
+                        core.as_ref(),
+                        &mut self.budget,
+                        &mut self.progress,
+                        &self.static_prompt,
                         target,
                         tx,
                     );
                 }
-                if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                    progress.output_recoveries += 1;
+                if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+                    self.progress.output_recoveries += 1;
                     append_error(&core.session, &code, &err.message, true);
                     let _ = tx.send(AgentEvent::RecordedNotice(format!(
                         "the model's tool call was cut off by the output token limit; asking it to split the call into smaller steps ({}/{MAX_OUTPUT_RECOVERIES})",
-                        progress.output_recoveries
+                        self.progress.output_recoveries
                     )));
                     if let Err(error) = append_user(&core.session, TRUNCATED_CALL_NUDGE) {
-                        return TurnOutcome::error("session_write", error.to_string());
+                        return Step::Done(TurnOutcome::error("session_write", error.to_string()));
                     }
-                    continue;
+                    return Step::Restart;
                 }
                 let message = "the model's tool call was cut off by the output token limit after the output-recovery allowance ran out; nothing was executed. Raise [model] max_output_tokens or split the task into smaller steps."
                     .to_string();
                 append_error(&core.session, &code, &message, false);
                 let _ = tx.send(AgentEvent::Guard { code, message });
                 finish_with_summary(
-                    core,
+                    core.as_ref(),
                     tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "repeated tool calls were cut off by the output limit",
                 )
                 .await;
-                return TurnOutcome::ok(TurnStatus::Stalled);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
             }
             Err(err) => {
                 if let Some(partial) = partial.take()
@@ -949,148 +1182,168 @@ async fn run_loop(
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
                 let code = err.class.code().to_string();
-                append_error(&core.session, &code, &err.message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: code.clone(),
-                    message: err.message.clone(),
-                    recoverable: true,
-                });
-                return TurnOutcome::error(&code, err.message);
+                report_error(core.as_ref(), tx, &code, &err.message, true);
+                return Step::Done(TurnOutcome::error(&code, err.message));
             }
         };
+        Step::Next(assistant)
+    }
 
-        // A thinking model spends output tokens on reasoning before it emits
-        // anything. Once the engine reports reasoning, reserve the
-        // quarter-of-window cap for it instead of the 4k default.
+    /// A thinking model spends output tokens on reasoning before it emits
+    /// anything: reserve the quarter-of-window cap once the engine reports
+    /// reasoning. Then read the served window once per turn.
+    async fn note_reasoning_and_window(&mut self, assistant: &AssistantData) {
+        let core = self.core;
         raise_output_for_reasoning(
-            core,
-            &mut budget,
-            &mut progress,
-            &static_prompt,
-            &assistant,
-            tx,
+            core.as_ref(),
+            &mut self.budget,
+            &mut self.progress,
+            &self.static_prompt,
+            assistant,
+            self.tx,
         );
-
-        if window_probe_pending {
-            window_probe_pending = false;
-            if let Some(window) = detect_served_window(core).await {
+        if self.window_probe_pending {
+            self.window_probe_pending = false;
+            if let Some(window) = detect_served_window(core.as_ref()).await {
                 let known = core
                     .server_window
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let window = if known > 0 { window.min(known) } else { window };
                 core.remember_window(window);
-                budget = budget.resized_to(window, core.budget.max_output_tokens);
-                let _ = tx.send(AgentEvent::WindowDetected {
+                self.budget = self
+                    .budget
+                    .resized_to(window, core.budget.max_output_tokens);
+                let _ = self.tx.send(AgentEvent::WindowDetected {
                     window,
                     source: "llama.cpp after the first reply".into(),
                 });
-                context_window_event(tx, &budget, &assistant);
+                context_window_event(self.tx, &self.budget, assistant);
             }
         }
+    }
 
-        let signal = match detect_truncation(&mut budget, &assistant, assembled.estimated_tokens) {
-            Some(signal) => {
-                let exact = if signal.kind == SignalKind::Engine {
-                    None
-                } else {
-                    exact_prompt_tokens(core, &assembled).await
-                };
-                let mut check = core.usage_check.lock().expect("usage check lock");
-                let verdict = judge_truncation(
-                    signal,
-                    assistant.usage.as_ref(),
-                    assembled.estimated_tokens,
-                    exact,
-                    &budget,
-                    &mut check,
-                );
-                let warn = |check: &mut UsageCheck, code: &str, message: String| {
-                    if !check.warned {
-                        check.warned = true;
-                        append_custom(&core.session, code, json!({"message": message}));
-                        let _ = tx.send(AgentEvent::Notice(message));
-                    }
-                };
-                match verdict {
-                    TruncationVerdict::Confirmed(signal) => Some(signal),
-                    TruncationVerdict::UsageUnreliable(message) => {
-                        // `tot doctor` reports what the session observed.
-                        let key =
-                            crate::provider::probe::tool_probe_key(core.provider.as_ref(), None);
-                        if let Err(error) = crate::doctor::store_usage_mismatch(
-                            &core
-                                .paths
-                                .data_dir
-                                .join(crate::doctor::USAGE_MISMATCH_CACHE),
-                            &key,
-                            &message,
-                        ) {
-                            tracing::warn!(%error, "cannot record the usage mismatch");
+    /// Judge the reply's usage for a prompt the server may have cut. A
+    /// confirmed signal ends the turn: a reply written against a prompt the
+    /// server cut is not trustworthy.
+    async fn check_truncation(
+        &mut self,
+        assistant: &AssistantData,
+        assembled: &crate::context::AssembledContext,
+    ) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        let signal =
+            match detect_truncation(&mut self.budget, assistant, assembled.estimated_tokens) {
+                Some(signal) => {
+                    let exact = if signal.kind == SignalKind::Engine {
+                        None
+                    } else {
+                        exact_prompt_tokens(core.as_ref(), assembled).await
+                    };
+                    let mut check = core.usage_check.lock().expect("usage check lock");
+                    let verdict = judge_truncation(
+                        signal,
+                        assistant.usage.as_ref(),
+                        assembled.estimated_tokens,
+                        exact,
+                        &self.budget,
+                        &mut check,
+                    );
+                    let warn = |check: &mut UsageCheck, code: &str, message: String| {
+                        if !check.warned {
+                            check.warned = true;
+                            append_custom(&core.session, code, json!({"message": message}));
+                            let _ = tx.send(AgentEvent::Notice(message));
                         }
-                        // Always worth one notice, even after a suspicion.
-                        check.warned = false;
-                        warn(&mut check, "usage-unreliable", message);
-                        None
+                    };
+                    match verdict {
+                        TruncationVerdict::Confirmed(signal) => Some(signal),
+                        TruncationVerdict::UsageUnreliable(message) => {
+                            // `tot doctor` reports what the session observed.
+                            let key = crate::provider::probe::tool_probe_key(
+                                core.provider.as_ref(),
+                                None,
+                            );
+                            if let Err(error) = crate::doctor::store_usage_mismatch(
+                                &core
+                                    .paths
+                                    .data_dir
+                                    .join(crate::doctor::USAGE_MISMATCH_CACHE),
+                                &key,
+                                &message,
+                            ) {
+                                tracing::warn!(%error, "cannot record the usage mismatch");
+                            }
+                            // Always worth one notice, even after a suspicion.
+                            check.warned = false;
+                            warn(&mut check, "usage-unreliable", message);
+                            None
+                        }
+                        TruncationVerdict::Suspected(message) => {
+                            warn(&mut check, "truncation-suspected", message);
+                            None
+                        }
+                        TruncationVerdict::Dismissed => None,
                     }
-                    TruncationVerdict::Suspected(message) => {
-                        warn(&mut check, "truncation-suspected", message);
-                        None
+                }
+                None => {
+                    if let Ok(mut check) = core.usage_check.lock() {
+                        check.shortfall_streak = 0;
                     }
-                    TruncationVerdict::Dismissed => None,
+                    None
                 }
-            }
-            None => {
-                if let Ok(mut check) = core.usage_check.lock() {
-                    check.shortfall_streak = 0;
-                }
-                None
-            }
+            };
+        let Some(signal) = signal else {
+            return Step::Next(());
         };
-        if let Some(signal) = signal {
-            // A reply written against a prompt the server cut is not
-            // trustworthy: do not append it, and do not continue this branch
-            // silently.
-            if let Some(limit) = signal.limit
-                && limit < budget.context_window
-            {
-                core.server_window
-                    .store(limit, std::sync::atomic::Ordering::Relaxed);
-                core.remember_window(limit);
-                budget = budget.shrunk_to(limit);
-            }
-            let message = signal.message(&budget, assembled.estimated_tokens);
-            append_custom(
-                &core.session,
-                "context-truncated",
-                json!({
-                    "signal": signal.source,
-                    "prompt_tokens": signal.prompt_tokens,
-                    "estimated_tokens": assembled.estimated_tokens,
-                    "context_window": budget.context_window,
-                    "limit": signal.limit,
-                }),
-            );
-            append_error(&core.session, "context_truncated", &message, false);
-            let _ = tx.send(AgentEvent::Guard {
-                code: "context_truncated".into(),
-                message: message.clone(),
-            });
-            let _ = tx.send(AgentEvent::Notice(
-                "the turn ended because the prompt was truncated. Run /compact to rebuild a fitting summary, or /new to start a fresh branch; do not continue this one.".into(),
-            ));
-            return TurnOutcome::ok(TurnStatus::ContextTruncated);
+        if let Some(limit) = signal.limit
+            && limit < self.budget.context_window
+        {
+            core.server_window
+                .store(limit, std::sync::atomic::Ordering::Relaxed);
+            core.remember_window(limit);
+            self.budget = self.budget.shrunk_to(limit);
         }
-        if let Some(cold) = cache_watch.observe(
+        let message = signal.message(&self.budget, assembled.estimated_tokens);
+        append_custom(
+            &core.session,
+            "context-truncated",
+            json!({
+                "signal": signal.source,
+                "prompt_tokens": signal.prompt_tokens,
+                "estimated_tokens": assembled.estimated_tokens,
+                "context_window": self.budget.context_window,
+                "limit": signal.limit,
+            }),
+        );
+        append_error(&core.session, "context_truncated", &message, false);
+        let _ = tx.send(AgentEvent::Guard {
+            code: "context_truncated".into(),
+            message: message.clone(),
+        });
+        let _ = tx.send(AgentEvent::Notice(
+            "the turn ended because the prompt was truncated. Run /compact to rebuild a fitting summary, or /new to start a fresh branch; do not continue this one.".into(),
+        ));
+        Step::Done(TurnOutcome::ok(TurnStatus::ContextTruncated))
+    }
+
+    /// Report a prefix-cache streak that stayed cold for two consecutive calls.
+    fn watch_cache(&mut self, assistant: &AssistantData) {
+        let Some(prefix) = &self.request_prefix else {
+            return;
+        };
+        if let Some(cold) = self.cache_watch.observe(
             assistant.usage.as_ref(),
-            &request_prefix,
-            compacted_since_model_call.then_some("system block rewritten"),
+            prefix,
+            self.compacted_since_model_call
+                .then_some("system block rewritten"),
         ) {
             let message = format!(
                 "prompt cache hit {}% on two consecutive requests; likely invalidator: {}. Keep one session on one server slot and avoid changing the profile or tool list mid-session.",
                 cold.percent, cold.invalidator
             );
             append_custom(
-                &core.session,
+                &self.core.session,
                 "cache-cold",
                 json!({
                     "cache_percent": cold.percent,
@@ -1099,335 +1352,371 @@ async fn run_loop(
                     "cached_tokens": assistant.usage.as_ref().and_then(|usage| usage.cached_tokens),
                 }),
             );
-            let _ = tx.send(AgentEvent::Notice(message));
+            let _ = self.tx.send(AgentEvent::Notice(message));
         }
-        let mut assistant = assistant;
+    }
+
+    /// Repair a reply the model wrote badly, and either retry with a nudge or
+    /// end the turn when the recovery allowance is spent.
+    async fn recover_and_retry(&mut self, assistant: &mut AssistantData) -> Step {
+        let core = self.core;
+        let tx = self.tx;
         // A successful reply means the current context fits. A later fill can
         // compact or retry on its own allowance instead of a per-turn budget.
-        compacted_since_model_call = false;
-        progress.recovered_context();
+        self.compacted_since_model_call = false;
+        self.progress.recovered_context();
         let recovery = recover_output(
-            core,
-            &mut assistant,
-            &mut progress,
-            &mut call_ledger,
-            budget.max_output_tokens,
+            core.as_ref(),
+            assistant,
+            &mut self.progress,
+            &mut self.call_ledger,
+            self.budget.max_output_tokens,
         );
         if let Some(notice) = recovery.notice {
             let _ = tx.send(AgentEvent::Notice(notice));
         }
-        if let Some(nudge) = recovery.nudge {
-            if recovery.structured_invalid {
-                if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                    progress.output_recoveries += 1;
-                    if let Err(err) = append_assistant(&core.session, assistant)
-                        .and_then(|()| append_user(&core.session, &nudge))
-                    {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    continue;
-                }
-                if let Err(err) = append_assistant(&core.session, assistant) {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                let message = format!(
-                    "structured output did not match the requested schema after {} repairs; no invalid JSON was accepted",
-                    progress.output_recoveries
-                );
-                append_error(&core.session, "structured_output", &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "structured_output".into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Blocked);
-            }
-            // Before repeating the same nudge, change something. A cut reply
-            // usually means the reservation was too small, so the first
-            // length stop doubles it; if that is not possible and the model
-            // profile names a thinking control, one retry runs with thinking
-            // off. Only then does the unchanged nudge repeat.
-            let mut retried = false;
-            if recovery.length_stop && !progress.output_raised {
-                let target = budget.max_output_tokens.saturating_mul(2);
-                let (old, new) = apply_output_raise(
-                    core,
-                    &mut budget,
-                    &mut progress,
-                    &static_prompt,
-                    target,
-                    tx,
-                );
-                retried = new > old;
-            }
-            if !retried
-                && recovery.length_stop
-                && !progress.thinking_retry_used
-                && !force_thinking_off
-                && !core.model_profile.thinking_off(!core.tool_specs.is_empty())
-                && core
-                    .model_profile
-                    .request_extra_body_thinking_off()
-                    .is_some()
-            {
-                progress.thinking_retry_used = true;
-                force_thinking_off = true;
-                retried = true;
-                let _ = tx.send(AgentEvent::Notice(
-                    "retrying once with thinking off through the profile's thinking_control: reasoning was using the whole output budget"
-                        .into(),
-                ));
-            }
-            if retried {
-                progress.output_recoveries += 1;
-                if let Err(err) = append_assistant(&core.session, assistant)
+        let Some(nudge) = recovery.nudge else {
+            return Step::Next(());
+        };
+        if recovery.structured_invalid {
+            if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+                self.progress.output_recoveries += 1;
+                if let Err(err) = append_assistant(&core.session, assistant.clone())
                     .and_then(|()| append_user(&core.session, &nudge))
                 {
-                    return TurnOutcome::error("session_write", err.to_string());
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                continue;
+                return Step::Restart;
             }
-            if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                progress.output_recoveries += 1;
-                if let Err(err) = append_assistant(&core.session, assistant)
-                    .and_then(|()| append_user(&core.session, &nudge))
-                {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                continue;
+            if let Err(err) = append_assistant(&core.session, assistant.clone()) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-            if recovery.degenerate {
-                let _ = append_assistant(&core.session, assistant);
-                let message = "the model kept repeating itself; stopped. Try again, lower the temperature, or raise the repetition penalty in the model profile's extra_body.";
-                append_error(&core.session, "repetition", message, true);
-                let _ = tx.send(AgentEvent::Guard {
-                    code: "repetition".into(),
-                    message: message.into(),
-                });
-                return TurnOutcome::ok(TurnStatus::Stalled);
-            }
-            // The recovery allowance is gone and the last reply was not an
-            // answer. Ending `Done` here reported success for a turn that
-            // produced nothing; a budget stop with the reason is the truth.
-            if recovery.empty_reply || recovery.length_stop {
-                let _ = append_assistant(&core.session, assistant);
-                let code = if recovery.empty_reply {
-                    "empty_reply"
-                } else {
-                    "output_limit"
-                };
-                let message = format!(
-                    "the model returned no usable reply after {MAX_OUTPUT_RECOVERIES} output recoveries ({code}): {} The turn ended without a result; raise [model] max_output_tokens or [model] context_window, or turn thinking off with the profile's thinking_control.",
-                    if recovery.empty_reply {
-                        "the last replies were empty"
-                    } else {
-                        "the last replies were cut at the output limit"
-                    }
-                );
-                append_error(&core.session, code, &message, false);
-                let _ = tx.send(AgentEvent::Error {
-                    code: code.into(),
-                    message: message.clone(),
-                    recoverable: false,
-                });
-                return TurnOutcome::budget(code, message);
-            }
+            let message = format!(
+                "structured output did not match the requested schema after {} repairs; no invalid JSON was accepted",
+                self.progress.output_recoveries
+            );
+            report_error(core.as_ref(), tx, "structured_output", &message, true);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
-        let has_calls = assistant
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty());
+        // Before repeating the same nudge, change something. A cut reply
+        // usually means the reservation was too small, so the first length
+        // stop doubles it; if that is not possible and the model profile names
+        // a thinking control, one retry runs with thinking off. Only then does
+        // the unchanged nudge repeat.
+        let mut retried = false;
+        if recovery.length_stop && !self.progress.output_raised {
+            let target = self.budget.max_output_tokens.saturating_mul(2);
+            let (old, new) = apply_output_raise(
+                core.as_ref(),
+                &mut self.budget,
+                &mut self.progress,
+                &self.static_prompt,
+                target,
+                tx,
+            );
+            retried = new > old;
+        }
+        if !retried
+            && recovery.length_stop
+            && !self.progress.thinking_retry_used
+            && !self.force_thinking_off
+            && !core.model_profile.thinking_off(!core.tool_specs.is_empty())
+            && core
+                .model_profile
+                .request_extra_body_thinking_off()
+                .is_some()
+        {
+            self.progress.thinking_retry_used = true;
+            self.force_thinking_off = true;
+            retried = true;
+            let _ = tx.send(AgentEvent::Notice(
+                "retrying once with thinking off through the profile's thinking_control: reasoning was using the whole output budget"
+                    .into(),
+            ));
+        }
+        if retried {
+            self.progress.output_recoveries += 1;
+            if let Err(err) = append_assistant(&core.session, assistant.clone())
+                .and_then(|()| append_user(&core.session, &nudge))
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            return Step::Restart;
+        }
+        if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+            self.progress.output_recoveries += 1;
+            if let Err(err) = append_assistant(&core.session, assistant.clone())
+                .and_then(|()| append_user(&core.session, &nudge))
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            return Step::Restart;
+        }
+        if recovery.degenerate {
+            let _ = append_assistant(&core.session, assistant.clone());
+            let message = "the model kept repeating itself; stopped. Try again, lower the temperature, or raise the repetition penalty in the model profile's extra_body.";
+            append_error(&core.session, "repetition", message, true);
+            let _ = tx.send(AgentEvent::Guard {
+                code: "repetition".into(),
+                message: message.into(),
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
+        }
+        // The recovery allowance is gone and the last reply was not an
+        // answer. Ending `Done` here reported success for a turn that
+        // produced nothing; a budget stop with the reason is the truth.
+        if recovery.empty_reply || recovery.length_stop {
+            let _ = append_assistant(&core.session, assistant.clone());
+            let code = if recovery.empty_reply {
+                "empty_reply"
+            } else {
+                "output_limit"
+            };
+            let message = format!(
+                "the model returned no usable reply after {MAX_OUTPUT_RECOVERIES} output recoveries ({code}): {} The turn ended without a result; raise [model] max_output_tokens or [model] context_window, or turn thinking off with the profile's thinking_control.",
+                if recovery.empty_reply {
+                    "the last replies were empty"
+                } else {
+                    "the last replies were cut at the output limit"
+                }
+            );
+            report_error(core.as_ref(), tx, code, &message, false);
+            return Step::Done(TurnOutcome::budget(code, message));
+        }
+        Step::Next(())
+    }
+
+    /// Report usage and append the assistant entry. The bool says whether the
+    /// reply carried tool calls.
+    fn record_assistant(&mut self, assistant: &AssistantData) -> Step<bool> {
         if let Some(usage) = &assistant.usage {
-            let _ = tx.send(AgentEvent::Context {
+            let _ = self.tx.send(AgentEvent::Context {
                 used: usage.prompt_tokens,
-                window: budget.context_window,
+                window: self.budget.context_window,
             });
         }
-        if let Err(err) = append_assistant(&core.session, assistant.clone()) {
+        if let Err(err) = append_assistant(&self.core.session, assistant.clone()) {
             let message = format!("cannot append assistant entry: {err}");
-            let _ = tx.send(AgentEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 code: "session_write".into(),
                 message: message.clone(),
                 recoverable: false,
             });
-            return TurnOutcome::error("session_write", message);
+            return Step::Done(TurnOutcome::error("session_write", message));
         }
+        Step::Next(
+            assistant
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty()),
+        )
+    }
 
-        if !has_calls {
-            let _ = tx.send(AgentEvent::State(AgentState::SettleGates));
-            let facts = gates::analyze_turn_since(
-                &core.session.lock().expect("session lock"),
-                verify_configured,
-                turn_start.as_deref(),
+    /// The turn facts since its opening message.
+    fn turn_facts(&self) -> gates::TurnFacts {
+        gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            self.verify_configured,
+            self.turn_start.as_deref(),
+        )
+    }
+
+    /// Settle a reply that carried no tool calls: plan mode, bonk `fix` rules,
+    /// the auto-settle checks, then the settle gates.
+    async fn settle(&mut self) -> Step {
+        let _ = self.tx.send(AgentEvent::State(AgentState::SettleGates));
+        let facts = self.turn_facts();
+        // Plan mode: the turn settles only once a todo plan exists, and the
+        // plan is stored as a session entry the user can read.
+        if self.core.permissions.mode() == crate::policy::PermissionMode::Plan {
+            return self.plan_mode_settle(&facts);
+        }
+        if let Some(step) = self.bonk_settle_gate() {
+            return step;
+        }
+        let mut facts = facts;
+        if let Some(step) = self.auto_settle_gate(&mut facts).await {
+            return step;
+        }
+        self.apply_settle_decision(&facts)
+    }
+
+    fn plan_mode_settle(&mut self, facts: &gates::TurnFacts) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if !facts.todo_plan_present && self.gate_tools.todo {
+            if self.progress.can_continue_settle() {
+                self.progress.settle_continuations += 1;
+                let message = "[totality] plan mode: record your proposal now with the todo tool, action \"plan\", one task per step you propose. Nothing may change until the user runs /plan approve.";
+                if let Err(err) = append_user(&core.session, message) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+                }
+                let _ = tx.send(AgentEvent::Notice(message.into()));
+                return Step::Restart;
+            }
+            let message = "plan mode: the turn ended without a todo plan after reminders. Ask again for a plan; nothing was changed.".to_string();
+            count_gate_error(core.as_ref(), "gate_block");
+            report_error(core.as_ref(), tx, "gate_block", &message, true);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        let entry = {
+            let session = core.session.lock().expect("session lock");
+            crate::tools::todo::plan_entry(&session, "proposed")
+        };
+        if let Ok(mut session) = core.session.lock()
+            && let Err(err) = session.append(EntryKind::Custom(entry))
+        {
+            tracing::warn!(%err, "cannot record the plan in the session");
+        }
+        Step::Done(TurnOutcome::ok(TurnStatus::Done))
+    }
+
+    /// Bonk `fix` rules: a file change that tripped one landed; the turn does
+    /// not settle while the flagged text is still there.
+    fn bonk_settle_gate(&mut self) -> Option<Step> {
+        let core = self.core;
+        let tx = self.tx;
+        let unfixed = {
+            let session = core.session.lock().expect("session lock");
+            crate::bonk::outstanding(&session, self.turn_start.as_deref(), &core.paths.cwd)
+        };
+        if unfixed.is_empty() {
+            return None;
+        }
+        if self.progress.can_continue_settle() {
+            self.progress.settle_continuations += 1;
+            let message = crate::bonk::fix_gate_message(&unfixed);
+            if let Err(err) = append_user(&core.session, &message) {
+                return Some(Step::Done(TurnOutcome::error(
+                    "session_write",
+                    err.to_string(),
+                )));
+            }
+            let _ = tx.send(AgentEvent::Notice(message));
+            return Some(Step::Restart);
+        }
+        let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
+        let message = format!(
+            "settled with text the bonk rules flag still in place ({})",
+            rules.join(", ")
+        );
+        append_custom(
+            &core.session,
+            "guard-trip",
+            json!({"code": "bonk_unfixed", "message": message}),
+        );
+        let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
+        None
+    }
+
+    /// Auto-settle: run verify and review here instead of asking the model to
+    /// relay them. Clean results settle on the answer the model already wrote;
+    /// a failure or a flagged review continues with one message that carries
+    /// both results.
+    async fn auto_settle_gate(&mut self, facts: &mut gates::TurnFacts) -> Option<Step> {
+        let core = self.core;
+        let tx = self.tx;
+        if !core.config.gates.auto_settle
+            || core.permissions.mode() == crate::policy::PermissionMode::Plan
+        {
+            return None;
+        }
+        let checks = gates::auto_checks(facts, &self.progress, self.gate_tools);
+        if !checks.verify && !checks.review {
+            return None;
+        }
+        let caps = context::ResultCaps::for_usable_prompt(self.budget.usable_prompt())
+            .with_overrides(
+                core.config.budgets.result_cap_chars,
+                core.config.budgets.batch_cap_chars,
             );
-            // Plan mode: the turn settles only once a todo plan exists, and
-            // the plan is stored as a session entry the user can read.
-            if core.permissions.mode() == crate::policy::PermissionMode::Plan {
-                if !facts.todo_plan_present && gate_tools.todo {
-                    if progress.can_continue_settle() {
-                        progress.settle_continuations += 1;
-                        let message = "[totality] plan mode: record your proposal now with the todo tool, action \"plan\", one task per step you propose. Nothing may change until the user runs /plan approve.";
-                        if let Err(err) = append_user(&core.session, message) {
-                            return TurnOutcome::error("session_write", err.to_string());
-                        }
-                        let _ = tx.send(AgentEvent::Notice(message.into()));
-                        continue;
+        let outcome = auto_settle(core, tx, self.cancel, &mut self.progress, checks, caps).await;
+        if self.cancel.is_cancelled() {
+            append_error(&core.session, "cancelled", "settle checks cancelled", true);
+            return Some(Step::Done(TurnOutcome::ok(TurnStatus::Cancelled)));
+        }
+        if let Some(message) = outcome
+            && self.progress.can_continue_settle()
+        {
+            self.progress.settle_continuations += 1;
+            if let Err(err) = append_user(&core.session, &message) {
+                return Some(Step::Done(TurnOutcome::error(
+                    "session_write",
+                    err.to_string(),
+                )));
+            }
+            return Some(Step::Restart);
+        }
+        *facts = self.turn_facts();
+        None
+    }
+
+    fn apply_settle_decision(&mut self, facts: &gates::TurnFacts) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        match gates::settle(facts, &mut self.progress, self.gate_tools) {
+            SettleDecision::Done => {
+                if facts.todo_plan_derived {
+                    let settled = gates::settled_derived_plan(
+                        facts,
+                        self.gate_tools.verify && self.verify_configured,
+                    );
+                    let mut session = core.session.lock().expect("session lock");
+                    let current = session
+                        .latest_custom_on_path("todo-state")
+                        .and_then(|entry| match &entry.kind {
+                            EntryKind::Custom(custom) => custom.payload.get("tasks").cloned(),
+                            _ => None,
+                        });
+                    if current.as_ref() != settled.payload.get("tasks")
+                        && let Err(error) = session.append(EntryKind::Custom(settled))
+                    {
+                        tracing::warn!(%error, "cannot record the settled plan");
                     }
-                    let message = "plan mode: the turn ended without a todo plan after reminders. Ask again for a plan; nothing was changed.".to_string();
-                    count_gate_error(core, "gate_block");
-                    append_error(&core.session, "gate_block", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "gate_block".into(),
-                        message,
-                        recoverable: true,
-                    });
-                    return TurnOutcome::ok(TurnStatus::Blocked);
                 }
-                let entry = {
-                    let session = core.session.lock().expect("session lock");
-                    crate::tools::todo::plan_entry(&session, "proposed")
-                };
-                if let Ok(mut session) = core.session.lock()
-                    && let Err(err) = session.append(EntryKind::Custom(entry))
+                if self.gate_tools.verify
+                    && self.verify_configured
+                    && facts.unverified_mutations
+                    && self.progress.verify_attempts >= self.progress.limits.verify_attempts
                 {
-                    tracing::warn!(%err, "cannot record the plan in the session");
-                }
-                return TurnOutcome::ok(TurnStatus::Done);
-            }
-            // Bonk `fix` rules: a file change that tripped one landed; the
-            // turn does not settle while the flagged text is still there.
-            let unfixed = {
-                let session = core.session.lock().expect("session lock");
-                crate::bonk::outstanding(&session, turn_start.as_deref(), &core.paths.cwd)
-            };
-            if !unfixed.is_empty() {
-                if progress.can_continue_settle() {
-                    progress.settle_continuations += 1;
-                    let message = crate::bonk::fix_gate_message(&unfixed);
-                    if let Err(err) = append_user(&core.session, &message) {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    let _ = tx.send(AgentEvent::Notice(message));
-                    continue;
-                }
-                let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
-                let message = format!(
-                    "settled with text the bonk rules flag still in place ({})",
-                    rules.join(", ")
-                );
-                append_custom(
-                    &core.session,
-                    "guard-trip",
-                    json!({"code": "bonk_unfixed", "message": message}),
-                );
-                let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
-            }
-            // Auto-settle: run verify and review here instead of asking the
-            // model to relay them. Clean results settle on the answer the
-            // model already wrote; a failure or a flagged review continues
-            // with one message that carries both results.
-            let mut facts = facts;
-            if core.config.gates.auto_settle
-                && core.permissions.mode() != crate::policy::PermissionMode::Plan
-            {
-                let checks = gates::auto_checks(&facts, &progress, gate_tools);
-                if checks.verify || checks.review {
-                    let caps = context::ResultCaps::for_usable_prompt(budget.usable_prompt())
-                        .with_overrides(
-                            core.config.budgets.result_cap_chars,
-                            core.config.budgets.batch_cap_chars,
-                        );
-                    let outcome = auto_settle(core, tx, cancel, &mut progress, checks, caps).await;
-                    if cancel.is_cancelled() {
-                        append_error(&core.session, "cancelled", "settle checks cancelled", true);
-                        return TurnOutcome::ok(TurnStatus::Cancelled);
-                    }
-                    match outcome {
-                        Some(message) if progress.can_continue_settle() => {
-                            progress.settle_continuations += 1;
-                            if let Err(err) = append_user(&core.session, &message) {
-                                return TurnOutcome::error("session_write", err.to_string());
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    facts = gates::analyze_turn_since(
-                        &core.session.lock().expect("session lock"),
-                        verify_configured,
-                        turn_start.as_deref(),
+                    append_custom(
+                        &core.session,
+                        "guard-trip",
+                        json!({
+                            "code": "verify_unverified",
+                            "message": "settled with changes newer than the last passing verification",
+                        }),
                     );
                 }
+                Step::Done(TurnOutcome::ok(TurnStatus::Done))
             }
-            match gates::settle(&facts, &mut progress, gate_tools) {
-                SettleDecision::Done => {
-                    if facts.todo_plan_derived {
-                        let settled = gates::settled_derived_plan(
-                            &facts,
-                            gate_tools.verify && verify_configured,
-                        );
-                        let mut session = core.session.lock().expect("session lock");
-                        let current =
-                            session
-                                .latest_custom_on_path("todo-state")
-                                .and_then(|entry| match &entry.kind {
-                                    EntryKind::Custom(custom) => {
-                                        custom.payload.get("tasks").cloned()
-                                    }
-                                    _ => None,
-                                });
-                        if current.as_ref() != settled.payload.get("tasks")
-                            && let Err(error) = session.append(EntryKind::Custom(settled))
-                        {
-                            tracing::warn!(%error, "cannot record the settled plan");
-                        }
-                    }
-                    if gate_tools.verify
-                        && verify_configured
-                        && facts.unverified_mutations
-                        && progress.verify_attempts >= progress.limits.verify_attempts
-                    {
-                        append_custom(
-                            &core.session,
-                            "guard-trip",
-                            json!({
-                                "code": "verify_unverified",
-                                "message": "settled with changes newer than the last passing verification",
-                            }),
-                        );
-                    }
-                    return TurnOutcome::ok(TurnStatus::Done);
+            SettleDecision::Continue { message, .. } => {
+                if let Err(err) = append_user(&core.session, &message) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                SettleDecision::Continue { message, .. } => {
-                    if let Err(err) = append_user(&core.session, &message) {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    let _ = tx.send(AgentEvent::Notice(message));
-                    continue;
-                }
-                SettleDecision::Block { message } => {
-                    count_gate_error(core, "gate_block");
-                    append_error(&core.session, "gate_block", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "gate_block".into(),
-                        message: message.clone(),
-                        recoverable: true,
-                    });
-                    return TurnOutcome::ok(TurnStatus::Blocked);
-                }
+                let _ = tx.send(AgentEvent::Notice(message));
+                Step::Restart
+            }
+            SettleDecision::Block { message } => {
+                count_gate_error(core.as_ref(), "gate_block");
+                report_error(core.as_ref(), tx, "gate_block", &message, true);
+                Step::Done(TurnOutcome::ok(TurnStatus::Blocked))
             }
         }
+    }
 
-        let calls = assistant.tool_calls.clone().unwrap_or_default();
-        match progress.tool_checkpoint(calls.len() as u32) {
+    /// The tool-call budget checkpoint. The batch is more of the approach that
+    /// stopped working, so an exhausted checkpoint skips it.
+    async fn tool_checkpoint(&mut self, calls: &[ToolCall]) -> Step {
+        match self.progress.tool_checkpoint(calls.len() as u32) {
             BudgetCheck::Ok => {}
-            BudgetCheck::Renewed(reason) => report_renewal(core.as_ref(), tx, &progress, reason),
-            BudgetCheck::Exhausted(reason) if progress.try_pivot() => {
-                // The batch is more of the approach that stopped working:
-                // skip it and let the model choose a different one.
-                for call in &calls {
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(self.core.as_ref(), self.tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                for call in calls {
                     append_tool_result(
-                        &core.session,
+                        &self.core.session,
                         call,
                         &ToolResult::err(
                             "budget_tools",
@@ -1437,15 +1726,16 @@ async fn run_loop(
                         Some(crate::provenance::tool_tag(&call.name)),
                     );
                 }
-                if let Err(err) = request_pivot(core.as_ref(), tx, &progress, reason) {
-                    return TurnOutcome::error("session_write", err.to_string());
+                if let Err(err) = request_pivot(self.core.as_ref(), self.tx, &self.progress, reason)
+                {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                continue;
+                return Step::Restart;
             }
             BudgetCheck::Exhausted(reason) => {
-                for call in &calls {
+                for call in calls {
                     append_tool_result(
-                        &core.session,
+                        &self.core.session,
                         call,
                         &ToolResult::err(
                             "budget_tools",
@@ -1455,205 +1745,178 @@ async fn run_loop(
                         Some(crate::provenance::tool_tag(&call.name)),
                     );
                 }
-                let message = progress.checkpoint_message(reason);
+                let message = self.progress.checkpoint_message(reason);
                 finish_with_summary(
-                    core,
-                    tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.core.as_ref(),
+                    self.tx,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "the tool-call checkpoint found no progress",
                 )
                 .await;
-                append_error(&core.session, reason.code(), &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: reason.code().into(),
-                    message,
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Budget);
+                report_error(self.core.as_ref(), self.tx, reason.code(), &message, true);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
+        Step::Next(())
+    }
 
-        let _ = tx.send(AgentEvent::State(AgentState::ToolBatch));
+    async fn execute_tools(&mut self, calls: &[ToolCall]) -> BatchOutcome {
+        let _ = self.tx.send(AgentEvent::State(AgentState::ToolBatch));
         let batch = execute_batch(
-            core,
-            tx,
-            cancel,
-            &mut progress,
-            &mut loop_guard,
-            &calls,
-            gate_tools,
-            read_available,
-            turn_start.as_deref(),
-            context::ResultCaps::for_usable_prompt(budget.usable_prompt()).with_overrides(
-                core.config.budgets.result_cap_chars,
-                core.config.budgets.batch_cap_chars,
+            self.core,
+            self.tx,
+            self.cancel,
+            &mut self.progress,
+            &mut self.loop_guard,
+            calls,
+            self.gate_tools,
+            self.read_available,
+            self.turn_start.as_deref(),
+            context::ResultCaps::for_usable_prompt(self.budget.usable_prompt()).with_overrides(
+                self.core.config.budgets.result_cap_chars,
+                self.core.config.budgets.batch_cap_chars,
             ),
         )
         .await;
-        let _ = tx.send(AgentEvent::State(AgentState::PostTool));
+        let _ = self.tx.send(AgentEvent::State(AgentState::PostTool));
+        batch
+    }
 
-        invalid_tool_calls += batch.invalid_calls;
-        if invalid_tool_calls >= 3 {
+    /// Count calls the one-call rule rejected; nudge once, then stop.
+    fn note_invalid_calls(&mut self, batch: &BatchOutcome) -> Step {
+        self.invalid_tool_calls += batch.invalid_calls;
+        if self.invalid_tool_calls >= 3 {
             let message = "three tool calls were rejected by the one_call rule in this turn; stopping instead of looping. Start a new turn and send exactly one tool call per message.";
-            append_error(&core.session, "tool_call_invalid", message, true);
-            let _ = tx.send(AgentEvent::Error {
-                code: "tool_call_invalid".into(),
-                message: message.into(),
-                recoverable: true,
-            });
-            return TurnOutcome::error("tool_call_invalid", message);
+            report_error(
+                self.core.as_ref(),
+                self.tx,
+                "tool_call_invalid",
+                message,
+                true,
+            );
+            return Step::Done(TurnOutcome::error("tool_call_invalid", message));
         }
-        if invalid_tool_calls >= 2 && !one_call_reminded {
-            one_call_reminded = true;
+        if self.invalid_tool_calls >= 2 && !self.one_call_reminded {
+            self.one_call_reminded = true;
             let reminder = "[totality] one_call: one JSON object, one tool per assistant message. Extra calls were rejected and did not run; send a single tool call now.";
-            if let Err(err) = append_user(&core.session, reminder) {
-                return TurnOutcome::error("session_write", err.to_string());
+            if let Err(err) = append_user(&self.core.session, reminder) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-            let _ = tx.send(AgentEvent::RecordedNotice(reminder.into()));
+            let _ = self.tx.send(AgentEvent::RecordedNotice(reminder.into()));
         }
+        Step::Next(())
+    }
 
+    /// Finish a batch: cancellation, an explicit end-of-turn, or a thread
+    /// split that compacts before the new branch.
+    async fn finish_batch(&mut self, batch: &BatchOutcome) -> Step {
+        let core = self.core;
+        let tx = self.tx;
         // A cancel can arrive while the tool runs without setting
         // `batch.cancelled` (the batch only checks at call boundaries). Stop
         // before taking steering, so a queued message is not consumed by a
         // turn that is already ending; the TUI restores it to the prompt.
-        if batch.cancelled || cancel.is_cancelled() {
+        if batch.cancelled || self.cancel.is_cancelled() {
             append_error(
                 &core.session,
                 "cancelled",
                 "turn cancelled during a tool batch",
                 true,
             );
-            return TurnOutcome::ok(TurnStatus::Cancelled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
-        if batch.end_turn {
-            if let Some(request) = batch.thread_split {
-                let mut compacted = false;
-                let findings = core.findings_summary();
-                // A split exists to start fresh: keep no tail.
-                match compact_session(
-                    &core.session,
-                    findings.as_ref(),
-                    "thread_split",
-                    &budget,
-                    false,
-                ) {
-                    Ok(compacted_entry) => {
-                        compacted = true;
-                        let _ = tx.send(AgentEvent::Compacted {
-                            summary: compacted_entry.summary,
-                            tokens_before: compacted_entry.tokens_before,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.send(AgentEvent::Notice(format!(
-                            "thread compaction failed: {err}"
-                        )));
-                    }
-                }
-                if let Some(kickoff) = request.kickoff {
-                    let _ = append_user(&core.session, &kickoff);
-                }
-                let _ = tx.send(AgentEvent::Notice(if compacted {
-                    "thread split: context compacted; the old branch remains in /tree".into()
-                } else {
-                    "thread split: context compaction failed; the old branch remains in /tree"
-                        .into()
-                }));
-                return TurnOutcome::ok(TurnStatus::Done);
-            }
-            return TurnOutcome::ok(TurnStatus::Done);
+        if !batch.end_turn {
+            return Step::Next(());
         }
-        // Messages the user sent while the batch ran steer the next request.
-        // They are real user messages: resolve @path attachments and run the
-        // user_prompt hook just like the turn's opening message.
-        let steered = core.take_steering();
-        if !steered.is_empty() {
-            let attachment_budget = budget.chars_for(budget.usable_prompt() / 4);
-            let mut pending = steered.into_iter();
-            while let Some(text) = pending.next() {
-                let mentions = super::mentions::resolve_with(
-                    &core.tool_context(),
-                    &text,
-                    attachment_budget,
-                    core.config.prompt.attach_named_files,
-                )
-                .await;
-                if !mentions.attachments.is_empty() {
-                    let names: Vec<String> = mentions
-                        .attachments
-                        .iter()
-                        .map(
-                            |attachment| match (&attachment.image, &attachment.described_by) {
-                                (Some(image), Some(model)) => {
-                                    format!(
-                                        "{} ({}, described by {model})",
-                                        attachment.path,
-                                        image.summary()
-                                    )
-                                }
-                                (Some(image), None) => {
-                                    format!("{} ({})", attachment.path, image.summary())
-                                }
-                                _ => attachment.path.clone(),
-                            },
-                        )
-                        .collect();
-                    let _ = tx.send(AgentEvent::Notice(format!("attached {}", names.join(", "))));
-                }
-                for skipped in &mentions.skipped {
-                    let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
-                }
-                if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
-                hook_notices(tx, &prompt_hooks);
-                if let Some(block) = prompt_hooks.blocked {
-                    let message = format!(
-                        "hook {:?} blocked this steer: {}. The model was not called.",
-                        block.hook, block.reason
-                    );
-                    append_error(&core.session, "hook_block", &message, false);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "hook_block".into(),
-                        message,
-                        recoverable: false,
+        if let Some(request) = &batch.thread_split {
+            let mut compacted = false;
+            let findings = core.findings_summary();
+            // A split exists to start fresh: keep no tail.
+            match compact_session(
+                &core.session,
+                findings.as_ref(),
+                "thread_split",
+                &self.budget,
+                false,
+            ) {
+                Ok(compacted_entry) => {
+                    compacted = true;
+                    let _ = tx.send(AgentEvent::Compacted {
+                        summary: compacted_entry.summary,
+                        tokens_before: compacted_entry.tokens_before,
                     });
-                    // Put it and anything behind it back for the prompt.
-                    core.steer(text);
-                    for rest in pending {
-                        core.steer(rest);
-                    }
-                    return TurnOutcome::ok(TurnStatus::Blocked);
                 }
-                let _ = tx.send(AgentEvent::Steered(text));
+                Err(err) => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "thread compaction failed: {err}"
+                    )));
+                }
             }
-            progress.user_steered();
+            if let Some(kickoff) = &request.kickoff {
+                let _ = append_user(&core.session, kickoff);
+            }
+            let _ = tx.send(AgentEvent::Notice(if compacted {
+                "thread split: context compacted; the old branch remains in /tree".into()
+            } else {
+                "thread split: context compaction failed; the old branch remains in /tree".into()
+            }));
         }
-        if progress.stalled() && progress.try_pivot() {
-            if let Err(err) = request_pivot(core.as_ref(), tx, &progress, StopReason::Stalled) {
-                return TurnOutcome::error("session_write", err.to_string());
-            }
-        } else if progress.stalled() {
-            let message = progress.stall_message();
-            finish_with_summary(
-                core,
-                tx,
-                cancel,
-                &budget,
-                tool_specs_cost,
-                "the run stopped making progress",
+        Step::Done(TurnOutcome::ok(TurnStatus::Done))
+    }
+
+    /// Messages the user sent while the batch ran steer the next request.
+    /// They are real user messages: resolve `@path` attachments and run the
+    /// `user_prompt` hook just like the turn's opening message.
+    async fn apply_steering(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        let steered = core.take_steering();
+        if steered.is_empty() {
+            return Step::Next(());
+        }
+        let attachment_budget = self.budget.chars_for(self.budget.usable_prompt() / 4);
+        let mut pending = steered.into_iter();
+        while let Some(text) = pending.next() {
+            let mentions = super::mentions::resolve_with(
+                &core.tool_context(),
+                &text,
+                attachment_budget,
+                core.config.prompt.attach_named_files,
             )
             .await;
-            append_error(&core.session, StopReason::Stalled.code(), &message, true);
-            let _ = tx.send(AgentEvent::Guard {
-                code: "stalled".into(),
-                message,
-            });
-            return TurnOutcome::ok(TurnStatus::Stalled);
+            if !mentions.attachments.is_empty() {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "attached {}",
+                    attachment_names(&mentions.attachments).join(", ")
+                )));
+            }
+            for skipped in &mentions.skipped {
+                let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
+            }
+            if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
+            hook_notices(tx, &prompt_hooks);
+            if let Some(block) = prompt_hooks.blocked {
+                let message = format!(
+                    "hook {:?} blocked this steer: {}. The model was not called.",
+                    block.hook, block.reason
+                );
+                report_error(core.as_ref(), tx, "hook_block", &message, false);
+                // Put it and anything behind it back for the prompt.
+                core.steer(text);
+                for rest in pending {
+                    core.steer(rest);
+                }
+                return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+            }
+            let _ = tx.send(AgentEvent::Steered(text));
         }
+        self.progress.user_steered();
+        Step::Next(())
     }
 }
 
@@ -1688,12 +1951,7 @@ fn thinking_policy_error(
     tx: &UnboundedSender<AgentEvent>,
     message: String,
 ) -> TurnOutcome {
-    append_error(&core.session, "thinking_policy", &message, false);
-    let _ = tx.send(AgentEvent::Error {
-        code: "thinking_policy".into(),
-        message: message.clone(),
-        recoverable: false,
-    });
+    report_error(core, tx, "thinking_policy", &message, false);
     TurnOutcome::error("thinking_policy", message)
 }
 
@@ -1855,12 +2113,7 @@ fn end_budget_context(
             "largest_tokens": largest,
         }),
     );
-    append_error(&core.session, "budget_context", &message, false);
-    let _ = tx.send(AgentEvent::Error {
-        code: "budget_context".into(),
-        message: message.clone(),
-        recoverable: false,
-    });
+    report_error(core, tx, "budget_context", &message, false);
     TurnOutcome::budget("budget_context", message)
 }
 
@@ -3055,7 +3308,116 @@ const CANCEL_AWARE_TOOLS: &[&str] = &["bash"];
 /// 2 s grace, SIGKILL, then draining its pipes).
 const CANCEL_GRACE: Duration = Duration::from_secs(8);
 
-#[allow(clippy::too_many_arguments, clippy::unnecessary_unwrap)]
+/// Everything one tool batch accumulates while its calls run in order. The
+/// loop below stays a few lines; each named step owns one part of the
+/// pipeline: routing, the pre-dispatch decision and gates, execution, and the
+/// post-processing that shapes what the model sees.
+struct Batch<'a> {
+    core: &'a std::sync::Arc<Core>,
+    tx: &'a UnboundedSender<AgentEvent>,
+    cancel: &'a CancellationToken,
+    progress: &'a mut RunProgress,
+    loop_guard: &'a mut LoopGuard,
+    gate_tools: gates::GateTools,
+    read_available: bool,
+    turn_start: Option<&'a str>,
+    plan_mode: crate::config::TodoPlanMode,
+    plan_verify: bool,
+    /// Session entries a tool asked for, flushed once the batch ends.
+    deferred: Vec<CustomData>,
+    inferred_mutations: usize,
+    inferred_files: HashSet<String>,
+    plan_present: bool,
+    /// Files this batch changed, in order and in display form, so a derived
+    /// plan lists them as they happened (`inferred_files` is a set).
+    batch_files: Vec<String>,
+    /// Whether the latest plan this batch recorded was derived by the harness
+    /// (`None`: no plan recorded yet; the session's turn facts decide).
+    batch_plan_derived: Option<bool>,
+    guard_trip: Option<(String, String)>,
+    loop_recorded: bool,
+    cancelled: bool,
+    batch_chars: usize,
+    end_turn: bool,
+    thread_split: Option<ThreadSplit>,
+    invalid_calls: u32,
+    review_mode: crate::config::ReviewMode,
+    reviewer: Option<std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>>,
+    review_trigger: Option<String>,
+    capture: Option<crate::tools::hunk::Capture>,
+    last_reviewed: Option<usize>,
+    buffered: Vec<BufferedCall>,
+    review_done: bool,
+}
+
+/// One call's working state: the routed call, its tool, the repaired
+/// arguments, and the result before it is shaped for the model.
+struct CallRun {
+    call: ToolCall,
+    tool: Option<std::sync::Arc<dyn crate::tools::Tool>>,
+    raw: String,
+    summary_args: String,
+    started: Instant,
+    args_path: Option<String>,
+    evidence_args: Option<Value>,
+    result: ToolResult,
+    repaired: Option<Value>,
+    capture_start: Option<usize>,
+    pre_notes: Vec<String>,
+    executed: bool,
+    routed_note: Option<String>,
+    routed_from: Option<String>,
+    unknown_suggestion: Option<String>,
+}
+
+/// A call after name routing, plus what routing wants to tell the model.
+struct RoutedCall {
+    call: ToolCall,
+    note: Option<String>,
+    from: Option<String>,
+    suggestion: Option<String>,
+}
+
+/// Resolve the model's spelling of a tool name once, so every gate below
+/// (read-first, todo, scope) sees the canonical tool.
+fn route_call(active: &[&str], original: &ToolCall) -> RoutedCall {
+    match super::repair::resolve_tool_name(&original.name, active) {
+        super::repair::ToolName::Exact(name) if name != original.name => RoutedCall {
+            call: ToolCall {
+                name,
+                ..original.clone()
+            },
+            note: None,
+            from: None,
+            suggestion: None,
+        },
+        super::repair::ToolName::Routed { from, to } => RoutedCall {
+            call: ToolCall {
+                name: to.clone(),
+                ..original.clone()
+            },
+            note: Some(format!(
+                "note: {from:?} is not a tool here; ran {to}. Call {to} directly next time."
+            )),
+            from: Some(from),
+            suggestion: None,
+        },
+        super::repair::ToolName::Unknown { suggestion } => RoutedCall {
+            call: original.clone(),
+            note: None,
+            from: None,
+            suggestion,
+        },
+        super::repair::ToolName::Exact(_) => RoutedCall {
+            call: original.clone(),
+            note: None,
+            from: None,
+            suggestion: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_batch(
     core: &std::sync::Arc<Core>,
     tx: &UnboundedSender<AgentEvent>,
@@ -3068,78 +3430,190 @@ async fn execute_batch(
     turn_start: Option<&str>,
     caps: context::ResultCaps,
 ) -> BatchOutcome {
-    let mut deferred: Vec<CustomData> = Vec::new();
-    let mut inferred_mutations = 0usize;
-    let mut inferred_files: HashSet<String> = HashSet::new();
-    let mut plan_present = false;
-    // Files this batch changed, in order and in display form, so a derived
-    // plan lists them as they happened (`inferred_files` is a set).
-    let mut batch_files: Vec<String> = Vec::new();
-    // Whether the latest plan this batch recorded was derived by the harness
-    // (`None`: no plan recorded yet; the session's turn facts decide).
-    let mut batch_plan_derived: Option<bool> = None;
-    let plan_mode = core.config.gates.todo_plan;
-    let plan_verify = gate_tools.verify && !core.config.verify.steps.is_empty();
-    let mut guard_trip: Option<(String, String)> = None;
-    let mut loop_recorded = false;
-    let mut cancelled = false;
-    let mut batch_chars = 0usize;
-    let mut end_turn = false;
-    let mut thread_split: Option<ThreadSplit> = None;
-    let mut invalid_calls = 0u32;
-
     // Caps follow this turn's budget, which window detection may have
     // resized since the core was built.
     let mut ctx = core.tool_context_with(cancel.clone());
     ctx.caps = caps;
     let active: Vec<&str> = core.tools.iter().map(|tool| tool.name()).collect();
+    let mut batch = Batch::new(
+        core,
+        tx,
+        cancel,
+        progress,
+        loop_guard,
+        gate_tools,
+        read_available,
+        turn_start,
+    );
+    batch.plan_review(&ctx, &active, calls);
+    batch.run(&ctx, &active, calls).await
+}
 
-    // Hunk review: from a risky single-file mutation or a turn's second file
-    // mutation (every mutation in `always`), run the mutating tools against a
-    // capture buffer, ask the frontend which hunks to keep, and write the
-    // accepted ones atomically. Without a reviewer (headless, ACP) the buffer
-    // is not used at all: the turn behaves exactly as before, which is the
-    // documented auto-accept.
-    let review_mode = core.config.review;
-    let reviewer = if review_mode == crate::config::ReviewMode::Off {
-        None
-    } else {
-        core.reviewer()
-    };
-    let mutation_calls = mutation_call_indexes(calls, &active);
-    let mut review_trigger: Option<String> = None;
-    if reviewer.is_some() {
-        let mut files: HashSet<String> = gates::analyze_turn_since(
-            &core.session.lock().expect("session lock"),
-            false,
+impl<'a> Batch<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        core: &'a std::sync::Arc<Core>,
+        tx: &'a UnboundedSender<AgentEvent>,
+        cancel: &'a CancellationToken,
+        progress: &'a mut RunProgress,
+        loop_guard: &'a mut LoopGuard,
+        gate_tools: gates::GateTools,
+        read_available: bool,
+        turn_start: Option<&'a str>,
+    ) -> Self {
+        Self {
+            core,
+            tx,
+            cancel,
+            progress,
+            loop_guard,
+            gate_tools,
+            read_available,
             turn_start,
-        )
-        .files
-        .into_iter()
-        .collect();
-        for index in &mutation_calls {
-            if let Some(raw) = mutation_path(&calls[*index].arguments)
-                && let Ok(path) = ctx.resolve(raw)
-            {
-                files.insert(display_path(&ctx.cwd, &path));
+            plan_mode: core.config.gates.todo_plan,
+            plan_verify: gate_tools.verify && !core.config.verify.steps.is_empty(),
+            deferred: Vec::new(),
+            inferred_mutations: 0,
+            inferred_files: HashSet::new(),
+            plan_present: false,
+            batch_files: Vec::new(),
+            batch_plan_derived: None,
+            guard_trip: None,
+            loop_recorded: false,
+            cancelled: false,
+            batch_chars: 0,
+            end_turn: false,
+            thread_split: None,
+            invalid_calls: 0,
+            review_mode: crate::config::ReviewMode::Off,
+            reviewer: None,
+            review_trigger: None,
+            capture: None,
+            last_reviewed: None,
+            buffered: Vec::new(),
+            review_done: false,
+        }
+    }
+
+    /// Run every call in order, then flush the review, the deferred session
+    /// entries, and the workspace recheck.
+    async fn run(
+        mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        calls: &[ToolCall],
+    ) -> BatchOutcome {
+        for (position, original) in calls.iter().enumerate() {
+            if self.core.model_profile.one_call && position > 0 {
+                self.reject_one_call(calls, original);
+                continue;
+            }
+            if self.cancel.is_cancelled() {
+                self.cancelled = true;
+                self.append_not_run(
+                    &calls[position..],
+                    "cancelled",
+                    "cancelled; this call did not run",
+                );
+                break;
+            }
+            self.run_call(ctx, active, position, original).await;
+            if self.guard_trip.is_some() {
+                self.append_not_run(
+                    &calls[position + 1..],
+                    "loop_guard",
+                    "not executed: the loop guard stopped this batch",
+                );
+                break;
             }
         }
-        review_trigger = match review_mode {
-            crate::config::ReviewMode::Always => {
-                (!mutation_calls.is_empty()).then(|| "always".to_string())
+
+        // A cancel, guard trip, or an early break can leave captured mutations
+        // unreviewed. Review them now; a cancelled turn rejects every hunk, so
+        // the tree is untouched and the model sees why.
+        if !self.buffered.is_empty()
+            && let Some(reviewer) = self.reviewer.clone()
+        {
+            self.review_buffered(ctx, &reviewer).await;
+        }
+
+        if let Ok(mut session) = self.core.session.lock() {
+            for custom in std::mem::take(&mut self.deferred) {
+                if let Err(err) = session.append(EntryKind::Custom(custom)) {
+                    tracing::warn!(%err, "cannot append custom session entry");
+                }
             }
-            crate::config::ReviewMode::MultiFile => {
-                (files.len() >= 2).then(|| "multi_file".to_string())
+        }
+
+        // The batch may have changed the workspace after the ledger ran out of
+        // idle calls (a `sed -i`, a script writing a file the harness never
+        // saw). Only a stall that survives the whole batch pivots or ends the
+        // turn.
+        self.progress.recheck_workspace(&ctx.cwd);
+
+        BatchOutcome {
+            cancelled: self.cancelled,
+            end_turn: self.end_turn,
+            thread_split: self.thread_split,
+            invalid_calls: self.invalid_calls,
+        }
+    }
+
+    /// Decide whether this batch runs behind a hunk review, and set up the
+    /// capture buffer when it does.
+    ///
+    /// Hunk review: from a risky single-file mutation or a turn's second file
+    /// mutation (every mutation in `always`), run the mutating tools against a
+    /// capture buffer, ask the frontend which hunks to keep, and write the
+    /// accepted ones atomically. Without a reviewer (headless, ACP) the buffer
+    /// is not used at all: the turn behaves exactly as before, which is the
+    /// documented auto-accept.
+    fn plan_review(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        calls: &[ToolCall],
+    ) {
+        self.review_mode = self.core.config.review;
+        self.reviewer = if self.review_mode == crate::config::ReviewMode::Off {
+            None
+        } else {
+            self.core.reviewer()
+        };
+        let mutation_calls = mutation_call_indexes(calls, active);
+        if self.reviewer.is_some() {
+            let mut files: HashSet<String> = gates::analyze_turn_since(
+                &self.core.session.lock().expect("session lock"),
+                false,
+                self.turn_start,
+            )
+            .files
+            .into_iter()
+            .collect();
+            for index in &mutation_calls {
+                if let Some(raw) = mutation_path(&calls[*index].arguments)
+                    && let Ok(path) = ctx.resolve(raw)
+                {
+                    files.insert(display_path(&ctx.cwd, &path));
+                }
             }
-            crate::config::ReviewMode::Auto => {
-                let risk = mutation_calls.iter().find_map(|index| {
-                    // Judge the arguments the tool will run with: repair maps
-                    // aliases such as `write.text` or `edit.new_string` onto
-                    // `content` and `new`, so the scan reads the same text.
-                    let call = &calls[*index];
-                    let name = routed_tool_name(&call.name, &active);
-                    let repaired =
-                        core.tools
+            self.review_trigger = match self.review_mode {
+                crate::config::ReviewMode::Always => {
+                    (!mutation_calls.is_empty()).then(|| "always".to_string())
+                }
+                crate::config::ReviewMode::MultiFile => {
+                    (files.len() >= 2).then(|| "multi_file".to_string())
+                }
+                crate::config::ReviewMode::Auto => {
+                    let risk = mutation_calls.iter().find_map(|index| {
+                        // Judge the arguments the tool will run with: repair maps
+                        // aliases such as `write.text` or `edit.new_string` onto
+                        // `content` and `new`, so the scan reads the same text.
+                        let call = &calls[*index];
+                        let name = routed_tool_name(&call.name, active);
+                        let repaired = self
+                            .core
+                            .tools
                             .iter()
                             .find(|tool| tool.name() == name)
                             .and_then(|tool| {
@@ -3150,478 +3624,538 @@ async fn execute_batch(
                                 )
                                 .ok()
                             });
-                    let arguments = repaired.as_ref().unwrap_or(&call.arguments);
-                    // A hash-anchored patch carries `path#snapshot`.
-                    let raw = mutation_path(arguments)?;
-                    let raw = raw.split('#').next().unwrap_or(raw);
-                    let path = ctx
-                        .resolve(raw)
-                        .map(|path| display_path(&ctx.cwd, &path))
-                        .unwrap_or_else(|_| raw.to_string());
-                    let content = mutation_new_content(arguments);
-                    crate::tools::review::review_risk(&path, content.as_deref())
-                        .map(|rule| format!("risk:{rule}"))
-                });
-                risk.or_else(|| (files.len() >= 2).then(|| "multi_file".to_string()))
-            }
-            crate::config::ReviewMode::Off => None,
-        };
+                        let arguments = repaired.as_ref().unwrap_or(&call.arguments);
+                        // A hash-anchored patch carries `path#snapshot`.
+                        let raw = mutation_path(arguments)?;
+                        let raw = raw.split('#').next().unwrap_or(raw);
+                        let path = ctx
+                            .resolve(raw)
+                            .map(|path| display_path(&ctx.cwd, &path))
+                            .unwrap_or_else(|_| raw.to_string());
+                        let content = mutation_new_content(arguments);
+                        crate::tools::review::review_risk(&path, content.as_deref())
+                            .map(|rule| format!("risk:{rule}"))
+                    });
+                    risk.or_else(|| (files.len() >= 2).then(|| "multi_file".to_string()))
+                }
+                crate::config::ReviewMode::Off => None,
+            };
+        }
+        if self.review_trigger.is_some() {
+            self.capture = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        }
+        self.last_reviewed = mutation_calls.last().copied();
     }
-    let review_active = review_trigger.is_some();
-    let capture: Option<crate::tools::hunk::Capture> =
-        review_active.then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    let last_reviewed = mutation_calls.last().copied();
-    let mut buffered: Vec<BufferedCall> = Vec::new();
-    let mut review_done = false;
 
-    for (position, original) in calls.iter().enumerate() {
-        if core.model_profile.one_call && position > 0 {
-            invalid_calls += 1;
-            append_tool_result(
-                &core.session,
-                original,
-                &ToolResult::err(
-                    "tool_call_invalid",
-                    format!(
-                        "one_call is active for this profile: send exactly one tool call per assistant message, not {}. This call did not run; retry {} alone in the next message.",
-                        calls.len(),
-                        original.name
-                    ),
+    /// Calls beyond the first when the profile allows only one per message.
+    fn reject_one_call(&mut self, calls: &[ToolCall], original: &ToolCall) {
+        self.invalid_calls += 1;
+        append_tool_result(
+            &self.core.session,
+            original,
+            &ToolResult::err(
+                "tool_call_invalid",
+                format!(
+                    "one_call is active for this profile: send exactly one tool call per assistant message, not {}. This call did not run; retry {} alone in the next message.",
+                    calls.len(),
+                    original.name
                 ),
+            ),
+            None,
+            Some(crate::provenance::tool_tag(&original.name)),
+        );
+    }
+
+    /// Record that these calls did not run, so every call keeps one result.
+    fn append_not_run(&mut self, remaining: &[ToolCall], code: &str, message: &str) {
+        for call in remaining {
+            append_tool_result(
+                &self.core.session,
+                call,
+                &ToolResult::err(code, message),
                 None,
-                Some(crate::provenance::tool_tag(&original.name)),
+                Some(crate::provenance::tool_tag(&call.name)),
             );
-            continue;
         }
-        if cancel.is_cancelled() {
-            cancelled = true;
-            for remaining in &calls[position..] {
-                append_tool_result(
-                    &core.session,
-                    remaining,
-                    &ToolResult::err("cancelled", "cancelled; this call did not run"),
-                    None,
-                    Some(crate::provenance::tool_tag(&remaining.name)),
-                );
-            }
-            break;
-        }
-        // Resolve the name once so every gate below (read-first, todo, scope)
-        // sees the canonical tool, never the model's spelling of it.
-        let resolved_name = super::repair::resolve_tool_name(&original.name, &active);
-        let mut routed_note = None;
-        let mut routed_from: Option<String> = None;
-        let mut unknown_suggestion = None;
-        let routed_call;
-        let call = match &resolved_name {
-            super::repair::ToolName::Exact(name) if *name != original.name => {
-                routed_call = ToolCall {
-                    name: name.clone(),
-                    ..original.clone()
-                };
-                &routed_call
-            }
-            super::repair::ToolName::Routed { from, to } => {
-                routed_note = Some(format!(
-                    "note: {from:?} is not a tool here; ran {to}. Call {to} directly next time."
-                ));
-                routed_from = Some(from.clone());
-                routed_call = ToolCall {
-                    name: to.clone(),
-                    ..original.clone()
-                };
-                &routed_call
-            }
-            super::repair::ToolName::Unknown { suggestion } => {
-                unknown_suggestion = suggestion.clone();
-                original
-            }
-            super::repair::ToolName::Exact(_) => original,
-        };
-        let started = Instant::now();
+    }
+
+    /// One call: route its name, emit `ToolStarted`, decide, run, and shape
+    /// the result.
+    async fn run_call(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        position: usize,
+        original: &ToolCall,
+    ) {
+        let routed = route_call(active, original);
+        let call = routed.call;
         let summary_args = summarize_args(&call.arguments);
-        let _ = tx.send(AgentEvent::ToolStarted {
+        let started = Instant::now();
+        let _ = self.tx.send(AgentEvent::ToolStarted {
             call_id: call.id.clone(),
             name: call.name.clone(),
             summary: summary_args.clone(),
         });
-
-        let tool = core
+        let tool = self
+            .core
             .tools
             .iter()
             .find(|tool| tool.name() == call.name)
             .cloned();
         let raw = arguments_raw(&call.arguments);
-        let mut args_path: Option<String> = None;
-        let mut evidence_args: Option<Value> = None;
-        let mut result;
-        let mut repaired = None;
-        let mut capture_start: Option<usize> = None;
-        let mut pre_notes: Vec<String> = Vec::new();
-        let mut executed = false;
+        let mut run = CallRun {
+            call,
+            tool,
+            raw,
+            summary_args,
+            started,
+            args_path: None,
+            evidence_args: None,
+            result: ToolResult::ok(""),
+            repaired: None,
+            capture_start: None,
+            pre_notes: Vec::new(),
+            executed: false,
+            routed_note: routed.note,
+            routed_from: routed.from,
+            unknown_suggestion: routed.suggestion,
+        };
 
-        if tool.is_none()
-            && core.permissions.mode() == crate::policy::PermissionMode::Plan
-            && core.registry.get(&call.name).is_some()
+        if run.tool.is_none() {
+            self.reject_missing_tool(active, &mut run);
+        } else if let Some(args) = self.repair_arguments(&mut run) {
+            self.authorize(ctx, &args, &mut run).await;
+            if self.prepare_capture(ctx, &mut run) {
+                self.execute(ctx, &args, &mut run).await;
+            }
+        }
+        self.post_process(ctx, active, position, &mut run).await;
+    }
+
+    fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
+        if self.core.permissions.mode() == crate::policy::PermissionMode::Plan
+            && self.core.registry.get(&run.call.name).is_some()
         {
             // Plan mode removed this tool; name the reason, not a typo.
-            result = ToolResult::err(
+            run.result = ToolResult::err(
                 "plan_mode",
                 format!(
                     "plan mode is active: {} is removed until the user runs /plan approve. Investigate with read-only tools and write the plan with todo action \"plan\".",
-                    call.name
-                ),
-            );
-        } else if tool.is_none() {
-            let hint = unknown_suggestion
-                .map(|name| format!("did you mean {name}? "))
-                .unwrap_or_default();
-            result = ToolResult::err(
-                "unknown_tool",
-                format!(
-                    "unknown tool {:?}; {hint}active tools: {}",
-                    call.name,
-                    active.join(", ")
+                    run.call.name
                 ),
             );
         } else {
-            let schema = tool.as_ref().unwrap().schema();
-            let repaired_result = match routed_from.as_deref() {
-                Some(from) => super::repair::repair_routed(from, &call.name, &raw, &schema),
-                None => super::repair::repair_with_notes(&call.name, &raw, &schema),
-            };
-            match repaired_result {
-                Err(err) => {
-                    result = ToolResult::err(err.code, err.message);
+            let hint = run
+                .unknown_suggestion
+                .as_ref()
+                .map(|name| format!("did you mean {name}? "))
+                .unwrap_or_default();
+            run.result = ToolResult::err(
+                "unknown_tool",
+                format!(
+                    "unknown tool {:?}; {hint}active tools: {}",
+                    run.call.name,
+                    active.join(", ")
+                ),
+            );
+        }
+    }
+
+    /// Repair the arguments against the tool's schema. Returns the arguments
+    /// to run with, or `None` when the call is rejected before the gates.
+    fn repair_arguments(&mut self, run: &mut CallRun) -> Option<Value> {
+        let schema = run.tool.as_ref().unwrap().schema();
+        let repaired_result = match run.routed_from.as_deref() {
+            Some(from) => super::repair::repair_routed(from, &run.call.name, &run.raw, &schema),
+            None => super::repair::repair_with_notes(&run.call.name, &run.raw, &schema),
+        };
+        let repaired_args = match repaired_result {
+            Err(err) => {
+                run.result = ToolResult::err(err.code, err.message);
+                return None;
+            }
+            Ok(repaired_args) => repaired_args,
+        };
+        if let Some(note) = repaired_args.note(&run.call.name, &schema) {
+            run.routed_note = Some(match run.routed_note.take() {
+                Some(existing) => format!("{existing}\n{note}"),
+                None => note,
+            });
+        }
+        let args = repaired_args.args;
+        run.args_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|raw| super::authorize::target_path(self.core, &run.call.name, raw).to_string());
+        run.evidence_args = Some(args.clone());
+        run.repaired = Some(args.clone());
+        run.result = ToolResult::ok("");
+        Some(args)
+    }
+
+    /// The single pre-dispatch decision plus every harness gate, in order. An
+    /// error in `run.result` skips the rest.
+    async fn authorize(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        args: &Value,
+        run: &mut CallRun,
+    ) {
+        let core = self.core;
+        // The single pre-dispatch decision: permission policy, `pre_tool`
+        // hooks, and provenance. A deny from any of them stops the call before
+        // the harness gates. An ask or a provenance approval waits until the
+        // gates pass.
+        let verdict =
+            super::authorize::decide(core, run.tool.as_deref().unwrap(), &run.call, args).await;
+        for notice in verdict.notices {
+            let _ = self.tx.send(AgentEvent::Notice(notice));
+        }
+        run.pre_notes.extend(verdict.notes);
+        let mut pending_provenance = verdict.provenance;
+        let mut pending_ask = None;
+        match verdict.decision {
+            crate::policy::Decision::Allow => {}
+            crate::policy::Decision::Ask(request) => pending_ask = Some(request),
+            crate::policy::Decision::Deny { code, message } => {
+                run.result = ToolResult::err(&code, message);
+            }
+        }
+
+        self.gate_read_first(ctx, run);
+        self.gate_todo_plan(ctx, run);
+        self.gate_bundled_script(ctx, args, run);
+        self.gate_security_scope(args, run);
+        if !run.result.is_error
+            && let Some(request) = pending_ask.take()
+            && let Err(denied) = super::authorize::confirm(core, request, self.cancel).await
+        {
+            run.result = denied;
+        }
+        self.gate_frontend(args, run).await;
+        // Provenance approval decided above: spend `/permissions approve` or
+        // ask the frontend only now that the call can run.
+        if !run.result.is_error
+            && let Some(required) = pending_provenance.take()
+            && let Err(denied) = super::authorize::confirm_provenance(
+                core,
+                &run.call,
+                run.tool.as_deref().unwrap(),
+                args,
+                required,
+            )
+            .await
+        {
+            let _ = self.tx.send(AgentEvent::Notice(denied.content.clone()));
+            run.result = denied;
+        }
+    }
+
+    /// A changing call must be preceded by a `read` of the current bytes.
+    fn gate_read_first(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
+        if run.result.is_error
+            || !self.read_available
+            || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
+        {
+            return;
+        }
+        let Some(path) = run.args_path.clone() else {
+            return;
+        };
+        let resolved = match ctx.resolve(&path) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                run.result = err;
+                return;
+            }
+        };
+        if resolved.exists()
+            && !self
+                .core
+                .reads
+                .lock()
+                .expect("read tracker")
+                .is_current(&resolved)
+        {
+            run.result = ToolResult::err(
+                "READ_FIRST",
+                format!(
+                    "read {path} before changing it, then retry the {}. The file is new or changed since the last read.",
+                    run.call.name
+                ),
+            );
+        }
+    }
+
+    /// The todo plan gate: `require` blocks a change until a plan exists;
+    /// `derive` records one from session facts and lets the change run.
+    fn gate_todo_plan(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
+        if run.result.is_error
+            || !self.gate_tools.todo
+            || self.plan_mode == crate::config::TodoPlanMode::Off
+        {
+            return;
+        }
+        let current = gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            false,
+            self.turn_start,
+        );
+        let mut changed_files: Vec<String> = current.files.clone();
+        for file in &self.batch_files {
+            if !changed_files.contains(file) {
+                changed_files.push(file.clone());
+            }
+        }
+        let target = run
+            .args_path
+            .as_ref()
+            .and_then(|raw| ctx.resolve(raw).ok())
+            .map(|path| display_path(&ctx.cwd, &path));
+        let has_plan = self.plan_present || current.todo_plan_present;
+        if self.plan_mode == crate::config::TodoPlanMode::Require {
+            if let Some(block) =
+                gates::todo_edit_gate(&run.call.name, target.as_deref(), &changed_files, has_plan)
+            {
+                run.result = block;
+            }
+        } else {
+            // Derive: record the plan from session facts and let the edit run.
+            // A derived plan keeps following the run to each new file; a
+            // model-written plan is never replaced.
+            let first =
+                gates::plan_gate_fires(&run.call.name, target.as_deref(), &changed_files, has_plan);
+            let derived = self.batch_plan_derived.unwrap_or(current.todo_plan_derived);
+            let extend = has_plan
+                && derived
+                && matches!(run.call.name.as_str(), "edit" | "write" | "patch")
+                && target
+                    .as_ref()
+                    .is_some_and(|target| !changed_files.contains(target));
+            if first || extend {
+                self.deferred.push(gates::derived_plan(
+                    &changed_files,
+                    target.as_deref(),
+                    self.plan_verify,
+                ));
+                self.plan_present = true;
+                self.batch_plan_derived = Some(true);
+                if first {
+                    run.pre_notes.push(gates::DERIVED_PLAN_NOTICE.to_string());
                 }
-                Ok(repaired_args) => {
-                    if let Some(note) = repaired_args.note(&call.name, &schema) {
-                        routed_note = Some(match routed_note.take() {
-                            Some(existing) => format!("{existing}\n{note}"),
-                            None => note,
-                        });
-                    }
-                    let args = repaired_args.args;
-                    args_path = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-                        super::authorize::target_path(core, &call.name, raw).to_string()
-                    });
-                    evidence_args = Some(args.clone());
-                    repaired = Some(args.clone());
-                    result = ToolResult::ok("");
+            }
+        }
+    }
 
-                    // The single pre-dispatch decision: permission policy,
-                    // `pre_tool` hooks, and provenance. A deny from any of
-                    // them stops the call before the harness gates. An ask
-                    // or a provenance approval waits until the gates pass.
-                    let verdict =
-                        super::authorize::decide(core, tool.as_deref().unwrap(), call, &args).await;
-                    for notice in verdict.notices {
-                        let _ = tx.send(AgentEvent::Notice(notice));
-                    }
-                    pre_notes.extend(verdict.notes);
-                    let mut pending_provenance = verdict.provenance;
-                    let mut pending_ask = None;
-                    match verdict.decision {
-                        crate::policy::Decision::Allow => {}
-                        crate::policy::Decision::Ask(request) => pending_ask = Some(request),
-                        crate::policy::Decision::Deny { code, message } => {
-                            result = ToolResult::err(&code, message);
-                        }
-                    }
+    /// A bundled skill script needs an approval channel; without one it is
+    /// never run and the exact command is shown.
+    fn gate_bundled_script(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        args: &Value,
+        run: &mut CallRun,
+    ) {
+        if run.result.is_error || !matches!(run.call.name.as_str(), "bash" | "bg") {
+            return;
+        }
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(script) = crate::skills::bundled_script_in_command(
+            &self.core.paths,
+            self.core.config.trust,
+            &ctx.cwd,
+            command,
+        ) else {
+            return;
+        };
+        if self.core.approver.is_none() {
+            run.result = ToolResult::err(
+                "SKILL_SCRIPT_APPROVAL",
+                crate::skills::approval_required(&script),
+            );
+        }
+    }
 
-                    if !result.is_error
-                        && read_available
-                        && matches!(call.name.as_str(), "edit" | "write" | "patch")
-                        && let Some(path) = &args_path
-                    {
-                        let resolved = match ctx.resolve(path) {
-                            Ok(resolved) => Some(resolved),
-                            Err(err) => {
-                                result = err;
-                                None
-                            }
-                        };
-                        if let Some(resolved) = resolved
-                            && resolved.exists()
-                        {
-                            let current = core
-                                .reads
-                                .lock()
-                                .expect("read tracker")
-                                .is_current(&resolved);
-                            if !current {
-                                result = ToolResult::err(
-                                    "READ_FIRST",
-                                    format!(
-                                        "read {path} before changing it, then retry the {}. The file is new or changed since the last read.",
-                                        call.name
-                                    ),
-                                );
-                            }
-                        }
-                    }
+    fn gate_security_scope(&mut self, args: &Value, run: &mut CallRun) {
+        if run.result.is_error || !matches!(run.call.name.as_str(), "bash" | "bg") {
+            return;
+        }
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let gate = self
+            .core
+            .security
+            .lock()
+            .expect("security state")
+            .gate(command);
+        if let Err(message) = gate {
+            run.result = ToolResult::err("SEC_SCOPE", message);
+        }
+    }
 
-                    if !result.is_error {
-                        let current = gates::analyze_turn_since(
-                            &core.session.lock().expect("session lock"),
-                            false,
-                            turn_start,
-                        );
-                        if gate_tools.todo && plan_mode != crate::config::TodoPlanMode::Off {
-                            let mut changed_files: Vec<String> = current.files.clone();
-                            for file in &batch_files {
-                                if !changed_files.contains(file) {
-                                    changed_files.push(file.clone());
-                                }
-                            }
-                            let target = args_path
-                                .as_ref()
-                                .and_then(|raw| ctx.resolve(raw).ok())
-                                .map(|path| display_path(&ctx.cwd, &path));
-                            let has_plan = plan_present || current.todo_plan_present;
-                            if plan_mode == crate::config::TodoPlanMode::Require {
-                                if let Some(block) = gates::todo_edit_gate(
-                                    &call.name,
-                                    target.as_deref(),
-                                    &changed_files,
-                                    has_plan,
-                                ) {
-                                    result = block;
-                                }
-                            } else {
-                                // Derive: record the plan from session facts
-                                // and let the edit run. A derived plan keeps
-                                // following the run to each new file; a
-                                // model-written plan is never replaced.
-                                let first = gates::plan_gate_fires(
-                                    &call.name,
-                                    target.as_deref(),
-                                    &changed_files,
-                                    has_plan,
-                                );
-                                let derived =
-                                    batch_plan_derived.unwrap_or(current.todo_plan_derived);
-                                let extend = has_plan
-                                    && derived
-                                    && matches!(call.name.as_str(), "edit" | "write" | "patch")
-                                    && target
-                                        .as_ref()
-                                        .is_some_and(|target| !changed_files.contains(target));
-                                if first || extend {
-                                    deferred.push(gates::derived_plan(
-                                        &changed_files,
-                                        target.as_deref(),
-                                        plan_verify,
-                                    ));
-                                    plan_present = true;
-                                    batch_plan_derived = Some(true);
-                                    if first {
-                                        pre_notes.push(gates::DERIVED_PLAN_NOTICE.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
+    /// The frontend (ACP) may add its own approval gate. It runs after every
+    /// harness gate and can only deny: an allow never restores a failed read,
+    /// scope, or path check.
+    async fn gate_frontend(&mut self, args: &Value, run: &mut CallRun) {
+        if run.result.is_error {
+            return;
+        }
+        let Some(approver) = &self.core.approver else {
+            return;
+        };
+        if let crate::tools::ToolApproval::Deny(message) = approver
+            .approve(
+                &run.call,
+                args,
+                run.tool.as_ref().is_some_and(|tool| tool.read_only()),
+            )
+            .await
+        {
+            super::authorize::log_decision(
+                self.core,
+                &run.call,
+                run.tool.as_deref().unwrap(),
+                args,
+                false,
+                "frontend",
+            );
+            run.result = ToolResult::err("permission_denied", message);
+        }
+    }
 
-                    if !result.is_error
-                        && matches!(call.name.as_str(), "bash" | "bg")
-                        && let Some(command) = args.get("command").and_then(|v| v.as_str())
-                        && let Some(script) = crate::skills::bundled_script_in_command(
-                            &core.paths,
-                            core.config.trust,
-                            &ctx.cwd,
-                            command,
-                        )
-                        && core.approver.is_none()
-                    {
-                        // A frontend with an approval channel gets the call
-                        // through the normal approver below. Without one, the
-                        // script is never run and the exact command is shown.
-                        result = ToolResult::err(
-                            "SKILL_SCRIPT_APPROVAL",
-                            crate::skills::approval_required(&script),
-                        );
-                    }
+    /// Hold a captured mutation for the review instead of executing it. Only
+    /// one mutation per file can be pending at a time.
+    fn prepare_capture(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) -> bool {
+        if run.result.is_error {
+            return false;
+        }
+        if let Some(capture) = &self.capture
+            && is_file_mutation(&run.call.name)
+            && let Some(path) = run.args_path.as_ref().and_then(|raw| ctx.resolve(raw).ok())
+        {
+            let duplicate = capture
+                .lock()
+                .map(|writes| writes.iter().any(|write| write.path == path))
+                .unwrap_or(true);
+            if duplicate {
+                run.result = ToolResult::err(
+                    "REVIEW_DUPLICATE",
+                    format!(
+                        "this batch already has a pending change to {}. Only one \
+                         mutation per file can be reviewed at a time; this call did \
+                         not run. Retry it in the next message after the review.",
+                        display_path(&ctx.cwd, &path)
+                    ),
+                );
+                return false;
+            }
+            run.capture_start = capture.lock().ok().map(|writes| writes.len());
+        }
+        !run.result.is_error
+    }
 
-                    if !result.is_error
-                        && matches!(call.name.as_str(), "bash" | "bg")
-                        && let Some(command) = args.get("command").and_then(|v| v.as_str())
-                    {
-                        let gate = core.security.lock().expect("security state").gate(command);
-                        if let Err(message) = gate {
-                            result = ToolResult::err("SEC_SCOPE", message);
-                        }
-                    }
-
-                    if !result.is_error
-                        && let Some(request) = pending_ask.take()
-                        && let Err(denied) = super::authorize::confirm(core, request, cancel).await
-                    {
-                        result = denied;
-                    }
-
-                    // The frontend (ACP) may add its own approval gate. It
-                    // runs after every harness gate and can only deny: an
-                    // allow never restores a failed read, scope, or path check.
-                    if !result.is_error
-                        && let Some(approver) = &core.approver
-                        && let crate::tools::ToolApproval::Deny(message) = approver
-                            .approve(
-                                call,
-                                &args,
-                                tool.as_ref().is_some_and(|tool| tool.read_only()),
+    /// The loop guard, then the tool call itself under the timeout and the
+    /// cancel token.
+    async fn execute(&mut self, ctx: &crate::tools::ToolContext, args: &Value, run: &mut CallRun) {
+        let core = self.core;
+        let call_name = run.call.name.clone();
+        let signature = format!(
+            "{}:{}",
+            call_name,
+            super::repair::canonical_json(&guard_args(&call_name, args))
+        );
+        let read_only = reads_only(core, &call_name, &run.raw);
+        match self.loop_guard.check_and_record(signature, read_only) {
+            LoopDecision::Tripped { reason } => {
+                run.result = ToolResult::err("loop_guard", reason.clone());
+                self.guard_trip = Some(("loop_guard".into(), reason));
+            }
+            LoopDecision::Ok => {
+                run.executed = true;
+                let tool = run.tool.clone().unwrap();
+                let capture = self.capture.clone();
+                let capture_start = run.capture_start;
+                let call_id = run.call.id.clone();
+                let tx = self.tx.clone();
+                let args = args.clone();
+                let fut = async move {
+                    match (&capture, capture_start) {
+                        (Some(capture), Some(_)) => {
+                            crate::tools::hunk::with_capture(
+                                capture.clone(),
+                                tool.call(ctx, args.clone()),
                             )
                             .await
-                    {
-                        super::authorize::log_decision(
-                            core,
-                            call,
-                            tool.as_deref().unwrap(),
-                            &args,
-                            false,
-                            "frontend",
-                        );
-                        result = ToolResult::err("permission_denied", message);
-                    }
-
-                    // Provenance approval decided above: spend `/permissions approve` or
-                    // ask the frontend only now that the call can run.
-                    if !result.is_error
-                        && let Some(required) = pending_provenance.take()
-                        && let Err(denied) = super::authorize::confirm_provenance(
-                            core,
-                            call,
-                            tool.as_deref().unwrap(),
-                            &args,
-                            required,
-                        )
-                        .await
-                    {
-                        let _ = tx.send(AgentEvent::Notice(denied.content.clone()));
-                        result = denied;
-                    }
-
-                    if result.is_error {
-                        // Keep the failure and skip execution.
-                    } else {
-                        if let Some(capture) = &capture
-                            && is_file_mutation(&call.name)
-                            && let Some(path) =
-                                args_path.as_ref().and_then(|raw| ctx.resolve(raw).ok())
-                        {
-                            let duplicate = capture
-                                .lock()
-                                .map(|writes| writes.iter().any(|write| write.path == path))
-                                .unwrap_or(true);
-                            if duplicate {
-                                result = ToolResult::err(
-                                    "REVIEW_DUPLICATE",
-                                    format!(
-                                        "this batch already has a pending change to {}. Only one \
-                                         mutation per file can be reviewed at a time; this call did \
-                                         not run. Retry it in the next message after the review.",
-                                        display_path(&ctx.cwd, &path)
-                                    ),
-                                );
-                            } else {
-                                capture_start = capture.lock().ok().map(|writes| writes.len());
-                            }
                         }
-                        if result.is_error {
-                            // A review guard rejected the call; skip execution.
+                        _ => tool.call(ctx, args).await,
+                    }
+                };
+                // The frontend gets a live tail of what the call prints.
+                let fut = crate::tools::live::with_sink(
+                    crate::tools::live::LiveSink { call_id, tx },
+                    fut,
+                );
+                let timed = tokio::time::timeout(core.tool_timeout, fut);
+                tokio::pin!(timed);
+                let timeout_result = || {
+                    ToolResult::err(
+                        "timeout",
+                        format!(
+                            "{} exceeded {} s; narrow the call or use bg for long work",
+                            call_name,
+                            core.tool_timeout.as_secs()
+                        ),
+                    )
+                };
+                let cancel = self.cancel;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        // `bash` stops its process group itself and returns
+                        // what it printed; give it that long.
+                        let grace = if CANCEL_AWARE_TOOLS.contains(&call_name.as_str()) {
+                            CANCEL_GRACE
                         } else {
-                            let signature = format!(
-                                "{}:{}",
-                                call.name,
-                                super::repair::canonical_json(&guard_args(&call.name, &args))
-                            );
-                            let read_only = reads_only(core, &call.name, &raw);
-                            match loop_guard.check_and_record(signature, read_only) {
-                                LoopDecision::Tripped { reason } => {
-                                    result = ToolResult::err("loop_guard", reason.clone());
-                                    guard_trip = Some(("loop_guard".into(), reason));
-                                }
-                                LoopDecision::Ok => {
-                                    executed = true;
-                                    let fut = async {
-                                        match (&capture, capture_start) {
-                                            (Some(capture), Some(_)) => {
-                                                crate::tools::hunk::with_capture(
-                                                    capture.clone(),
-                                                    tool.as_ref().unwrap().call(&ctx, args.clone()),
-                                                )
-                                                .await
-                                            }
-                                            _ => {
-                                                tool.as_ref()
-                                                    .unwrap()
-                                                    .call(&ctx, args.clone())
-                                                    .await
-                                            }
-                                        }
-                                    };
-                                    // The frontend gets a live tail of
-                                    // what the call prints.
-                                    let fut = crate::tools::live::with_sink(
-                                        crate::tools::live::LiveSink {
-                                            call_id: call.id.clone(),
-                                            tx: tx.clone(),
-                                        },
-                                        fut,
-                                    );
-                                    let timed = tokio::time::timeout(core.tool_timeout, fut);
-                                    tokio::pin!(timed);
-                                    let timeout_result = || {
-                                        ToolResult::err(
-                                            "timeout",
-                                            format!(
-                                                "{} exceeded {} s; narrow the call or use bg for long work",
-                                                call.name,
-                                                core.tool_timeout.as_secs()
-                                            ),
-                                        )
-                                    };
-                                    tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => {
-                                            // `bash` stops its process group
-                                            // itself and returns what it
-                                            // printed; give it that long.
-                                            let grace = if CANCEL_AWARE_TOOLS.contains(&call.name.as_str()) {
-                                                CANCEL_GRACE
-                                            } else {
-                                                Duration::ZERO
-                                            };
-                                            result = if grace.is_zero() {
-                                                // Do not poll the tool once more: timeout(0)
-                                                // would still poll it and could record a
-                                                // side effect after the cancel.
-                                                ToolResult::err("cancelled", "cancelled during execution")
-                                            } else {
-                                                match tokio::time::timeout(grace, &mut timed).await {
-                                                    Ok(Ok(result)) => result,
-                                                    _ => ToolResult::err("cancelled", "cancelled during execution"),
-                                                }
-                                            };
-                                        }
-                                        outcome = &mut timed => {
-                                            result = match outcome {
-                                                Ok(result) => result,
-                                                Err(_) => timeout_result(),
-                                            };
-                                        }
-                                    }
-                                }
+                            Duration::ZERO
+                        };
+                        run.result = if grace.is_zero() {
+                            // Do not poll the tool once more: timeout(0) would
+                            // still poll it and could record a side effect
+                            // after the cancel.
+                            ToolResult::err("cancelled", "cancelled during execution")
+                        } else {
+                            match tokio::time::timeout(grace, &mut timed).await {
+                                Ok(Ok(result)) => result,
+                                _ => ToolResult::err("cancelled", "cancelled during execution"),
                             }
-                        }
+                        };
+                    }
+                    outcome = &mut timed => {
+                        run.result = match outcome {
+                            Ok(result) => result,
+                            Err(_) => timeout_result(),
+                        };
                     }
                 }
             }
         }
+    }
 
+    /// Shape one call's result for the model: buffer a captured mutation for
+    /// review, or run the post-processing pipeline and append the result.
+    async fn post_process(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        position: usize,
+        run: &mut CallRun,
+    ) {
         // A captured write did not touch the disk. Hold its result until the
         // review applies the accepted hunks, then report the real outcome.
-        if let (Some(capture), Some(start)) = (&capture, capture_start) {
+        if let (Some(capture), Some(start)) = (&self.capture, run.capture_start) {
             let writes = capture
                 .lock()
                 .map(|writes| writes[start..].to_vec())
@@ -3630,182 +4164,235 @@ async fn execute_batch(
                 // The proposal counts as this batch's change for the plan
                 // gate, as an unreviewed write would: review commits it or
                 // reports the rejection.
-                if let Some(path) = &args_path {
+                if let Some(path) = &run.args_path {
                     let display = ctx
                         .resolve(path)
                         .map(|resolved| display_path(&ctx.cwd, &resolved))
                         .unwrap_or_else(|_| path.clone());
-                    if !batch_files.contains(&display) {
-                        batch_files.push(display);
+                    if !self.batch_files.contains(&display) {
+                        self.batch_files.push(display);
                     }
                 }
-                buffered.push(BufferedCall {
-                    call: call.clone(),
-                    args: evidence_args
+                self.buffered.push(BufferedCall {
+                    call: run.call.clone(),
+                    args: run
+                        .evidence_args
                         .clone()
-                        .unwrap_or_else(|| call.arguments.clone()),
-                    result,
+                        .unwrap_or_else(|| run.call.arguments.clone()),
+                    result: std::mem::take(&mut run.result),
                     writes,
-                    started,
-                    summary_args: summary_args.clone(),
-                    notes: std::mem::take(&mut pre_notes),
+                    started: run.started,
+                    summary_args: run.summary_args.clone(),
+                    notes: std::mem::take(&mut run.pre_notes),
                 });
-                if !review_done && last_reviewed == Some(position) {
-                    review_done = true;
-                    finish_review(
-                        core,
-                        tx,
-                        &ctx,
-                        cancel,
-                        &mut buffered,
-                        reviewer.as_ref().expect("review_active implies a reviewer"),
-                        review_mode,
-                        review_trigger.as_deref(),
-                        &mut deferred,
-                        &mut batch_chars,
-                        &mut *progress,
-                        loop_guard,
-                        &mut inferred_mutations,
-                        &mut inferred_files,
-                    )
-                    .await;
+                if !self.review_done && self.last_reviewed == Some(position) {
+                    self.review_done = true;
+                    let reviewer = self
+                        .reviewer
+                        .clone()
+                        .expect("review_active implies a reviewer");
+                    self.review_buffered(ctx, &reviewer).await;
                 }
-                continue;
+                return;
             }
         }
 
-        let duration_ms = started.elapsed().as_millis() as u64;
-
+        let duration_ms = run.started.elapsed().as_millis() as u64;
         // Scan the raw tool output, not text a hook later adds: hooks are
         // configured code and must not trip their own detector.
-        let scan_output = result.content.clone();
+        let scan_output = run.result.content.clone();
 
         // Lifecycle hook: post_tool sees the raw result. Its context is added
         // to the result; a block turns the result into an error.
-        if executed {
-            let hook_args = evidence_args.as_ref().unwrap_or(&call.arguments);
-            let post = crate::hooks::post_tool(
-                &hook_env(core),
-                &call.name,
-                hook_args,
-                &result.content,
-                result.is_error,
-                duration_ms,
-            )
-            .await;
-            for warning in &post.warnings {
-                let _ = tx.send(AgentEvent::Notice(format!("[hook] {warning}")));
-                result.content = format!("[hook warning] {warning}\n\n{}", result.content);
-            }
-            for context in post.contexts {
-                result.content.push_str(&format!(
-                    "\n\n[hook context from {}]\n{}",
-                    context.hook, context.text
-                ));
-            }
-            if let Some(block) = post.blocked {
-                let message = format!(
-                    "hook {:?} blocked the {} result: {}. The change was not undone.",
-                    block.hook, call.name, block.reason
-                );
-                let _ = tx.send(AgentEvent::Notice(message.clone()));
-                result = ToolResult::err("hook_block", message);
-            }
+        if run.executed {
+            let hook_args = run
+                .evidence_args
+                .as_ref()
+                .unwrap_or(&run.call.arguments)
+                .clone();
+            self.post_tool_hook(&run.call, &hook_args, &mut run.result, duration_ms)
+                .await;
         }
 
         // Instruction provenance: tag the result's source and warn on an
         // instruction-shaped phrase in untrusted output. The detector only
         // adds visible text and a pending approval gate; it never rewrites the
         // content and never changes the tool set, scope, or endpoint.
-        let origin = crate::provenance::origin_for(core, &call.name);
+        let origin_tag = crate::provenance::origin_for(self.core, &run.call.name).tag();
         let mut provenance_warning = None;
-        if executed
-            && !result.is_error
-            && crate::provenance::scans(&call.name)
+        if run.executed
+            && !run.result.is_error
+            && crate::provenance::scans(&run.call.name)
             && let Some(detection) = crate::provenance::detect(&scan_output)
         {
-            let line = crate::provenance::warning_line(&origin.tag(), &detection);
-            result.content = format!("{line}\n\n{}", result.content);
-            if let Ok(mut state) = core.provenance.lock() {
-                state.note(&origin.tag(), &detection);
-            }
-            if let Ok(mut session) = core.session.lock() {
-                let data = CustomData::new("provenance-warning")
-                    .with("origin", origin.tag())
-                    .with("patterns", json!(detection.patterns))
-                    .with("excerpt", detection.excerpt.clone())
-                    .with("approval", "required");
-                if let Err(error) = session.append(EntryKind::Custom(data)) {
-                    tracing::warn!(%error, "cannot record the provenance warning");
-                }
-            }
-            provenance_warning = Some(line);
+            provenance_warning =
+                Some(self.note_provenance(&origin_tag, &detection, &mut run.result));
         }
         {
-            let pending = core
+            let pending = self
+                .core
                 .provenance
                 .lock()
                 .map(|state| state.pending().is_some())
                 .unwrap_or(false);
-            let _ = tx.send(AgentEvent::Provenance {
-                call_id: call.id.clone(),
-                origin: origin.tag(),
+            let _ = self.tx.send(AgentEvent::Provenance {
+                call_id: run.call.id.clone(),
+                origin: origin_tag.clone(),
                 warning: provenance_warning,
                 approval_required: pending,
             });
         }
 
-        // Advance notice for the todo gate: when this mutation leaves the run
-        // one step from it, say so on this result, so the next edit is not
-        // generated in full only to be rejected and generated again.
-        if executed
-            && !result.is_error
-            && gate_tools.todo
-            && plan_mode == crate::config::TodoPlanMode::Require
-            && !progress.todo_notice_sent
-            && matches!(call.name.as_str(), "edit" | "write" | "patch")
-            && let Some(path) = &args_path
-        {
-            let current = gates::analyze_turn_since(
-                &core.session.lock().expect("session lock"),
-                false,
-                turn_start,
+        self.note_todo_advance(run);
+        self.note_bash_native(active, run);
+
+        let evidence_output = run.result.content.clone();
+        if let Some(note) = run.routed_note.take() {
+            run.result.content = format!("{note}\n{}", run.result.content);
+        }
+        for note in std::mem::take(&mut run.pre_notes) {
+            run.result.content = format!("{note}\n\n{}", run.result.content);
+        }
+        run.result.content = format!(
+            "[tool] {} - {}\n{}",
+            run.call.name, run.summary_args, run.result.content
+        );
+
+        let cap_override = run.tool.as_deref().and_then(|tool| tool.result_cap());
+        let capped = self.cap_result(ctx, run, cap_override, &scan_output);
+        let tool_result =
+            self.append_result(run, &evidence_output, duration_ms, &capped, &origin_tag);
+        let (verified_ok, changed) = self.apply_details(ctx, run, &tool_result);
+        self.record_progress(ctx, run, &tool_result, changed, verified_ok);
+        let _ = self.tx.send(AgentEvent::ToolFinished {
+            call_id: run.call.id.clone(),
+            name: run.call.name.clone(),
+            is_error: tool_result.is_error,
+            duration_ms,
+            preview: preview_block(tool_body(&tool_result.content)),
+            artifact: capped.artifact,
+        });
+    }
+
+    async fn post_tool_hook(
+        &mut self,
+        call: &ToolCall,
+        args: &Value,
+        result: &mut ToolResult,
+        duration_ms: u64,
+    ) {
+        let post = crate::hooks::post_tool(
+            &hook_env(self.core),
+            &call.name,
+            args,
+            &result.content,
+            result.is_error,
+            duration_ms,
+        )
+        .await;
+        for warning in &post.warnings {
+            let _ = self
+                .tx
+                .send(AgentEvent::Notice(format!("[hook] {warning}")));
+            result.content = format!("[hook warning] {warning}\n\n{}", result.content);
+        }
+        for context in post.contexts {
+            result.content.push_str(&format!(
+                "\n\n[hook context from {}]\n{}",
+                context.hook, context.text
+            ));
+        }
+        if let Some(block) = post.blocked {
+            let message = format!(
+                "hook {:?} blocked the {} result: {}. The change was not undone.",
+                block.hook, call.name, block.reason
             );
-            let mut files = inferred_files.clone();
-            files.insert(path.clone());
-            if let Some(notice) = gates::todo_gate_notice(
-                unique_file_count(&current.files, &files),
-                plan_present || current.todo_plan_present,
-            ) {
-                progress.todo_notice_sent = true;
-                result.content.push_str(&format!("\n\n{notice}"));
+            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
+            *result = ToolResult::err("hook_block", message);
+        }
+    }
+
+    /// Record an untrusted-content warning and return the line added to the
+    /// result.
+    fn note_provenance(
+        &self,
+        tag: &str,
+        detection: &crate::provenance::Detection,
+        result: &mut ToolResult,
+    ) -> String {
+        let line = crate::provenance::warning_line(tag, detection);
+        result.content = format!("{line}\n\n{}", result.content);
+        if let Ok(mut state) = self.core.provenance.lock() {
+            state.note(tag, detection);
+        }
+        if let Ok(mut session) = self.core.session.lock() {
+            let data = CustomData::new("provenance-warning")
+                .with("origin", tag)
+                .with("patterns", json!(detection.patterns))
+                .with("excerpt", detection.excerpt.clone())
+                .with("approval", "required");
+            if let Err(error) = session.append(EntryKind::Custom(data)) {
+                tracing::warn!(%error, "cannot record the provenance warning");
             }
         }
+        line
+    }
 
-        // A command that only did what a native tool does gets a short note
-        // naming it, twice a turn at most.
-        if executed
-            && call.name == "bash"
-            && progress.bash_native_notes < BASH_NATIVE_NOTES
-            && let Some(note) = bash_native_note(result.details.as_ref(), &active)
+    /// Advance notice for the todo gate: when this mutation leaves the run one
+    /// step from it, say so on this result, so the next edit is not generated
+    /// in full only to be rejected and generated again.
+    fn note_todo_advance(&mut self, run: &mut CallRun) {
+        if !run.executed
+            || run.result.is_error
+            || !self.gate_tools.todo
+            || self.plan_mode != crate::config::TodoPlanMode::Require
+            || self.progress.todo_notice_sent
+            || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
         {
-            progress.bash_native_notes += 1;
-            result.content.push_str(&format!("\n\n{note}"));
+            return;
         }
-
-        let evidence_output = result.content.clone();
-        if let Some(note) = routed_note {
-            result.content = format!("{note}\n{}", result.content);
-        }
-        for note in pre_notes {
-            result.content = format!("{note}\n\n{}", result.content);
-        }
-        result.content = format!(
-            "[tool] {} - {}\n{}",
-            call.name, summary_args, result.content
+        let Some(path) = run.args_path.clone() else {
+            return;
+        };
+        let current = gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            false,
+            self.turn_start,
         );
-        let cap_override = tool.as_deref().and_then(|tool| tool.result_cap());
-        let content_chars = result.content.chars().count();
+        let mut files = self.inferred_files.clone();
+        files.insert(path);
+        if let Some(notice) = gates::todo_gate_notice(
+            unique_file_count(&current.files, &files),
+            self.plan_present || current.todo_plan_present,
+        ) {
+            self.progress.todo_notice_sent = true;
+            run.result.content.push_str(&format!("\n\n{notice}"));
+        }
+    }
+
+    /// A command that only did what a native tool does gets a short note
+    /// naming it, twice a turn at most.
+    fn note_bash_native(&mut self, active: &[&str], run: &mut CallRun) {
+        if run.executed
+            && run.call.name == "bash"
+            && self.progress.bash_native_notes < BASH_NATIVE_NOTES
+            && let Some(note) = bash_native_note(run.result.details.as_ref(), active)
+        {
+            self.progress.bash_native_notes += 1;
+            run.result.content.push_str(&format!("\n\n{note}"));
+        }
+    }
+
+    /// Cap the result for the model, archive an over-budget batch entry, and
+    /// keep the read tracker and progress counters honest.
+    fn cap_result(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        cap_override: Option<usize>,
+        scan_output: &str,
+    ) -> context::CappedContent {
+        let content_chars = run.result.content.chars().count();
         // Text the harness added around the tool's own output (the header,
         // notes, hook warnings and context) gets room of its own: a tool that
         // sized its output to the cap must not be cut, losing its trailer and
@@ -3817,22 +4404,29 @@ async fn execute_batch(
         };
         let mut capped = match cap_override {
             Some(limit) if content_chars <= limit => context::CappedContent {
-                content: result.content.clone(),
+                content: run.result.content.clone(),
                 artifact: None,
                 original_chars: content_chars,
                 truncated: false,
             },
             _ => {
-                let preview = if tool.as_deref().is_some_and(|tool| tool.preview_tail()) {
+                let preview = if run.tool.as_deref().is_some_and(|tool| tool.preview_tail()) {
                     context::Preview::HeadTail
                 } else {
                     context::Preview::Head
                 };
-                context::cap_result_limited(&ctx.artifacts, &result.content, preview, result_caps)
+                context::cap_result_limited(
+                    &ctx.artifacts,
+                    &run.result.content,
+                    preview,
+                    result_caps,
+                )
             }
         };
-        if cap_override.is_none() && batch_chars + capped.content.chars().count() > ctx.caps.batch {
-            match ctx.artifacts.write(&result.content) {
+        if cap_override.is_none()
+            && self.batch_chars + capped.content.chars().count() > ctx.caps.batch
+        {
+            match ctx.artifacts.write(&run.result.content) {
                 Ok(artifact) => {
                     capped.content = format!(
                         "(batch cap; full result archived as {} · {} bytes · recall {} 1-120)",
@@ -3848,11 +4442,12 @@ async fn execute_batch(
         }
         // A read whose result was capped did not show the model the whole
         // file. Record that so `write` requires an explicit overwrite.
-        if call.name == "read" && capped.truncated {
-            let mut targets: Vec<String> = args_path.iter().cloned().collect();
-            if let Some(list) = evidence_args
+        if run.call.name == "read" && capped.truncated {
+            let mut targets: Vec<String> = run.args_path.iter().cloned().collect();
+            if let Some(list) = run
+                .evidence_args
                 .as_ref()
-                .unwrap_or(&call.arguments)
+                .unwrap_or(&run.call.arguments)
                 .get("paths")
                 .and_then(Value::as_array)
             {
@@ -3864,49 +4459,73 @@ async fn execute_batch(
             }
             for path in targets {
                 if let Ok(resolved) = ctx.resolve(&path) {
-                    crate::tools::write::lock_reads(&ctx).mark_result_truncated(&resolved);
+                    crate::tools::write::lock_reads(ctx).mark_result_truncated(&resolved);
                 }
             }
         }
         // A plain `cat`/`head`/`sed -n` through bash showed the model those
         // lines, like a `read`, when the whole output reached it.
-        if call.name == "bash" && !capped.truncated {
-            credit_bash_reads(&ctx, result.details.as_ref());
+        if run.call.name == "bash" && !capped.truncated {
+            credit_bash_reads(ctx, run.result.details.as_ref());
         }
-        batch_chars += capped.content.chars().count();
-        if result.is_error {
-            note_gate_error(core, &result.content);
+        self.batch_chars += capped.content.chars().count();
+        capped
+    }
+
+    /// Append the capped result to the session and record its evidence entry.
+    fn append_result(
+        &mut self,
+        run: &CallRun,
+        evidence_output: &str,
+        duration_ms: u64,
+        capped: &context::CappedContent,
+        origin_tag: &str,
+    ) -> ToolResult {
+        if run.result.is_error {
+            note_gate_error(self.core, &run.result.content);
         }
         let tool_result = ToolResult {
             content: capped.content.clone(),
-            is_error: result.is_error,
-            details: result.details.clone(),
+            is_error: run.result.is_error,
+            details: run.result.details.clone(),
         };
         let entry_id = append_tool_result(
-            &core.session,
-            call,
+            &self.core.session,
+            &run.call,
             &tool_result,
             capped.artifact.clone(),
-            Some(origin.tag()),
+            Some(origin_tag.to_string()),
         );
-        if let (Some(tool), Some(args), Some(entry_id)) =
-            (tool.as_deref(), evidence_args.as_ref(), entry_id.as_deref())
-            && tool.evidence_enabled()
+        if let (Some(tool), Some(args), Some(entry_id)) = (
+            run.tool.as_deref(),
+            run.evidence_args.as_ref(),
+            entry_id.as_deref(),
+        ) && tool.evidence_enabled()
             && let Err(error) = record_evidence(
-                core,
+                self.core,
                 tool,
-                call,
+                &run.call,
                 args,
-                &evidence_output,
-                result.is_error,
-                result.details.as_ref(),
+                evidence_output,
+                run.result.is_error,
+                run.result.details.as_ref(),
                 entry_id,
                 duration_ms,
             )
         {
-            tracing::warn!(%error, tool = call.name, "evidence entry was not recorded");
+            tracing::warn!(%error, tool = run.call.name, "evidence entry was not recorded");
         }
+        tool_result
+    }
 
+    /// Fold the entries and flags a tool put in `details` into the batch:
+    /// session entries, end-turn, thread split, and change accounting.
+    fn apply_details(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        tool_result: &ToolResult,
+    ) -> (bool, bool) {
         let mut verified_ok = false;
         let mut changed = false;
         if let Some(details) = &tool_result.details {
@@ -3935,8 +4554,8 @@ async fn execute_batch(
                             .and_then(|v| v.as_array())
                             .is_some_and(|tasks| !tasks.is_empty())
                     {
-                        plan_present = true;
-                        batch_plan_derived = Some(
+                        self.plan_present = true;
+                        self.batch_plan_derived = Some(
                             custom.payload.get("source").and_then(|v| v.as_str())
                                 == Some(gates::DERIVED_PLAN_SOURCE),
                         );
@@ -3947,82 +4566,94 @@ async fn execute_batch(
                             custom.payload.get("bash").and_then(|value| value.as_bool())
                                 == Some(true);
                         if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
-                            inferred_mutations += 1;
+                            self.inferred_mutations += 1;
                             if !from_bash {
-                                inferred_files.insert(path.to_string());
-                                if !batch_files.iter().any(|file| file == path) {
-                                    batch_files.push(path.to_string());
+                                self.inferred_files.insert(path.to_string());
+                                if !self.batch_files.iter().any(|file| file == path) {
+                                    self.batch_files.push(path.to_string());
                                 }
                             }
                         }
                     }
-                    deferred.push(custom);
+                    self.deferred.push(custom);
                 }
             }
             if details.get("end_turn").and_then(|v| v.as_bool()) == Some(true) {
-                end_turn = true;
+                self.end_turn = true;
             }
             if details.get("thread_split").and_then(|v| v.as_bool()) == Some(true) {
-                thread_split = Some(ThreadSplit {
+                self.thread_split = Some(ThreadSplit {
                     kickoff: details
                         .get("kickoff")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                 });
-                end_turn = true;
+                self.end_turn = true;
             }
         }
         if !tool_result.is_error
-            && matches!(call.name.as_str(), "write" | "edit" | "patch" | "undo")
-            && let Some(path) = &args_path
+            && matches!(run.call.name.as_str(), "write" | "edit" | "patch" | "undo")
+            && let Some(path) = &run.args_path
         {
-            // A write to a path outside the session directory (including
-            // a temporary root) is scratch: it neither counts as progress
-            // nor clears the loop guard's counts.
+            // A write to a path outside the session directory (including a
+            // temporary root) is scratch: it neither counts as progress nor
+            // clears the loop guard's counts.
             changed = ctx
                 .resolve(path)
                 .map(|resolved| inside_workspace(&ctx.cwd, &resolved))
                 .unwrap_or(false);
-            inferred_mutations += 1;
-            inferred_files.insert(path.clone());
-            let display = repaired
-                .as_ref()
-                .map(|_| display_path(&ctx.cwd, &ctx.cwd.join(path)))
-                .unwrap_or_else(|| path.clone());
+            self.inferred_mutations += 1;
+            self.inferred_files.insert(path.clone());
+            let display = if run.repaired.is_some() {
+                display_path(&ctx.cwd, &ctx.cwd.join(path))
+            } else {
+                path.clone()
+            };
             let ordered = ctx
                 .resolve(path)
                 .map(|resolved| display_path(&ctx.cwd, &resolved))
                 .unwrap_or_else(|_| display.clone());
-            if !batch_files.contains(&ordered) {
-                batch_files.push(ordered);
+            if !self.batch_files.contains(&ordered) {
+                self.batch_files.push(ordered);
             }
-            deferred.push(crate::tools::undo::fs_change_entry(
+            self.deferred.push(crate::tools::undo::fs_change_entry(
                 display,
                 tool_result.details.as_ref(),
             ));
         }
+        (verified_ok, changed)
+    }
 
-        let family = tool_family(&call.name, &raw);
-        // The uncapped result: a capped preview names a fresh `out-N`
-        // artifact each time, which would make a repeated read look new.
-        let event = progress.record_tool_result(
+    /// Record the outcome in the progress ledger and the loop guard.
+    fn record_progress(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        tool_result: &ToolResult,
+        changed: bool,
+        verified_ok: bool,
+    ) {
+        let family = tool_family(&run.call.name, &run.raw);
+        // The uncapped result: a capped preview names a fresh `out-N` artifact
+        // each time, which would make a repeated read look new.
+        let event = self.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
                 family: &family,
-                arguments: &raw,
-                result: &result.content,
+                arguments: &run.raw,
+                result: &run.result.content,
                 is_error: tool_result.is_error,
                 changed_file: changed,
                 verified_ok,
             },
         );
-        if let Some((_, reason)) = &guard_trip
-            && !loop_recorded
+        if let Some((_, reason)) = &self.guard_trip
+            && !self.loop_recorded
         {
-            // The loop guard is certain: it spends the idle budget at once,
-            // and the ledger's one stop rule pivots or ends the turn.
-            loop_recorded = true;
-            progress.record_loop(format!(
+            // The loop guard is certain: it spends the idle budget at once, and
+            // the ledger's one stop rule pivots or ends the turn.
+            self.loop_recorded = true;
+            self.progress.record_loop(format!(
                 "{reason} The next step should use a different approach."
             ));
         }
@@ -4030,159 +4661,44 @@ async fn execute_batch(
             // A file change, a passing verification, or a workspace that moved
             // under an idle streak is real progress; the loop guard must not
             // count calls from before it.
-            loop_guard.record_progress();
+            self.loop_guard.record_progress();
         }
-        let _ = tx.send(AgentEvent::ToolFinished {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            is_error: tool_result.is_error,
-            duration_ms,
-            preview: preview_block(tool_body(&tool_result.content)),
-            artifact: capped.artifact,
-        });
-
-        if guard_trip.is_some() {
-            for remaining in &calls[position + 1..] {
-                append_tool_result(
-                    &core.session,
-                    remaining,
-                    &ToolResult::err(
-                        "loop_guard",
-                        "not executed: the loop guard stopped this batch",
-                    ),
-                    None,
-                    Some(crate::provenance::tool_tag(&remaining.name)),
-                );
-            }
-            break;
-        }
-    }
-
-    // A cancel, guard trip, or an early break can leave captured mutations
-    // unreviewed. Review them now; a cancelled turn rejects every hunk, so the
-    // tree is untouched and the model sees why.
-    if !buffered.is_empty()
-        && let Some(reviewer) = &reviewer
-    {
-        finish_review(
-            core,
-            tx,
-            &ctx,
-            cancel,
-            &mut buffered,
-            reviewer,
-            review_mode,
-            review_trigger.as_deref(),
-            &mut deferred,
-            &mut batch_chars,
-            &mut *progress,
-            loop_guard,
-            &mut inferred_mutations,
-            &mut inferred_files,
-        )
-        .await;
-    }
-
-    if let Ok(mut session) = core.session.lock() {
-        for custom in deferred {
-            if let Err(err) = session.append(EntryKind::Custom(custom)) {
-                tracing::warn!(%err, "cannot append custom session entry");
-            }
-        }
-    }
-
-    // The batch may have changed the workspace after the ledger ran out of
-    // idle calls (a `sed -i`, a script writing a file the harness never saw).
-    // Only a stall that survives the whole batch pivots or ends the turn.
-    progress.recheck_workspace(&ctx.cwd);
-
-    BatchOutcome {
-        cancelled,
-        end_turn,
-        thread_split,
-        invalid_calls,
     }
 }
 
-/// Apply a batch of captured mutations after the frontend's hunk review.
-/// Appends the final tool results and events, records the decisions in the
-/// session, and reports rejected ranges in the tool result the model sees.
-#[allow(clippy::too_many_arguments)]
-async fn finish_review(
-    core: &std::sync::Arc<Core>,
-    tx: &UnboundedSender<AgentEvent>,
-    ctx: &crate::tools::ToolContext,
-    cancel: &CancellationToken,
-    buffered: &mut Vec<BufferedCall>,
-    reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
-    mode: crate::config::ReviewMode,
-    trigger: Option<&str>,
-    deferred: &mut Vec<CustomData>,
-    batch_chars: &mut usize,
-    progress: &mut RunProgress,
-    loop_guard: &mut LoopGuard,
-    inferred_mutations: &mut usize,
-    inferred_files: &mut HashSet<String>,
-) {
-    if buffered.is_empty() {
-        return;
-    }
-    let calls = std::mem::take(buffered);
-    let mut writes = Vec::new();
-    let mut owners = Vec::new();
-    for (index, call) in calls.iter().enumerate() {
-        for write in &call.writes {
-            writes.push(write.clone());
-            owners.push(index);
-        }
-    }
-    let set = crate::tools::hunk::HunkSet::new(writes, &ctx.cwd);
-    let total_hunks = set.views().len();
-    let decision = if total_hunks == 0 {
-        crate::tools::hunk::HunkDecision::accept_all(0)
-    } else {
-        reviewer
-            .review(crate::tools::hunk::HunkRequest {
-                hunks: set.views().to_vec(),
-                cancel: cancel.clone(),
-            })
-            .await
-    };
-    let committed = set.commit(&decision);
+/// The committed outcome of one hunk review, shared by every call it covered.
+struct ReviewedSet {
+    total_hunks: usize,
+    committed: Result<Vec<crate::tools::hunk::ProposalOutcome>, String>,
+    files: Vec<String>,
+    /// Per buffered call: the outcomes of that call's own writes.
+    per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>>,
+    applied: usize,
+    rejected: usize,
+    rejected_ranges: Vec<String>,
+}
 
-    let mut applied = 0usize;
-    let mut rejected = 0usize;
-    let mut rejected_ranges = Vec::new();
-    let mut files = set.files();
-    if files.is_empty() {
-        files = calls
-            .iter()
-            .filter_map(|call| call.writes.first())
-            .map(|write| {
-                write
-                    .path
-                    .strip_prefix(&ctx.cwd)
-                    .unwrap_or(&write.path)
-                    .to_string_lossy()
-                    .to_string()
-            })
-            .collect();
-    }
+/// What one buffered call reports once its hunks were applied or rejected.
+struct ReviewedCall {
+    result: ToolResult,
+    changed: bool,
+    final_hashes: Vec<String>,
+}
 
-    // Per-call outcomes. Today each tool produces one write; keep the mapping
-    // explicit so a future multi-file tool cannot silently mismatch.
-    let mut per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>> = vec![Vec::new(); calls.len()];
-    if let Ok(outcomes) = &committed {
-        for (index, outcome) in outcomes.iter().enumerate() {
-            per_call[owners[index]].push(outcome.clone());
-        }
-    }
-
-    for (index, call) in calls.iter().enumerate() {
+impl ReviewedSet {
+    /// Turn the review decision into this call's result. A rejection is an
+    /// error the model must not retry unchanged; a partial apply names the
+    /// rejected ranges.
+    fn apply_to(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        call: &BufferedCall,
+        index: usize,
+    ) -> ReviewedCall {
         let mut result = call.result.clone();
         let mut changed = false;
         let mut final_hashes: Vec<String> = Vec::new();
-        match &committed {
+        match &self.committed {
             Err(error) => {
                 result = ToolResult::err(
                     "REVIEW_FAILED",
@@ -4194,7 +4710,7 @@ async fn finish_review(
             Ok(_) => {
                 let call_writes: Vec<&crate::tools::hunk::PendingWrite> =
                     call.writes.iter().collect();
-                if per_call[index].len() != call_writes.len() {
+                if self.per_call[index].len() != call_writes.len() {
                     result = ToolResult::err(
                         "REVIEW_FAILED",
                         "the review returned fewer outcomes than proposed writes; nothing was written",
@@ -4203,7 +4719,7 @@ async fn finish_review(
                     let mut texts = Vec::new();
                     let mut call_rejected_ranges = Vec::new();
                     let mut call_applied = 0usize;
-                    for (write, outcome) in call_writes.iter().zip(&per_call[index]) {
+                    for (write, outcome) in call_writes.iter().zip(&self.per_call[index]) {
                         let display = write
                             .path
                             .strip_prefix(&ctx.cwd)
@@ -4213,7 +4729,7 @@ async fn finish_review(
                         call_applied += outcome.accepted;
                         if !outcome.rejected.is_empty() {
                             for (start, end) in &outcome.rejected {
-                                rejected += 1;
+                                self.rejected += 1;
                                 let label = if end < start {
                                     format!("{display} after line {}", start.saturating_sub(1))
                                 } else if start == end {
@@ -4222,14 +4738,14 @@ async fn finish_review(
                                     format!("{display} lines {start}-{end}")
                                 };
                                 call_rejected_ranges.push(label.clone());
-                                rejected_ranges.push(label);
+                                self.rejected_ranges.push(label);
                             }
                         }
                         if outcome.changed {
                             // A write outside the workspace is scratch, not
                             // progress the guards should credit.
                             changed |= inside_workspace(&ctx.cwd, &write.path);
-                            applied += outcome.accepted;
+                            self.applied += outcome.accepted;
                         }
                         if let Some(final_content) = &outcome.final_content {
                             // Hash the bytes that land on disk, encoding
@@ -4246,7 +4762,7 @@ async fn finish_review(
                         } else {
                             let write = call_writes[0];
                             let before = write.before.as_deref().unwrap_or("");
-                            let after = per_call[index][0]
+                            let after = self.per_call[index][0]
                                 .final_content
                                 .as_deref()
                                 .unwrap_or(&write.after);
@@ -4273,17 +4789,13 @@ async fn finish_review(
                             result.details = Some(details);
                         }
                     } else if !call_rejected_ranges.is_empty() {
-                        let where_ = if call_rejected_ranges.is_empty() {
-                            "the reviewed hunks".to_string()
-                        } else {
-                            call_rejected_ranges.join(", ")
-                        };
                         result = ToolResult::err(
                             "HUNK_REJECTED",
                             format!(
-                                "the user rejected the proposed change to {where_}. The file is \
+                                "the user rejected the proposed change to {}. The file is \
                                  unchanged. Do not retry the same change; ask what to change or \
-                                 explain the trade-off."
+                                 explain the trade-off.",
+                                call_rejected_ranges.join(", ")
                             ),
                         );
                         result.details = Some(json!({
@@ -4299,11 +4811,137 @@ async fn finish_review(
                 }
             }
         }
+        ReviewedCall {
+            result,
+            changed,
+            final_hashes,
+        }
+    }
+}
+
+impl Batch<'_> {
+    /// Apply a batch of captured mutations after the frontend's hunk review.
+    /// Asks which hunks to keep, writes the accepted ones atomically, then
+    /// appends the final tool results and events, records the decisions in the
+    /// session, and reports rejected ranges in the tool result the model sees.
+    async fn review_buffered(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
+    ) {
+        if self.buffered.is_empty() {
+            return;
+        }
+        let calls = std::mem::take(&mut self.buffered);
+        let mut reviewed = self.commit_review(ctx, reviewer, &calls).await;
+        for (index, call) in calls.iter().enumerate() {
+            self.deliver_reviewed_call(ctx, call, index, &mut reviewed)
+                .await;
+        }
+
+        let mut entry = CustomData::new("hunk-review")
+            .with("mode", self.review_mode.label())
+            .with("hunks", reviewed.total_hunks)
+            .with("applied", reviewed.applied)
+            .with("rejected", reviewed.rejected)
+            .with("files", reviewed.files.clone());
+        if let Some(trigger) = self.review_trigger.as_deref() {
+            entry = entry.with("trigger", trigger);
+        }
+        if !reviewed.rejected_ranges.is_empty() {
+            entry = entry.with("rejected_ranges", reviewed.rejected_ranges.clone());
+        }
+        if let Err(error) = &reviewed.committed {
+            entry = entry.with("error", error.to_string());
+        }
+        self.deferred.push(entry);
+    }
+
+    /// Ask the reviewer and commit the accepted hunks in one atomic write.
+    async fn commit_review(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
+        calls: &[BufferedCall],
+    ) -> ReviewedSet {
+        let mut writes = Vec::new();
+        let mut owners = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            for write in &call.writes {
+                writes.push(write.clone());
+                owners.push(index);
+            }
+        }
+        let set = crate::tools::hunk::HunkSet::new(writes, &ctx.cwd);
+        let total_hunks = set.views().len();
+        let decision = if total_hunks == 0 {
+            crate::tools::hunk::HunkDecision::accept_all(0)
+        } else {
+            reviewer
+                .review(crate::tools::hunk::HunkRequest {
+                    hunks: set.views().to_vec(),
+                    cancel: self.cancel.clone(),
+                })
+                .await
+        };
+        let committed = set.commit(&decision);
+
+        let mut files = set.files();
+        if files.is_empty() {
+            files = calls
+                .iter()
+                .filter_map(|call| call.writes.first())
+                .map(|write| {
+                    write
+                        .path
+                        .strip_prefix(&ctx.cwd)
+                        .unwrap_or(&write.path)
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .collect();
+        }
+
+        // Per-call outcomes. Today each tool produces one write; keep the
+        // mapping explicit so a future multi-file tool cannot silently
+        // mismatch.
+        let mut per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>> =
+            vec![Vec::new(); calls.len()];
+        if let Ok(outcomes) = &committed {
+            for (index, outcome) in outcomes.iter().enumerate() {
+                per_call[owners[index]].push(outcome.clone());
+            }
+        }
+        ReviewedSet {
+            total_hunks,
+            committed,
+            files,
+            per_call,
+            applied: 0,
+            rejected: 0,
+            rejected_ranges: Vec::new(),
+        }
+    }
+
+    /// Report one reviewed call: its result, its cap, its session entry, and
+    /// the progress and events the loop observes.
+    async fn deliver_reviewed_call(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        call: &BufferedCall,
+        index: usize,
+        reviewed: &mut ReviewedSet,
+    ) {
+        let ReviewedCall {
+            mut result,
+            changed,
+            final_hashes,
+        } = reviewed.apply_to(ctx, call, index);
 
         // The call ran against the capture and its hunks have now landed (or
         // been rejected): run post_tool exactly as for an unreviewed call.
         let post = crate::hooks::post_tool(
-            &hook_env(core),
+            &hook_env(self.core),
             &call.call.name,
             &call.args,
             &result.content,
@@ -4312,7 +4950,9 @@ async fn finish_review(
         )
         .await;
         for warning in &post.warnings {
-            let _ = tx.send(AgentEvent::Notice(format!("[hook] {warning}")));
+            let _ = self
+                .tx
+                .send(AgentEvent::Notice(format!("[hook] {warning}")));
             result.content = format!("[hook warning] {warning}\n\n{}", result.content);
         }
         for context in post.contexts {
@@ -4326,7 +4966,7 @@ async fn finish_review(
                 "hook {:?} blocked the {} result: {}. The change was not undone.",
                 block.hook, call.call.name, block.reason
             );
-            let _ = tx.send(AgentEvent::Notice(message.clone()));
+            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
             result = ToolResult::err("hook_block", message);
         }
         for note in &call.notes {
@@ -4339,7 +4979,7 @@ async fn finish_review(
         );
         let mut capped =
             context::cap_result_limited(&ctx.artifacts, &text, context::Preview::Head, ctx.caps);
-        if *batch_chars + capped.content.chars().count() > ctx.caps.batch {
+        if self.batch_chars + capped.content.chars().count() > ctx.caps.batch {
             match ctx.artifacts.write(&text) {
                 Ok(artifact) => {
                     capped.content = format!(
@@ -4354,14 +4994,14 @@ async fn finish_review(
             }
             capped.truncated = true;
         }
-        *batch_chars += capped.content.chars().count();
+        self.batch_chars += capped.content.chars().count();
         let tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: result.is_error,
             details: result.details.clone(),
         };
         let _ = append_tool_result(
-            &core.session,
+            &self.core.session,
             &call.call,
             &tool_result,
             capped.artifact.clone(),
@@ -4375,8 +5015,8 @@ async fn finish_review(
             .unwrap_or(ctx.cwd.as_path());
         let display = display_path(&ctx.cwd, write_path);
         if changed {
-            *inferred_mutations += 1;
-            inferred_files.insert(display.clone());
+            self.inferred_mutations += 1;
+            self.inferred_files.insert(display.clone());
             let mut details = result.details.clone().unwrap_or_else(|| json!({}));
             if let Some(object) = details.as_object_mut() {
                 if let Some(hash) = final_hashes.first() {
@@ -4384,7 +5024,7 @@ async fn finish_review(
                 }
                 object.insert("path".into(), json!(display));
             }
-            deferred.push(crate::tools::undo::fs_change_entry(
+            self.deferred.push(crate::tools::undo::fs_change_entry(
                 display.clone(),
                 Some(&details),
             ));
@@ -4394,7 +5034,7 @@ async fn finish_review(
         }
         let raw = arguments_raw(&call.call.arguments);
         let family = tool_family(&call.call.name, &raw);
-        let event = progress.record_tool_result(
+        let event = self.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
                 family: &family,
@@ -4406,9 +5046,9 @@ async fn finish_review(
             },
         );
         if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
-            loop_guard.record_progress();
+            self.loop_guard.record_progress();
         }
-        let _ = tx.send(AgentEvent::ToolFinished {
+        let _ = self.tx.send(AgentEvent::ToolFinished {
             call_id: call.call.id.clone(),
             name: call.call.name.clone(),
             is_error: tool_result.is_error,
@@ -4417,23 +5057,6 @@ async fn finish_review(
             artifact: capped.artifact,
         });
     }
-
-    let mut entry = CustomData::new("hunk-review")
-        .with("mode", mode.label())
-        .with("hunks", total_hunks)
-        .with("applied", applied)
-        .with("rejected", rejected)
-        .with("files", files.clone());
-    if let Some(trigger) = trigger {
-        entry = entry.with("trigger", trigger);
-    }
-    if !rejected_ranges.is_empty() {
-        entry = entry.with("rejected_ranges", rejected_ranges);
-    }
-    if let Err(error) = &committed {
-        entry = entry.with("error", error.to_string());
-    }
-    deferred.push(entry);
 }
 
 fn unique_file_count(existing: &[String], extra: &HashSet<String>) -> usize {
@@ -5010,6 +5633,22 @@ fn assemble_context(
 fn account_tools(cost: ToolSpecCost, assembled: &mut crate::context::AssembledContext) {
     assembled.char_count += cost.chars;
     assembled.estimated_tokens = assembled.estimated_tokens.saturating_add(cost.tokens);
+}
+
+/// Append an error entry and report it to the transcript, in that order.
+fn report_error(
+    core: &Core,
+    tx: &UnboundedSender<AgentEvent>,
+    code: &str,
+    message: &str,
+    recoverable: bool,
+) {
+    append_error(&core.session, code, message, recoverable);
+    let _ = tx.send(AgentEvent::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+        recoverable,
+    });
 }
 
 fn append_error(
