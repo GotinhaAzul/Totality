@@ -11,7 +11,7 @@ impl App {
     pub(super) async fn command_settings(&mut self, rest: &str) {
         // Set by the picker just before it ran this command line, so a change
         // made from the list returns to the list.
-        let from_picker = std::mem::take(&mut self.settings_return);
+        let from_picker = std::mem::take(&mut self.overlay.settings_return);
         let rest = rest.trim();
         if rest.is_empty() {
             self.open_settings_list("");
@@ -121,7 +121,7 @@ impl App {
         if !current.is_empty() {
             view.select_key(current);
         }
-        self.modal = Some(ModalData::Settings(view));
+        self.overlay.modal = Some(ModalData::Settings(view));
     }
 
     /// Why a saved value might not be what this session uses.
