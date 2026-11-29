@@ -24,7 +24,7 @@ impl App {
     /// hunk is open for editing, where the text itself is what is edited).
     pub(super) fn handle_paste(&mut self, text: &str) {
         let text = crate::sanitize::paste(text);
-        if self.hunk_edit.is_some() {
+        if self.overlay.hunk_edit.is_some() {
             self.input.insert_text(&text);
             return;
         }
@@ -97,7 +97,7 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.modal.is_some() {
+        if self.overlay.modal.is_some() {
             return;
         }
         match mouse.kind {
@@ -116,8 +116,8 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-            if self.turn_active {
-                if self.cancelling {
+            if self.turn.turn_active {
+                if self.turn.cancelling {
                     self.quit = true;
                 } else {
                     self.cancel_turn();
@@ -150,7 +150,7 @@ impl App {
             self.notice = None;
         }
         if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            if self.input.is_empty() && !self.turn_active {
+            if self.input.is_empty() && !self.turn.turn_active {
                 self.quit = true;
             }
             return;
@@ -169,18 +169,18 @@ impl App {
             return;
         }
 
-        if self.modal.is_some() {
+        if self.overlay.modal.is_some() {
             self.handle_modal_key(key).await;
             return;
         }
 
         // The review modal is parked while a hunk is open in the prompt
         // editor: typing edits the hunk, Enter saves, Esc reverts.
-        if let Some(mut edit) = self.hunk_edit.take() {
+        if let Some(mut edit) = self.overlay.hunk_edit.take() {
             match key.code {
                 KeyCode::Esc => {
                     self.input.set_text("");
-                    self.modal = Some(ModalData::HunkReview(edit.modal));
+                    self.overlay.modal = Some(ModalData::HunkReview(edit.modal));
                 }
                 KeyCode::Enter if !shift => {
                     let text = self.input.text();
@@ -190,11 +190,11 @@ impl App {
                     }
                     edit.modal
                         .set_choice(edit.hunk, crate::tools::hunk::HunkChoice::Edit(text));
-                    self.modal = Some(ModalData::HunkReview(edit.modal));
+                    self.overlay.modal = Some(ModalData::HunkReview(edit.modal));
                 }
                 _ => {
                     self.input.handle_key(key);
-                    self.hunk_edit = Some(edit);
+                    self.overlay.hunk_edit = Some(edit);
                 }
             }
             return;
@@ -255,12 +255,12 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                if self.turn_active {
+                if self.turn.turn_active {
                     self.cancel_turn();
-                } else if let Some(job) = self.init_job.take() {
+                } else if let Some(job) = self.jobs.init_job.take() {
                     job.cancel();
                     self.set_notice("init draft cancelled; nothing was written", Role::Muted);
-                } else if let Some(job) = self.bonk_job.take() {
+                } else if let Some(job) = self.jobs.bonk_job.take() {
                     job.cancel();
                     self.set_notice("bonk distill cancelled; nothing was written", Role::Muted);
                 } else if self.input.text().trim_start().starts_with('/')
@@ -357,19 +357,19 @@ impl App {
                 // still run) so nothing typed ahead is lost.
                 let text = self.input.text();
                 let command = text.trim_start().starts_with('/');
-                let waiting = self.switching.is_some() && !command;
+                let waiting = self.jobs.switching.is_some() && !command;
                 // `/permissions approve`, `/help`, and the like run mid-turn; anything
                 // else waits so a prompt is never sent into a running turn.
                 let busy_ok = command && !text.contains('\n') && runs_during_turn(&text);
                 // Prose sent mid-turn is queued for the turn's next step.
-                let queues = self.turn_active && !command && !waiting;
-                let idle = (!self.turn_active && !waiting) || busy_ok || queues;
+                let queues = self.turn.turn_active && !command && !waiting;
+                let idle = (!self.turn.turn_active && !waiting) || busy_ok || queues;
                 match self.input.submit(idle) {
                     Some(text) => {
                         let trimmed = text.trim().to_string();
                         if trimmed.starts_with('/') {
                             self.run_command(&trimmed).await;
-                        } else if self.turn_active && !trimmed.is_empty() {
+                        } else if self.turn.turn_active && !trimmed.is_empty() {
                             self.queue_message(text);
                         } else if !trimmed.is_empty() {
                             self.start_turn(text);
@@ -377,6 +377,7 @@ impl App {
                     }
                     None if waiting => {
                         let label = self
+                            .jobs
                             .switching
                             .as_ref()
                             .map(Switch::label)
@@ -408,7 +409,7 @@ impl App {
                     return;
                 }
                 let up = matches!(key.code, KeyCode::Up);
-                if up && self.turn_active && self.input.is_empty() && self.unqueue_message() {
+                if up && self.turn.turn_active && self.input.is_empty() && self.unqueue_message() {
                     return;
                 }
                 let walks = if up {
@@ -449,7 +450,7 @@ impl App {
     }
 
     pub(super) async fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(mut modal) = self.modal.take() else {
+        let Some(mut modal) = self.overlay.modal.take() else {
             return;
         };
         let mut close = false;
@@ -469,7 +470,7 @@ impl App {
             if key.code == KeyCode::Esc {
                 return;
             }
-            self.modal = Some(modal);
+            self.overlay.modal = Some(modal);
             return;
         }
 
@@ -520,7 +521,7 @@ impl App {
                     KeyCode::Backspace => view.pop_filter(),
                     KeyCode::Enter => {
                         picked = view.selected_row().map(|row| row.action.clone());
-                        self.settings_return = matches!(
+                        self.overlay.settings_return = matches!(
                             &picked,
                             Some(PickAction::Run(command)) if command.starts_with("/settings ")
                         );
@@ -623,7 +624,7 @@ impl App {
                     KeyCode::Backspace => view.pop_filter(),
                     KeyCode::Enter => {
                         picked = view.selected_item().map(|item| item.action.clone());
-                        self.settings_return = view.command.starts_with("settings")
+                        self.overlay.settings_return = view.command.starts_with("settings")
                             && matches!(picked, Some(PickAction::Run(_)));
                     }
                     KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
@@ -643,7 +644,7 @@ impl App {
 
         if let Some((id, decision)) = review_submit {
             self.reviewer.submit(id, decision);
-            self.modal = None;
+            self.overlay.modal = None;
             self.set_notice("hunk review submitted", Role::Success);
             return;
         }
@@ -662,16 +663,16 @@ impl App {
                 hunk.text = text.clone();
             }
             self.input.set_text(&text);
-            self.hunk_edit = Some(HunkEdit {
+            self.overlay.hunk_edit = Some(HunkEdit {
                 modal: view,
                 hunk: index,
             });
-            self.modal = None;
+            self.overlay.modal = None;
             return;
         }
 
         if let Some(review) = init_apply {
-            self.modal = None;
+            self.overlay.modal = None;
             self.apply_init(&review);
             return;
         }
@@ -683,17 +684,17 @@ impl App {
         }
 
         if let Some(path) = switch {
-            self.modal = None;
+            self.overlay.modal = None;
             self.switch_session(path).await;
             return;
         }
 
         if let Some(action) = picked {
-            self.modal = None;
+            self.overlay.modal = None;
             match action {
                 PickAction::Run(command) => {
                     // A confirmed theme keeps the preview's base for `save`.
-                    self.theme_before_preview = None;
+                    self.overlay.theme_before_preview = None;
                     self.run_command(&command).await;
                 }
                 PickAction::Fill(text) => {
@@ -714,11 +715,11 @@ impl App {
             if matches!(modal, ModalData::Init(_)) {
                 self.set_notice("init cancelled; nothing was written", Role::Muted);
             }
-            self.modal = None;
+            self.overlay.modal = None;
             self.restore_previewed_theme();
         } else {
             modal.ensure_visible(15);
-            self.modal = Some(modal);
+            self.overlay.modal = Some(modal);
         }
     }
 }

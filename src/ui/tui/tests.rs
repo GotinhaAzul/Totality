@@ -284,10 +284,10 @@ async fn switching_models_reprobes_the_context_window() {
 
     app.switch_model("big").await;
     // The rebuild runs in the background; the TUI stays live meanwhile.
-    assert!(app.switching.is_some());
+    assert!(app.jobs.switching.is_some());
     assert!(app.activity().is_some_and(|a| a.label.contains("big")));
     app.settle().await;
-    assert!(app.switching.is_none());
+    assert!(app.jobs.switching.is_none());
     assert_eq!(app.header.model, "big");
     assert_eq!(app.header.window, 131072);
     assert_eq!(app.core().unwrap().budget.context_window, 131072);
@@ -431,7 +431,7 @@ async fn tab_completes_commands_arguments_and_paths() {
         skills: SkillIndex::bundled(),
     };
     let mut app = App::new(runtime, options()).unwrap();
-    app.completion_sources.files = Arc::new(complete::index_files(&cwd));
+    app.completion.completion_sources.files = Arc::new(complete::index_files(&cwd));
     let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
     let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
 
@@ -813,17 +813,17 @@ async fn hunk_review_modal_accepts_rejects_edits_and_submits() {
         id: 9,
         hunks: vec![hunk("a.rs", 1), hunk("b.rs", 2)],
     });
-    assert!(matches!(&app.modal, Some(ModalData::HunkReview(_))));
+    assert!(matches!(&app.overlay.modal, Some(ModalData::HunkReview(_))));
 
     // Reject the first hunk, then edit the second.
     app.handle_modal_key(key(KeyCode::Char('r'))).await;
     app.handle_modal_key(key(KeyCode::Down)).await;
     app.handle_modal_key(key(KeyCode::Char('e'))).await;
-    assert!(app.hunk_edit.is_some(), "e opens the prompt editor");
+    assert!(app.overlay.hunk_edit.is_some(), "e opens the prompt editor");
     assert_eq!(app.input.text(), "new 2\n");
     app.input.set_text("edited\n");
     app.handle_key(key(KeyCode::Enter)).await;
-    match &app.modal {
+    match &app.overlay.modal {
         Some(ModalData::HunkReview(view)) => {
             assert_eq!(view.choices[0], HunkChoice::Reject);
             assert_eq!(view.choices[1], HunkChoice::Edit("edited\n".into()));
@@ -832,7 +832,7 @@ async fn hunk_review_modal_accepts_rejects_edits_and_submits() {
     }
 
     app.handle_modal_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     let decision = app.reviewer.submitted().expect("a submitted decision");
     assert_eq!(decision.choices[0], HunkChoice::Reject);
     assert_eq!(decision.choices[1], HunkChoice::Edit("edited\n".into()));
@@ -843,7 +843,7 @@ async fn hunk_review_modal_accepts_rejects_edits_and_submits() {
         hunks: vec![hunk("a.rs", 1), hunk("b.rs", 2)],
     });
     app.handle_modal_key(key(KeyCode::Esc)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     let decision = app.reviewer.submitted().expect("a submitted decision");
     assert_eq!(decision, HunkDecision::reject_all(2));
 }
@@ -930,11 +930,11 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
     let original = app.theme.name.clone();
     app.input.set_text("/theme");
     app.handle_key(enter).await;
-    assert!(matches!(&app.modal, Some(ModalData::Picker(v)) if v.command == "theme"));
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Picker(v)) if v.command == "theme"));
     app.handle_modal_key(key(KeyCode::Down)).await;
     assert_ne!(app.theme.name, original, "moving previews the theme");
     app.handle_modal_key(key(KeyCode::Esc)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(app.theme.name, original, "Esc restores the theme");
 
     // Filtering and Enter applies the pick.
@@ -943,12 +943,12 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
         app.handle_modal_key(key(KeyCode::Char(ch))).await;
     }
     app.handle_modal_key(enter).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(app.theme.name, "gruvbox-dark");
 
     // /profile lists profiles with the current one preselected.
     app.command_profile("").await;
-    match &app.modal {
+    match &app.overlay.modal {
         Some(ModalData::Picker(view)) => {
             assert!(view.items.len() > 1);
             assert_eq!(
@@ -965,7 +965,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
         }
         _ => panic!("expected the profile picker"),
     }
-    app.modal = None;
+    app.overlay.modal = None;
 
     // /sec: summary runs directly; scope add fills the prompt.
     app.command_sec("");
@@ -973,7 +973,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
         app.handle_modal_key(key(KeyCode::Char(ch))).await;
     }
     app.handle_modal_key(enter).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(app.input.text(), "/sec scope add ");
     app.input.set_text("");
 
@@ -982,7 +982,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
     full.profile_name = "full".into();
     app.rebuild_core_with(full).await.unwrap();
     app.command_skill("");
-    match &app.modal {
+    match &app.overlay.modal {
         Some(ModalData::Picker(view)) => {
             assert!(!view.items.is_empty());
             assert!(view.items.iter().all(|item| item.action
@@ -991,7 +991,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
         }
         _ => panic!("expected the skill picker"),
     }
-    app.modal = None;
+    app.overlay.modal = None;
 
     // /help <command> explains one command.
     app.command_help("theme");
@@ -1073,7 +1073,7 @@ async fn new_and_resume_switch_sessions() {
 
     // /resume lists only the other sessions; /resume last reopens the first.
     app.command_resume("").await;
-    match &app.modal {
+    match &app.overlay.modal {
         Some(ModalData::Sessions(view)) => {
             assert_eq!(view.items.len(), 1);
             assert_eq!(view.items[0].path, first);
@@ -1081,7 +1081,7 @@ async fn new_and_resume_switch_sessions() {
         }
         _ => panic!("expected the sessions picker"),
     }
-    app.modal = None;
+    app.overlay.modal = None;
     app.command_resume("last").await;
     assert_eq!(session_path(&app), first);
 }
@@ -1132,7 +1132,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     assert!(!app.header.logged_in);
 
     app.start_turn("hello".into());
-    assert!(!app.turn_active, "turns must be blocked before login");
+    assert!(!app.turn.turn_active, "turns must be blocked before login");
 
     // /login validates the endpoint, selects the named model, and saves.
     let base = model_endpoint(&["alpha", "beta"]).await;
@@ -1144,7 +1144,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     // /model with no argument opens a picker over the endpoint's models,
     // with the current model preselected.
     app.command_model("").await;
-    match &app.modal {
+    match &app.overlay.modal {
         Some(ModalData::Picker(view)) => {
             let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
             assert_eq!(labels, vec!["alpha", "beta"]);
@@ -1157,7 +1157,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
         app.handle_modal_key(key(KeyCode::Char(ch))).await;
     }
     app.handle_modal_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     app.settle().await;
     assert_eq!(app.header.model, "alpha");
     // The picker switch lasts for the session; the saved config keeps beta.
@@ -1358,7 +1358,7 @@ async fn permissions_command_leaves_plan_and_restores_the_tools() {
 async fn permissions_command_opens_a_picker_with_the_five_levels() {
     let (_dir, mut app) = test_app().await;
     app.run_command("/permissions").await;
-    let Some(ModalData::Picker(picker)) = &app.modal else {
+    let Some(ModalData::Picker(picker)) = &app.overlay.modal else {
         panic!("expected the permissions picker");
     };
     assert_eq!(picker.command, "permissions");
@@ -1409,16 +1409,16 @@ async fn a_permission_prompt_shows_the_exact_command_and_answers_with_y_or_n() {
     // Bare letters are always prompt text, even long after the question
     // appeared. No debounce can turn the start of a message into an answer.
     app.handle_key(key(KeyCode::Char('y'))).await;
-    assert!(app.pending_ask.is_some());
+    assert!(app.overlay.pending_ask.is_some());
     assert_eq!(app.input.text(), "y");
     app.input.set_text("");
     let (pending, answer) = ask("git push origin feature/x");
     app.show_permission_request(pending);
     app.handle_key(key(KeyCode::Char('q'))).await;
-    assert!(app.pending_ask.is_some());
+    assert!(app.overlay.pending_ask.is_some());
     app.input.set_text("");
     app.handle_key(key(KeyCode::Char('y'))).await;
-    assert!(app.pending_ask.is_some(), "y after typing is text");
+    assert!(app.overlay.pending_ask.is_some(), "y after typing is text");
     app.input.set_text("");
     // The default is fail-closed: a stray Enter denies. Move up to "yes"
     // and Enter answers the highlighted choice.
@@ -1436,7 +1436,7 @@ async fn a_permission_prompt_shows_the_exact_command_and_answers_with_y_or_n() {
     app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT))
         .await;
     assert_eq!(answer.await.unwrap(), crate::policy::AskAnswer::Deny);
-    assert!(app.pending_ask.is_none());
+    assert!(app.overlay.pending_ask.is_none());
 }
 
 #[tokio::test]
@@ -1497,9 +1497,9 @@ async fn a_pending_question_takes_over_the_bottom_of_the_screen() {
 async fn an_idle_footer_folds_away() {
     let (_dir, mut app) = test_app().await;
     app.notice = None;
-    app.turn_done = true;
+    app.turn.turn_done = true;
     assert!(app.footer().is_empty(), "{:?}", app.footer());
-    app.turn_active = true;
+    app.turn.turn_active = true;
     assert!(app.footer().is_empty(), "{:?}", app.footer());
 }
 
@@ -1543,7 +1543,7 @@ async fn a_suggested_rule_is_offered_and_a_saves_it_only_when_offered() {
     app.show_permission_request(pending);
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
         .await;
-    assert!(app.pending_ask.is_some());
+    assert!(app.overlay.pending_ask.is_some());
     app.input.set_text("");
     app.handle_key(key(KeyCode::Esc)).await;
     assert_eq!(answer.await.unwrap(), crate::policy::AskAnswer::Deny);
@@ -1720,7 +1720,7 @@ async fn tree_opens_on_a_session_that_starts_with_a_hidden_record() {
     let (_dir, mut app) = test_app().await;
     seed_navigation_session(&app);
     app.run_command("/tree").await;
-    let Some(ModalData::Tree(view)) = &app.modal else {
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
         panic!("the tree modal did not open: {:?}", app.notice);
     };
     let previews: Vec<&str> = view.rows.iter().map(|row| row.preview.as_str()).collect();
@@ -1757,7 +1757,7 @@ async fn rewind_picker_does_not_promise_writes_that_were_undone() {
             .unwrap();
     }
     app.run_command("/rewind").await;
-    let Some(ModalData::Picker(view)) = &app.modal else {
+    let Some(ModalData::Picker(view)) = &app.overlay.modal else {
         panic!("the rewind picker did not open: {:?}", app.notice);
     };
     for item in &view.items {
@@ -1775,7 +1775,7 @@ async fn tree_enter_on_a_message_goes_back_before_it_and_prefills_it() {
     let (_, reply, _) = seed_navigation_session(&app);
     app.run_command("/tree").await;
     app.handle_modal_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(leaf(&app), reply);
     assert_eq!(app.input.text(), "second turn");
     assert_eq!(
@@ -1793,7 +1793,7 @@ async fn tree_r_rewinds_files_too() {
     app.handle_modal_key(key(KeyCode::Char('['))).await;
     app.handle_modal_key(key(KeyCode::Char('['))).await;
     app.handle_modal_key(key(KeyCode::Char('r'))).await;
-    assert!(app.modal.is_none(), "{:?}", app.notice);
+    assert!(app.overlay.modal.is_none(), "{:?}", app.notice);
     assert_eq!(
         std::fs::read_to_string(app.cwd_path().join("a.txt")).unwrap(),
         "original\n"
@@ -1815,7 +1815,7 @@ async fn bare_rewind_opens_a_picker_of_messages() {
     let (_dir, mut app) = test_app().await;
     let (_, reply, _) = seed_navigation_session(&app);
     app.run_command("/rewind").await;
-    let Some(ModalData::Picker(view)) = &app.modal else {
+    let Some(ModalData::Picker(view)) = &app.overlay.modal else {
         panic!("the rewind picker did not open: {:?}", app.notice);
     };
     let labels: Vec<&str> = view.items.iter().map(|item| item.label.as_str()).collect();
@@ -1823,7 +1823,7 @@ async fn bare_rewind_opens_a_picker_of_messages() {
     assert!(view.items[0].description.contains("restores a.txt"));
     assert!(view.items[1].description.contains("restores a.txt"));
     app.handle_modal_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(
         app.runtime
             .as_ref()
@@ -1867,7 +1867,7 @@ async fn permissions_approve_runs_while_the_model_is_working() {
 
     // Mid-turn the old spelling is not runnable: it stays in the prompt and
     // only the generic busy notice is shown.
-    app.turn_active = true;
+    app.turn.turn_active = true;
     app.input.set_text("/approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(app.input.text(), "/approve");
@@ -1942,7 +1942,7 @@ async fn permissions_approve_runs_while_the_model_is_working() {
 }
 
 async fn next_init(app: &mut App) {
-    let mut rx = app.bg_rx.take().unwrap();
+    let mut rx = app.jobs.bg_rx.take().unwrap();
     loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
             .await
@@ -1951,7 +1951,7 @@ async fn next_init(app: &mut App) {
         let is_init = matches!(event, BgEvent::Init(_));
         app.handle_bg(event).await;
         if is_init {
-            app.bg_rx = Some(rx);
+            app.jobs.bg_rx = Some(rx);
             return;
         }
     }
@@ -1963,9 +1963,9 @@ async fn init_drafts_in_the_background_and_writes_only_accepted_files() {
     let cwd = app.cwd_path();
     std::fs::write(cwd.join("Makefile"), "test:\n\t./run-tests\n").unwrap();
     app.run_command("/init").await;
-    assert!(app.init_job.is_some());
+    assert!(app.jobs.init_job.is_some());
     next_init(&mut app).await;
-    let Some(ModalData::Init(view)) = &app.modal else {
+    let Some(ModalData::Init(view)) = &app.overlay.modal else {
         panic!("the init review did not open: {:?}", app.notice);
     };
     let paths: Vec<&str> = view
@@ -1978,7 +1978,7 @@ async fn init_drafts_in_the_background_and_writes_only_accepted_files() {
     // Reject AGENTS.md, keep verify.toml, write.
     app.handle_modal_key(key(KeyCode::Char('r'))).await;
     app.handle_modal_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert!(!cwd.join("AGENTS.md").exists());
     let written = std::fs::read_to_string(cwd.join(".harness/verify.toml")).unwrap();
     assert!(
@@ -1995,20 +1995,20 @@ async fn init_review_esc_writes_nothing_and_esc_cancels_a_draft() {
     app.run_command("/init").await;
     next_init(&mut app).await;
     app.handle_modal_key(key(KeyCode::Esc)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert!(!cwd.join("AGENTS.md").exists());
     assert!(!cwd.join(".harness").exists());
 
     app.run_command("/init").await;
     app.handle_key(key(KeyCode::Esc)).await;
-    assert!(app.init_job.is_none(), "Esc cancels the draft");
+    assert!(app.jobs.init_job.is_none(), "Esc cancels the draft");
 }
 
 #[tokio::test]
 async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     let (dir, mut app) = test_app().await;
     app.run_command("/settings").await;
-    let Some(ModalData::Settings(view)) = &app.modal else {
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
         panic!("expected the settings screen");
     };
     assert_eq!(view.rows.len(), crate::settings::SETTINGS.len() + 1);
@@ -2039,16 +2039,16 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     ] {
         assert!(shown.contains(expected), "{expected}: {shown}");
     }
-    app.modal = None;
+    app.overlay.modal = None;
 
     // A choice opens a value picker; Enter on a value saves and returns.
     app.run_command("/settings review").await;
-    let Some(ModalData::Picker(values)) = &app.modal else {
+    let Some(ModalData::Picker(values)) = &app.overlay.modal else {
         panic!("expected the value picker");
     };
     assert_eq!(values.command, "settings-value");
     assert_eq!(values.current, "off");
-    app.modal = None;
+    app.overlay.modal = None;
 
     app.run_command("/settings review always").await;
     assert_eq!(app.config.review, crate::config::ReviewMode::Always);
@@ -2089,35 +2089,35 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
         app.config.gates.todo_plan,
         crate::config::TodoPlanMode::Require
     );
-    let Some(ModalData::Settings(list)) = &app.modal else {
+    let Some(ModalData::Settings(list)) = &app.overlay.modal else {
         panic!("expected the settings screen again");
     };
     assert_eq!(list.selected_row().unwrap().key, "gates.todo_plan");
     // A bool row toggles in place; typing searches every tab.
-    app.modal = None;
+    app.overlay.modal = None;
     app.run_command("/settings").await;
     for ch in "format.on".chars() {
         app.handle_modal_key(key(KeyCode::Char(ch))).await;
     }
-    let Some(ModalData::Settings(list)) = &app.modal else {
+    let Some(ModalData::Settings(list)) = &app.overlay.modal else {
         panic!("typing must keep the settings screen open");
     };
     assert_eq!(list.selected_row().unwrap().key, "format.on_edit");
     app.handle_modal_key(key(KeyCode::Enter)).await;
     assert!(!app.config.format.on_edit);
     assert!(
-        matches!(&app.modal, Some(ModalData::Settings(list)) if list.selected_row().unwrap().key == "format.on_edit")
+        matches!(&app.overlay.modal, Some(ModalData::Settings(list)) if list.selected_row().unwrap().key == "format.on_edit")
     );
     // Right switches tabs.
     app.handle_modal_key(key(KeyCode::Right)).await;
-    let Some(ModalData::Settings(list)) = &app.modal else {
+    let Some(ModalData::Settings(list)) = &app.overlay.modal else {
         panic!("Right must keep the settings screen open");
     };
     assert_eq!(crate::ui::settings_view::TABS[list.tab], "Model");
 
-    app.modal = None;
+    app.overlay.modal = None;
     app.run_command("/settings where").await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
 }
 
 #[tokio::test]
@@ -2155,7 +2155,7 @@ async fn ctrl_r_searches_prompt_history_and_fills_the_pick() {
     app.input.set_text("half-typed");
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
         .await;
-    let Some(ModalData::Picker(view)) = &app.modal else {
+    let Some(ModalData::Picker(view)) = &app.overlay.modal else {
         panic!("history picker");
     };
     assert_eq!(view.items[0].label, "fix the lexer", "newest first");
@@ -2163,7 +2163,7 @@ async fn ctrl_r_searches_prompt_history_and_fills_the_pick() {
         app.handle_key(key(KeyCode::Char(ch))).await;
     }
     app.handle_key(key(KeyCode::Enter)).await;
-    assert!(app.modal.is_none());
+    assert!(app.overlay.modal.is_none());
     assert_eq!(app.input.text(), "fix the parser");
     // The draft it replaced is still in history.
     assert!(app.input.history().iter().any(|text| text == "half-typed"));
@@ -2222,7 +2222,7 @@ async fn typing_during_a_question_drafts_and_can_deny_with_that_message() {
     for ch in "why not use the existing file".chars() {
         app.handle_key(key(KeyCode::Char(ch))).await;
     }
-    assert!(app.pending_ask.is_some());
+    assert!(app.overlay.pending_ask.is_some());
     assert_eq!(app.input.text(), "why not use the existing file");
     // With a draft, Enter's default is "no, and send my message".
     assert!(

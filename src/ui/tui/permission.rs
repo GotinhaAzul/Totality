@@ -138,14 +138,14 @@ impl App {
     pub(super) fn install_asker(&self) {
         if let Some(core) = self.core() {
             core.permissions.set_asker(Arc::new(TuiAsker {
-                tx: self.bg_tx.clone(),
+                tx: self.jobs.bg_tx.clone(),
             }));
         }
     }
 
     pub(super) fn show_permission_request(&mut self, pending: PendingAsk) {
         // A newer question replaces an unanswered one; the old one is denied.
-        if let Some(previous) = self.pending_ask.take() {
+        if let Some(previous) = self.overlay.pending_ask.take() {
             let _ = previous.reply.send(AskAnswer::Deny);
         }
         self.transcript.push_note(
@@ -154,13 +154,14 @@ impl App {
             false,
         );
         self.transcript.scroll_end();
-        self.pending_ask = Some(pending);
-        self.ask_ui = AskUi::default();
+        self.overlay.pending_ask = Some(pending);
+        self.overlay.ask_ui = AskUi::default();
     }
 
     /// The open question's answers, given the prompt's draft.
     pub(super) fn ask_choices(&self) -> Vec<(Choice, String)> {
-        self.pending_ask
+        self.overlay
+            .pending_ask
             .as_ref()
             .map(|pending| choices_for(&pending.request, !self.input.is_empty()))
             .unwrap_or_default()
@@ -171,7 +172,7 @@ impl App {
     /// A stray Enter therefore denies instead of allowing the call.
     pub(super) fn ask_selected(&self) -> usize {
         let choices = self.ask_choices();
-        if !self.ask_ui.moved {
+        if !self.overlay.ask_ui.moved {
             let default = if self.input.is_empty() {
                 Choice::Deny
             } else {
@@ -181,12 +182,15 @@ impl App {
                 return index;
             }
         }
-        self.ask_ui.selected.min(choices.len().saturating_sub(1))
+        self.overlay
+            .ask_ui
+            .selected
+            .min(choices.len().saturating_sub(1))
     }
 
     /// The footer and activity line's answer list, the selection marked.
     pub(super) fn permission_keys(&self) -> String {
-        let Some(pending) = &self.pending_ask else {
+        let Some(pending) = &self.overlay.pending_ask else {
             return String::new();
         };
         let selected = self.ask_selected();
@@ -209,7 +213,7 @@ impl App {
 
     /// Answer the pending question. Returns false when there is none.
     pub(super) fn answer_permission(&mut self, answer: AskAnswer) -> bool {
-        let Some(pending) = self.pending_ask.take() else {
+        let Some(pending) = self.overlay.pending_ask.take() else {
             return false;
         };
         let verdict = match &answer {
@@ -260,7 +264,7 @@ impl App {
     /// prompt as usual (returns false), so a message that starts with a
     /// shortcut letter is never mistaken for an answer.
     pub(super) fn handle_permission_key(&mut self, key: &KeyEvent) -> bool {
-        if self.pending_ask.is_none() {
+        if self.overlay.pending_ask.is_none() {
             return false;
         }
         let modified = key
@@ -272,8 +276,8 @@ impl App {
                 let selected = self.ask_selected() as isize;
                 let delta = if key.code == KeyCode::Up { -1 } else { 1 };
                 let len = choices.len() as isize;
-                self.ask_ui.selected = (selected + delta).rem_euclid(len.max(1)) as usize;
-                self.ask_ui.moved = true;
+                self.overlay.ask_ui.selected = (selected + delta).rem_euclid(len.max(1)) as usize;
+                self.overlay.ask_ui.moved = true;
                 true
             }
             KeyCode::Enter if !modified => {
@@ -314,7 +318,7 @@ impl App {
                 ) && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT)
                 {
-                    self.ask_ui.moved = false;
+                    self.overlay.ask_ui.moved = false;
                 }
                 false
             }
@@ -325,7 +329,7 @@ impl App {
     /// enables it, any other key cancels so a stray keystroke cannot remove
     /// approvals.
     pub(super) async fn handle_mode_confirm(&mut self, key: &KeyEvent) -> bool {
-        let Some(mode) = self.pending_mode_confirm.take() else {
+        let Some(mode) = self.overlay.pending_mode_confirm.take() else {
             return false;
         };
         match key.code {
@@ -340,13 +344,13 @@ impl App {
 
     /// Footer status: an open question first, then a non-default mode.
     pub(super) fn permission_status(&self) -> Option<(String, Role)> {
-        if self.pending_ask.is_some() {
+        if self.overlay.pending_ask.is_some() {
             return Some((
                 format!("permission: {}", self.permission_keys()),
                 Role::Warning,
             ));
         }
-        if let Some(mode) = self.pending_mode_confirm {
+        if let Some(mode) = self.overlay.pending_mode_confirm {
             return Some((
                 format!("{}: press y to confirm · any key cancels", mode.label()),
                 Role::Warning,

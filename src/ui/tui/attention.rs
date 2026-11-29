@@ -59,7 +59,7 @@ impl App {
     /// needs nothing from them.
     pub(super) fn attention(&self) -> Option<Attention> {
         // The agent is blocked on these: answer them before anything else.
-        if let Some(pending) = &self.pending_ask {
+        if let Some(pending) = &self.overlay.pending_ask {
             let request = &pending.request;
             let keys = self.permission_keys();
             let subject = match request.tool.as_str() {
@@ -73,7 +73,7 @@ impl App {
                 true,
             ));
         }
-        if let Some(ModalData::HunkReview(review)) = &self.modal {
+        if let Some(ModalData::HunkReview(review)) = &self.overlay.modal {
             return Some(Attention::new(
                 "Review changes",
                 format!("{} hunk(s)", review.hunks.len()),
@@ -81,7 +81,7 @@ impl App {
                 true,
             ));
         }
-        if let Some(mode) = self.pending_mode_confirm {
+        if let Some(mode) = self.overlay.pending_mode_confirm {
             return Some(Attention::new(
                 &format!("Confirm {}", mode.label()),
                 if mode.unrestricted() {
@@ -94,7 +94,7 @@ impl App {
             ));
         }
         let core = self.core()?;
-        if !self.header.logged_in && !self.turn_active {
+        if !self.header.logged_in && !self.turn.turn_active {
             return Some(Attention::new(
                 "Connect a model",
                 "no model is selected",
@@ -115,7 +115,7 @@ impl App {
         }
         // Scanning the session is cheap but not free; while a turn streams,
         // these can wait until it ends.
-        if self.turn_active {
+        if self.turn.turn_active {
             return None;
         }
         if let Ok(session) = core.session.lock() {
