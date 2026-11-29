@@ -731,6 +731,25 @@ impl<'a> TurnState<'a> {
         {
             return Step::Next(assembled);
         }
+        match self
+            .compact_prompt(&mut assembled, findings.as_ref(), force_compact)
+            .await
+        {
+            Step::Next(()) => Step::Next(assembled),
+            Step::Restart => Step::Restart,
+            Step::Done(outcome) => Step::Done(outcome),
+        }
+    }
+
+    /// Compact the assembled prompt in place: the `pre_compact` hook, the
+    /// summary entry, and the two convergence gates. Returns the prompt in
+    /// `assembled` when it may still be sent.
+    async fn compact_prompt(
+        &mut self,
+        assembled: &mut crate::context::AssembledContext,
+        findings: Option<&FindingSummary>,
+        force_compact: bool,
+    ) -> Step {
         let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
         // A provider rejection or an exact over-count means the estimate was
         // wrong: keep no tail there, only on a routine compaction.
@@ -758,10 +777,10 @@ impl<'a> TurnState<'a> {
             });
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
-        let system_before_compaction = leading_system(&assembled).to_string();
+        let system_before_compaction = leading_system(assembled).to_string();
         let mut result = compact_session(
             &self.core.session,
-            findings.as_ref(),
+            findings,
             reason,
             &self.budget,
             !force_compact,
@@ -777,10 +796,10 @@ impl<'a> TurnState<'a> {
                     &compact_hooks,
                 );
             }
-            assembled = assemble_context(
+            *assembled = assemble_context(
                 self.core.as_ref(),
                 &self.budget,
-                findings.as_ref(),
+                findings,
                 self.tool_specs_cost,
             );
             // The kept exchange is optional; drop it before declaring that
@@ -790,23 +809,17 @@ impl<'a> TurnState<'a> {
                     .budget
                     .exceeds_compaction_threshold(assembled.estimated_tokens)
             {
-                result = compact_session(
-                    &self.core.session,
-                    findings.as_ref(),
-                    reason,
-                    &self.budget,
-                    false,
-                );
+                result = compact_session(&self.core.session, findings, reason, &self.budget, false);
                 if result.is_ok() {
                     crate::hooks::record_contexts(
                         &hook_env(self.core),
                         crate::config::HookEvent::PreCompact,
                         &compact_hooks,
                     );
-                    assembled = assemble_context(
+                    *assembled = assemble_context(
                         self.core.as_ref(),
                         &self.budget,
-                        findings.as_ref(),
+                        findings,
                         self.tool_specs_cost,
                     );
                 }
@@ -815,7 +828,7 @@ impl<'a> TurnState<'a> {
         match result {
             Ok(compacted) => {
                 self.compacted_since_model_call = true;
-                let system_after_compaction = leading_system(&assembled);
+                let system_after_compaction = leading_system(assembled);
                 let reuse = context::common_prefix_chars(
                     &system_before_compaction,
                     system_after_compaction,
@@ -842,7 +855,7 @@ impl<'a> TurnState<'a> {
                 // The exact count is the hard gate; check it before declaring
                 // the compaction unable to converge.
                 if self.tokenize
-                    && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), &assembled).await
+                    && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), assembled).await
                     && exact > self.budget.usable_prompt()
                 {
                     return Step::Done(end_context_truncated(
@@ -864,7 +877,7 @@ impl<'a> TurnState<'a> {
                         self.core.as_ref(),
                         self.tx,
                         &self.budget,
-                        &assembled,
+                        assembled,
                         self.static_prompt,
                     ));
                 }
@@ -879,7 +892,7 @@ impl<'a> TurnState<'a> {
                 });
             }
         }
-        Step::Next(assembled)
+        Step::Next(())
     }
 
     /// Every call must have exactly one result before history is replayed, and
