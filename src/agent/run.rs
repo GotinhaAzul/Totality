@@ -3055,7 +3055,116 @@ const CANCEL_AWARE_TOOLS: &[&str] = &["bash"];
 /// 2 s grace, SIGKILL, then draining its pipes).
 const CANCEL_GRACE: Duration = Duration::from_secs(8);
 
-#[allow(clippy::too_many_arguments, clippy::unnecessary_unwrap)]
+/// Everything one tool batch accumulates while its calls run in order. The
+/// loop below stays a few lines; each named step owns one part of the
+/// pipeline: routing, the pre-dispatch decision and gates, execution, and the
+/// post-processing that shapes what the model sees.
+struct Batch<'a> {
+    core: &'a std::sync::Arc<Core>,
+    tx: &'a UnboundedSender<AgentEvent>,
+    cancel: &'a CancellationToken,
+    progress: &'a mut RunProgress,
+    loop_guard: &'a mut LoopGuard,
+    gate_tools: gates::GateTools,
+    read_available: bool,
+    turn_start: Option<&'a str>,
+    plan_mode: crate::config::TodoPlanMode,
+    plan_verify: bool,
+    /// Session entries a tool asked for, flushed once the batch ends.
+    deferred: Vec<CustomData>,
+    inferred_mutations: usize,
+    inferred_files: HashSet<String>,
+    plan_present: bool,
+    /// Files this batch changed, in order and in display form, so a derived
+    /// plan lists them as they happened (`inferred_files` is a set).
+    batch_files: Vec<String>,
+    /// Whether the latest plan this batch recorded was derived by the harness
+    /// (`None`: no plan recorded yet; the session's turn facts decide).
+    batch_plan_derived: Option<bool>,
+    guard_trip: Option<(String, String)>,
+    loop_recorded: bool,
+    cancelled: bool,
+    batch_chars: usize,
+    end_turn: bool,
+    thread_split: Option<ThreadSplit>,
+    invalid_calls: u32,
+    review_mode: crate::config::ReviewMode,
+    reviewer: Option<std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>>,
+    review_trigger: Option<String>,
+    capture: Option<crate::tools::hunk::Capture>,
+    last_reviewed: Option<usize>,
+    buffered: Vec<BufferedCall>,
+    review_done: bool,
+}
+
+/// One call's working state: the routed call, its tool, the repaired
+/// arguments, and the result before it is shaped for the model.
+struct CallRun {
+    call: ToolCall,
+    tool: Option<std::sync::Arc<dyn crate::tools::Tool>>,
+    raw: String,
+    summary_args: String,
+    started: Instant,
+    args_path: Option<String>,
+    evidence_args: Option<Value>,
+    result: ToolResult,
+    repaired: Option<Value>,
+    capture_start: Option<usize>,
+    pre_notes: Vec<String>,
+    executed: bool,
+    routed_note: Option<String>,
+    routed_from: Option<String>,
+    unknown_suggestion: Option<String>,
+}
+
+/// A call after name routing, plus what routing wants to tell the model.
+struct RoutedCall {
+    call: ToolCall,
+    note: Option<String>,
+    from: Option<String>,
+    suggestion: Option<String>,
+}
+
+/// Resolve the model's spelling of a tool name once, so every gate below
+/// (read-first, todo, scope) sees the canonical tool.
+fn route_call(active: &[&str], original: &ToolCall) -> RoutedCall {
+    match super::repair::resolve_tool_name(&original.name, active) {
+        super::repair::ToolName::Exact(name) if name != original.name => RoutedCall {
+            call: ToolCall {
+                name,
+                ..original.clone()
+            },
+            note: None,
+            from: None,
+            suggestion: None,
+        },
+        super::repair::ToolName::Routed { from, to } => RoutedCall {
+            call: ToolCall {
+                name: to.clone(),
+                ..original.clone()
+            },
+            note: Some(format!(
+                "note: {from:?} is not a tool here; ran {to}. Call {to} directly next time."
+            )),
+            from: Some(from),
+            suggestion: None,
+        },
+        super::repair::ToolName::Unknown { suggestion } => RoutedCall {
+            call: original.clone(),
+            note: None,
+            from: None,
+            suggestion,
+        },
+        super::repair::ToolName::Exact(_) => RoutedCall {
+            call: original.clone(),
+            note: None,
+            from: None,
+            suggestion: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_batch(
     core: &std::sync::Arc<Core>,
     tx: &UnboundedSender<AgentEvent>,
@@ -3068,78 +3177,190 @@ async fn execute_batch(
     turn_start: Option<&str>,
     caps: context::ResultCaps,
 ) -> BatchOutcome {
-    let mut deferred: Vec<CustomData> = Vec::new();
-    let mut inferred_mutations = 0usize;
-    let mut inferred_files: HashSet<String> = HashSet::new();
-    let mut plan_present = false;
-    // Files this batch changed, in order and in display form, so a derived
-    // plan lists them as they happened (`inferred_files` is a set).
-    let mut batch_files: Vec<String> = Vec::new();
-    // Whether the latest plan this batch recorded was derived by the harness
-    // (`None`: no plan recorded yet; the session's turn facts decide).
-    let mut batch_plan_derived: Option<bool> = None;
-    let plan_mode = core.config.gates.todo_plan;
-    let plan_verify = gate_tools.verify && !core.config.verify.steps.is_empty();
-    let mut guard_trip: Option<(String, String)> = None;
-    let mut loop_recorded = false;
-    let mut cancelled = false;
-    let mut batch_chars = 0usize;
-    let mut end_turn = false;
-    let mut thread_split: Option<ThreadSplit> = None;
-    let mut invalid_calls = 0u32;
-
     // Caps follow this turn's budget, which window detection may have
     // resized since the core was built.
     let mut ctx = core.tool_context_with(cancel.clone());
     ctx.caps = caps;
     let active: Vec<&str> = core.tools.iter().map(|tool| tool.name()).collect();
+    let mut batch = Batch::new(
+        core,
+        tx,
+        cancel,
+        progress,
+        loop_guard,
+        gate_tools,
+        read_available,
+        turn_start,
+    );
+    batch.plan_review(&ctx, &active, calls);
+    batch.run(&ctx, &active, calls).await
+}
 
-    // Hunk review: from a risky single-file mutation or a turn's second file
-    // mutation (every mutation in `always`), run the mutating tools against a
-    // capture buffer, ask the frontend which hunks to keep, and write the
-    // accepted ones atomically. Without a reviewer (headless, ACP) the buffer
-    // is not used at all: the turn behaves exactly as before, which is the
-    // documented auto-accept.
-    let review_mode = core.config.review;
-    let reviewer = if review_mode == crate::config::ReviewMode::Off {
-        None
-    } else {
-        core.reviewer()
-    };
-    let mutation_calls = mutation_call_indexes(calls, &active);
-    let mut review_trigger: Option<String> = None;
-    if reviewer.is_some() {
-        let mut files: HashSet<String> = gates::analyze_turn_since(
-            &core.session.lock().expect("session lock"),
-            false,
+impl<'a> Batch<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        core: &'a std::sync::Arc<Core>,
+        tx: &'a UnboundedSender<AgentEvent>,
+        cancel: &'a CancellationToken,
+        progress: &'a mut RunProgress,
+        loop_guard: &'a mut LoopGuard,
+        gate_tools: gates::GateTools,
+        read_available: bool,
+        turn_start: Option<&'a str>,
+    ) -> Self {
+        Self {
+            core,
+            tx,
+            cancel,
+            progress,
+            loop_guard,
+            gate_tools,
+            read_available,
             turn_start,
-        )
-        .files
-        .into_iter()
-        .collect();
-        for index in &mutation_calls {
-            if let Some(raw) = mutation_path(&calls[*index].arguments)
-                && let Ok(path) = ctx.resolve(raw)
-            {
-                files.insert(display_path(&ctx.cwd, &path));
+            plan_mode: core.config.gates.todo_plan,
+            plan_verify: gate_tools.verify && !core.config.verify.steps.is_empty(),
+            deferred: Vec::new(),
+            inferred_mutations: 0,
+            inferred_files: HashSet::new(),
+            plan_present: false,
+            batch_files: Vec::new(),
+            batch_plan_derived: None,
+            guard_trip: None,
+            loop_recorded: false,
+            cancelled: false,
+            batch_chars: 0,
+            end_turn: false,
+            thread_split: None,
+            invalid_calls: 0,
+            review_mode: crate::config::ReviewMode::Off,
+            reviewer: None,
+            review_trigger: None,
+            capture: None,
+            last_reviewed: None,
+            buffered: Vec::new(),
+            review_done: false,
+        }
+    }
+
+    /// Run every call in order, then flush the review, the deferred session
+    /// entries, and the workspace recheck.
+    async fn run(
+        mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        calls: &[ToolCall],
+    ) -> BatchOutcome {
+        for (position, original) in calls.iter().enumerate() {
+            if self.core.model_profile.one_call && position > 0 {
+                self.reject_one_call(calls, original);
+                continue;
+            }
+            if self.cancel.is_cancelled() {
+                self.cancelled = true;
+                self.append_not_run(
+                    &calls[position..],
+                    "cancelled",
+                    "cancelled; this call did not run",
+                );
+                break;
+            }
+            self.run_call(ctx, active, position, original).await;
+            if self.guard_trip.is_some() {
+                self.append_not_run(
+                    &calls[position + 1..],
+                    "loop_guard",
+                    "not executed: the loop guard stopped this batch",
+                );
+                break;
             }
         }
-        review_trigger = match review_mode {
-            crate::config::ReviewMode::Always => {
-                (!mutation_calls.is_empty()).then(|| "always".to_string())
+
+        // A cancel, guard trip, or an early break can leave captured mutations
+        // unreviewed. Review them now; a cancelled turn rejects every hunk, so
+        // the tree is untouched and the model sees why.
+        if !self.buffered.is_empty()
+            && let Some(reviewer) = self.reviewer.clone()
+        {
+            self.review_buffered(ctx, &reviewer).await;
+        }
+
+        if let Ok(mut session) = self.core.session.lock() {
+            for custom in std::mem::take(&mut self.deferred) {
+                if let Err(err) = session.append(EntryKind::Custom(custom)) {
+                    tracing::warn!(%err, "cannot append custom session entry");
+                }
             }
-            crate::config::ReviewMode::MultiFile => {
-                (files.len() >= 2).then(|| "multi_file".to_string())
+        }
+
+        // The batch may have changed the workspace after the ledger ran out of
+        // idle calls (a `sed -i`, a script writing a file the harness never
+        // saw). Only a stall that survives the whole batch pivots or ends the
+        // turn.
+        self.progress.recheck_workspace(&ctx.cwd);
+
+        BatchOutcome {
+            cancelled: self.cancelled,
+            end_turn: self.end_turn,
+            thread_split: self.thread_split,
+            invalid_calls: self.invalid_calls,
+        }
+    }
+
+    /// Decide whether this batch runs behind a hunk review, and set up the
+    /// capture buffer when it does.
+    ///
+    /// Hunk review: from a risky single-file mutation or a turn's second file
+    /// mutation (every mutation in `always`), run the mutating tools against a
+    /// capture buffer, ask the frontend which hunks to keep, and write the
+    /// accepted ones atomically. Without a reviewer (headless, ACP) the buffer
+    /// is not used at all: the turn behaves exactly as before, which is the
+    /// documented auto-accept.
+    fn plan_review(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        calls: &[ToolCall],
+    ) {
+        self.review_mode = self.core.config.review;
+        self.reviewer = if self.review_mode == crate::config::ReviewMode::Off {
+            None
+        } else {
+            self.core.reviewer()
+        };
+        let mutation_calls = mutation_call_indexes(calls, active);
+        if self.reviewer.is_some() {
+            let mut files: HashSet<String> = gates::analyze_turn_since(
+                &self.core.session.lock().expect("session lock"),
+                false,
+                self.turn_start,
+            )
+            .files
+            .into_iter()
+            .collect();
+            for index in &mutation_calls {
+                if let Some(raw) = mutation_path(&calls[*index].arguments)
+                    && let Ok(path) = ctx.resolve(raw)
+                {
+                    files.insert(display_path(&ctx.cwd, &path));
+                }
             }
-            crate::config::ReviewMode::Auto => {
-                let risk = mutation_calls.iter().find_map(|index| {
-                    // Judge the arguments the tool will run with: repair maps
-                    // aliases such as `write.text` or `edit.new_string` onto
-                    // `content` and `new`, so the scan reads the same text.
-                    let call = &calls[*index];
-                    let name = routed_tool_name(&call.name, &active);
-                    let repaired =
-                        core.tools
+            self.review_trigger = match self.review_mode {
+                crate::config::ReviewMode::Always => {
+                    (!mutation_calls.is_empty()).then(|| "always".to_string())
+                }
+                crate::config::ReviewMode::MultiFile => {
+                    (files.len() >= 2).then(|| "multi_file".to_string())
+                }
+                crate::config::ReviewMode::Auto => {
+                    let risk = mutation_calls.iter().find_map(|index| {
+                        // Judge the arguments the tool will run with: repair maps
+                        // aliases such as `write.text` or `edit.new_string` onto
+                        // `content` and `new`, so the scan reads the same text.
+                        let call = &calls[*index];
+                        let name = routed_tool_name(&call.name, active);
+                        let repaired = self
+                            .core
+                            .tools
                             .iter()
                             .find(|tool| tool.name() == name)
                             .and_then(|tool| {
@@ -3150,478 +3371,562 @@ async fn execute_batch(
                                 )
                                 .ok()
                             });
-                    let arguments = repaired.as_ref().unwrap_or(&call.arguments);
-                    // A hash-anchored patch carries `path#snapshot`.
-                    let raw = mutation_path(arguments)?;
-                    let raw = raw.split('#').next().unwrap_or(raw);
-                    let path = ctx
-                        .resolve(raw)
-                        .map(|path| display_path(&ctx.cwd, &path))
-                        .unwrap_or_else(|_| raw.to_string());
-                    let content = mutation_new_content(arguments);
-                    crate::tools::review::review_risk(&path, content.as_deref())
-                        .map(|rule| format!("risk:{rule}"))
-                });
-                risk.or_else(|| (files.len() >= 2).then(|| "multi_file".to_string()))
-            }
-            crate::config::ReviewMode::Off => None,
-        };
+                        let arguments = repaired.as_ref().unwrap_or(&call.arguments);
+                        // A hash-anchored patch carries `path#snapshot`.
+                        let raw = mutation_path(arguments)?;
+                        let raw = raw.split('#').next().unwrap_or(raw);
+                        let path = ctx
+                            .resolve(raw)
+                            .map(|path| display_path(&ctx.cwd, &path))
+                            .unwrap_or_else(|_| raw.to_string());
+                        let content = mutation_new_content(arguments);
+                        crate::tools::review::review_risk(&path, content.as_deref())
+                            .map(|rule| format!("risk:{rule}"))
+                    });
+                    risk.or_else(|| (files.len() >= 2).then(|| "multi_file".to_string()))
+                }
+                crate::config::ReviewMode::Off => None,
+            };
+        }
+        if self.review_trigger.is_some() {
+            self.capture = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        }
+        self.last_reviewed = mutation_calls.last().copied();
     }
-    let review_active = review_trigger.is_some();
-    let capture: Option<crate::tools::hunk::Capture> =
-        review_active.then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    let last_reviewed = mutation_calls.last().copied();
-    let mut buffered: Vec<BufferedCall> = Vec::new();
-    let mut review_done = false;
 
-    for (position, original) in calls.iter().enumerate() {
-        if core.model_profile.one_call && position > 0 {
-            invalid_calls += 1;
-            append_tool_result(
-                &core.session,
-                original,
-                &ToolResult::err(
-                    "tool_call_invalid",
-                    format!(
-                        "one_call is active for this profile: send exactly one tool call per assistant message, not {}. This call did not run; retry {} alone in the next message.",
-                        calls.len(),
-                        original.name
-                    ),
+    /// Calls beyond the first when the profile allows only one per message.
+    fn reject_one_call(&mut self, calls: &[ToolCall], original: &ToolCall) {
+        self.invalid_calls += 1;
+        append_tool_result(
+            &self.core.session,
+            original,
+            &ToolResult::err(
+                "tool_call_invalid",
+                format!(
+                    "one_call is active for this profile: send exactly one tool call per assistant message, not {}. This call did not run; retry {} alone in the next message.",
+                    calls.len(),
+                    original.name
                 ),
+            ),
+            None,
+            Some(crate::provenance::tool_tag(&original.name)),
+        );
+    }
+
+    /// Record that these calls did not run, so every call keeps one result.
+    fn append_not_run(&mut self, remaining: &[ToolCall], code: &str, message: &str) {
+        for call in remaining {
+            append_tool_result(
+                &self.core.session,
+                call,
+                &ToolResult::err(code, message),
                 None,
-                Some(crate::provenance::tool_tag(&original.name)),
+                Some(crate::provenance::tool_tag(&call.name)),
             );
-            continue;
         }
-        if cancel.is_cancelled() {
-            cancelled = true;
-            for remaining in &calls[position..] {
-                append_tool_result(
-                    &core.session,
-                    remaining,
-                    &ToolResult::err("cancelled", "cancelled; this call did not run"),
-                    None,
-                    Some(crate::provenance::tool_tag(&remaining.name)),
-                );
-            }
-            break;
-        }
-        // Resolve the name once so every gate below (read-first, todo, scope)
-        // sees the canonical tool, never the model's spelling of it.
-        let resolved_name = super::repair::resolve_tool_name(&original.name, &active);
-        let mut routed_note = None;
-        let mut routed_from: Option<String> = None;
-        let mut unknown_suggestion = None;
-        let routed_call;
-        let call = match &resolved_name {
-            super::repair::ToolName::Exact(name) if *name != original.name => {
-                routed_call = ToolCall {
-                    name: name.clone(),
-                    ..original.clone()
-                };
-                &routed_call
-            }
-            super::repair::ToolName::Routed { from, to } => {
-                routed_note = Some(format!(
-                    "note: {from:?} is not a tool here; ran {to}. Call {to} directly next time."
-                ));
-                routed_from = Some(from.clone());
-                routed_call = ToolCall {
-                    name: to.clone(),
-                    ..original.clone()
-                };
-                &routed_call
-            }
-            super::repair::ToolName::Unknown { suggestion } => {
-                unknown_suggestion = suggestion.clone();
-                original
-            }
-            super::repair::ToolName::Exact(_) => original,
-        };
-        let started = Instant::now();
+    }
+
+    async fn review_buffered(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
+    ) {
+        finish_review(
+            self.core,
+            self.tx,
+            ctx,
+            self.cancel,
+            &mut self.buffered,
+            reviewer,
+            self.review_mode,
+            self.review_trigger.as_deref(),
+            &mut self.deferred,
+            &mut self.batch_chars,
+            &mut *self.progress,
+            &mut *self.loop_guard,
+            &mut self.inferred_mutations,
+            &mut self.inferred_files,
+        )
+        .await;
+    }
+
+    /// One call: route its name, emit `ToolStarted`, decide, run, and shape
+    /// the result.
+    async fn run_call(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        position: usize,
+        original: &ToolCall,
+    ) {
+        let routed = route_call(active, original);
+        let call = routed.call;
         let summary_args = summarize_args(&call.arguments);
-        let _ = tx.send(AgentEvent::ToolStarted {
+        let started = Instant::now();
+        let _ = self.tx.send(AgentEvent::ToolStarted {
             call_id: call.id.clone(),
             name: call.name.clone(),
             summary: summary_args.clone(),
         });
-
-        let tool = core
+        let tool = self
+            .core
             .tools
             .iter()
             .find(|tool| tool.name() == call.name)
             .cloned();
         let raw = arguments_raw(&call.arguments);
-        let mut args_path: Option<String> = None;
-        let mut evidence_args: Option<Value> = None;
-        let mut result;
-        let mut repaired = None;
-        let mut capture_start: Option<usize> = None;
-        let mut pre_notes: Vec<String> = Vec::new();
-        let mut executed = false;
+        let mut run = CallRun {
+            call,
+            tool,
+            raw,
+            summary_args,
+            started,
+            args_path: None,
+            evidence_args: None,
+            result: ToolResult::ok(""),
+            repaired: None,
+            capture_start: None,
+            pre_notes: Vec::new(),
+            executed: false,
+            routed_note: routed.note,
+            routed_from: routed.from,
+            unknown_suggestion: routed.suggestion,
+        };
 
-        if tool.is_none()
-            && core.permissions.mode() == crate::policy::PermissionMode::Plan
-            && core.registry.get(&call.name).is_some()
+        if run.tool.is_none() {
+            self.reject_missing_tool(active, &mut run);
+        } else if let Some(args) = self.repair_arguments(&mut run) {
+            self.authorize(ctx, &args, &mut run).await;
+            if self.prepare_capture(ctx, &mut run) {
+                self.execute(ctx, &args, &mut run).await;
+            }
+        }
+        self.post_process(ctx, active, position, &mut run).await;
+    }
+
+    fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
+        if self.core.permissions.mode() == crate::policy::PermissionMode::Plan
+            && self.core.registry.get(&run.call.name).is_some()
         {
             // Plan mode removed this tool; name the reason, not a typo.
-            result = ToolResult::err(
+            run.result = ToolResult::err(
                 "plan_mode",
                 format!(
                     "plan mode is active: {} is removed until the user runs /plan approve. Investigate with read-only tools and write the plan with todo action \"plan\".",
-                    call.name
-                ),
-            );
-        } else if tool.is_none() {
-            let hint = unknown_suggestion
-                .map(|name| format!("did you mean {name}? "))
-                .unwrap_or_default();
-            result = ToolResult::err(
-                "unknown_tool",
-                format!(
-                    "unknown tool {:?}; {hint}active tools: {}",
-                    call.name,
-                    active.join(", ")
+                    run.call.name
                 ),
             );
         } else {
-            let schema = tool.as_ref().unwrap().schema();
-            let repaired_result = match routed_from.as_deref() {
-                Some(from) => super::repair::repair_routed(from, &call.name, &raw, &schema),
-                None => super::repair::repair_with_notes(&call.name, &raw, &schema),
-            };
-            match repaired_result {
-                Err(err) => {
-                    result = ToolResult::err(err.code, err.message);
+            let hint = run
+                .unknown_suggestion
+                .as_ref()
+                .map(|name| format!("did you mean {name}? "))
+                .unwrap_or_default();
+            run.result = ToolResult::err(
+                "unknown_tool",
+                format!(
+                    "unknown tool {:?}; {hint}active tools: {}",
+                    run.call.name,
+                    active.join(", ")
+                ),
+            );
+        }
+    }
+
+    /// Repair the arguments against the tool's schema. Returns the arguments
+    /// to run with, or `None` when the call is rejected before the gates.
+    fn repair_arguments(&mut self, run: &mut CallRun) -> Option<Value> {
+        let schema = run.tool.as_ref().unwrap().schema();
+        let repaired_result = match run.routed_from.as_deref() {
+            Some(from) => super::repair::repair_routed(from, &run.call.name, &run.raw, &schema),
+            None => super::repair::repair_with_notes(&run.call.name, &run.raw, &schema),
+        };
+        let repaired_args = match repaired_result {
+            Err(err) => {
+                run.result = ToolResult::err(err.code, err.message);
+                return None;
+            }
+            Ok(repaired_args) => repaired_args,
+        };
+        if let Some(note) = repaired_args.note(&run.call.name, &schema) {
+            run.routed_note = Some(match run.routed_note.take() {
+                Some(existing) => format!("{existing}\n{note}"),
+                None => note,
+            });
+        }
+        let args = repaired_args.args;
+        run.args_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|raw| super::authorize::target_path(self.core, &run.call.name, raw).to_string());
+        run.evidence_args = Some(args.clone());
+        run.repaired = Some(args.clone());
+        run.result = ToolResult::ok("");
+        Some(args)
+    }
+
+    /// The single pre-dispatch decision plus every harness gate, in order. An
+    /// error in `run.result` skips the rest.
+    async fn authorize(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        args: &Value,
+        run: &mut CallRun,
+    ) {
+        let core = self.core;
+        // The single pre-dispatch decision: permission policy, `pre_tool`
+        // hooks, and provenance. A deny from any of them stops the call before
+        // the harness gates. An ask or a provenance approval waits until the
+        // gates pass.
+        let verdict =
+            super::authorize::decide(core, run.tool.as_deref().unwrap(), &run.call, args).await;
+        for notice in verdict.notices {
+            let _ = self.tx.send(AgentEvent::Notice(notice));
+        }
+        run.pre_notes.extend(verdict.notes);
+        let mut pending_provenance = verdict.provenance;
+        let mut pending_ask = None;
+        match verdict.decision {
+            crate::policy::Decision::Allow => {}
+            crate::policy::Decision::Ask(request) => pending_ask = Some(request),
+            crate::policy::Decision::Deny { code, message } => {
+                run.result = ToolResult::err(&code, message);
+            }
+        }
+
+        self.gate_read_first(ctx, run);
+        self.gate_todo_plan(ctx, run);
+        self.gate_bundled_script(ctx, args, run);
+        self.gate_security_scope(args, run);
+        if !run.result.is_error
+            && let Some(request) = pending_ask.take()
+            && let Err(denied) = super::authorize::confirm(core, request, self.cancel).await
+        {
+            run.result = denied;
+        }
+        self.gate_frontend(args, run).await;
+        // Provenance approval decided above: spend `/permissions approve` or
+        // ask the frontend only now that the call can run.
+        if !run.result.is_error
+            && let Some(required) = pending_provenance.take()
+            && let Err(denied) = super::authorize::confirm_provenance(
+                core,
+                &run.call,
+                run.tool.as_deref().unwrap(),
+                args,
+                required,
+            )
+            .await
+        {
+            let _ = self.tx.send(AgentEvent::Notice(denied.content.clone()));
+            run.result = denied;
+        }
+    }
+
+    /// A changing call must be preceded by a `read` of the current bytes.
+    fn gate_read_first(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
+        if run.result.is_error
+            || !self.read_available
+            || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
+        {
+            return;
+        }
+        let Some(path) = run.args_path.clone() else {
+            return;
+        };
+        let resolved = match ctx.resolve(&path) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                run.result = err;
+                return;
+            }
+        };
+        if resolved.exists()
+            && !self
+                .core
+                .reads
+                .lock()
+                .expect("read tracker")
+                .is_current(&resolved)
+        {
+            run.result = ToolResult::err(
+                "READ_FIRST",
+                format!(
+                    "read {path} before changing it, then retry the {}. The file is new or changed since the last read.",
+                    run.call.name
+                ),
+            );
+        }
+    }
+
+    /// The todo plan gate: `require` blocks a change until a plan exists;
+    /// `derive` records one from session facts and lets the change run.
+    fn gate_todo_plan(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
+        if run.result.is_error
+            || !self.gate_tools.todo
+            || self.plan_mode == crate::config::TodoPlanMode::Off
+        {
+            return;
+        }
+        let current = gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            false,
+            self.turn_start,
+        );
+        let mut changed_files: Vec<String> = current.files.clone();
+        for file in &self.batch_files {
+            if !changed_files.contains(file) {
+                changed_files.push(file.clone());
+            }
+        }
+        let target = run
+            .args_path
+            .as_ref()
+            .and_then(|raw| ctx.resolve(raw).ok())
+            .map(|path| display_path(&ctx.cwd, &path));
+        let has_plan = self.plan_present || current.todo_plan_present;
+        if self.plan_mode == crate::config::TodoPlanMode::Require {
+            if let Some(block) =
+                gates::todo_edit_gate(&run.call.name, target.as_deref(), &changed_files, has_plan)
+            {
+                run.result = block;
+            }
+        } else {
+            // Derive: record the plan from session facts and let the edit run.
+            // A derived plan keeps following the run to each new file; a
+            // model-written plan is never replaced.
+            let first =
+                gates::plan_gate_fires(&run.call.name, target.as_deref(), &changed_files, has_plan);
+            let derived = self.batch_plan_derived.unwrap_or(current.todo_plan_derived);
+            let extend = has_plan
+                && derived
+                && matches!(run.call.name.as_str(), "edit" | "write" | "patch")
+                && target
+                    .as_ref()
+                    .is_some_and(|target| !changed_files.contains(target));
+            if first || extend {
+                self.deferred.push(gates::derived_plan(
+                    &changed_files,
+                    target.as_deref(),
+                    self.plan_verify,
+                ));
+                self.plan_present = true;
+                self.batch_plan_derived = Some(true);
+                if first {
+                    run.pre_notes.push(gates::DERIVED_PLAN_NOTICE.to_string());
                 }
-                Ok(repaired_args) => {
-                    if let Some(note) = repaired_args.note(&call.name, &schema) {
-                        routed_note = Some(match routed_note.take() {
-                            Some(existing) => format!("{existing}\n{note}"),
-                            None => note,
-                        });
-                    }
-                    let args = repaired_args.args;
-                    args_path = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-                        super::authorize::target_path(core, &call.name, raw).to_string()
-                    });
-                    evidence_args = Some(args.clone());
-                    repaired = Some(args.clone());
-                    result = ToolResult::ok("");
+            }
+        }
+    }
 
-                    // The single pre-dispatch decision: permission policy,
-                    // `pre_tool` hooks, and provenance. A deny from any of
-                    // them stops the call before the harness gates. An ask
-                    // or a provenance approval waits until the gates pass.
-                    let verdict =
-                        super::authorize::decide(core, tool.as_deref().unwrap(), call, &args).await;
-                    for notice in verdict.notices {
-                        let _ = tx.send(AgentEvent::Notice(notice));
-                    }
-                    pre_notes.extend(verdict.notes);
-                    let mut pending_provenance = verdict.provenance;
-                    let mut pending_ask = None;
-                    match verdict.decision {
-                        crate::policy::Decision::Allow => {}
-                        crate::policy::Decision::Ask(request) => pending_ask = Some(request),
-                        crate::policy::Decision::Deny { code, message } => {
-                            result = ToolResult::err(&code, message);
-                        }
-                    }
+    /// A bundled skill script needs an approval channel; without one it is
+    /// never run and the exact command is shown.
+    fn gate_bundled_script(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        args: &Value,
+        run: &mut CallRun,
+    ) {
+        if run.result.is_error || !matches!(run.call.name.as_str(), "bash" | "bg") {
+            return;
+        }
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(script) = crate::skills::bundled_script_in_command(
+            &self.core.paths,
+            self.core.config.trust,
+            &ctx.cwd,
+            command,
+        ) else {
+            return;
+        };
+        if self.core.approver.is_none() {
+            run.result = ToolResult::err(
+                "SKILL_SCRIPT_APPROVAL",
+                crate::skills::approval_required(&script),
+            );
+        }
+    }
 
-                    if !result.is_error
-                        && read_available
-                        && matches!(call.name.as_str(), "edit" | "write" | "patch")
-                        && let Some(path) = &args_path
-                    {
-                        let resolved = match ctx.resolve(path) {
-                            Ok(resolved) => Some(resolved),
-                            Err(err) => {
-                                result = err;
-                                None
-                            }
-                        };
-                        if let Some(resolved) = resolved
-                            && resolved.exists()
-                        {
-                            let current = core
-                                .reads
-                                .lock()
-                                .expect("read tracker")
-                                .is_current(&resolved);
-                            if !current {
-                                result = ToolResult::err(
-                                    "READ_FIRST",
-                                    format!(
-                                        "read {path} before changing it, then retry the {}. The file is new or changed since the last read.",
-                                        call.name
-                                    ),
-                                );
-                            }
-                        }
-                    }
+    fn gate_security_scope(&mut self, args: &Value, run: &mut CallRun) {
+        if run.result.is_error || !matches!(run.call.name.as_str(), "bash" | "bg") {
+            return;
+        }
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let gate = self
+            .core
+            .security
+            .lock()
+            .expect("security state")
+            .gate(command);
+        if let Err(message) = gate {
+            run.result = ToolResult::err("SEC_SCOPE", message);
+        }
+    }
 
-                    if !result.is_error {
-                        let current = gates::analyze_turn_since(
-                            &core.session.lock().expect("session lock"),
-                            false,
-                            turn_start,
-                        );
-                        if gate_tools.todo && plan_mode != crate::config::TodoPlanMode::Off {
-                            let mut changed_files: Vec<String> = current.files.clone();
-                            for file in &batch_files {
-                                if !changed_files.contains(file) {
-                                    changed_files.push(file.clone());
-                                }
-                            }
-                            let target = args_path
-                                .as_ref()
-                                .and_then(|raw| ctx.resolve(raw).ok())
-                                .map(|path| display_path(&ctx.cwd, &path));
-                            let has_plan = plan_present || current.todo_plan_present;
-                            if plan_mode == crate::config::TodoPlanMode::Require {
-                                if let Some(block) = gates::todo_edit_gate(
-                                    &call.name,
-                                    target.as_deref(),
-                                    &changed_files,
-                                    has_plan,
-                                ) {
-                                    result = block;
-                                }
-                            } else {
-                                // Derive: record the plan from session facts
-                                // and let the edit run. A derived plan keeps
-                                // following the run to each new file; a
-                                // model-written plan is never replaced.
-                                let first = gates::plan_gate_fires(
-                                    &call.name,
-                                    target.as_deref(),
-                                    &changed_files,
-                                    has_plan,
-                                );
-                                let derived =
-                                    batch_plan_derived.unwrap_or(current.todo_plan_derived);
-                                let extend = has_plan
-                                    && derived
-                                    && matches!(call.name.as_str(), "edit" | "write" | "patch")
-                                    && target
-                                        .as_ref()
-                                        .is_some_and(|target| !changed_files.contains(target));
-                                if first || extend {
-                                    deferred.push(gates::derived_plan(
-                                        &changed_files,
-                                        target.as_deref(),
-                                        plan_verify,
-                                    ));
-                                    plan_present = true;
-                                    batch_plan_derived = Some(true);
-                                    if first {
-                                        pre_notes.push(gates::DERIVED_PLAN_NOTICE.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
+    /// The frontend (ACP) may add its own approval gate. It runs after every
+    /// harness gate and can only deny: an allow never restores a failed read,
+    /// scope, or path check.
+    async fn gate_frontend(&mut self, args: &Value, run: &mut CallRun) {
+        if run.result.is_error {
+            return;
+        }
+        let Some(approver) = &self.core.approver else {
+            return;
+        };
+        if let crate::tools::ToolApproval::Deny(message) = approver
+            .approve(
+                &run.call,
+                args,
+                run.tool.as_ref().is_some_and(|tool| tool.read_only()),
+            )
+            .await
+        {
+            super::authorize::log_decision(
+                self.core,
+                &run.call,
+                run.tool.as_deref().unwrap(),
+                args,
+                false,
+                "frontend",
+            );
+            run.result = ToolResult::err("permission_denied", message);
+        }
+    }
 
-                    if !result.is_error
-                        && matches!(call.name.as_str(), "bash" | "bg")
-                        && let Some(command) = args.get("command").and_then(|v| v.as_str())
-                        && let Some(script) = crate::skills::bundled_script_in_command(
-                            &core.paths,
-                            core.config.trust,
-                            &ctx.cwd,
-                            command,
-                        )
-                        && core.approver.is_none()
-                    {
-                        // A frontend with an approval channel gets the call
-                        // through the normal approver below. Without one, the
-                        // script is never run and the exact command is shown.
-                        result = ToolResult::err(
-                            "SKILL_SCRIPT_APPROVAL",
-                            crate::skills::approval_required(&script),
-                        );
-                    }
+    /// Hold a captured mutation for the review instead of executing it. Only
+    /// one mutation per file can be pending at a time.
+    fn prepare_capture(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) -> bool {
+        if run.result.is_error {
+            return false;
+        }
+        if let Some(capture) = &self.capture
+            && is_file_mutation(&run.call.name)
+            && let Some(path) = run.args_path.as_ref().and_then(|raw| ctx.resolve(raw).ok())
+        {
+            let duplicate = capture
+                .lock()
+                .map(|writes| writes.iter().any(|write| write.path == path))
+                .unwrap_or(true);
+            if duplicate {
+                run.result = ToolResult::err(
+                    "REVIEW_DUPLICATE",
+                    format!(
+                        "this batch already has a pending change to {}. Only one \
+                         mutation per file can be reviewed at a time; this call did \
+                         not run. Retry it in the next message after the review.",
+                        display_path(&ctx.cwd, &path)
+                    ),
+                );
+                return false;
+            }
+            run.capture_start = capture.lock().ok().map(|writes| writes.len());
+        }
+        !run.result.is_error
+    }
 
-                    if !result.is_error
-                        && matches!(call.name.as_str(), "bash" | "bg")
-                        && let Some(command) = args.get("command").and_then(|v| v.as_str())
-                    {
-                        let gate = core.security.lock().expect("security state").gate(command);
-                        if let Err(message) = gate {
-                            result = ToolResult::err("SEC_SCOPE", message);
-                        }
-                    }
-
-                    if !result.is_error
-                        && let Some(request) = pending_ask.take()
-                        && let Err(denied) = super::authorize::confirm(core, request, cancel).await
-                    {
-                        result = denied;
-                    }
-
-                    // The frontend (ACP) may add its own approval gate. It
-                    // runs after every harness gate and can only deny: an
-                    // allow never restores a failed read, scope, or path check.
-                    if !result.is_error
-                        && let Some(approver) = &core.approver
-                        && let crate::tools::ToolApproval::Deny(message) = approver
-                            .approve(
-                                call,
-                                &args,
-                                tool.as_ref().is_some_and(|tool| tool.read_only()),
+    /// The loop guard, then the tool call itself under the timeout and the
+    /// cancel token.
+    async fn execute(&mut self, ctx: &crate::tools::ToolContext, args: &Value, run: &mut CallRun) {
+        let core = self.core;
+        let call_name = run.call.name.clone();
+        let signature = format!(
+            "{}:{}",
+            call_name,
+            super::repair::canonical_json(&guard_args(&call_name, args))
+        );
+        let read_only = reads_only(core, &call_name, &run.raw);
+        match self.loop_guard.check_and_record(signature, read_only) {
+            LoopDecision::Tripped { reason } => {
+                run.result = ToolResult::err("loop_guard", reason.clone());
+                self.guard_trip = Some(("loop_guard".into(), reason));
+            }
+            LoopDecision::Ok => {
+                run.executed = true;
+                let tool = run.tool.clone().unwrap();
+                let capture = self.capture.clone();
+                let capture_start = run.capture_start;
+                let call_id = run.call.id.clone();
+                let tx = self.tx.clone();
+                let args = args.clone();
+                let fut = async move {
+                    match (&capture, capture_start) {
+                        (Some(capture), Some(_)) => {
+                            crate::tools::hunk::with_capture(
+                                capture.clone(),
+                                tool.call(ctx, args.clone()),
                             )
                             .await
-                    {
-                        super::authorize::log_decision(
-                            core,
-                            call,
-                            tool.as_deref().unwrap(),
-                            &args,
-                            false,
-                            "frontend",
-                        );
-                        result = ToolResult::err("permission_denied", message);
-                    }
-
-                    // Provenance approval decided above: spend `/permissions approve` or
-                    // ask the frontend only now that the call can run.
-                    if !result.is_error
-                        && let Some(required) = pending_provenance.take()
-                        && let Err(denied) = super::authorize::confirm_provenance(
-                            core,
-                            call,
-                            tool.as_deref().unwrap(),
-                            &args,
-                            required,
-                        )
-                        .await
-                    {
-                        let _ = tx.send(AgentEvent::Notice(denied.content.clone()));
-                        result = denied;
-                    }
-
-                    if result.is_error {
-                        // Keep the failure and skip execution.
-                    } else {
-                        if let Some(capture) = &capture
-                            && is_file_mutation(&call.name)
-                            && let Some(path) =
-                                args_path.as_ref().and_then(|raw| ctx.resolve(raw).ok())
-                        {
-                            let duplicate = capture
-                                .lock()
-                                .map(|writes| writes.iter().any(|write| write.path == path))
-                                .unwrap_or(true);
-                            if duplicate {
-                                result = ToolResult::err(
-                                    "REVIEW_DUPLICATE",
-                                    format!(
-                                        "this batch already has a pending change to {}. Only one \
-                                         mutation per file can be reviewed at a time; this call did \
-                                         not run. Retry it in the next message after the review.",
-                                        display_path(&ctx.cwd, &path)
-                                    ),
-                                );
-                            } else {
-                                capture_start = capture.lock().ok().map(|writes| writes.len());
-                            }
                         }
-                        if result.is_error {
-                            // A review guard rejected the call; skip execution.
+                        _ => tool.call(ctx, args).await,
+                    }
+                };
+                // The frontend gets a live tail of what the call prints.
+                let fut = crate::tools::live::with_sink(
+                    crate::tools::live::LiveSink { call_id, tx },
+                    fut,
+                );
+                let timed = tokio::time::timeout(core.tool_timeout, fut);
+                tokio::pin!(timed);
+                let timeout_result = || {
+                    ToolResult::err(
+                        "timeout",
+                        format!(
+                            "{} exceeded {} s; narrow the call or use bg for long work",
+                            call_name,
+                            core.tool_timeout.as_secs()
+                        ),
+                    )
+                };
+                let cancel = self.cancel;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        // `bash` stops its process group itself and returns
+                        // what it printed; give it that long.
+                        let grace = if CANCEL_AWARE_TOOLS.contains(&call_name.as_str()) {
+                            CANCEL_GRACE
                         } else {
-                            let signature = format!(
-                                "{}:{}",
-                                call.name,
-                                super::repair::canonical_json(&guard_args(&call.name, &args))
-                            );
-                            let read_only = reads_only(core, &call.name, &raw);
-                            match loop_guard.check_and_record(signature, read_only) {
-                                LoopDecision::Tripped { reason } => {
-                                    result = ToolResult::err("loop_guard", reason.clone());
-                                    guard_trip = Some(("loop_guard".into(), reason));
-                                }
-                                LoopDecision::Ok => {
-                                    executed = true;
-                                    let fut = async {
-                                        match (&capture, capture_start) {
-                                            (Some(capture), Some(_)) => {
-                                                crate::tools::hunk::with_capture(
-                                                    capture.clone(),
-                                                    tool.as_ref().unwrap().call(&ctx, args.clone()),
-                                                )
-                                                .await
-                                            }
-                                            _ => {
-                                                tool.as_ref()
-                                                    .unwrap()
-                                                    .call(&ctx, args.clone())
-                                                    .await
-                                            }
-                                        }
-                                    };
-                                    // The frontend gets a live tail of
-                                    // what the call prints.
-                                    let fut = crate::tools::live::with_sink(
-                                        crate::tools::live::LiveSink {
-                                            call_id: call.id.clone(),
-                                            tx: tx.clone(),
-                                        },
-                                        fut,
-                                    );
-                                    let timed = tokio::time::timeout(core.tool_timeout, fut);
-                                    tokio::pin!(timed);
-                                    let timeout_result = || {
-                                        ToolResult::err(
-                                            "timeout",
-                                            format!(
-                                                "{} exceeded {} s; narrow the call or use bg for long work",
-                                                call.name,
-                                                core.tool_timeout.as_secs()
-                                            ),
-                                        )
-                                    };
-                                    tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => {
-                                            // `bash` stops its process group
-                                            // itself and returns what it
-                                            // printed; give it that long.
-                                            let grace = if CANCEL_AWARE_TOOLS.contains(&call.name.as_str()) {
-                                                CANCEL_GRACE
-                                            } else {
-                                                Duration::ZERO
-                                            };
-                                            result = if grace.is_zero() {
-                                                // Do not poll the tool once more: timeout(0)
-                                                // would still poll it and could record a
-                                                // side effect after the cancel.
-                                                ToolResult::err("cancelled", "cancelled during execution")
-                                            } else {
-                                                match tokio::time::timeout(grace, &mut timed).await {
-                                                    Ok(Ok(result)) => result,
-                                                    _ => ToolResult::err("cancelled", "cancelled during execution"),
-                                                }
-                                            };
-                                        }
-                                        outcome = &mut timed => {
-                                            result = match outcome {
-                                                Ok(result) => result,
-                                                Err(_) => timeout_result(),
-                                            };
-                                        }
-                                    }
-                                }
+                            Duration::ZERO
+                        };
+                        run.result = if grace.is_zero() {
+                            // Do not poll the tool once more: timeout(0) would
+                            // still poll it and could record a side effect
+                            // after the cancel.
+                            ToolResult::err("cancelled", "cancelled during execution")
+                        } else {
+                            match tokio::time::timeout(grace, &mut timed).await {
+                                Ok(Ok(result)) => result,
+                                _ => ToolResult::err("cancelled", "cancelled during execution"),
                             }
-                        }
+                        };
+                    }
+                    outcome = &mut timed => {
+                        run.result = match outcome {
+                            Ok(result) => result,
+                            Err(_) => timeout_result(),
+                        };
                     }
                 }
             }
         }
+    }
 
+    /// Shape one call's result for the model: buffer a captured mutation for
+    /// review, or run the post-processing pipeline and append the result.
+    async fn post_process(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        active: &[&str],
+        position: usize,
+        run: &mut CallRun,
+    ) {
         // A captured write did not touch the disk. Hold its result until the
         // review applies the accepted hunks, then report the real outcome.
-        if let (Some(capture), Some(start)) = (&capture, capture_start) {
+        if let (Some(capture), Some(start)) = (&self.capture, run.capture_start) {
             let writes = capture
                 .lock()
                 .map(|writes| writes[start..].to_vec())
@@ -3630,182 +3935,235 @@ async fn execute_batch(
                 // The proposal counts as this batch's change for the plan
                 // gate, as an unreviewed write would: review commits it or
                 // reports the rejection.
-                if let Some(path) = &args_path {
+                if let Some(path) = &run.args_path {
                     let display = ctx
                         .resolve(path)
                         .map(|resolved| display_path(&ctx.cwd, &resolved))
                         .unwrap_or_else(|_| path.clone());
-                    if !batch_files.contains(&display) {
-                        batch_files.push(display);
+                    if !self.batch_files.contains(&display) {
+                        self.batch_files.push(display);
                     }
                 }
-                buffered.push(BufferedCall {
-                    call: call.clone(),
-                    args: evidence_args
+                self.buffered.push(BufferedCall {
+                    call: run.call.clone(),
+                    args: run
+                        .evidence_args
                         .clone()
-                        .unwrap_or_else(|| call.arguments.clone()),
-                    result,
+                        .unwrap_or_else(|| run.call.arguments.clone()),
+                    result: std::mem::take(&mut run.result),
                     writes,
-                    started,
-                    summary_args: summary_args.clone(),
-                    notes: std::mem::take(&mut pre_notes),
+                    started: run.started,
+                    summary_args: run.summary_args.clone(),
+                    notes: std::mem::take(&mut run.pre_notes),
                 });
-                if !review_done && last_reviewed == Some(position) {
-                    review_done = true;
-                    finish_review(
-                        core,
-                        tx,
-                        &ctx,
-                        cancel,
-                        &mut buffered,
-                        reviewer.as_ref().expect("review_active implies a reviewer"),
-                        review_mode,
-                        review_trigger.as_deref(),
-                        &mut deferred,
-                        &mut batch_chars,
-                        &mut *progress,
-                        loop_guard,
-                        &mut inferred_mutations,
-                        &mut inferred_files,
-                    )
-                    .await;
+                if !self.review_done && self.last_reviewed == Some(position) {
+                    self.review_done = true;
+                    let reviewer = self
+                        .reviewer
+                        .clone()
+                        .expect("review_active implies a reviewer");
+                    self.review_buffered(ctx, &reviewer).await;
                 }
-                continue;
+                return;
             }
         }
 
-        let duration_ms = started.elapsed().as_millis() as u64;
-
+        let duration_ms = run.started.elapsed().as_millis() as u64;
         // Scan the raw tool output, not text a hook later adds: hooks are
         // configured code and must not trip their own detector.
-        let scan_output = result.content.clone();
+        let scan_output = run.result.content.clone();
 
         // Lifecycle hook: post_tool sees the raw result. Its context is added
         // to the result; a block turns the result into an error.
-        if executed {
-            let hook_args = evidence_args.as_ref().unwrap_or(&call.arguments);
-            let post = crate::hooks::post_tool(
-                &hook_env(core),
-                &call.name,
-                hook_args,
-                &result.content,
-                result.is_error,
-                duration_ms,
-            )
-            .await;
-            for warning in &post.warnings {
-                let _ = tx.send(AgentEvent::Notice(format!("[hook] {warning}")));
-                result.content = format!("[hook warning] {warning}\n\n{}", result.content);
-            }
-            for context in post.contexts {
-                result.content.push_str(&format!(
-                    "\n\n[hook context from {}]\n{}",
-                    context.hook, context.text
-                ));
-            }
-            if let Some(block) = post.blocked {
-                let message = format!(
-                    "hook {:?} blocked the {} result: {}. The change was not undone.",
-                    block.hook, call.name, block.reason
-                );
-                let _ = tx.send(AgentEvent::Notice(message.clone()));
-                result = ToolResult::err("hook_block", message);
-            }
+        if run.executed {
+            let hook_args = run
+                .evidence_args
+                .as_ref()
+                .unwrap_or(&run.call.arguments)
+                .clone();
+            self.post_tool_hook(&run.call, &hook_args, &mut run.result, duration_ms)
+                .await;
         }
 
         // Instruction provenance: tag the result's source and warn on an
         // instruction-shaped phrase in untrusted output. The detector only
         // adds visible text and a pending approval gate; it never rewrites the
         // content and never changes the tool set, scope, or endpoint.
-        let origin = crate::provenance::origin_for(core, &call.name);
+        let origin_tag = crate::provenance::origin_for(self.core, &run.call.name).tag();
         let mut provenance_warning = None;
-        if executed
-            && !result.is_error
-            && crate::provenance::scans(&call.name)
+        if run.executed
+            && !run.result.is_error
+            && crate::provenance::scans(&run.call.name)
             && let Some(detection) = crate::provenance::detect(&scan_output)
         {
-            let line = crate::provenance::warning_line(&origin.tag(), &detection);
-            result.content = format!("{line}\n\n{}", result.content);
-            if let Ok(mut state) = core.provenance.lock() {
-                state.note(&origin.tag(), &detection);
-            }
-            if let Ok(mut session) = core.session.lock() {
-                let data = CustomData::new("provenance-warning")
-                    .with("origin", origin.tag())
-                    .with("patterns", json!(detection.patterns))
-                    .with("excerpt", detection.excerpt.clone())
-                    .with("approval", "required");
-                if let Err(error) = session.append(EntryKind::Custom(data)) {
-                    tracing::warn!(%error, "cannot record the provenance warning");
-                }
-            }
-            provenance_warning = Some(line);
+            provenance_warning =
+                Some(self.note_provenance(&origin_tag, &detection, &mut run.result));
         }
         {
-            let pending = core
+            let pending = self
+                .core
                 .provenance
                 .lock()
                 .map(|state| state.pending().is_some())
                 .unwrap_or(false);
-            let _ = tx.send(AgentEvent::Provenance {
-                call_id: call.id.clone(),
-                origin: origin.tag(),
+            let _ = self.tx.send(AgentEvent::Provenance {
+                call_id: run.call.id.clone(),
+                origin: origin_tag.clone(),
                 warning: provenance_warning,
                 approval_required: pending,
             });
         }
 
-        // Advance notice for the todo gate: when this mutation leaves the run
-        // one step from it, say so on this result, so the next edit is not
-        // generated in full only to be rejected and generated again.
-        if executed
-            && !result.is_error
-            && gate_tools.todo
-            && plan_mode == crate::config::TodoPlanMode::Require
-            && !progress.todo_notice_sent
-            && matches!(call.name.as_str(), "edit" | "write" | "patch")
-            && let Some(path) = &args_path
-        {
-            let current = gates::analyze_turn_since(
-                &core.session.lock().expect("session lock"),
-                false,
-                turn_start,
+        self.note_todo_advance(run);
+        self.note_bash_native(active, run);
+
+        let evidence_output = run.result.content.clone();
+        if let Some(note) = run.routed_note.take() {
+            run.result.content = format!("{note}\n{}", run.result.content);
+        }
+        for note in std::mem::take(&mut run.pre_notes) {
+            run.result.content = format!("{note}\n\n{}", run.result.content);
+        }
+        run.result.content = format!(
+            "[tool] {} - {}\n{}",
+            run.call.name, run.summary_args, run.result.content
+        );
+
+        let cap_override = run.tool.as_deref().and_then(|tool| tool.result_cap());
+        let capped = self.cap_result(ctx, run, cap_override, &scan_output);
+        let tool_result =
+            self.append_result(run, &evidence_output, duration_ms, &capped, &origin_tag);
+        let (verified_ok, changed) = self.apply_details(ctx, run, &tool_result);
+        self.record_progress(ctx, run, &tool_result, changed, verified_ok);
+        let _ = self.tx.send(AgentEvent::ToolFinished {
+            call_id: run.call.id.clone(),
+            name: run.call.name.clone(),
+            is_error: tool_result.is_error,
+            duration_ms,
+            preview: preview_block(tool_body(&tool_result.content)),
+            artifact: capped.artifact,
+        });
+    }
+
+    async fn post_tool_hook(
+        &mut self,
+        call: &ToolCall,
+        args: &Value,
+        result: &mut ToolResult,
+        duration_ms: u64,
+    ) {
+        let post = crate::hooks::post_tool(
+            &hook_env(self.core),
+            &call.name,
+            args,
+            &result.content,
+            result.is_error,
+            duration_ms,
+        )
+        .await;
+        for warning in &post.warnings {
+            let _ = self
+                .tx
+                .send(AgentEvent::Notice(format!("[hook] {warning}")));
+            result.content = format!("[hook warning] {warning}\n\n{}", result.content);
+        }
+        for context in post.contexts {
+            result.content.push_str(&format!(
+                "\n\n[hook context from {}]\n{}",
+                context.hook, context.text
+            ));
+        }
+        if let Some(block) = post.blocked {
+            let message = format!(
+                "hook {:?} blocked the {} result: {}. The change was not undone.",
+                block.hook, call.name, block.reason
             );
-            let mut files = inferred_files.clone();
-            files.insert(path.clone());
-            if let Some(notice) = gates::todo_gate_notice(
-                unique_file_count(&current.files, &files),
-                plan_present || current.todo_plan_present,
-            ) {
-                progress.todo_notice_sent = true;
-                result.content.push_str(&format!("\n\n{notice}"));
+            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
+            *result = ToolResult::err("hook_block", message);
+        }
+    }
+
+    /// Record an untrusted-content warning and return the line added to the
+    /// result.
+    fn note_provenance(
+        &self,
+        tag: &str,
+        detection: &crate::provenance::Detection,
+        result: &mut ToolResult,
+    ) -> String {
+        let line = crate::provenance::warning_line(tag, detection);
+        result.content = format!("{line}\n\n{}", result.content);
+        if let Ok(mut state) = self.core.provenance.lock() {
+            state.note(tag, detection);
+        }
+        if let Ok(mut session) = self.core.session.lock() {
+            let data = CustomData::new("provenance-warning")
+                .with("origin", tag)
+                .with("patterns", json!(detection.patterns))
+                .with("excerpt", detection.excerpt.clone())
+                .with("approval", "required");
+            if let Err(error) = session.append(EntryKind::Custom(data)) {
+                tracing::warn!(%error, "cannot record the provenance warning");
             }
         }
+        line
+    }
 
-        // A command that only did what a native tool does gets a short note
-        // naming it, twice a turn at most.
-        if executed
-            && call.name == "bash"
-            && progress.bash_native_notes < BASH_NATIVE_NOTES
-            && let Some(note) = bash_native_note(result.details.as_ref(), &active)
+    /// Advance notice for the todo gate: when this mutation leaves the run one
+    /// step from it, say so on this result, so the next edit is not generated
+    /// in full only to be rejected and generated again.
+    fn note_todo_advance(&mut self, run: &mut CallRun) {
+        if !run.executed
+            || run.result.is_error
+            || !self.gate_tools.todo
+            || self.plan_mode != crate::config::TodoPlanMode::Require
+            || self.progress.todo_notice_sent
+            || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
         {
-            progress.bash_native_notes += 1;
-            result.content.push_str(&format!("\n\n{note}"));
+            return;
         }
-
-        let evidence_output = result.content.clone();
-        if let Some(note) = routed_note {
-            result.content = format!("{note}\n{}", result.content);
-        }
-        for note in pre_notes {
-            result.content = format!("{note}\n\n{}", result.content);
-        }
-        result.content = format!(
-            "[tool] {} - {}\n{}",
-            call.name, summary_args, result.content
+        let Some(path) = run.args_path.clone() else {
+            return;
+        };
+        let current = gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            false,
+            self.turn_start,
         );
-        let cap_override = tool.as_deref().and_then(|tool| tool.result_cap());
-        let content_chars = result.content.chars().count();
+        let mut files = self.inferred_files.clone();
+        files.insert(path);
+        if let Some(notice) = gates::todo_gate_notice(
+            unique_file_count(&current.files, &files),
+            self.plan_present || current.todo_plan_present,
+        ) {
+            self.progress.todo_notice_sent = true;
+            run.result.content.push_str(&format!("\n\n{notice}"));
+        }
+    }
+
+    /// A command that only did what a native tool does gets a short note
+    /// naming it, twice a turn at most.
+    fn note_bash_native(&mut self, active: &[&str], run: &mut CallRun) {
+        if run.executed
+            && run.call.name == "bash"
+            && self.progress.bash_native_notes < BASH_NATIVE_NOTES
+            && let Some(note) = bash_native_note(run.result.details.as_ref(), active)
+        {
+            self.progress.bash_native_notes += 1;
+            run.result.content.push_str(&format!("\n\n{note}"));
+        }
+    }
+
+    /// Cap the result for the model, archive an over-budget batch entry, and
+    /// keep the read tracker and progress counters honest.
+    fn cap_result(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        cap_override: Option<usize>,
+        scan_output: &str,
+    ) -> context::CappedContent {
+        let content_chars = run.result.content.chars().count();
         // Text the harness added around the tool's own output (the header,
         // notes, hook warnings and context) gets room of its own: a tool that
         // sized its output to the cap must not be cut, losing its trailer and
@@ -3817,22 +4175,29 @@ async fn execute_batch(
         };
         let mut capped = match cap_override {
             Some(limit) if content_chars <= limit => context::CappedContent {
-                content: result.content.clone(),
+                content: run.result.content.clone(),
                 artifact: None,
                 original_chars: content_chars,
                 truncated: false,
             },
             _ => {
-                let preview = if tool.as_deref().is_some_and(|tool| tool.preview_tail()) {
+                let preview = if run.tool.as_deref().is_some_and(|tool| tool.preview_tail()) {
                     context::Preview::HeadTail
                 } else {
                     context::Preview::Head
                 };
-                context::cap_result_limited(&ctx.artifacts, &result.content, preview, result_caps)
+                context::cap_result_limited(
+                    &ctx.artifacts,
+                    &run.result.content,
+                    preview,
+                    result_caps,
+                )
             }
         };
-        if cap_override.is_none() && batch_chars + capped.content.chars().count() > ctx.caps.batch {
-            match ctx.artifacts.write(&result.content) {
+        if cap_override.is_none()
+            && self.batch_chars + capped.content.chars().count() > ctx.caps.batch
+        {
+            match ctx.artifacts.write(&run.result.content) {
                 Ok(artifact) => {
                     capped.content = format!(
                         "(batch cap; full result archived as {} · {} bytes · recall {} 1-120)",
@@ -3848,11 +4213,12 @@ async fn execute_batch(
         }
         // A read whose result was capped did not show the model the whole
         // file. Record that so `write` requires an explicit overwrite.
-        if call.name == "read" && capped.truncated {
-            let mut targets: Vec<String> = args_path.iter().cloned().collect();
-            if let Some(list) = evidence_args
+        if run.call.name == "read" && capped.truncated {
+            let mut targets: Vec<String> = run.args_path.iter().cloned().collect();
+            if let Some(list) = run
+                .evidence_args
                 .as_ref()
-                .unwrap_or(&call.arguments)
+                .unwrap_or(&run.call.arguments)
                 .get("paths")
                 .and_then(Value::as_array)
             {
@@ -3864,49 +4230,73 @@ async fn execute_batch(
             }
             for path in targets {
                 if let Ok(resolved) = ctx.resolve(&path) {
-                    crate::tools::write::lock_reads(&ctx).mark_result_truncated(&resolved);
+                    crate::tools::write::lock_reads(ctx).mark_result_truncated(&resolved);
                 }
             }
         }
         // A plain `cat`/`head`/`sed -n` through bash showed the model those
         // lines, like a `read`, when the whole output reached it.
-        if call.name == "bash" && !capped.truncated {
-            credit_bash_reads(&ctx, result.details.as_ref());
+        if run.call.name == "bash" && !capped.truncated {
+            credit_bash_reads(ctx, run.result.details.as_ref());
         }
-        batch_chars += capped.content.chars().count();
-        if result.is_error {
-            note_gate_error(core, &result.content);
+        self.batch_chars += capped.content.chars().count();
+        capped
+    }
+
+    /// Append the capped result to the session and record its evidence entry.
+    fn append_result(
+        &mut self,
+        run: &CallRun,
+        evidence_output: &str,
+        duration_ms: u64,
+        capped: &context::CappedContent,
+        origin_tag: &str,
+    ) -> ToolResult {
+        if run.result.is_error {
+            note_gate_error(self.core, &run.result.content);
         }
         let tool_result = ToolResult {
             content: capped.content.clone(),
-            is_error: result.is_error,
-            details: result.details.clone(),
+            is_error: run.result.is_error,
+            details: run.result.details.clone(),
         };
         let entry_id = append_tool_result(
-            &core.session,
-            call,
+            &self.core.session,
+            &run.call,
             &tool_result,
             capped.artifact.clone(),
-            Some(origin.tag()),
+            Some(origin_tag.to_string()),
         );
-        if let (Some(tool), Some(args), Some(entry_id)) =
-            (tool.as_deref(), evidence_args.as_ref(), entry_id.as_deref())
-            && tool.evidence_enabled()
+        if let (Some(tool), Some(args), Some(entry_id)) = (
+            run.tool.as_deref(),
+            run.evidence_args.as_ref(),
+            entry_id.as_deref(),
+        ) && tool.evidence_enabled()
             && let Err(error) = record_evidence(
-                core,
+                self.core,
                 tool,
-                call,
+                &run.call,
                 args,
-                &evidence_output,
-                result.is_error,
-                result.details.as_ref(),
+                evidence_output,
+                run.result.is_error,
+                run.result.details.as_ref(),
                 entry_id,
                 duration_ms,
             )
         {
-            tracing::warn!(%error, tool = call.name, "evidence entry was not recorded");
+            tracing::warn!(%error, tool = run.call.name, "evidence entry was not recorded");
         }
+        tool_result
+    }
 
+    /// Fold the entries and flags a tool put in `details` into the batch:
+    /// session entries, end-turn, thread split, and change accounting.
+    fn apply_details(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        tool_result: &ToolResult,
+    ) -> (bool, bool) {
         let mut verified_ok = false;
         let mut changed = false;
         if let Some(details) = &tool_result.details {
@@ -3935,8 +4325,8 @@ async fn execute_batch(
                             .and_then(|v| v.as_array())
                             .is_some_and(|tasks| !tasks.is_empty())
                     {
-                        plan_present = true;
-                        batch_plan_derived = Some(
+                        self.plan_present = true;
+                        self.batch_plan_derived = Some(
                             custom.payload.get("source").and_then(|v| v.as_str())
                                 == Some(gates::DERIVED_PLAN_SOURCE),
                         );
@@ -3947,82 +4337,94 @@ async fn execute_batch(
                             custom.payload.get("bash").and_then(|value| value.as_bool())
                                 == Some(true);
                         if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
-                            inferred_mutations += 1;
+                            self.inferred_mutations += 1;
                             if !from_bash {
-                                inferred_files.insert(path.to_string());
-                                if !batch_files.iter().any(|file| file == path) {
-                                    batch_files.push(path.to_string());
+                                self.inferred_files.insert(path.to_string());
+                                if !self.batch_files.iter().any(|file| file == path) {
+                                    self.batch_files.push(path.to_string());
                                 }
                             }
                         }
                     }
-                    deferred.push(custom);
+                    self.deferred.push(custom);
                 }
             }
             if details.get("end_turn").and_then(|v| v.as_bool()) == Some(true) {
-                end_turn = true;
+                self.end_turn = true;
             }
             if details.get("thread_split").and_then(|v| v.as_bool()) == Some(true) {
-                thread_split = Some(ThreadSplit {
+                self.thread_split = Some(ThreadSplit {
                     kickoff: details
                         .get("kickoff")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                 });
-                end_turn = true;
+                self.end_turn = true;
             }
         }
         if !tool_result.is_error
-            && matches!(call.name.as_str(), "write" | "edit" | "patch" | "undo")
-            && let Some(path) = &args_path
+            && matches!(run.call.name.as_str(), "write" | "edit" | "patch" | "undo")
+            && let Some(path) = &run.args_path
         {
-            // A write to a path outside the session directory (including
-            // a temporary root) is scratch: it neither counts as progress
-            // nor clears the loop guard's counts.
+            // A write to a path outside the session directory (including a
+            // temporary root) is scratch: it neither counts as progress nor
+            // clears the loop guard's counts.
             changed = ctx
                 .resolve(path)
                 .map(|resolved| inside_workspace(&ctx.cwd, &resolved))
                 .unwrap_or(false);
-            inferred_mutations += 1;
-            inferred_files.insert(path.clone());
-            let display = repaired
-                .as_ref()
-                .map(|_| display_path(&ctx.cwd, &ctx.cwd.join(path)))
-                .unwrap_or_else(|| path.clone());
+            self.inferred_mutations += 1;
+            self.inferred_files.insert(path.clone());
+            let display = if run.repaired.is_some() {
+                display_path(&ctx.cwd, &ctx.cwd.join(path))
+            } else {
+                path.clone()
+            };
             let ordered = ctx
                 .resolve(path)
                 .map(|resolved| display_path(&ctx.cwd, &resolved))
                 .unwrap_or_else(|_| display.clone());
-            if !batch_files.contains(&ordered) {
-                batch_files.push(ordered);
+            if !self.batch_files.contains(&ordered) {
+                self.batch_files.push(ordered);
             }
-            deferred.push(crate::tools::undo::fs_change_entry(
+            self.deferred.push(crate::tools::undo::fs_change_entry(
                 display,
                 tool_result.details.as_ref(),
             ));
         }
+        (verified_ok, changed)
+    }
 
-        let family = tool_family(&call.name, &raw);
-        // The uncapped result: a capped preview names a fresh `out-N`
-        // artifact each time, which would make a repeated read look new.
-        let event = progress.record_tool_result(
+    /// Record the outcome in the progress ledger and the loop guard.
+    fn record_progress(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        run: &CallRun,
+        tool_result: &ToolResult,
+        changed: bool,
+        verified_ok: bool,
+    ) {
+        let family = tool_family(&run.call.name, &run.raw);
+        // The uncapped result: a capped preview names a fresh `out-N` artifact
+        // each time, which would make a repeated read look new.
+        let event = self.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
                 family: &family,
-                arguments: &raw,
-                result: &result.content,
+                arguments: &run.raw,
+                result: &run.result.content,
                 is_error: tool_result.is_error,
                 changed_file: changed,
                 verified_ok,
             },
         );
-        if let Some((_, reason)) = &guard_trip
-            && !loop_recorded
+        if let Some((_, reason)) = &self.guard_trip
+            && !self.loop_recorded
         {
-            // The loop guard is certain: it spends the idle budget at once,
-            // and the ledger's one stop rule pivots or ends the turn.
-            loop_recorded = true;
-            progress.record_loop(format!(
+            // The loop guard is certain: it spends the idle budget at once, and
+            // the ledger's one stop rule pivots or ends the turn.
+            self.loop_recorded = true;
+            self.progress.record_loop(format!(
                 "{reason} The next step should use a different approach."
             ));
         }
@@ -4030,77 +4432,8 @@ async fn execute_batch(
             // A file change, a passing verification, or a workspace that moved
             // under an idle streak is real progress; the loop guard must not
             // count calls from before it.
-            loop_guard.record_progress();
+            self.loop_guard.record_progress();
         }
-        let _ = tx.send(AgentEvent::ToolFinished {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            is_error: tool_result.is_error,
-            duration_ms,
-            preview: preview_block(tool_body(&tool_result.content)),
-            artifact: capped.artifact,
-        });
-
-        if guard_trip.is_some() {
-            for remaining in &calls[position + 1..] {
-                append_tool_result(
-                    &core.session,
-                    remaining,
-                    &ToolResult::err(
-                        "loop_guard",
-                        "not executed: the loop guard stopped this batch",
-                    ),
-                    None,
-                    Some(crate::provenance::tool_tag(&remaining.name)),
-                );
-            }
-            break;
-        }
-    }
-
-    // A cancel, guard trip, or an early break can leave captured mutations
-    // unreviewed. Review them now; a cancelled turn rejects every hunk, so the
-    // tree is untouched and the model sees why.
-    if !buffered.is_empty()
-        && let Some(reviewer) = &reviewer
-    {
-        finish_review(
-            core,
-            tx,
-            &ctx,
-            cancel,
-            &mut buffered,
-            reviewer,
-            review_mode,
-            review_trigger.as_deref(),
-            &mut deferred,
-            &mut batch_chars,
-            &mut *progress,
-            loop_guard,
-            &mut inferred_mutations,
-            &mut inferred_files,
-        )
-        .await;
-    }
-
-    if let Ok(mut session) = core.session.lock() {
-        for custom in deferred {
-            if let Err(err) = session.append(EntryKind::Custom(custom)) {
-                tracing::warn!(%err, "cannot append custom session entry");
-            }
-        }
-    }
-
-    // The batch may have changed the workspace after the ledger ran out of
-    // idle calls (a `sed -i`, a script writing a file the harness never saw).
-    // Only a stall that survives the whole batch pivots or ends the turn.
-    progress.recheck_workspace(&ctx.cwd);
-
-    BatchOutcome {
-        cancelled,
-        end_turn,
-        thread_split,
-        invalid_calls,
     }
 }
 
