@@ -314,6 +314,39 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
     out
 }
 
+/// A test fixture context rooted at `cwd` with an in-memory session and a
+/// `Paths` layout under `.config`/`.data`. Callers adjust the policy fields
+/// their fixture customizes.
+#[cfg(test)]
+pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::session::{Session, SessionData};
+
+    let paths = Paths {
+        config_dir: cwd.join(".config"),
+        data_dir: cwd.join(".data"),
+        cwd: cwd.clone(),
+        project_id: "test".into(),
+        sessions_dir_override: None,
+        home_dir: None,
+    };
+    let header = SessionData {
+        cwd: cwd.display().to_string(),
+        endpoint: "test".into(),
+        model: "test".into(),
+        profile: "test".into(),
+        app: "test".into(),
+        redact: true,
+        context: None,
+        permissions: None,
+    };
+    let session = Session::create(&paths, header, true).expect("session");
+    let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
+    ctx.paths = paths;
+    ctx
+}
+
 /// An inclusive 1-based line span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {

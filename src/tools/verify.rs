@@ -467,37 +467,12 @@ fn format_command(command: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::config::VerifyConfig;
-    use crate::paths::Paths;
-
-    use crate::session::{Session, SessionData};
 
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
 
     fn test_ctx(steps: Vec<VerifyStep>) -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cwd = dir.path().to_path_buf();
-        let paths = Paths {
-            config_dir: cwd.join(".config"),
-            data_dir: cwd.join(".data"),
-            cwd: cwd.clone(),
-            project_id: "test".into(),
-            sessions_dir_override: None,
-            home_dir: None,
-        };
-        let header = SessionData {
-            cwd: cwd.display().to_string(),
-            endpoint: "test".into(),
-            model: "test".into(),
-            profile: "test".into(),
-            app: "test".into(),
-            redact: true,
-            context: None,
-            permissions: None,
-        };
-        let session = Session::create(&paths, header, true).expect("session");
-        let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
-        ctx.paths = paths;
+        let mut ctx = crate::tools::test_session_context(dir.path().to_path_buf());
         ctx.policy.trust = true;
         ctx.policy.verify = VerifyConfig {
             steps,
