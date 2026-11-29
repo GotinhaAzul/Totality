@@ -231,7 +231,8 @@ fn read_action_via_bash(action: &str, args: &Value) -> ToolResult {
 }
 
 fn read_only_mode(ctx: &ToolContext) -> bool {
-    ctx.sandbox
+    ctx.services
+        .sandbox
         .as_ref()
         .is_some_and(|sandbox| sandbox.mode() == SandboxMode::ReadOnly)
 }
@@ -2430,7 +2431,7 @@ mod tests {
         else {
             return; // no sandbox backend on this machine
         };
-        ctx.sandbox = Some(std::sync::Arc::new(sandbox));
+        ctx.services.sandbox = Some(std::sync::Arc::new(sandbox));
         let config = GitConfig::default();
         let staged = call(&ctx, &config, json!({"action":"stage","paths":["x"]}));
         assert!(

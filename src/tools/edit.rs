@@ -62,7 +62,7 @@ impl Tool for EditTool {
             .map(str::to_string);
         let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
         let snapshot = match &resolved {
-            Some(path) => ctx.lsp.snapshot_before_edit(ctx, path).await,
+            Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
             None => crate::tools::lsp::EditSnapshot::default(),
         };
         let result = match run(ctx, &args) {
@@ -648,7 +648,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
         let mut ctx = test_context(dir.path());
-        ctx.format_on_edit = true;
+        ctx.policy.format_on_edit = true;
         let read = ReadTool.call(&ctx, json!({"path": "lib.rs"})).await;
         assert!(!read.is_error, "{}", read.content);
 

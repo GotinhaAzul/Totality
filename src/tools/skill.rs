@@ -152,7 +152,7 @@ impl Tool for SkillTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> ToolResult {
-        let index = SkillIndex::load(&ctx.paths, ctx.trust);
+        let index = SkillIndex::load(&ctx.paths, ctx.policy.trust);
         let name = optional_str(&args, "name")
             .map(|name| name.trim().trim_start_matches('/').to_string())
             .filter(|name| !name.is_empty());
@@ -204,28 +204,13 @@ mod tests {
         )
         .unwrap();
         let artifacts = session.artifacts.clone();
-        ToolContext {
-            cwd: dir.to_path_buf(),
-            path_jail: false,
-            session: Arc::new(Mutex::new(session)),
-            artifacts,
-            cancel: Default::default(),
-            trust,
-            verify: Default::default(),
-            profile: "full".into(),
-            edit_mode: Default::default(),
-            packs: vec!["core".into(), "coding".into(), "security".into()],
-            reads: Default::default(),
-            bg: Arc::new(Mutex::new(crate::tools::BgRegistry::new())),
-            security: Default::default(),
-            paths,
-            lsp: Default::default(),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-        }
+        let mut ctx = ToolContext::for_dir(dir.to_path_buf(), Arc::new(Mutex::new(session)));
+        ctx.path_jail = false;
+        ctx.artifacts = artifacts;
+        ctx.paths = paths;
+        ctx.policy.trust = trust;
+        ctx.packs = vec!["core".into(), "coding".into(), "security".into()];
+        ctx
     }
 
     fn record(ctx: &ToolContext, content: &str) {

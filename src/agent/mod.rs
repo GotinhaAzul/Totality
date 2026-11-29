@@ -321,28 +321,31 @@ impl Core {
         ToolContext {
             cwd: self.paths.cwd.clone(),
             path_jail: self.path_jail,
+            paths: self.paths.clone(),
             session: self.session.clone(),
             artifacts: self.artifacts.clone(),
             cancel,
-            trust: self.config.trust,
-            verify: self.config.verify.clone(),
-            profile: self.config.profile_name().to_string(),
-            edit_mode: self.model_profile.edit_mode,
-            packs: crate::tools::active_packs(&self.tools),
-            reads: self.reads.clone(),
-            bg: self.bg.clone(),
-            security: self.security.clone(),
-            paths: self.paths.clone(),
-            lsp: self.registry.lsp(),
-            sandbox: self.sandbox.clone(),
-            vision: self.vision.clone(),
             caps: crate::context::ResultCaps::for_usable_prompt(self.budget.usable_prompt())
                 .with_overrides(
                     self.config.budgets.result_cap_chars,
                     self.config.budgets.batch_cap_chars,
                 ),
-            format_on_edit: self.config.format.on_edit,
-            unrestricted: self.permissions.mode().unrestricted(),
+            packs: crate::tools::active_packs(&self.tools),
+            services: crate::tools::Services {
+                lsp: self.registry.lsp(),
+                bg: self.bg.clone(),
+                sandbox: self.sandbox.clone(),
+                vision: self.vision.clone(),
+                reads: self.reads.clone(),
+                security: self.security.clone(),
+            },
+            policy: crate::tools::ToolPolicy {
+                trust: self.config.trust,
+                verify: self.config.verify.clone(),
+                edit_mode: self.model_profile.edit_mode,
+                format_on_edit: self.config.format.on_edit,
+                unrestricted: self.permissions.mode().unrestricted(),
+            },
         }
     }
 

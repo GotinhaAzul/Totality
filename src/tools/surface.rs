@@ -10,7 +10,7 @@ pub struct SurfaceTool;
 
 impl SurfaceTool {
     fn list(ctx: &ToolContext) -> ToolResult {
-        let mut state = match ctx.security.lock() {
+        let mut state = match ctx.services.security.lock() {
             Ok(state) => state,
             Err(_) => {
                 return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
@@ -80,7 +80,7 @@ impl SurfaceTool {
     }
 
     fn show(ctx: &ToolContext, host: &str) -> ToolResult {
-        let mut state = match ctx.security.lock() {
+        let mut state = match ctx.services.security.lock() {
             Ok(state) => state,
             Err(_) => {
                 return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
@@ -277,7 +277,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
         {
-            let mut state = ctx.security.lock().unwrap();
+            let mut state = ctx.services.security.lock().unwrap();
             let engagement = state.ensure_engagement(&ctx.paths).unwrap();
             let mut scope = Scope::default();
             scope.add("example.com").unwrap();

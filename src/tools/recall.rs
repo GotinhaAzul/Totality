@@ -175,14 +175,13 @@ impl Tool for RecallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::VerifyConfig;
+
     use crate::paths::Paths;
-    use crate::security::SecurityState;
+
     use crate::session::{ArtifactStore, Session, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker};
+
     use serde_json::json;
     use std::sync::{Arc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     fn test_ctx() -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -210,27 +209,12 @@ mod tests {
         artifacts
             .write_named("out-3", "alpha\nbravo\ncharlie\ndelta\n")
             .expect("artifact");
-        let ctx = ToolContext {
-            cwd,
-            path_jail: true,
-            session: Arc::new(Mutex::new(session)),
-            artifacts,
-            cancel: CancellationToken::new(),
-            trust: true,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
+        let ctx = {
+            let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
+            ctx.paths = paths;
+            ctx.artifacts = artifacts;
+            ctx.policy.trust = true;
+            ctx
         };
         (dir, ctx)
     }

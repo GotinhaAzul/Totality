@@ -65,10 +65,10 @@ pub fn format_content(
     before: Option<&str>,
     after: String,
 ) -> Formatted {
-    if !ctx.format_on_edit || after.len() > MAX_BYTES || after.trim().is_empty() {
+    if !ctx.policy.format_on_edit || after.len() > MAX_BYTES || after.trim().is_empty() {
         return Formatted::unchanged(after);
     }
-    let Some(formatter) = formatter_for(path, &ctx.cwd, ctx.trust) else {
+    let Some(formatter) = formatter_for(path, &ctx.cwd, ctx.policy.trust) else {
         return Formatted::unchanged(after);
     };
     match before {
@@ -314,7 +314,7 @@ mod tests {
 
     fn ctx(dir: &Path) -> ToolContext {
         let mut ctx = crate::tools::write::test_context(dir);
-        ctx.format_on_edit = true;
+        ctx.policy.format_on_edit = true;
         ctx
     }
 
@@ -365,7 +365,7 @@ mod tests {
     fn turned_off_or_unknown_files_are_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let mut off = ctx(dir.path());
-        off.format_on_edit = false;
+        off.policy.format_on_edit = false;
         let after = "fn   b() {}\n".to_string();
         let out = format_content(
             &off,

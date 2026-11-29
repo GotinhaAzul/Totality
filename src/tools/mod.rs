@@ -155,7 +155,7 @@ impl ToolResult {
         if self.is_error || crate::tools::hunk::capturing() {
             return self;
         }
-        let Some(verdict) = ctx.lsp.check_edit(ctx, path, &snapshot).await else {
+        let Some(verdict) = ctx.services.lsp.check_edit(ctx, path, &snapshot).await else {
             return self;
         };
         if let Some(regression) = verdict.regression {
@@ -172,35 +172,28 @@ impl ToolResult {
     }
 }
 
-/// Everything a tool may touch. Cloning is cheap; fields are shared.
-#[derive(Clone)]
-pub struct ToolContext {
-    pub cwd: PathBuf,
-    pub path_jail: bool,
-    pub session: SessionHandle,
-    pub artifacts: Arc<ArtifactStore>,
-    pub cancel: CancellationToken,
-    pub trust: bool,
-    pub verify: VerifyConfig,
-    pub profile: String,
-    /// The active model profile's edit format. `read` annotates and `patch`
-    /// accepts anchors only in [`crate::config::EditMode::Hash`].
-    pub edit_mode: crate::config::EditMode,
-    /// Packs active in this context; used to keep the skill index focused.
-    pub packs: Vec<String>,
-    pub reads: Arc<Mutex<ReadTracker>>,
-    pub bg: Arc<Mutex<bg::BgRegistry>>,
-    pub security: Arc<Mutex<SecurityState>>,
-    pub paths: Paths,
+/// Long-lived service handles shared by every tool call in a session.
+#[derive(Clone, Default)]
+pub struct Services {
     /// Shared language-server clients used by `lsp` and post-edit diagnostics.
     pub lsp: Arc<lsp::LspService>,
+    pub bg: Arc<Mutex<bg::BgRegistry>>,
     /// OS sandbox for `bash` and `bg`. `None` means unsandboxed.
     pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
     /// How images reach the model; `read` uses it for image files.
     pub vision: Arc<crate::media::VisionSettings>,
-    /// Result caps for this turn. Tools that size their own output fit it
-    /// within [`crate::context::ResultCaps::tool_budget`].
-    pub caps: crate::context::ResultCaps,
+    pub reads: Arc<Mutex<ReadTracker>>,
+    pub security: Arc<Mutex<SecurityState>>,
+}
+
+/// Config-derived switches that shape how tools behave for a turn.
+#[derive(Clone, Default)]
+pub struct ToolPolicy {
+    pub trust: bool,
+    pub verify: VerifyConfig,
+    /// The active model profile's edit format. `read` annotates and `patch`
+    /// accepts anchors only in [`crate::config::EditMode::Hash`].
+    pub edit_mode: crate::config::EditMode,
     /// Format edited content with the project's formatter (`[format] on_edit`).
     pub format_on_edit: bool,
     /// The `yolo` permission mode is active: `bash` and `bg` skip the
@@ -208,7 +201,53 @@ pub struct ToolContext {
     pub unrestricted: bool,
 }
 
+/// Everything a tool may touch. Cloning is cheap; fields are shared.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub path_jail: bool,
+    pub paths: Paths,
+    pub session: SessionHandle,
+    pub artifacts: Arc<ArtifactStore>,
+    pub cancel: CancellationToken,
+    /// Result caps for this turn. Tools that size their own output fit it
+    /// within [`crate::context::ResultCaps::tool_budget`].
+    pub caps: crate::context::ResultCaps,
+    /// Packs active in this context; used to keep the skill index focused.
+    pub packs: Vec<String>,
+    pub services: Services,
+    pub policy: ToolPolicy,
+}
+
 impl ToolContext {
+    /// A test fixture context rooted at `cwd` that shares `session`.
+    ///
+    /// Defaults match the common test literals: the path jail is on, no packs
+    /// or caps, and services and policy are fresh. Callers override the
+    /// fields their fixture customizes.
+    pub fn for_dir(cwd: PathBuf, session: SessionHandle) -> Self {
+        let paths = Paths {
+            config_dir: cwd.join(".tot-config"),
+            data_dir: cwd.join(".tot-data"),
+            cwd: cwd.clone(),
+            project_id: "test".into(),
+            sessions_dir_override: None,
+            home_dir: None,
+        };
+        Self {
+            cwd,
+            path_jail: true,
+            paths,
+            session,
+            artifacts: Arc::new(ArtifactStore::ephemeral()),
+            cancel: CancellationToken::new(),
+            caps: Default::default(),
+            packs: Vec::new(),
+            services: Services::default(),
+            policy: ToolPolicy::default(),
+        }
+    }
+
     /// Resolve a path against the working directory and enforce the jail.
     pub fn resolve(&self, path: &str) -> Result<PathBuf, ToolResult> {
         if path.trim().is_empty() {

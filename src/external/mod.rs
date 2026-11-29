@@ -175,7 +175,7 @@ impl ExternalTool {
             probe.push(' ');
             probe.push_str(&value);
         }
-        let security = match ctx.security.lock() {
+        let security = match ctx.services.security.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -689,10 +689,10 @@ fn stderr_snippet(output: &RunOutput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::VerifyConfig;
+
     use crate::security::SecurityState;
     use crate::session::{Session, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker};
+
     use std::sync::Mutex;
 
     const TARGET_SCHEMA: &str =
@@ -742,28 +742,13 @@ mod tests {
         };
         let session = Session::create(&paths, header, true).unwrap();
         let artifacts = session.artifacts.clone();
-        ToolContext {
-            cwd: dir.to_path_buf(),
-            path_jail: false,
-            session: Arc::new(Mutex::new(session)),
-            artifacts,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            trust: true,
-            verify: VerifyConfig::default(),
-            profile: "full".to_string(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(security)),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-        }
+        let mut ctx = ToolContext::for_dir(dir.to_path_buf(), Arc::new(Mutex::new(session)));
+        ctx.path_jail = false;
+        ctx.artifacts = artifacts;
+        ctx.paths = paths;
+        ctx.policy.trust = true;
+        ctx.services.security = Arc::new(Mutex::new(security));
+        ctx
     }
 
     #[test]
