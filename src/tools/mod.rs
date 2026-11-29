@@ -4,7 +4,9 @@
 
 pub mod attack_path;
 pub mod bash;
+pub mod bash_intent;
 pub mod bg;
+pub mod changes;
 pub mod detect;
 pub mod edit;
 pub mod encoding;

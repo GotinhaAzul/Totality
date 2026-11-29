@@ -70,8 +70,22 @@ pub(crate) fn build_system_prompt_with_agents(
     } else {
         ""
     };
+    // Name the file tools the profile has, so bash is the tool for running
+    // programs rather than the default for reading files.
+    let file_tools: Vec<&str> = ["read", "grep", "glob"]
+        .into_iter()
+        .filter(|name| has(name))
+        .collect();
+    let inspect = match (file_tools.as_slice(), has("bash")) {
+        ([], _) => "Inspect before acting".to_string(),
+        (tools, true) => format!(
+            "Inspect before acting. Use {} for files and bash for running programs",
+            tools.join(", ")
+        ),
+        (tools, false) => format!("Inspect before acting with {}", tools.join(", ")),
+    };
     out.push_str(&format!(
-        "- Inspect before acting. Use read, grep, glob, and bash to establish facts; never invent file contents, test results, or citations.{repo_hint}\n\
+        "- {inspect}; never invent file contents, test results, or citations.{repo_hint}\n\
          - Every tool error names the next action. Follow it; do not repeat the same failing call.\n\
          - Keep tool arguments small and targeted. Prefer one precise call over broad scanning.\n"
     ));
