@@ -924,10 +924,33 @@ form. `tot doctor` prints both sizes.
   discarded; content hashing, unlike stat stamps, keeps chained undos working.
   Undo records its own `fs-change`, so verify and review gates see it. Previous
   files over 4 MB or not text are not snapshotted and undo says why. Before a
-  destructive `bash` command (`rm`, `mv`, `find -delete`, `truncate`, a `>`
-  redirection) the named files are snapshotted into the same store, and the
-  command's result lists them; undo and `/rewind` restore them even though the
-  command ran outside the write path. `git clean` is not parsed.
+  `bash` command that names files it deletes or rewrites (`rm`, `mv`, `cp`,
+  `find -delete`, `truncate`, `tee`, a `>` redirection, and the in-place
+  editors `sed -i`, `perl -i`, `ruby -i`) the named files are snapshotted into
+  the same store, and the command's result lists them; undo and `/rewind`
+  restore them even though the command ran outside the write path. `git clean`
+  is not parsed.
+- A `bash` command that is not read-only (`policy::command::reads_only`) also
+  has the workspace compared before and after it runs (`tools/changes.rs`): in
+  a repository, `git status` plus the size and mtime of each listed path, with
+  a HEAD move adding the files it rewrote; elsewhere a bounded walk that skips
+  hidden paths, build output, and tool caches. Every changed file no snapshot
+  covers gets an `fs-change` entry with `bash` and `observed` set, and the
+  result says `[changed] ...`. Those entries make the verify gate, the review
+  nudge, and stall detection see a script or generator the way they see an
+  `edit`. They carry no snapshot, so undo and `/rewind` refuse to rewrite them
+  (a file the command created can still be deleted). A commit, `git add`, or
+  an identical rewrite of a snapshotted file is not a change. Like snapshot
+  entries, observed entries do not count toward the plan gate's file count.
+- `bash` results carry `details.native`, the native tools a command only
+  duplicated (`tools/bash_intent.rs`: `cat`/`head`/`sed -n` are `read`,
+  `grep`/`rg` are `grep`, `find`/`fd` are `glob`, a heredoc or `echo` into a
+  file is `write`, `sed -i` or an interpreter one-liner that writes is
+  `edit`). When those tools are active, the result gets a note naming them,
+  at most twice a turn; the `shell` profile never sees it. A plain read with no
+  pipe, run alone or beside other reads and `cd`/`ls`/`echo`, whose whole
+  output reached the model (no bash preview cut, no result cap) credits those
+  lines to the read-before-edit guard exactly as `read` would.
 - `bash` uses `bash -c` (not a login shell: the user's profile is not sourced;
   set `BASH_ENV` to source a file), captures stdout/stderr separately, caps
   output, and kills the process group on timeout. Every agent-run command

@@ -155,6 +155,15 @@ impl BashTool {
         // `undo` and `/rewind` can bring the files back even though the
         // change happens outside the harness's own write path.
         let snapshots = crate::tools::undo::bash_snapshots(ctx, &command);
+        // Anything else it writes is found by comparing the workspace before
+        // and after, so the verify gate and review see a `python` script or
+        // a code generator the same way they see an `edit`.
+        let reads_only = crate::policy::command::reads_only(&command);
+        let watch = if reads_only {
+            None
+        } else {
+            crate::tools::changes::WorkspaceWatch::capture(&ctx.cwd)
+        };
 
         if ctx.is_cancelled() {
             return cancelled_result();
@@ -230,22 +239,72 @@ impl BashTool {
         let (stdout, stderr) = tokio::join!(collect(stdout_task), collect(stderr_task));
         let exit_code = status.and_then(|status| status.code());
 
-        let body = render_preview(&stdout, &stderr);
+        let (body, shown_whole) = render_preview(&stdout, &stderr);
         let mut details = json!({
             "exit_code": exit_code,
             "timed_out": timed_out,
             "cancelled": cancelled,
         });
+        let natives = crate::tools::bash_intent::classify(&command);
+        if !natives.is_empty() {
+            details["native"] = json!(
+                natives
+                    .iter()
+                    .map(|native| native.tool())
+                    .collect::<Vec<_>>()
+            );
+        }
+        // A plain `cat`/`head`/`sed -n` whose whole output reached the result
+        // showed the model those lines, like a `read`. The run loop credits
+        // them to the read-before-edit guard once the result cap is known.
+        if reads_only && shown_whole && exit_code == Some(0) && !timed_out && !cancelled {
+            let credits = read_credits(ctx, &cwd, &command);
+            if !credits.is_empty() {
+                details["read_credit"] = json!(credits);
+            }
+        }
         let mut snapshot_note = String::new();
-        if !snapshots.is_empty() {
-            let entries = crate::tools::undo::bash_change_entries(&snapshots);
-            if !entries.is_empty() {
-                let names: Vec<&str> = entries
+        let mut entries = crate::tools::undo::bash_change_entries(&snapshots);
+        let mut observed_note = String::new();
+        if let Some(watch) = &watch {
+            let covered: Vec<&str> = snapshots
+                .iter()
+                .map(|snapshot| snapshot.display.as_str())
+                .collect();
+            let observed = observed_entries(ctx, watch, &covered);
+            if !observed.is_empty() {
+                let names: Vec<&str> = observed
                     .iter()
                     .take(5)
                     .filter_map(|entry| entry.get("path").and_then(Value::as_str))
                     .collect();
-                let more = entries.len().saturating_sub(names.len());
+                let more = observed.len().saturating_sub(names.len());
+                let more = if more > 0 {
+                    format!(", and {more} more")
+                } else {
+                    String::new()
+                };
+                observed_note = format!(
+                    "[changed] this command changed {} file(s): {}{more}. They count as edits for verify and review. Undo can delete a file it created but cannot restore one it rewrote.\n",
+                    observed.len(),
+                    names.join(", ")
+                );
+                entries.extend(observed);
+            }
+        }
+        if !entries.is_empty() {
+            let snapshotted = entries
+                .iter()
+                .filter(|entry| entry.get("observed").is_none())
+                .count();
+            if snapshotted > 0 {
+                let names: Vec<&str> = entries
+                    .iter()
+                    .filter(|entry| entry.get("observed").is_none())
+                    .take(5)
+                    .filter_map(|entry| entry.get("path").and_then(Value::as_str))
+                    .collect();
+                let more = snapshotted.saturating_sub(names.len());
                 let more = if more > 0 {
                     format!(", and {more} more")
                 } else {
@@ -258,7 +317,7 @@ impl BashTool {
                 };
                 snapshot_note = format!(
                     "[snapshot] saved {} file(s) before this command: {}{more}{limit}. If it deleted or overwrote something you need, undo restores it and /rewind brings it back.\n",
-                    entries.len(),
+                    snapshotted,
                     names.join(", ")
                 );
             }
@@ -291,6 +350,7 @@ impl BashTool {
             true
         };
         content.push_str(&snapshot_note);
+        content.push_str(&observed_note);
         content.push_str(&body);
 
         ToolResult {
@@ -437,7 +497,81 @@ pub(crate) async fn collect(task: ReaderTask) -> Vec<u8> {
     }
 }
 
-fn render_preview(stdout: &[u8], stderr: &[u8]) -> String {
+/// `details.session` entries for files the command changed that no
+/// snapshot covers (`covered` names the snapshotted paths). They carry no snapshot, so undo refuses to rewrite them;
+/// a file the command created can still be deleted.
+fn observed_entries(
+    ctx: &ToolContext,
+    watch: &crate::tools::changes::WorkspaceWatch,
+    covered: &[&str],
+) -> Vec<Value> {
+    let root = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let mut out = Vec::new();
+    for change in watch.changes() {
+        let display = change
+            .path
+            .strip_prefix(&root)
+            .map(|relative| relative.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| crate::tools::display_path(&ctx.cwd, &change.path));
+        // A snapshotted path already has its entry, or was rewritten with the
+        // same bytes and is no change at all.
+        if covered.contains(&display.as_str()) {
+            continue;
+        }
+        let after = if change.removed {
+            crate::tools::undo::content_hash(b"")
+        } else {
+            match std::fs::read(&change.path) {
+                Ok(bytes) => crate::tools::undo::content_hash(&bytes),
+                Err(_) => continue,
+            }
+        };
+        let mut entry = json!({
+            "kind": "fs-change",
+            "path": display,
+            "bash": true,
+            "observed": true,
+            "removed": change.removed,
+            "after_sha256": after,
+        });
+        if change.created {
+            entry["created"] = json!(true);
+        } else {
+            entry["snapshot_error"] =
+                json!("a bash command changed it without naming it, so no snapshot was taken");
+        }
+        out.push(entry);
+    }
+    out
+}
+
+/// `[{path, start, end}]` for the files a plain read printed, resolved
+/// against the command's directory and the session's path jail.
+fn read_credits(ctx: &ToolContext, cwd: &Path, command: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for read in crate::tools::bash_intent::plain_reads(command) {
+        let joined = cwd.join(&read.path);
+        let Ok(path) = ctx.resolve(&joined.to_string_lossy()) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let total = crate::tools::read::line_count(&String::from_utf8_lossy(&bytes));
+        let (start, end) = read.lines.resolve(total).unwrap_or((0, 0));
+        out.push(json!({
+            "path": path.to_string_lossy(),
+            "start": start,
+            "end": end,
+            "total": total,
+        }));
+    }
+    out
+}
+
+/// The result body, and whether it holds the whole output (nothing dropped
+/// by the capture or the preview).
+fn render_preview(stdout: &[u8], stderr: &[u8]) -> (String, bool) {
     let mut body = String::new();
     // Color codes and redrawn progress lines are noise for the model.
     let stdout = String::from_utf8_lossy(stdout);
@@ -461,11 +595,15 @@ fn render_preview(stdout: &[u8], stderr: &[u8]) -> String {
     if body.is_empty() {
         body.push_str("(no output)\n");
     }
-    head_and_tail(
+    let preview = head_and_tail(
         &body,
         PREVIEW_HEAD_BYTES,
         MAX_PREVIEW_BYTES - PREVIEW_HEAD_BYTES,
-    )
+    );
+    // The preview bound is far below the capture bound, so an untouched
+    // preview is also an untouched capture.
+    let whole = preview == body;
+    (preview, whole)
 }
 
 #[cfg(test)]

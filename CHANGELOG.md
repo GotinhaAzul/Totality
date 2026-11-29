@@ -23,6 +23,32 @@ release may change defaults when the change is called out below.
   `warn` only advises, and matches already in the file are ignored. `tot bonk list --json`,
   `check`, and `resolve` let another agent do the distill step.
 
+### Changed
+
+- The TUI says each thing once. The status line keeps the directory, branch,
+  model, and context (`1.5k/131k`, coloured only past 70%) and drops what is
+  at its default: `no git`, the default profile, `tools:native`, the session
+  id, and the context gauge. The footer row folds away unless it carries a
+  notice, a question, or a non-default permission mode; the always-on key
+  hints are gone (they live in `/help`). The welcome card no longer repeats
+  the model, context, and directory, and lists only what needs attention
+  (login, a guessed window, verify not configured). A session warning shows
+  once in the transcript instead of also filling the footer.
+- File work done through `bash` no longer slips past the gates. A file a
+  command changes without naming it (a script, a generator, `dd`,
+  `git checkout -- file`) is found by comparing the workspace before and after
+  the command and recorded as an `fs-change`, so the verify gate and review
+  nudge fire; before, a `sed -i` or a Python one-liner let a turn settle with
+  no verify. `sed -i`, `perl -i`, `ruby -i`, `tee`, and `cp` destinations are
+  now snapshotted first, so `undo` and `/rewind` restore them.
+- A plain `cat`, `head`, `tail`, or `sed -n` whose whole output reached the
+  model counts as a read for the read-before-edit guard.
+- A `bash` result whose command only did what `read`, `grep`, `glob`, `write`,
+  or `edit` does names that tool (at most twice a turn, only when it is
+  active) and records it as `details.native` in the session. The system
+  prompt now says to use the file tools for files and `bash` for running
+  programs.
+
 ## [0.4.0] - 2026-11-27
 
 A minor release bundling the interface and interaction work merged since

@@ -40,7 +40,6 @@ fn header(model: &str, session: &str) -> HeaderData {
         session: session.into(),
         trust: true,
         window_guess: false,
-        verify_off: false,
     }
 }
 
@@ -112,7 +111,14 @@ fn header_at_120_contains_cwd_model_and_context() {
         !text.contains("940/1000"),
         "raw cache counts are gone:\n{text}"
     );
-    assert!(text.contains("▰"), "context gauge missing:\n{text}");
+    assert!(
+        !text.contains("abcdef12"),
+        "session id is not chrome:\n{text}"
+    );
+    assert!(
+        !text.contains("no git"),
+        "a missing repo goes unsaid:\n{text}"
+    );
 }
 
 #[test]
@@ -1488,12 +1494,13 @@ async fn a_pending_question_takes_over_the_bottom_of_the_screen() {
 }
 
 #[tokio::test]
-async fn a_finished_turn_says_it_is_the_users_turn() {
+async fn an_idle_footer_folds_away() {
     let (_dir, mut app) = test_app().await;
+    app.notice = None;
     app.turn_done = true;
-    let footer = app.footer();
-    assert!(footer.status.contains("your turn"), "{}", footer.status);
-    assert!(!footer.status_badge);
+    assert!(app.footer().is_empty(), "{:?}", app.footer());
+    app.turn_active = true;
+    assert!(app.footer().is_empty(), "{:?}", app.footer());
 }
 
 #[test]

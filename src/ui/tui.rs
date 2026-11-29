@@ -208,10 +208,6 @@ Hold Shift while dragging to select text ([ui] mouse = false disables
 mouse capture), /copy copies the last answer, and /scrollback writes the
 transcript to the terminal's own scrollback.";
 
-/// Footer hints while idle.
-const HINTS: &str =
-    "⇧enter newline · ctrl+r history · ctrl+t thinking · ctrl+o tool output · pgup scroll";
-
 /// Shortest gap between two frames while output streams (~60 fps). Input
 /// events draw immediately.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -603,7 +599,6 @@ impl App {
             session: short_session_id(&session_id),
             trust,
             window_guess: !runtime.core.effective_window().1.is_reliable(),
-            verify_off: config.verify.steps.is_empty(),
         };
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let profile_override = !config.profile_name.trim().is_empty();
@@ -1002,7 +997,11 @@ impl App {
         for warning in &warnings[self.warnings_seen..] {
             self.transcript
                 .push_note("session warning", warning.clone(), false);
-            self.set_notice(warning.clone(), Role::Warning);
+            // The note is on screen at the bottom; repeat it only when the
+            // reader is scrolled away and would miss it.
+            if !self.transcript.follow {
+                self.set_notice("new session warning · End to see it", Role::Warning);
+            }
         }
         self.warnings_seen = warnings.len();
     }
@@ -1036,34 +1035,39 @@ impl App {
         let core = &runtime.core;
         let (window_size, source) = core.effective_window();
         self.header.window_guess = !source.is_reliable();
-        let model = if core.logged_in() {
-            (core.provider.model().to_string(), false)
-        } else {
-            ("not logged in · run /login".to_string(), true)
-        };
-        let window = if source.is_reliable() {
-            format!("{} context", crate::ui::widgets::format_tokens(window_size))
-        } else {
-            format!(
-                "{} context · {}",
-                crate::ui::widgets::format_tokens(window_size),
-                source.label()
-            )
-        };
-        let rows = vec![
-            ("model".to_string(), model.0, model.1),
-            ("context".to_string(), window, !source.is_reliable()),
-            (
-                "cwd".to_string(),
-                crate::ui::widgets::display_cwd(&core.paths.cwd.display().to_string()),
+        // The status line already names the model, context, and directory;
+        // the card adds only what needs attention.
+        let mut rows = Vec::new();
+        if !core.logged_in() {
+            rows.push((
+                "login".to_string(),
+                "not logged in · run /login".to_string(),
+                true,
+            ));
+        }
+        if !source.is_reliable() {
+            rows.push((
+                "context".to_string(),
+                format!(
+                    "{} context is a guess · {}",
+                    crate::ui::widgets::format_tokens(window_size),
+                    source.label()
+                ),
+                true,
+            ));
+        }
+        if core.config.verify.steps.is_empty() {
+            rows.push((
+                "verify".to_string(),
+                "verify not configured · /verify to set it up".to_string(),
                 false,
-            ),
-        ];
+            ));
+        }
         self.transcript.set_banner(Some(render::Block {
             kind: render::BlockKind::Banner {
                 title: format!("Totality {}", env!("CARGO_PKG_VERSION")),
                 rows,
-                hint: "/help commands  ·  /model switch model  ·  /resume past sessions".into(),
+                hint: "/help for commands".into(),
             },
             ts: None,
         }));
@@ -1192,13 +1196,14 @@ impl App {
         } else if blocked {
             "keys answer the question above · the agent waits for you"
         } else if busy {
-            "the agent is working · Enter queues a message for it · Esc interrupts"
+            "Enter queues a message · Esc interrupts"
         } else if self.switching.is_some() {
-            "switching · type ahead, Enter sends when ready"
+            "type ahead · Enter sends when ready"
         } else {
-            "ask anything · @file attaches · / for commands · tab completes"
+            "ask anything · / for commands"
         });
         let text_width = size.width.saturating_sub(render::PROMPT_WIDTH + 1) as usize;
+        let footer = self.footer();
         let rects = render::split_with(
             Rect::new(0, 0, size.width, size.height),
             render::LayoutSpec {
@@ -1206,6 +1211,7 @@ impl App {
                 debug_lines: debug_lines.len(),
                 activity: activity.is_some(),
                 plan_rows: render::plan_rows(&plan),
+                footer: !footer.is_empty(),
             },
         );
         self.transcript
@@ -1235,7 +1241,6 @@ impl App {
             .input
             .completion_index
             .min(completions.len().saturating_sub(1));
-        let footer = self.footer();
         let header = self.header.clone();
         let modal = self.modal.as_ref();
         let transcript = &self.transcript;
@@ -1285,30 +1290,18 @@ impl App {
                 notice_role: Role::Warning,
             };
         }
-        let (status, status_role) = match self.permission_status() {
-            Some(status) => status,
-            None if self.turn_active => ("working".into(), Role::Moon),
-            None if self.turn_done => ("✓ your turn".into(), Role::Success),
-            None => (String::new(), Role::Muted),
-        };
-        let hints = if !self.transcript.follow {
-            // End edits a non-empty prompt, so name the key that works now.
-            if self.input.is_empty() {
-                "End to return to the bottom · wheel/pgup/pgdn scroll".to_string()
-            } else {
-                "Ctrl+End to return to the bottom · wheel/pgup/pgdn scroll".to_string()
-            }
-        } else if self.turn_active {
-            "enter queue a message · esc interrupt · ctrl+o tool output · pgup scroll".to_string()
-        } else {
-            HINTS.to_string()
-        };
+        // Otherwise the footer speaks only when something is off the default:
+        // a notice or a permission mode. Key help lives in /help, progress
+        // in the activity line, and scrolling in the transcript's badge.
+        let (status, status_role) = self
+            .permission_status()
+            .unwrap_or((String::new(), Role::Muted));
         let (notice, notice_role) = match &self.notice {
             Some((text, role, _)) => (Some(text.clone()), *role),
             None => (None, Role::Warning),
         };
         FooterData {
-            hints,
+            hints: String::new(),
             hints_role: Role::Muted,
             status,
             status_role,

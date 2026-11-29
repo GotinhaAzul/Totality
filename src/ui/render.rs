@@ -1756,27 +1756,15 @@ fn banner_lines(
     )]));
     lines.push(Line::raw(""));
 
-    // Facts on one line when they fit, one per line when they do not.
-    let fact = |value: &str, warn: bool, room: usize| {
-        Span::styled(
-            clip_end(value, room.max(1)),
-            theme.style(if warn { Role::Warning } else { Role::Fg }),
-        )
-    };
-    let dot = || Span::styled("  ·  ", theme.style(Role::Muted));
-    let mut joined = Vec::new();
-    for (index, (_, value, warn)) in rows.iter().enumerate() {
-        if index > 0 {
-            joined.push(dot());
-        }
-        joined.push(fact(value, *warn, usize::MAX));
+    // Only what needs attention reaches the card, one fact per line.
+    for (_, value, warn) in rows {
+        lines.push(center(vec![Span::styled(
+            clip_end(value, width.saturating_sub(2).max(1)),
+            theme.style(if *warn { Role::Warning } else { Role::Muted }),
+        )]));
     }
-    if span_width(&joined) + 2 <= width {
-        lines.push(center(joined));
-    } else {
-        for (_, value, warn) in rows {
-            lines.push(center(vec![fact(value, *warn, width.saturating_sub(2))]));
-        }
+    if !rows.is_empty() {
+        lines.push(Line::raw(""));
     }
     if !hint.is_empty() {
         lines.push(center(vec![Span::styled(
@@ -1938,13 +1926,15 @@ pub struct LayoutSpec {
     pub debug_lines: usize,
     pub activity: bool,
     pub plan_rows: usize,
+    /// The footer has a notice, a question, or a mode to show.
+    pub footer: bool,
 }
 
 /// Plan rows shown above the input at most.
 pub const PLAN_MAX_ROWS: usize = 6;
 
 /// Split the screen top to bottom: transcript, activity line, plan, input,
-/// optional debug panel, info bar, and footer.
+/// optional debug panel, info bar, and (when it has something) the footer.
 pub fn split(area: Rect, input_lines: usize, debug_lines: usize) -> LayoutRects {
     split_with(
         area,
@@ -1968,6 +1958,7 @@ pub fn split_with(area: Rect, spec: LayoutSpec) -> LayoutRects {
     // The activity line sits under a blank spacer so it never touches text.
     let activity_height = if spec.activity { 2 } else { 0 };
     let plan_height = spec.plan_rows.min(PLAN_MAX_ROWS) as u16;
+    let footer_height = u16::from(spec.footer);
     let chunks = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(activity_height),
@@ -1975,7 +1966,7 @@ pub fn split_with(area: Rect, spec: LayoutSpec) -> LayoutRects {
         Constraint::Length(input_height),
         Constraint::Length(debug_height),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(footer_height),
     ])
     .split(area);
     let mut activity = chunks[1];
@@ -2040,6 +2031,7 @@ impl Scene<'_> {
             debug_lines: self.debug_lines.len(),
             activity: self.activity.is_some(),
             plan_rows: plan_rows(&self.plan),
+            footer: !self.footer.is_empty(),
         }
     }
 }

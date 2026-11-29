@@ -2610,6 +2610,77 @@ struct BufferedCall {
     notes: Vec<String>,
 }
 
+/// Native-tool notes on `bash` results per turn.
+const BASH_NATIVE_NOTES: u32 = 2;
+
+/// The note for a `bash` result whose command only did what active native
+/// tools do (`details.native`, from [`crate::tools::bash_intent::classify`]).
+fn bash_native_note(details: Option<&Value>, active: &[&str]) -> Option<String> {
+    use crate::tools::bash_intent::Native;
+    let natives: Vec<Native> = details?
+        .get("native")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|name| {
+            [
+                Native::Read,
+                Native::Grep,
+                Native::Glob,
+                Native::Write,
+                Native::Edit,
+            ]
+            .into_iter()
+            .find(|native| native.tool() == name)
+        })
+        .filter(|native| active.contains(&native.tool()))
+        .collect();
+    if natives.is_empty() {
+        return None;
+    }
+    let tools: Vec<&str> = natives.iter().map(|native| native.tool()).collect();
+    let reasons: Vec<&str> = natives.iter().map(|native| native.reason()).collect();
+    Some(format!(
+        "note: this command only did what {} does; call it directly next time ({}). Keep bash for builds, tests, git, and scripts.",
+        tools.join(" and "),
+        reasons.join("; ")
+    ))
+}
+
+/// Credit the read-before-edit guard with the lines a plain bash read
+/// printed (`details.read_credit`, from the bash tool).
+fn credit_bash_reads(ctx: &crate::tools::ToolContext, details: Option<&Value>) {
+    let Some(credits) = details
+        .and_then(|details| details.get("read_credit"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut reads = crate::tools::write::lock_reads(ctx);
+    for credit in credits {
+        let Some(path) = credit.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = std::path::Path::new(path);
+        let number = |key: &str| {
+            credit
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let Some(stamp) = crate::tools::FileStamp::stamp_for(path) else {
+            continue;
+        };
+        let (start, end, total) = (number("start"), number("end"), number("total"));
+        if start == 0 {
+            reads.record_empty(path, stamp, total);
+        } else {
+            reads.record_range(path, stamp, total, start, end);
+        }
+    }
+}
+
 fn is_file_mutation(name: &str) -> bool {
     matches!(name, "edit" | "patch" | "write")
 }
@@ -3711,6 +3782,17 @@ async fn execute_batch(
             }
         }
 
+        // A command that only did what a native tool does gets a short note
+        // naming it, twice a turn at most.
+        if executed
+            && call.name == "bash"
+            && progress.bash_native_notes < BASH_NATIVE_NOTES
+            && let Some(note) = bash_native_note(result.details.as_ref(), &active)
+        {
+            progress.bash_native_notes += 1;
+            result.content.push_str(&format!("\n\n{note}"));
+        }
+
         let evidence_output = result.content.clone();
         if let Some(note) = routed_note {
             result.content = format!("{note}\n{}", result.content);
@@ -3785,6 +3867,11 @@ async fn execute_batch(
                     crate::tools::write::lock_reads(&ctx).mark_result_truncated(&resolved);
                 }
             }
+        }
+        // A plain `cat`/`head`/`sed -n` through bash showed the model those
+        // lines, like a `read`, when the whole output reached it.
+        if call.name == "bash" && !capped.truncated {
+            credit_bash_reads(&ctx, result.details.as_ref());
         }
         batch_chars += capped.content.chars().count();
         if result.is_error {

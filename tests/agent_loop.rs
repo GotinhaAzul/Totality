@@ -6993,6 +6993,150 @@ async fn cancelling_during_a_tool_keeps_the_queued_message_for_the_prompt() {
     );
 }
 
+/// A profile with bash, the file tools, and a passing verify step.
+fn bash_and_verify_config() -> Config {
+    let mut config = base_config();
+    config.profiles.get_mut("test").expect("test profile").tools =
+        ["bash", "read", "edit", "write", "verify"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    config.verify = VerifyConfig {
+        steps: vec![VerifyStep {
+            name: "noop".into(),
+            command: vec!["true".into()],
+            timeout_secs: 5,
+        }],
+        ..Default::default()
+    };
+    config
+}
+
+#[tokio::test]
+async fn a_file_bash_writes_without_naming_it_still_needs_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            // `dd of=` is no command the snapshot parser names.
+            tool_script(
+                "bash",
+                json!({"command": "printf 'two\\n' | dd of=a.txt status=none"}),
+            ),
+            text_script("changed it"),
+            tool_script("verify", json!({})),
+            text_script("verified"),
+        ],
+        bash_and_verify_config(),
+    );
+    let (outcome, _) = run(&harness, "change a.txt").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "two\n"
+    );
+    let first = &tool_results(&harness.session)[0];
+    assert!(
+        first.contains("[changed] this command changed 1 file(s): a.txt"),
+        "{first}"
+    );
+    let session = harness.session.lock().unwrap();
+    let entries = session.branch_entries();
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Custom(custom) if custom.kind == "fs-change"
+                && custom.payload.get("path").and_then(|v| v.as_str()) == Some("a.txt")
+                && custom.payload.get("observed").and_then(|v| v.as_bool()) == Some(true)
+        )),
+        "the bash write must be recorded as a file change"
+    );
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::User(user) if user.content.contains("verify gate")
+        )),
+        "settling after a bash write must ask for verify"
+    );
+}
+
+#[tokio::test]
+async fn a_plain_bash_read_counts_for_the_read_first_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "cat a.txt"})),
+            tool_script(
+                "edit",
+                json!({"path": "a.txt", "old": "two", "new": "three"}),
+            ),
+            tool_script("verify", json!({})),
+            text_script("done"),
+        ],
+        bash_and_verify_config(),
+    );
+    let (outcome, _) = run(&harness, "make the change").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    let results = tool_results(&harness.session);
+    assert!(
+        results[0].contains("note: this command only did what read does"),
+        "{}",
+        results[0]
+    );
+    assert!(!results[1].contains("READ_FIRST"), "{}", results[1]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\nthree\n"
+    );
+}
+
+#[tokio::test]
+async fn a_filtered_bash_read_does_not_count_as_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "cat a.txt | grep one"})),
+            tool_script(
+                "edit",
+                json!({"path": "a.txt", "old": "two", "new": "three"}),
+            ),
+            text_script("blocked"),
+        ],
+        bash_and_verify_config(),
+    );
+    let (outcome, _) = run(&harness, "make the change").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    let result = last_tool_result(&harness.session);
+    assert!(result.contains("READ_FIRST"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[tokio::test]
+async fn the_native_tool_note_is_left_out_when_the_tool_is_not_active() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "cat a.txt"})),
+            text_script("read it"),
+        ],
+        &["bash"],
+    );
+    let (outcome, _) = run(&harness, "show a.txt").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    let result = last_tool_result(&harness.session);
+    assert!(!result.contains("note: this command"), "{result}");
+}
+
 fn bonk_hits(session: &SessionHandle) -> Vec<serde_json::Map<String, serde_json::Value>> {
     let session = session.lock().unwrap();
     session
