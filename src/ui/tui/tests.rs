@@ -76,18 +76,29 @@ fn draw_scene(width: u16, height: u16, header: HeaderData, theme: Theme) -> Term
 }
 
 fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-    let buffer = terminal.backend().buffer();
-    let area = *buffer.area();
-    let mut out = String::new();
-    for y in 0..area.height {
-        for x in 0..area.width {
-            if let Some(cell) = buffer.cell((x, y)) {
-                out.push_str(cell.symbol());
-            }
-        }
-        out.push('\n');
+    crate::ui::buffer_text(terminal)
+}
+
+/// Paths for a throwaway project with a `work` directory.
+fn project_paths(dir: &std::path::Path) -> crate::paths::Paths {
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    crate::paths::Paths {
+        config_dir: dir.join("config"),
+        data_dir: dir.join("data"),
+        cwd,
+        project_id: "test".into(),
+        sessions_dir_override: None,
+        home_dir: None,
     }
-    out
+}
+
+fn ui_options() -> UiOptions {
+    UiOptions {
+        no_color: true,
+        trust: false,
+        skills: SkillIndex::bundled(),
+    }
 }
 
 #[test]
@@ -232,16 +243,7 @@ async fn sized_model_endpoint(models: &[(&str, u64)]) -> String {
 #[tokio::test]
 async fn switching_models_reprobes_the_context_window() {
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let paths = crate::paths::Paths {
-        config_dir: dir.path().join("config"),
-        data_dir: dir.path().join("data"),
-        cwd,
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
+    let paths = project_paths(dir.path());
     let base = sized_model_endpoint(&[("small", 8192), ("big", 131072)]).await;
     let mut config = Config::builtin();
     config.model.endpoint = base;
@@ -256,15 +258,7 @@ async fn switching_models_reprobes_the_context_window() {
     )
     .await
     .unwrap();
-    let mut app = App::new(
-        runtime,
-        UiOptions {
-            no_color: true,
-            trust: false,
-            skills: SkillIndex::bundled(),
-        },
-    )
-    .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
     assert_eq!(app.header.window, 8192);
     // The session header records all four context values.
     let header = app
@@ -309,17 +303,7 @@ impl App {
     /// The transcript as plain text, laid out at 100 columns.
     fn transcript_text(&mut self) -> String {
         self.transcript.prepare(100, &self.theme, false);
-        self.transcript
-            .lines()
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(self.transcript.lines())
     }
 }
 
@@ -425,11 +409,7 @@ async fn tab_completes_commands_arguments_and_paths() {
     let runtime = app::create_runtime(config, paths.clone(), RuntimeOptions::default())
         .await
         .unwrap();
-    let options = || UiOptions {
-        no_color: true,
-        trust: false,
-        skills: SkillIndex::bundled(),
-    };
+    let options = ui_options;
     let mut app = App::new(runtime, options()).unwrap();
     app.completion.completion_sources.files = Arc::new(complete::index_files(&cwd));
     let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
@@ -520,16 +500,7 @@ async fn tab_completes_commands_arguments_and_paths() {
 
 async fn test_app() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let paths = crate::paths::Paths {
-        config_dir: dir.path().join("config"),
-        data_dir: dir.path().join("data"),
-        cwd,
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
+    let paths = project_paths(dir.path());
     let mut config = Config::builtin();
     config.model.endpoint = model_endpoint(&["m"]).await;
     config.model.model = "m".into();
@@ -543,15 +514,7 @@ async fn test_app() -> (tempfile::TempDir, App) {
     )
     .await
     .unwrap();
-    let app = App::new(
-        runtime,
-        UiOptions {
-            no_color: true,
-            trust: false,
-            skills: SkillIndex::bundled(),
-        },
-    )
-    .unwrap();
+    let app = App::new(runtime, ui_options()).unwrap();
     (dir, app)
 }
 
@@ -1013,16 +976,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
 #[tokio::test]
 async fn new_and_resume_switch_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let paths = crate::paths::Paths {
-        config_dir: dir.path().join("config"),
-        data_dir: dir.path().join("data"),
-        cwd,
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
+    let paths = project_paths(dir.path());
     let base = model_endpoint(&["m"]).await;
     let mut config = Config::builtin();
     config.model.endpoint = base;
@@ -1030,15 +984,7 @@ async fn new_and_resume_switch_sessions() {
     let runtime = app::create_runtime(config, paths, RuntimeOptions::default())
         .await
         .unwrap();
-    let mut app = App::new(
-        runtime,
-        UiOptions {
-            no_color: true,
-            trust: false,
-            skills: SkillIndex::bundled(),
-        },
-    )
-    .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
     let session_path = |app: &App| {
         app.runtime
             .as_ref()
@@ -1089,18 +1035,8 @@ async fn new_and_resume_switch_sessions() {
 #[tokio::test]
 async fn login_configures_a_model_and_model_command_lists_choices() {
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let config_dir = dir.path().join("config");
-    let config_path = config_dir.join("config.toml");
-    let paths = crate::paths::Paths {
-        config_dir,
-        data_dir: dir.path().join("data"),
-        cwd,
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
+    let config_path = dir.path().join("config").join("config.toml");
+    let paths = project_paths(dir.path());
 
     // Reserve a port and close it so the initial endpoint is unreachable.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1120,15 +1056,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     )
     .await
     .unwrap();
-    let mut app = App::new(
-        runtime,
-        UiOptions {
-            no_color: true,
-            trust: false,
-            skills: SkillIndex::bundled(),
-        },
-    )
-    .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
     assert!(!app.header.logged_in);
 
     app.start_turn("hello".into());

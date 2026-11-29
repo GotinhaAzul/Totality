@@ -948,16 +948,7 @@ mod tests {
     }
 
     fn text_of(lines: &[Line<'_>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(lines)
     }
 
     fn has_style(lines: &[Line<'_>], style: Style) -> bool {

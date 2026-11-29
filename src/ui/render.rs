@@ -2447,16 +2447,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn joined(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(lines)
     }
 
     #[test]
@@ -2945,18 +2936,7 @@ mod tests {
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        let buffer = terminal.backend().buffer();
-        let area = *buffer.area();
-        let mut out = String::new();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                if let Some(cell) = buffer.cell((x, y)) {
-                    out.push_str(cell.symbol());
-                }
-            }
-            out.push('\n');
-        }
-        out
+        crate::ui::buffer_text(terminal)
     }
 }
 
@@ -2987,16 +2967,7 @@ mod perf_bench {
     }
 
     fn text(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(lines)
     }
 
     /// The incremental rebuild must paint exactly what a from-scratch build
