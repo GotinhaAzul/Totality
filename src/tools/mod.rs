@@ -347,6 +347,53 @@ pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
     ctx
 }
 
+/// A test fixture context with a loaded security engagement, used by the
+/// security-facing tool tests.
+#[cfg(test)]
+pub(crate) fn security_test_context(dir: &std::path::Path) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::security::SecurityState;
+    use crate::session::{Session, SessionData};
+
+    let mut paths = Paths::discover(dir).unwrap();
+    paths.data_dir = dir.join("data");
+    paths.config_dir = dir.join("config");
+    paths.ensure_dirs().unwrap();
+    let header = SessionData {
+        cwd: paths.cwd.display().to_string(),
+        endpoint: "test".into(),
+        model: "test".into(),
+        profile: "test".into(),
+        app: "test".into(),
+        redact: true,
+        context: None,
+        permissions: None,
+    };
+    let session = Session::create(&paths, header, true).unwrap();
+    let artifacts = session.artifacts.clone();
+    let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
+    let mut ctx = ToolContext::for_dir(paths.cwd.clone(), Arc::new(Mutex::new(session)));
+    ctx.path_jail = false;
+    ctx.artifacts = artifacts;
+    ctx.paths = paths;
+    ctx.services.security = Arc::new(Mutex::new(security));
+    ctx
+}
+
+/// Feed one scanner report for `example.com` into the engagement's surface
+/// inventory.
+#[cfg(test)]
+pub(crate) fn ingest_scan(ctx: &ToolContext, command: &str, report: &str) {
+    use crate::security::scope::Scope;
+
+    let mut state = ctx.services.security.lock().unwrap();
+    let engagement = state.ensure_engagement(&ctx.paths).unwrap();
+    let mut scope = Scope::default();
+    scope.add("example.com").unwrap();
+    engagement.surface.ingest(command, report, &scope, "e1");
+}
+
 /// An inclusive 1-based line span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {

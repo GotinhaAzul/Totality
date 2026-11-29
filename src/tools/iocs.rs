@@ -361,38 +361,11 @@ impl IocsTool {
 mod tests {
     use super::*;
     use std::path::Path as FsPath;
-    use std::sync::{Arc, Mutex};
-
-    use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{Session, SessionData};
 
     use serde_json::json;
 
     fn context(dir: &FsPath) -> ToolContext {
-        let mut paths = Paths::discover(dir).unwrap();
-        paths.data_dir = dir.join("data");
-        paths.config_dir = dir.join("config");
-        paths.ensure_dirs().unwrap();
-        let header = SessionData {
-            cwd: paths.cwd.display().to_string(),
-            endpoint: "test".into(),
-            model: "test".into(),
-            profile: "test".into(),
-            app: "test".into(),
-            redact: true,
-            context: None,
-            permissions: None,
-        };
-        let session = Session::create(&paths, header, true).unwrap();
-        let artifacts = session.artifacts.clone();
-        let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
-        let mut ctx = ToolContext::for_dir(paths.cwd.clone(), Arc::new(Mutex::new(session)));
-        ctx.path_jail = false;
-        ctx.artifacts = artifacts;
-        ctx.paths = paths;
-        ctx.services.security = Arc::new(Mutex::new(security));
-        ctx
+        crate::tools::security_test_context(dir)
     }
 
     const SAMPLE: &str = "\

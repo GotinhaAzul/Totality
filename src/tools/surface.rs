@@ -270,24 +270,16 @@ impl Tool for SurfaceTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::scope::Scope;
 
     #[tokio::test]
     async fn lists_and_shows_ingested_assets() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
-        {
-            let mut state = ctx.services.security.lock().unwrap();
-            let engagement = state.ensure_engagement(&ctx.paths).unwrap();
-            let mut scope = Scope::default();
-            scope.add("example.com").unwrap();
-            engagement.surface.ingest(
-                "nmap -sV example.com",
-                "Nmap scan report for example.com\n443/tcp open https nginx 1.25\n",
-                &scope,
-                "e1",
-            );
-        }
+        crate::tools::ingest_scan(
+            &ctx,
+            "nmap -sV example.com",
+            "Nmap scan report for example.com\n443/tcp open https nginx 1.25\n",
+        );
         let list = SurfaceTool.call(&ctx, json!({"action": "list"})).await;
         assert!(!list.is_error, "{}", list.content);
         assert!(list.content.contains("example.com"), "{}", list.content);
