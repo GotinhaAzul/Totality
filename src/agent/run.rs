@@ -400,6 +400,18 @@ enum Step<T = ()> {
     Done(TurnOutcome),
 }
 
+/// Run one phase inside the turn loop: yield its value, `continue` the loop
+/// on `Restart`, or return the outcome on `Done`.
+macro_rules! step {
+    ($phase:expr) => {
+        match $phase {
+            Step::Next(value) => value,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+    };
+}
+
 /// One turn's threaded state: the budget and prompt resolved before the loop,
 /// the progress ledgers, and the flags each phase reads and writes.
 struct TurnState<'a> {
@@ -467,51 +479,19 @@ async fn run_loop(
         Err(outcome) => return outcome,
     };
     loop {
-        match state.check_guards().await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
-        let assembled = match state.assemble_prompt().await {
-            Step::Next(assembled) => assembled,
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        };
-        match state.check_prompt_fits(&assembled).await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
-        let request = match state.build_request(&assembled) {
-            Step::Next(request) => request,
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        };
+        step!(state.check_guards().await);
+        let assembled = step!(state.assemble_prompt().await);
+        step!(state.check_prompt_fits(&assembled).await);
+        let request = step!(state.build_request(&assembled));
 
         let (result, partial) = state.stream_request(&request, &assembled).await;
-        let mut assistant = match state.handle_stream_result(result, partial).await {
-            Step::Next(assistant) => assistant,
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        };
+        let mut assistant = step!(state.handle_stream_result(result, partial).await);
         state.note_reasoning_and_window(&assistant).await;
-        match state.check_truncation(&assistant, &assembled).await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
+        step!(state.check_truncation(&assistant, &assembled).await);
         state.watch_cache(&assistant);
-        match state.recover_and_retry(&mut assistant).await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
+        step!(state.recover_and_retry(&mut assistant).await);
 
-        let has_calls = match state.record_assistant(&assistant) {
-            Step::Next(has_calls) => has_calls,
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        };
+        let has_calls = step!(state.record_assistant(&assistant));
         if !has_calls {
             // A settle either continues with one message or ends the turn.
             match state.settle().await {
@@ -521,32 +501,12 @@ async fn run_loop(
         }
 
         let calls = assistant.tool_calls.clone().unwrap_or_default();
-        match state.tool_checkpoint(&calls).await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
+        step!(state.tool_checkpoint(&calls).await);
         let batch = state.execute_tools(&calls).await;
-        match state.note_invalid_calls(&batch) {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
-        match state.finish_batch(&batch).await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
-        match state.apply_steering().await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
-        match state.stall_step().await {
-            Step::Next(()) => {}
-            Step::Restart => continue,
-            Step::Done(outcome) => return outcome,
-        }
+        step!(state.note_invalid_calls(&batch));
+        step!(state.finish_batch(&batch).await);
+        step!(state.apply_steering().await);
+        step!(state.stall_step().await);
     }
 }
 
