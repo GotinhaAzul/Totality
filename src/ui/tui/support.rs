@@ -1,5 +1,5 @@
-//! Free helpers for the TUI: endpoint probing, themes, workflows, and
-//! session discovery.
+//! Free helpers for the TUI: key chords, modal navigation, endpoint probing,
+//! themes, workflows, and session discovery.
 
 use super::*;
 
@@ -243,6 +243,94 @@ pub(super) fn match_session(items: &[SessionItem], needle: &str) -> Result<PathB
                 .join("\n")
         )),
     }
+}
+
+/// What a modal handler decided beyond the default "keep it open".
+pub(super) enum ModalFlow {
+    /// Close it, restoring any live theme preview.
+    Close,
+    /// The handler already replaced or consumed it; nothing to redraw.
+    Consumed,
+}
+
+/// Ctrl+`ch` and Alt+`ch`, in either letter case, and the bare modifier tests.
+pub(super) fn ctrl_char(key: &KeyEvent, ch: char) -> bool {
+    ctrl(key) && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&ch))
+}
+
+pub(super) fn alt_char(key: &KeyEvent, ch: char) -> bool {
+    alt(key) && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&ch))
+}
+
+pub(super) fn ctrl(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+pub(super) fn alt(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::ALT)
+}
+
+pub(super) fn shift(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::SHIFT)
+}
+
+/// Arrow, j/k, and paging movement shared by the sessions and tools lists.
+pub(super) fn move_list_selection(selected: &mut usize, len: usize, key: &KeyEvent) {
+    let last = len.saturating_sub(1);
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(last),
+        KeyCode::PageUp => *selected = selected.saturating_sub(15),
+        KeyCode::PageDown => *selected = (*selected + 15).min(last),
+        _ => {}
+    }
+}
+
+/// Filtering keys shared by the picker and the settings modal: Esc clears the
+/// filter first (or closes), arrows and Ctrl+P/N move, PageUp/PageDown page,
+/// Home/End jump, and typing filters. `scroll` is reset where a modal tracks
+/// it; a `None` return leaves the key to the modal (which parks it anyway).
+pub(super) fn filter_nav(
+    filter: &mut String,
+    selected: &mut usize,
+    scroll: Option<&mut usize>,
+    count: usize,
+    page: usize,
+    key: &KeyEvent,
+) -> Option<ModalFlow> {
+    let last = count.saturating_sub(1);
+    let mut edited = false;
+    match key.code {
+        KeyCode::Esc if filter.is_empty() => return Some(ModalFlow::Close),
+        KeyCode::Esc => {
+            filter.clear();
+            edited = true;
+        }
+        KeyCode::Up => *selected = selected.saturating_sub(1),
+        KeyCode::Down => *selected = (*selected + 1).min(last),
+        KeyCode::Char('p' | 'k') if ctrl(key) => *selected = selected.saturating_sub(1),
+        KeyCode::Char('n' | 'j') if ctrl(key) => *selected = (*selected + 1).min(last),
+        KeyCode::PageUp => *selected = selected.saturating_sub(page),
+        KeyCode::PageDown => *selected = (*selected + page).min(last),
+        KeyCode::Home => *selected = 0,
+        KeyCode::End => *selected = last,
+        KeyCode::Backspace => {
+            filter.pop();
+            edited = true;
+        }
+        KeyCode::Char(ch) if !ctrl(key) && !alt(key) => {
+            filter.push(ch);
+            edited = true;
+        }
+        _ => return None,
+    }
+    if edited {
+        *selected = 0;
+        if let Some(scroll) = scroll {
+            *scroll = 0;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
