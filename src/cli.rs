@@ -149,8 +149,7 @@ pub struct Cli {
     pub no_sandbox: bool,
 
     /// Permission mode for unmatched calls: normal, accept-edits, plan, or
-    /// deny-all. `ask` and `dont-ask` are accepted as deprecated aliases.
-    /// Overrides `[permissions] mode`; rules still apply.
+    /// deny-all. Overrides `[permissions] mode`; rules still apply.
     #[arg(long, global = true, value_name = "MODE", conflicts_with_all = ["yolo", "skip_ask", "plan"])]
     pub mode: Option<String>,
 
@@ -1254,18 +1253,18 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
             crate::init::stale_steps(&paths.cwd, &steps)
         },
     });
-    if let Ok(selection) = crate::tools::ToolRegistry::builtin().select_for(
+    if let Ok(tools) = crate::tools::ToolRegistry::builtin().select_for(
         config.profile(),
         config.model_profile().1.edit_mode,
         &[],
     ) {
-        let has_git = selection.tools.iter().any(|tool| tool.name() == "git");
+        let has_git = tools.iter().any(|tool| tool.name() == "git");
         manifest.history_rewrite = Some(crate::doctor::history_rewrite_state(
             &config.permissions,
             &paths.cwd,
             has_git,
         ));
-        let (full_chars, short_chars) = crate::tools::schema_sizes(&selection.tools);
+        let (full_chars, short_chars) = crate::tools::schema_sizes(&tools);
         manifest.tool_schemas = Some(crate::doctor::SchemaSizes {
             full_chars,
             short_chars,

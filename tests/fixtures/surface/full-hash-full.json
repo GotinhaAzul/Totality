@@ -105,7 +105,7 @@
       }
     },
     {
-      "description": "Exact-anchor edit by default; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations.",
+      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead.",
       "name": "patch",
       "parameters": {
         "additionalProperties": false,
@@ -1150,6 +1150,5 @@
         "type": "object"
       }
     }
-  ],
-  "warnings": []
+  ]
 }

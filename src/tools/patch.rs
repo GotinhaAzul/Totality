@@ -28,7 +28,7 @@ impl Tool for PatchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Exact-anchor edit by default; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations."
+        "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead."
     }
 
     fn schema(&self) -> Value {

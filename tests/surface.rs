@@ -49,11 +49,10 @@ fn every_builtin_profile_presents_the_same_tools_to_the_model() {
     for profile_name in names {
         let profile = &config.profiles[&profile_name];
         for (mode_name, mode) in [("text", EditMode::Text), ("hash", EditMode::Hash)] {
-            let selection = registry.select_for(profile, mode, &[]).unwrap();
+            let tools = registry.select_for(profile, mode, &[]).unwrap();
             for short in [false, true] {
-                let specs = ToolRegistry::specs_with(&selection.tools, short);
+                let specs = ToolRegistry::specs_with(&tools, short);
                 let snapshot = json!({
-                    "warnings": selection.warnings,
                     "specs": specs.iter().map(|spec| json!({
                         "name": spec.name,
                         "description": spec.description,
@@ -63,7 +62,7 @@ fn every_builtin_profile_presents_the_same_tools_to_the_model() {
                 let density = if short { "short" } else { "full" };
                 check(&format!("{profile_name}-{mode_name}-{density}"), &snapshot);
             }
-            let reference = totality::agent::prompt::tool_argument_reference(&selection.tools);
+            let reference = totality::agent::prompt::tool_argument_reference(&tools);
             check(
                 &format!("{profile_name}-{mode_name}-prompt-reference"),
                 &json!(reference),

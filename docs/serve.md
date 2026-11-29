@@ -170,9 +170,9 @@ matches. A deny rule always wins, except under `yolo`. The mode never widens a h
 
 | `permission_mode` | Runs | Denied |
 | --- | --- | --- |
-| `normal` (default; alias `ask`) | built-in read-only tools (`read`, `grep`, `glob`, `repo_map`, `recall`, `review`, `lsp`, `skill`, `todo`, `thread`), plus any call an allow rule names | everything else |
+| `normal` (default) | built-in read-only tools (`read`, `grep`, `glob`, `repo_map`, `recall`, `review`, `lsp`, `skill`, `todo`, `thread`), plus any call an allow rule names | everything else |
 | `accept-edits` | the above plus `write`, `edit`, `patch`, `undo` | `bash`, `bg`, `verify`, MCP and external tools |
-| `deny-all` (alias `dont-ask`) | same as `normal` over HTTP | same as `normal` |
+| `deny-all` | same as `normal` over HTTP | same as `normal` |
 | `skip-ask` | every call the harness gates allow; needs `tot serve --allow-skip-ask` or `--allow-yolo` | deny-rule matches, provenance approvals, and the gates |
 | `yolo` | everything except what the sandbox, path jail, scope, or hooks stop; needs `tot serve --allow-yolo` | only those |
 

@@ -1290,8 +1290,7 @@ async fn permissions_command_sets_levels_and_yolo_needs_a_key() {
         "a TUI switch never edits the config"
     );
 
-    // The deprecated spelling still works.
-    app.run_command("/permissions dont-ask").await;
+    app.run_command("/permissions deny-all").await;
     assert_eq!(mode(&app), PermissionMode::DenyAll);
 
     app.run_command("/permissions normal").await;

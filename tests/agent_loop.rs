@@ -392,10 +392,9 @@ fn build_core_in_mode(
         mode,
     ));
     let (_, model_profile) = config.model_profile();
-    let selection = registry
+    let mut selected = registry
         .select_for(config.profile(), model_profile.edit_mode, &[])
         .unwrap();
-    let mut selected = selection.tools;
     selected.extend(extra);
     let selected = permissions.filter_tools(selected, &registry);
     let tool_specs = ToolRegistry::specs_with(&selected, model_profile.short_tool_schemas());
@@ -4765,7 +4764,7 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
     };
     assert!(matches!(
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
-        totality::provenance::Gate::Deny { .. }
+        totality::policy::Decision::Deny { .. }
     ));
     harness
         .core
@@ -4781,12 +4780,12 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
     };
     assert_eq!(
         totality::provenance::check(&harness.core, &benign, &benign.arguments).await,
-        totality::provenance::Gate::Allow,
+        totality::policy::Decision::Allow,
         "a non-sensitive call does not consume the approval"
     );
     assert_eq!(
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
-        totality::provenance::Gate::Allow,
+        totality::policy::Decision::Allow,
         "/permissions approve permits exactly the next sensitive action"
     );
     {

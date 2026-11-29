@@ -546,13 +546,6 @@ pub struct ToolRegistry {
     repo: Arc<repo_map::RepoIndex>,
 }
 
-/// What a profile selects, plus compatibility warnings for names that are now
-/// an argument of another tool.
-pub struct Selection {
-    pub tools: Vec<Arc<dyn Tool>>,
-    pub warnings: Vec<String>,
-}
-
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -643,23 +636,17 @@ impl ToolRegistry {
         external: &[Arc<dyn Tool>],
     ) -> Result<Vec<Arc<dyn Tool>>, String> {
         self.select_for(profile, EditMode::Text, external)
-            .map(|selection| selection.tools)
     }
 
     /// Resolve packs plus explicit tool names. Unknown names are errors that
     /// name the available tools. `edit_mode` decides whether `patch` (the
-    /// hash-anchored editor) joins the surface.
-    ///
-    /// A profile that still lists `test`, or `patch` in text mode, loads with
-    /// a deprecation warning that names the replacement: `verify` with a
-    /// `path`/`test` target, and `edit` with `occurrence`.
+    /// hash-anchored editor) joins through its pack; naming it always does.
     pub fn select_for(
         &self,
         profile: &ProfileConfig,
         edit_mode: EditMode,
         external: &[Arc<dyn Tool>],
-    ) -> Result<Selection, String> {
-        let mut warnings: Vec<String> = Vec::new();
+    ) -> Result<Vec<Arc<dyn Tool>>, String> {
         let mut packs = Vec::new();
         for pack in &profile.packs {
             let pack = match pack.as_str() {
@@ -687,23 +674,6 @@ impl ToolRegistry {
             }
         }
         for name in &profile.tools {
-            let name = match name.as_str() {
-                "test" => {
-                    warnings.push(
-                        "tool `test` is deprecated; it is now `verify` with \"path\" or \"test\" for one file or test"
-                            .to_string(),
-                    );
-                    "verify"
-                }
-                "patch" if edit_mode != EditMode::Hash => {
-                    warnings.push(
-                        "tool `patch` is deprecated in text edit mode; use `edit` (pass \"occurrence\" to replace the nth match). `patch` stays available in hash edit mode"
-                            .to_string(),
-                    );
-                    "edit"
-                }
-                other => other,
-            };
             let found = self
                 .get(name)
                 .or_else(|| external.iter().find(|tool| tool.name() == name).cloned());
@@ -723,10 +693,7 @@ impl ToolRegistry {
                 }
             }
         }
-        Ok(Selection {
-            tools: selected,
-            warnings,
-        })
+        Ok(selected)
     }
 
     pub fn specs(tools: &[Arc<dyn Tool>]) -> Vec<ToolSpec> {
@@ -1112,34 +1079,26 @@ mod tests {
         let text = registry
             .select_for(&profile, EditMode::Text, &[])
             .expect("text selection");
-        let names: Vec<&str> = text.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = text.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"edit"));
         assert!(!names.contains(&"patch"), "{names:?}");
         assert!(!names.contains(&"test"), "{names:?}");
-        assert!(text.warnings.is_empty());
 
         let hash = registry
             .select_for(&profile, EditMode::Hash, &[])
             .expect("hash selection");
-        let names: Vec<&str> = hash.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = hash.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"patch"), "{names:?}");
         assert!(names.contains(&"edit"), "{names:?}");
         assert!(!names.contains(&"test"), "{names:?}");
 
-        // A profile that still names a removed tool loads and says what to
-        // use instead.
-        profile.tools = vec!["test".into(), "patch".into()];
-        let legacy = registry
+        // A retired name is an unknown tool, not a silent alias.
+        profile.tools = vec!["test".into()];
+        let error = registry
             .select_for(&profile, EditMode::Text, &[])
-            .expect("legacy profile loads");
-        let names: Vec<&str> = legacy.tools.iter().map(|tool| tool.name()).collect();
-        assert!(names.contains(&"verify"), "{names:?}");
-        assert!(names.contains(&"edit"), "{names:?}");
-        assert_eq!(legacy.warnings.len(), 2, "{:?}", legacy.warnings);
-        assert!(legacy.warnings[0].contains("`test` is deprecated"));
-        assert!(legacy.warnings[0].contains("`verify`"));
-        assert!(legacy.warnings[1].contains("`patch` is deprecated"));
-        assert!(legacy.warnings[1].contains("`edit`"));
+            .err()
+            .expect("`test` is not a tool");
+        assert!(error.contains("unknown tool \"test\""), "{error}");
     }
 
     /// The loop guard keeps its own name-and-action table; a tool that declares

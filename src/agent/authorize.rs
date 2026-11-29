@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::policy::{AskAnswer, AskRequest, CallFacts, Decision};
-use crate::provenance::{self, Gate, Requirement};
+use crate::provenance::{self, Requirement};
 use crate::session::ToolCall;
 use crate::tools::{Tool, ToolResult};
 
@@ -179,7 +179,7 @@ pub async fn decide(core: &Core, tool: &dyn Tool, call: &ToolCall, args: &Value)
     }
     if let Some(required) = provenance::assess(core, call, args) {
         if required.certain_denial(core) {
-            if let Gate::Deny { code, message } =
+            if let Decision::Deny { code, message } =
                 provenance::resolve(core, call, args, required).await
             {
                 verdict.notices.push(message.clone());
@@ -302,13 +302,13 @@ pub async fn confirm_provenance(
     required: Requirement,
 ) -> Result<(), ToolResult> {
     match provenance::resolve(core, call, args, required).await {
-        Gate::Allow => {
-            log_decision(core, call, tool, args, true, "provenance approval");
-            Ok(())
-        }
-        Gate::Deny { code, message } => {
+        Decision::Deny { code, message } => {
             log_decision(core, call, tool, args, false, "provenance");
             Err(ToolResult::err(&code, message))
+        }
+        _ => {
+            log_decision(core, call, tool, args, true, "provenance approval");
+            Ok(())
         }
     }
 }
