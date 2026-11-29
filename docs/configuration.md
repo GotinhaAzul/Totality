@@ -101,7 +101,6 @@ stream_idle_timeout_secs = 120
 theme = "default"               # default | catppuccin-mocha | gruvbox-dark | light | high-contrast
 color_mode = "auto"             # auto | truecolor | 256 | 16
 show_reasoning = false          # Ctrl+T toggles and rewrites this key
-show_token_counts = true
 mouse = true                    # wheel scrolls the conversation; Shift+drag selects text
 bell = true                     # ring once when something new needs you
 
