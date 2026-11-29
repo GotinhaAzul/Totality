@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::probe::{self, LlamaProps, OllamaModel, ToolProbe, WindowTruth};
-use crate::provider::{Engine, Provider, SamplerSettings, endpoint_urls};
+use crate::provider::{EndpointUrls, Engine, Provider, SamplerSettings, endpoint_urls};
 
 /// Timeout for one metadata probe. Long enough for a local engine to answer,
 /// short enough that an unknown endpoint does not stall `tot doctor`.
@@ -141,326 +141,39 @@ impl DoctorManifest {
     pub async fn probe(provider: &dyn Provider, configured_window: u32) -> Self {
         let model = provider.model().trim().to_string();
         let urls = endpoint_urls(provider.endpoint());
-
-        let mut probes_ok: Vec<String> = Vec::new();
-        let mut probes_failed: Vec<String> = Vec::new();
-        let mut engine = "generic".to_string();
-        let mut build = None;
-        let mut slots = None;
-        let mut tool_dialect = "unknown".to_string();
-        let mut tool_parser = None;
-        let reasoning_field = None;
-        let mut cache_mode = None;
-        let mut tokenizer_route = None;
-        let mut embeddings = false;
-        let mut rerank = false;
-
-        let mut detected = false;
-        let mut props: Option<LlamaProps> = None;
-        let mut ollama: Option<OllamaModel> = None;
-        let mut engine_json: Option<serde_json::Value> = None;
-
-        // 1. llama.cpp answers `/props` with its loaded model and slots.
-        match probe::llama_props(provider).await {
-            Ok(value) => {
-                probes_ok.push("llama.cpp /props".into());
-                props = Some(value);
-                engine = "llama.cpp".into();
-                detected = true;
-            }
-            Err(_) => probes_failed.push("llama.cpp /props".into()),
-        }
-
-        // 2. Ollama's `/api/show` is the only metadata endpoint it always has.
-        if !detected {
-            match probe::ollama_show(provider, &model).await {
-                Ok(value) => {
-                    probes_ok.push("ollama /api/show".into());
-                    ollama = Some(value);
-                    engine = "ollama".into();
-                    detected = true;
-                }
-                Err(_) => probes_failed.push("ollama /api/show".into()),
-            }
-        }
-
-        // 3. vLLM: `max_model_len` in the selected model entry, plus `/health`.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/models", urls.api),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value) => {
-                    let has_max_len = selected_entry(&value, &model)
-                        .is_some_and(|entry| positive(&entry["max_model_len"]).is_some());
-                    if has_max_len
-                        && probe::get_ok_with_timeout(
-                            provider,
-                            &format!("{}/health", urls.root),
-                            PROBE_TIMEOUT,
-                        )
-                        .await
-                    {
-                        probes_ok.push("vllm /v1/models max_model_len".into());
-                        probes_ok.push("vllm /health".into());
-                        engine = "vllm".into();
-                        detected = true;
-                        engine_json = Some(value);
-                    } else if has_max_len {
-                        probes_failed.push("vllm /health".into());
-                    } else {
-                        probes_failed.push("vllm /v1/models max_model_len".into());
-                    }
-                }
-                Err(_) => probes_failed.push("vllm /v1/models max_model_len".into()),
-            }
-        }
-
-        // 4. SGLang's `/server_info`.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/server_info", urls.root),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value)
-                    if value.get("max_context_length").is_some()
-                        || value.get("context_length").is_some()
-                        || value.get("version").is_some() =>
-                {
-                    probes_ok.push("sglang /server_info".into());
-                    engine = "sglang".into();
-                    detected = true;
-                    engine_json = Some(value);
-                }
-                _ => probes_failed.push("sglang /server_info".into()),
-            }
-        }
-
-        // 5. LM Studio's REST model list separates loaded and maximum windows.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/api/v1/models", urls.root),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value) if lmstudio_signature(&value, &model) => {
-                    probes_ok.push("lmstudio /api/v1/models".into());
-                    engine = "lmstudio".into();
-                    detected = true;
-                    engine_json = Some(value);
-                }
-                _ => probes_failed.push("lmstudio /api/v1/models".into()),
-            }
-        }
-
-        // 6. KoboldCpp's version endpoint names the engine.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/api/extra/version", urls.root),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value)
-                    if value["result"]
-                        .as_str()
-                        .is_some_and(|result| result.to_ascii_lowercase().contains("kobold")) =>
-                {
-                    probes_ok.push("koboldcpp /api/extra/version".into());
-                    engine = "koboldcpp".into();
-                    detected = true;
-                    engine_json = Some(value);
-                }
-                _ => probes_failed.push("koboldcpp /api/extra/version".into()),
-            }
-        }
-
-        // 7. TabbyAPI's `/v1/model` carries its parameters.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/model", urls.api),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value) if value["parameters"].is_object() => {
-                    probes_ok.push("tabbyapi /v1/model".into());
-                    engine = "tabbyapi".into();
-                    detected = true;
-                    engine_json = Some(value);
-                }
-                _ => probes_failed.push("tabbyapi /v1/model".into()),
-            }
-        }
-
-        // 8. MLX-LM only identifies itself through the models it serves.
-        if !detected {
-            match probe::get_json_with_timeout(
-                provider,
-                &format!("{}/models", urls.api),
-                PROBE_TIMEOUT,
-            )
-            .await
-            {
-                Ok(value)
-                    if value["data"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item["id"]
-                                .as_str()
-                                .is_some_and(|id| id.to_ascii_lowercase().contains("mlx"))
-                                || item["owned_by"]
-                                    .as_str()
-                                    .is_some_and(|owner| owner.eq_ignore_ascii_case("mlx"))
-                        })
-                    }) =>
-                {
-                    probes_ok.push("mlx /v1/models".into());
-                    engine = "mlx".into();
-                    detected = true;
-                    engine_json = Some(value);
-                }
-                _ => probes_failed.push("mlx /v1/models".into()),
-            }
-        }
-
-        // Fill engine-specific fields from what the engine actually reported.
-        match engine.as_str() {
-            "llama.cpp" => {
-                if let Some(props) = &props {
-                    build = props.build_info.clone();
-                    slots = props.slots;
-                    if props
-                        .chat_template
-                        .as_deref()
-                        .is_some_and(probe::template_supports_tools)
-                    {
-                        tool_dialect = "native".into();
-                    }
-                }
-            }
-            "ollama" => {
-                if let Some(info) = &ollama {
-                    if info
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability == "tools")
-                    {
-                        tool_dialect = "native".into();
-                    } else if !info.capabilities.is_empty() {
-                        tool_dialect = "none".into();
-                    }
-                }
-            }
-            "sglang" => {
-                if let Some(value) = &engine_json {
-                    build = value["version"].as_str().map(str::to_string);
-                    embeddings = value["is_embedding"].as_bool().unwrap_or(false);
-                    rerank = value["model_type"]
-                        .as_str()
-                        .is_some_and(|kind| kind.to_ascii_lowercase().contains("rerank"))
-                        || value["is_generation"].as_bool() == Some(false);
-                }
-            }
-            "lmstudio" => {
-                if let Some(entry) = engine_json
-                    .as_ref()
-                    .and_then(|value| selected_entry(value, &model))
-                {
-                    embeddings = entry["type"]
-                        .as_str()
-                        .is_some_and(|kind| kind.to_ascii_lowercase().contains("embed"));
-                }
-            }
-            "koboldcpp" => {
-                if let Some(value) = &engine_json {
-                    build = value["version"].as_str().map(str::to_string);
-                    cache_mode = value["cache_mode"].as_str().map(str::to_string);
-                }
-            }
-            "tabbyapi" => {
-                if let Some(value) = &engine_json {
-                    cache_mode = value["parameters"]["cache_mode"]
-                        .as_str()
-                        .map(str::to_string);
-                    tool_parser = value["parameters"]["tool_format"]
-                        .as_str()
-                        .map(str::to_string);
-                }
-            }
-            _ => {}
-        }
-        let structured_output = Engine::parse(&engine)
-            .unwrap_or(Engine::Generic)
-            .structured_output()
-            .label()
-            .to_string();
-        if tool_parser.is_none()
-            && let Some(value) = &engine_json
-        {
-            tool_parser = value["tool_call_parser"]
-                .as_str()
-                .or_else(|| value["parameters"]["tool_call_parser"].as_str())
-                .map(str::to_string);
-        }
-
-        // Metadata only: `/tokenize` proves exact token counts without
-        // generating anything.
-        if probe::token_count(provider, "hello").await.is_some() {
-            probes_ok.push("POST /tokenize".into());
-            tokenizer_route = Some("/tokenize".to_string());
-        } else {
-            probes_failed.push("POST /tokenize".into());
-        }
+        let mut detection = Detection::default();
+        detect_engine(provider, &model, &urls, &mut detection).await;
+        fill_engine_fields(&mut detection, &model);
+        probe_tokenizer(provider, &mut detection).await;
 
         let context = probe::probe_context_truth(provider)
             .await
             .unwrap_or_default();
-        let (mut warnings, mut fixes) = context_notices(&engine, configured_window, &context);
-        fixes.extend(engine_fixes(
-            &engine,
-            suggested_window(configured_window, &context),
-        ));
-        if tool_dialect == "unknown" {
-            warnings.push(
-                "tool-calling support could not be confirmed from server metadata; see fixes for the engine's native tool flag"
-                    .into(),
-            );
-        }
-        if !detected {
-            warnings.push(
-                "engine not recognized: only the OpenAI-compatible API is assumed and capability fields are conservative"
-                    .into(),
-            );
-        }
+        let (warnings, fixes) = collect_notices(&detection, configured_window, &context);
+        let structured_output = Engine::parse(&detection.engine)
+            .unwrap_or(Engine::Generic)
+            .structured_output()
+            .label()
+            .to_string();
 
         Self {
-            engine,
-            build,
+            engine: detection.engine,
+            build: detection.build,
             model,
             context,
-            tool_dialect,
-            tool_parser,
+            tool_dialect: detection.tool_dialect,
+            tool_parser: detection.tool_parser,
             tool_probe: None,
             surface: None,
-            reasoning_field,
+            reasoning_field: None,
             structured_output,
-            cache_mode,
-            slots,
-            tokenizer_route,
-            embeddings,
-            rerank,
-            probes_ok,
-            probes_failed,
+            cache_mode: detection.cache_mode,
+            slots: detection.slots,
+            tokenizer_route: detection.tokenizer_route,
+            embeddings: detection.embeddings,
+            rerank: detection.rerank,
+            probes_ok: detection.probes_ok,
+            probes_failed: detection.probes_failed,
             warnings,
             fixes,
             usage_report: None,
@@ -471,7 +184,6 @@ impl DoctorManifest {
             history_rewrite: None,
         }
     }
-
     /// Attach a usage-report mismatch a session recorded for this endpoint.
     pub fn note_usage_mismatch(&mut self, message: String) {
         self.warnings.push(format!("usage report: {message}"));
@@ -632,6 +344,364 @@ impl DoctorManifest {
         }
         out
     }
+}
+
+/// Metadata accumulated while identifying the configured engine.
+struct Detection {
+    engine: String,
+    detected: bool,
+    props: Option<LlamaProps>,
+    ollama: Option<OllamaModel>,
+    engine_json: Option<serde_json::Value>,
+    build: Option<String>,
+    slots: Option<u32>,
+    tool_dialect: String,
+    tool_parser: Option<String>,
+    cache_mode: Option<String>,
+    tokenizer_route: Option<String>,
+    embeddings: bool,
+    rerank: bool,
+    probes_ok: Vec<String>,
+    probes_failed: Vec<String>,
+}
+
+impl Default for Detection {
+    fn default() -> Self {
+        Self {
+            engine: "generic".into(),
+            detected: false,
+            props: None,
+            ollama: None,
+            engine_json: None,
+            build: None,
+            slots: None,
+            tool_dialect: "unknown".into(),
+            tool_parser: None,
+            cache_mode: None,
+            tokenizer_route: None,
+            embeddings: false,
+            rerank: false,
+            probes_ok: Vec::new(),
+            probes_failed: Vec::new(),
+        }
+    }
+}
+
+impl Detection {
+    /// Record that `probe` answered and named `engine`.
+    fn found(&mut self, probe: &str, engine: &str) {
+        self.probes_ok.push(probe.into());
+        self.engine = engine.into();
+        self.detected = true;
+    }
+
+    fn failed(&mut self, probe: &str) {
+        self.probes_failed.push(probe.into());
+    }
+}
+
+/// Try the metadata endpoints in the documented order, stopping at the first
+/// one that identifies the engine.
+async fn detect_engine(
+    provider: &dyn Provider,
+    model: &str,
+    urls: &EndpointUrls,
+    detection: &mut Detection,
+) {
+    // 1. llama.cpp answers `/props` with its loaded model and slots.
+    probe_llama(provider, detection).await;
+    // 2. Ollama's `/api/show` is the only metadata endpoint it always has.
+    if !detection.detected {
+        probe_ollama(provider, model, detection).await;
+    }
+    // 3. vLLM: `max_model_len` in the selected model entry, plus `/health`.
+    if !detection.detected {
+        probe_vllm(provider, model, urls, detection).await;
+    }
+    // 4. SGLang's `/server_info`.
+    if !detection.detected {
+        probe_sglang(provider, urls, detection).await;
+    }
+    // 5. LM Studio's REST model list separates loaded and maximum windows.
+    if !detection.detected {
+        probe_lmstudio(provider, model, urls, detection).await;
+    }
+    // 6. KoboldCpp's version endpoint names the engine.
+    if !detection.detected {
+        probe_koboldcpp(provider, urls, detection).await;
+    }
+    // 7. TabbyAPI's `/v1/model` carries its parameters.
+    if !detection.detected {
+        probe_tabbyapi(provider, urls, detection).await;
+    }
+    // 8. MLX-LM only identifies itself through the models it serves.
+    if !detection.detected {
+        probe_mlx(provider, urls, detection).await;
+    }
+}
+
+async fn probe_llama(provider: &dyn Provider, detection: &mut Detection) {
+    match probe::llama_props(provider).await {
+        Ok(value) => {
+            detection.props = Some(value);
+            detection.found("llama.cpp /props", "llama.cpp");
+        }
+        Err(_) => detection.failed("llama.cpp /props"),
+    }
+}
+
+async fn probe_ollama(provider: &dyn Provider, model: &str, detection: &mut Detection) {
+    match probe::ollama_show(provider, model).await {
+        Ok(value) => {
+            detection.ollama = Some(value);
+            detection.found("ollama /api/show", "ollama");
+        }
+        Err(_) => detection.failed("ollama /api/show"),
+    }
+}
+
+async fn probe_vllm(
+    provider: &dyn Provider,
+    model: &str,
+    urls: &EndpointUrls,
+    detection: &mut Detection,
+) {
+    let Ok(value) =
+        probe::get_json_with_timeout(provider, &format!("{}/models", urls.api), PROBE_TIMEOUT)
+            .await
+    else {
+        detection.failed("vllm /v1/models max_model_len");
+        return;
+    };
+    let has_max_len = selected_entry(&value, model)
+        .is_some_and(|entry| positive(&entry["max_model_len"]).is_some());
+    if !has_max_len {
+        detection.failed("vllm /v1/models max_model_len");
+        return;
+    }
+    if probe::get_ok_with_timeout(provider, &format!("{}/health", urls.root), PROBE_TIMEOUT).await {
+        detection
+            .probes_ok
+            .push("vllm /v1/models max_model_len".into());
+        detection.probes_ok.push("vllm /health".into());
+        detection.engine = "vllm".into();
+        detection.detected = true;
+        detection.engine_json = Some(value);
+    } else {
+        detection.failed("vllm /health");
+    }
+}
+
+async fn probe_sglang(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut Detection) {
+    match probe::get_json_with_timeout(
+        provider,
+        &format!("{}/server_info", urls.root),
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(value)
+            if value.get("max_context_length").is_some()
+                || value.get("context_length").is_some()
+                || value.get("version").is_some() =>
+        {
+            detection.found("sglang /server_info", "sglang");
+            detection.engine_json = Some(value);
+        }
+        _ => detection.failed("sglang /server_info"),
+    }
+}
+
+async fn probe_lmstudio(
+    provider: &dyn Provider,
+    model: &str,
+    urls: &EndpointUrls,
+    detection: &mut Detection,
+) {
+    match probe::get_json_with_timeout(
+        provider,
+        &format!("{}/api/v1/models", urls.root),
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(value) if lmstudio_signature(&value, model) => {
+            detection.found("lmstudio /api/v1/models", "lmstudio");
+            detection.engine_json = Some(value);
+        }
+        _ => detection.failed("lmstudio /api/v1/models"),
+    }
+}
+
+async fn probe_koboldcpp(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut Detection) {
+    match probe::get_json_with_timeout(
+        provider,
+        &format!("{}/api/extra/version", urls.root),
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(value)
+            if value["result"]
+                .as_str()
+                .is_some_and(|result| result.to_ascii_lowercase().contains("kobold")) =>
+        {
+            detection.found("koboldcpp /api/extra/version", "koboldcpp");
+            detection.engine_json = Some(value);
+        }
+        _ => detection.failed("koboldcpp /api/extra/version"),
+    }
+}
+
+async fn probe_tabbyapi(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut Detection) {
+    match probe::get_json_with_timeout(provider, &format!("{}/model", urls.api), PROBE_TIMEOUT)
+        .await
+    {
+        Ok(value) if value["parameters"].is_object() => {
+            detection.found("tabbyapi /v1/model", "tabbyapi");
+            detection.engine_json = Some(value);
+        }
+        _ => detection.failed("tabbyapi /v1/model"),
+    }
+}
+
+async fn probe_mlx(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut Detection) {
+    match probe::get_json_with_timeout(provider, &format!("{}/models", urls.api), PROBE_TIMEOUT)
+        .await
+    {
+        Ok(value)
+            if value["data"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["id"]
+                        .as_str()
+                        .is_some_and(|id| id.to_ascii_lowercase().contains("mlx"))
+                        || item["owned_by"]
+                            .as_str()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case("mlx"))
+                })
+            }) =>
+        {
+            detection.found("mlx /v1/models", "mlx");
+            detection.engine_json = Some(value);
+        }
+        _ => detection.failed("mlx /v1/models"),
+    }
+}
+
+/// Fill engine-specific fields from what the engine actually reported.
+fn fill_engine_fields(detection: &mut Detection, model: &str) {
+    match detection.engine.as_str() {
+        "llama.cpp" => {
+            if let Some(props) = &detection.props {
+                detection.build = props.build_info.clone();
+                detection.slots = props.slots;
+                if props
+                    .chat_template
+                    .as_deref()
+                    .is_some_and(probe::template_supports_tools)
+                {
+                    detection.tool_dialect = "native".into();
+                }
+            }
+        }
+        "ollama" => {
+            if let Some(info) = &detection.ollama {
+                if info
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "tools")
+                {
+                    detection.tool_dialect = "native".into();
+                } else if !info.capabilities.is_empty() {
+                    detection.tool_dialect = "none".into();
+                }
+            }
+        }
+        "sglang" => {
+            if let Some(value) = &detection.engine_json {
+                detection.build = value["version"].as_str().map(str::to_string);
+                detection.embeddings = value["is_embedding"].as_bool().unwrap_or(false);
+                detection.rerank = value["model_type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.to_ascii_lowercase().contains("rerank"))
+                    || value["is_generation"].as_bool() == Some(false);
+            }
+        }
+        "lmstudio" => {
+            if let Some(entry) = detection
+                .engine_json
+                .as_ref()
+                .and_then(|value| selected_entry(value, model))
+            {
+                detection.embeddings = entry["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.to_ascii_lowercase().contains("embed"));
+            }
+        }
+        "koboldcpp" => {
+            if let Some(value) = &detection.engine_json {
+                detection.build = value["version"].as_str().map(str::to_string);
+                detection.cache_mode = value["cache_mode"].as_str().map(str::to_string);
+            }
+        }
+        "tabbyapi" => {
+            if let Some(value) = &detection.engine_json {
+                detection.cache_mode = value["parameters"]["cache_mode"]
+                    .as_str()
+                    .map(str::to_string);
+                detection.tool_parser = value["parameters"]["tool_format"]
+                    .as_str()
+                    .map(str::to_string);
+            }
+        }
+        _ => {}
+    }
+    if detection.tool_parser.is_none()
+        && let Some(value) = &detection.engine_json
+    {
+        detection.tool_parser = value["tool_call_parser"]
+            .as_str()
+            .or_else(|| value["parameters"]["tool_call_parser"].as_str())
+            .map(str::to_string);
+    }
+}
+
+/// Metadata only: `/tokenize` proves exact token counts without generating
+/// anything.
+async fn probe_tokenizer(provider: &dyn Provider, detection: &mut Detection) {
+    if probe::token_count(provider, "hello").await.is_some() {
+        detection.probes_ok.push("POST /tokenize".into());
+        detection.tokenizer_route = Some("/tokenize".to_string());
+    } else {
+        detection.probes_failed.push("POST /tokenize".into());
+    }
+}
+
+/// Context warnings, engine fix-up commands, and the conservative fallbacks
+/// for an unrecognized engine or unconfirmed tool calling.
+fn collect_notices(
+    detection: &Detection,
+    configured_window: u32,
+    context: &WindowTruth,
+) -> (Vec<String>, Vec<String>) {
+    let (mut warnings, mut fixes) = context_notices(&detection.engine, configured_window, context);
+    fixes.extend(engine_fixes(
+        &detection.engine,
+        suggested_window(configured_window, context),
+    ));
+    if detection.tool_dialect == "unknown" {
+        warnings.push(
+            "tool-calling support could not be confirmed from server metadata; see fixes for the engine's native tool flag"
+                .into(),
+        );
+    }
+    if !detection.detected {
+        warnings.push(
+            "engine not recognized: only the OpenAI-compatible API is assumed and capability fields are conservative"
+                .into(),
+        );
+    }
+    (warnings, fixes)
 }
 
 /// Cache key for a manifest: API base, model, and build string. Probes depend
