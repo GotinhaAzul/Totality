@@ -184,12 +184,7 @@ async fn run_turn_inner(
             "hook {:?} blocked session start: {}. Nothing ran.",
             block.hook, block.reason
         );
-        append_error(&core.session, "hook_block", &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: "hook_block".into(),
-            message: message.clone(),
-            recoverable: false,
-        });
+        report_error(&core, &tx, "hook_block", &message, false);
         return TurnOutcome::ok(TurnStatus::Blocked);
     }
 
@@ -262,12 +257,7 @@ async fn run_turn_inner(
             "hook {:?} blocked this prompt: {}. The model was not called.",
             block.hook, block.reason
         );
-        append_error(&core.session, "hook_block", &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: "hook_block".into(),
-            message: message.clone(),
-            recoverable: false,
-        });
+        report_error(&core, &tx, "hook_block", &message, false);
         return TurnOutcome::ok(TurnStatus::Blocked);
     }
 
@@ -594,12 +584,7 @@ impl<'a> TurnState<'a> {
         if let Some((code, message)) =
             static_prompt_failure(&static_prompt, &budget, window_guessed)
         {
-            append_error(&core.session, &code, &message, false);
-            let _ = tx.send(AgentEvent::Error {
-                code: code.clone(),
-                message: message.clone(),
-                recoverable: false,
-            });
+            report_error(core, tx, &code, &message, false);
             return Err(TurnOutcome::budget(&code, message));
         }
         record_prompt_prefix(core);
@@ -667,12 +652,7 @@ impl<'a> TurnState<'a> {
                     "the budget checkpoint found no progress",
                 )
                 .await;
-                append_error(&core.session, reason.code(), &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: reason.code().into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
+                report_error(core, tx, reason.code(), &message, true);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
@@ -769,12 +749,7 @@ impl<'a> TurnState<'a> {
                 "hook {:?} blocked compaction: {}. The prompt was not compacted.",
                 block.hook, block.reason
             );
-            append_error(&self.core.session, "hook_block", &message, true);
-            let _ = self.tx.send(AgentEvent::Error {
-                code: "hook_block".into(),
-                message,
-                recoverable: true,
-            });
+            report_error(self.core.as_ref(), self.tx, "hook_block", &message, true);
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
         let system_before_compaction = leading_system(assembled).to_string();
@@ -884,12 +859,7 @@ impl<'a> TurnState<'a> {
             }
             Err(err) => {
                 let message = format!("compaction failed: {err}");
-                append_error(&self.core.session, "compaction", &message, true);
-                let _ = self.tx.send(AgentEvent::Error {
-                    code: "compaction".into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
+                report_error(self.core.as_ref(), self.tx, "compaction", &message, true);
             }
         }
         Step::Next(())
@@ -905,12 +875,7 @@ impl<'a> TurnState<'a> {
         if let Err(err) = pairs {
             let code = err.code().to_string();
             let message = err.message;
-            append_error(&core.session, &code, &message, false);
-            let _ = self.tx.send(AgentEvent::Error {
-                code: code.clone(),
-                message: message.clone(),
-                recoverable: false,
-            });
+            report_error(core.as_ref(), self.tx, &code, &message, false);
             return Step::Done(TurnOutcome::error(&code, message));
         }
         // The estimate is only a calibration guard; this is the hard gate that
@@ -1217,12 +1182,7 @@ impl<'a> TurnState<'a> {
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
                 let code = err.class.code().to_string();
-                append_error(&core.session, &code, &err.message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: code.clone(),
-                    message: err.message.clone(),
-                    recoverable: true,
-                });
+                report_error(core.as_ref(), tx, &code, &err.message, true);
                 return Step::Done(TurnOutcome::error(&code, err.message));
             }
         };
@@ -1435,12 +1395,7 @@ impl<'a> TurnState<'a> {
                 "structured output did not match the requested schema after {} repairs; no invalid JSON was accepted",
                 self.progress.output_recoveries
             );
-            append_error(&core.session, "structured_output", &message, true);
-            let _ = tx.send(AgentEvent::Error {
-                code: "structured_output".into(),
-                message: message.clone(),
-                recoverable: true,
-            });
+            report_error(core.as_ref(), tx, "structured_output", &message, true);
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
         // Before repeating the same nudge, change something. A cut reply
@@ -1525,12 +1480,7 @@ impl<'a> TurnState<'a> {
                     "the last replies were cut at the output limit"
                 }
             );
-            append_error(&core.session, code, &message, false);
-            let _ = tx.send(AgentEvent::Error {
-                code: code.into(),
-                message: message.clone(),
-                recoverable: false,
-            });
+            report_error(core.as_ref(), tx, code, &message, false);
             return Step::Done(TurnOutcome::budget(code, message));
         }
         Step::Next(())
@@ -1606,12 +1556,7 @@ impl<'a> TurnState<'a> {
             }
             let message = "plan mode: the turn ended without a todo plan after reminders. Ask again for a plan; nothing was changed.".to_string();
             count_gate_error(core.as_ref(), "gate_block");
-            append_error(&core.session, "gate_block", &message, true);
-            let _ = tx.send(AgentEvent::Error {
-                code: "gate_block".into(),
-                message,
-                recoverable: true,
-            });
+            report_error(core.as_ref(), tx, "gate_block", &message, true);
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
         let entry = {
@@ -1754,12 +1699,7 @@ impl<'a> TurnState<'a> {
             }
             SettleDecision::Block { message } => {
                 count_gate_error(core.as_ref(), "gate_block");
-                append_error(&core.session, "gate_block", &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "gate_block".into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
+                report_error(core.as_ref(), tx, "gate_block", &message, true);
                 Step::Done(TurnOutcome::ok(TurnStatus::Blocked))
             }
         }
@@ -1815,12 +1755,7 @@ impl<'a> TurnState<'a> {
                     "the tool-call checkpoint found no progress",
                 )
                 .await;
-                append_error(&self.core.session, reason.code(), &message, true);
-                let _ = self.tx.send(AgentEvent::Error {
-                    code: reason.code().into(),
-                    message,
-                    recoverable: true,
-                });
+                report_error(self.core.as_ref(), self.tx, reason.code(), &message, true);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
@@ -1854,12 +1789,13 @@ impl<'a> TurnState<'a> {
         self.invalid_tool_calls += batch.invalid_calls;
         if self.invalid_tool_calls >= 3 {
             let message = "three tool calls were rejected by the one_call rule in this turn; stopping instead of looping. Start a new turn and send exactly one tool call per message.";
-            append_error(&self.core.session, "tool_call_invalid", message, true);
-            let _ = self.tx.send(AgentEvent::Error {
-                code: "tool_call_invalid".into(),
-                message: message.into(),
-                recoverable: true,
-            });
+            report_error(
+                self.core.as_ref(),
+                self.tx,
+                "tool_call_invalid",
+                message,
+                true,
+            );
             return Step::Done(TurnOutcome::error("tool_call_invalid", message));
         }
         if self.invalid_tool_calls >= 2 && !self.one_call_reminded {
@@ -1969,12 +1905,7 @@ impl<'a> TurnState<'a> {
                     "hook {:?} blocked this steer: {}. The model was not called.",
                     block.hook, block.reason
                 );
-                append_error(&core.session, "hook_block", &message, false);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "hook_block".into(),
-                    message,
-                    recoverable: false,
-                });
+                report_error(core.as_ref(), tx, "hook_block", &message, false);
                 // Put it and anything behind it back for the prompt.
                 core.steer(text);
                 for rest in pending {
@@ -2020,12 +1951,7 @@ fn thinking_policy_error(
     tx: &UnboundedSender<AgentEvent>,
     message: String,
 ) -> TurnOutcome {
-    append_error(&core.session, "thinking_policy", &message, false);
-    let _ = tx.send(AgentEvent::Error {
-        code: "thinking_policy".into(),
-        message: message.clone(),
-        recoverable: false,
-    });
+    report_error(core, tx, "thinking_policy", &message, false);
     TurnOutcome::error("thinking_policy", message)
 }
 
@@ -2187,12 +2113,7 @@ fn end_budget_context(
             "largest_tokens": largest,
         }),
     );
-    append_error(&core.session, "budget_context", &message, false);
-    let _ = tx.send(AgentEvent::Error {
-        code: "budget_context".into(),
-        message: message.clone(),
-        recoverable: false,
-    });
+    report_error(core, tx, "budget_context", &message, false);
     TurnOutcome::budget("budget_context", message)
 }
 
@@ -5712,6 +5633,22 @@ fn assemble_context(
 fn account_tools(cost: ToolSpecCost, assembled: &mut crate::context::AssembledContext) {
     assembled.char_count += cost.chars;
     assembled.estimated_tokens = assembled.estimated_tokens.saturating_add(cost.tokens);
+}
+
+/// Append an error entry and report it to the transcript, in that order.
+fn report_error(
+    core: &Core,
+    tx: &UnboundedSender<AgentEvent>,
+    code: &str,
+    message: &str,
+    recoverable: bool,
+) {
+    append_error(&core.session, code, message, recoverable);
+    let _ = tx.send(AgentEvent::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+        recoverable,
+    });
 }
 
 fn append_error(
