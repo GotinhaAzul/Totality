@@ -542,15 +542,19 @@ pub fn reply_schema() -> serde_json::Value {
     })
 }
 
-fn reply_format(
+/// A structured-output request for `schema` on `engine`, or `None` where
+/// the engine has none (the reply is then read leniently).
+pub(crate) fn reply_format(
     engine: crate::provider::Engine,
+    name: &str,
+    schema: &serde_json::Value,
 ) -> Option<crate::provider::structured::StructuredRequest> {
     use crate::provider::structured::{StructuredMode, plan};
-    match plan(engine, "init_proposal", &reply_schema()) {
+    match plan(engine, name, schema) {
         Ok(request) if request.mode != StructuredMode::KoboldGrammar => Some(request),
         Ok(_) => None,
         Err(error) => {
-            tracing::warn!(%error, "init reply schema");
+            tracing::warn!(%error, name, "reply schema");
             None
         }
     }
@@ -1029,6 +1033,18 @@ async fn ask_model(
     gathered: &Gathered,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    let format = reply_format(core.engine, "init_proposal", &reply_schema());
+    ask_no_tools(core, messages(gathered), format, cancel).await
+}
+
+/// One request with no tools, sampled like a turn but with thinking off when
+/// the profile can turn it off. Shared by `/init` and `/bonk distill`.
+pub(crate) async fn ask_no_tools(
+    core: &Core,
+    messages: Vec<ChatMessage>,
+    response_schema: Option<crate::provider::structured::StructuredRequest>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
     if let Some(gate) = &core.startup
         && gate.ready(cancel).await.is_none()
     {
@@ -1046,7 +1062,7 @@ async fn ask_model(
         });
     let request = ChatRequest {
         model: core.provider.model().to_string(),
-        messages: messages(gathered),
+        messages,
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: None,
@@ -1055,7 +1071,7 @@ async fn ask_model(
             &core.model_profile,
         ),
         engine: core.engine,
-        response_schema: reply_format(core.engine),
+        response_schema,
         max_tokens,
         stop: core.model_profile.stop.clone(),
         extra_body,

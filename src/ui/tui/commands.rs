@@ -35,6 +35,7 @@ impl App {
             "theme" => self.command_theme(rest),
             "settings" => self.command_settings(rest).await,
             "tree" => self.command_tree(),
+            "bonk" => self.command_bonk(rest),
             "rewind" => self.command_rewind(rest),
             "fork" => self.command_fork(),
             "init" => self.command_init(),
@@ -1094,6 +1095,177 @@ impl App {
             Err(error) => {
                 self.transcript.push_note("init", error.clone(), true);
                 self.set_notice(error, Role::Error);
+            }
+        }
+    }
+
+    /// `/bonk`: record a complaint, list bonks or rules, or distill.
+    pub(super) fn command_bonk(&mut self, rest: &str) {
+        let Some(core) = self.core().cloned() else {
+            return;
+        };
+        let log = crate::bonk::log_path(&core.paths);
+        match rest {
+            "" | "list" | "all" => {
+                let all = rest == "all";
+                let bonks: Vec<crate::bonk::Bonk> = crate::bonk::load(&log)
+                    .into_iter()
+                    .filter(|bonk| all || bonk.status == crate::bonk::Status::Pending)
+                    .collect();
+                let mut text = if bonks.is_empty() {
+                    format!(
+                        "no {}bonks. /bonk <complaint> records what the agent did wrong.\n",
+                        if all { "" } else { "pending " }
+                    )
+                } else {
+                    crate::bonk::render_list(&bonks)
+                };
+                let rules = crate::bonk::rules::load(&core.paths, core.config.trust);
+                text.push_str(&format!(
+                    "\n{} rule(s) in force (/bonk rules). /bonk distill drafts rules from pending bonks.",
+                    rules.rules.len()
+                ));
+                self.transcript.push_note("bonk", text, false);
+            }
+            "rules" => {
+                let rules = crate::bonk::rules::load(&core.paths, core.config.trust);
+                let mut text = crate::bonk::rules::render(&rules);
+                if !core.config.trust {
+                    text.push_str(&format!(
+                        "{} is not loaded: this project is untrusted.\n",
+                        crate::bonk::rules::project_file(&core.paths).display()
+                    ));
+                }
+                self.transcript
+                    .push_note("bonk rules", text, !rules.errors.is_empty());
+            }
+            "distill" => {
+                if self.bonk_job.is_some() {
+                    self.set_notice(
+                        "a distill is already running (Esc cancels it)",
+                        Role::Warning,
+                    );
+                    return;
+                }
+                let pending = crate::bonk::pending(&log).len();
+                if pending == 0 {
+                    self.set_notice(
+                        "no pending bonks; /bonk <complaint> records one",
+                        Role::Muted,
+                    );
+                    return;
+                }
+                let cancel = tokio_util::sync::CancellationToken::new();
+                self.bonk_job = Some(cancel.clone());
+                self.set_notice(
+                    format!(
+                        "bonk: {} is turning {pending} bonk(s) into rules (fresh context, no tools) · Esc cancels",
+                        core.provider.model()
+                    ),
+                    Role::Muted,
+                );
+                let tx = self.bg_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::bonk::distill::draft(&core, cancel.clone()).await;
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(BgEvent::BonkDistill(result));
+                    }
+                });
+            }
+            "apply" => {
+                let Some(proposal) = self.bonk_proposal.take() else {
+                    self.set_notice(
+                        "nothing to apply; /bonk distill drafts rules first",
+                        Role::Muted,
+                    );
+                    return;
+                };
+                match crate::bonk::distill::apply(&proposal, &log) {
+                    Ok(message) => {
+                        self.transcript.push_note("bonk", message.clone(), false);
+                        self.set_notice(format!("bonk: {message}"), Role::Success);
+                    }
+                    Err(error) => {
+                        self.transcript.push_note("bonk", error.clone(), true);
+                        self.set_notice(error, Role::Error);
+                    }
+                }
+            }
+            "discard" => {
+                if self.bonk_proposal.take().is_some() {
+                    self.set_notice(
+                        "bonk: proposal discarded; the bonks stay pending",
+                        Role::Muted,
+                    );
+                } else {
+                    self.set_notice("no distill proposal to discard", Role::Muted);
+                }
+            }
+            complaint => {
+                let entry = match &self.runtime {
+                    Some(runtime) => match runtime.session.lock() {
+                        Ok(session) => {
+                            crate::bonk::Bonk::new(complaint, &core.paths.cwd, Some(&session))
+                        }
+                        Err(_) => crate::bonk::Bonk::new(complaint, &core.paths.cwd, None),
+                    },
+                    None => crate::bonk::Bonk::new(complaint, &core.paths.cwd, None),
+                };
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.set_notice(error, Role::Error);
+                        return;
+                    }
+                };
+                match crate::bonk::append(&log, &entry) {
+                    Ok(pending) => {
+                        let calls = entry.context.calls.len();
+                        self.transcript.push_note(
+                            "bonk",
+                            format!(
+                                "marked {} with {calls} recent call(s) as evidence. {pending} pending; /bonk distill turns them into rules.",
+                                entry.id
+                            ),
+                            false,
+                        );
+                        self.set_notice(format!("bonked · {pending} pending"), Role::Success);
+                    }
+                    Err(error) => self.set_notice(error, Role::Error),
+                }
+            }
+        }
+    }
+
+    /// A distill finished: show the report and keep it for `/bonk apply`.
+    pub(super) fn show_bonk_proposal(
+        &mut self,
+        result: std::result::Result<crate::bonk::distill::Proposal, String>,
+    ) {
+        if self.bonk_job.take().is_none() {
+            return;
+        }
+        match result {
+            Ok(proposal) => {
+                self.transcript.push_note(
+                    "bonk distill",
+                    crate::bonk::distill::report(&proposal),
+                    false,
+                );
+                if proposal.is_empty() {
+                    self.set_notice("bonk: nothing to apply", Role::Muted);
+                    return;
+                }
+                self.bonk_proposal = Some(proposal);
+                self.set_notice(
+                    "bonk: review the rules above, then /bonk apply writes them (/bonk discard drops them)",
+                    Role::Muted,
+                );
+            }
+            Err(error) => {
+                self.transcript
+                    .push_note("bonk distill", error.clone(), true);
+                self.set_notice(format!("bonk: {error}"), Role::Error);
             }
         }
     }

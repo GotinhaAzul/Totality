@@ -7,6 +7,20 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Added
+
+- `/bonk` and `tot bonk`: turn corrections into rules the harness enforces
+  (see [docs/bonk.md](docs/bonk.md)). `/bonk <complaint>` records what the
+  agent did wrong, with its last prompt and tool calls as evidence, without
+  interrupting the turn. `/bonk distill` asks the model, on a fresh context
+  with no tools, to turn pending bonks into regex rules; the harness checks
+  each one, replays it against the captured calls, and writes it to
+  `bonk-rules.toml` only after `/bonk apply`. Before every tool call, the
+  text the call adds is matched against the rules: `block` rules deny the
+  call with the rule's advice, `warn` rules put it in front of the result,
+  and matches already in the file are ignored. `tot bonk list --json`,
+  `check`, and `resolve` let another agent do the distill step.
+
 ## [0.4.0] - 2026-11-27
 
 A minor release bundling the interface and interaction work merged since

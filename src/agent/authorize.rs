@@ -7,7 +7,8 @@
 //! 1. the permission policy (mode, rules, plan mode): allow, ask with the
 //!    exact subject, or deny with a code and reason;
 //! 2. `pre_tool` lifecycle hooks, which may block or add context;
-//! 3. instruction provenance, which gates a sensitive call while an untrusted
+//! 3. bonk rules ([`crate::bonk::rules`]), which may block or add advice;
+//! 4. instruction provenance, which gates a sensitive call while an untrusted
 //!    warning is pending (off under `yolo`, which only records the bypass).
 //!
 //! A deny from any source wins and stops the call at once; a policy deny
@@ -118,7 +119,7 @@ pub fn policy_decision(core: &Core, tool: &dyn Tool, args: &Value) -> (Decision,
     }
 }
 
-/// Decide one call: policy, then `pre_tool` hooks, then provenance.
+/// Decide one call: policy, then `pre_tool` hooks, bonk rules, then provenance.
 pub async fn decide(core: &Core, tool: &dyn Tool, call: &ToolCall, args: &Value) -> Verdict {
     let (decision, layer) = policy_decision(core, tool, args);
     let mut verdict = Verdict::new(decision, layer);
@@ -159,6 +160,13 @@ pub async fn decide(core: &Core, tool: &dyn Tool, call: &ToolCall, args: &Value)
         return verdict;
     }
 
+    // Bonk rules: lints the person wrote after correcting this mistake
+    // before. A `block` hit denies the call with the rule's advice so the
+    // model redoes it; a `warn` hit lets it run with the advice in front.
+    if let Some(denied) = apply_bonk_rules(core, tool, call, args, &mut verdict) {
+        return denied;
+    }
+
     // Provenance: an untrusted warning gates the next sensitive action. When
     // nothing can approve it, deny now; otherwise resolve after the gates.
     // `yolo` is unrestricted: the warning stays visible, the gate is off.
@@ -183,6 +191,74 @@ pub async fn decide(core: &Core, tool: &dyn Tool, call: &ToolCall, args: &Value)
         verdict.provenance = Some(required);
     }
     verdict
+}
+
+/// Match the call against the bonk rules in force. Records every hit in the
+/// session (`bonk-hit`), adds warn advice to `verdict`, and returns the
+/// denied verdict when a `block` rule matched.
+fn apply_bonk_rules(
+    core: &Core,
+    tool: &dyn Tool,
+    call: &ToolCall,
+    args: &Value,
+    verdict: &mut Verdict,
+) -> Option<Verdict> {
+    let set = crate::bonk::rules::load(&core.paths, core.config.trust);
+    if set.is_empty() {
+        return None;
+    }
+    let hits = crate::bonk::rules::check(&set, &call.name, args, &core.paths.cwd);
+    if hits.is_empty() {
+        return None;
+    }
+    for hit in &hits {
+        let data = crate::session::CustomData::new("bonk-hit")
+            .with("rule", hit.rule.clone())
+            .with("action", hit.action.label())
+            .with("tool", call.name.clone())
+            .with("call_id", call.id.clone())
+            .with("line", hit.line)
+            .with("excerpt", hit.excerpt.clone());
+        if let Ok(mut session) = core.session.lock()
+            && let Err(error) = session.append(crate::session::EntryKind::Custom(data))
+        {
+            tracing::warn!(%error, "cannot record a bonk rule hit");
+        }
+    }
+    let (blocks, warns): (Vec<_>, Vec<_>) = hits
+        .iter()
+        .partition(|hit| hit.action == crate::bonk::rules::Action::Block);
+    for hit in &warns {
+        verdict.notices.push(format!("[bonk] {}", hit.advice()));
+        verdict.notes.push(format!("[{}]", hit.advice()));
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let advice: Vec<String> = blocks.iter().map(|hit| hit.advice()).collect();
+    let message = format!(
+        "the user's rules stopped this {} call; it did not run.\n{}\nRedo the call without the flagged text. These rules come from the user correcting this mistake before; do not work around them.",
+        call.name,
+        advice
+            .iter()
+            .map(|line| format!("- {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let ids: Vec<&str> = blocks.iter().map(|hit| hit.rule.as_str()).collect();
+    verdict
+        .notices
+        .push(format!("[bonk] blocked {}: {}", call.name, ids.join(", ")));
+    verdict.decision = Decision::Deny {
+        code: "bonk_rule".into(),
+        message,
+    };
+    verdict.layer = format!("bonk rule {}", ids.join(","));
+    log_decision(core, call, tool, args, false, verdict.layer.clone());
+    Some(std::mem::replace(
+        verdict,
+        Verdict::new(Decision::Allow, String::new()),
+    ))
 }
 
 /// Resolve a provenance requirement from [`decide`] once the harness gates

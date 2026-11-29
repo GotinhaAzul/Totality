@@ -260,6 +260,9 @@ impl App {
                 } else if let Some(job) = self.init_job.take() {
                     job.cancel();
                     self.set_notice("init draft cancelled; nothing was written", Role::Muted);
+                } else if let Some(job) = self.bonk_job.take() {
+                    job.cancel();
+                    self.set_notice("bonk distill cancelled; nothing was written", Role::Muted);
                 } else if self.input.text().trim_start().starts_with('/')
                     && !self.input.text().contains('\n')
                 {

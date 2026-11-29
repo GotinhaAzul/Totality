@@ -484,6 +484,17 @@ fn complete_argument(
             "accept",
             "save the detected verify steps for this project",
         )],
+        ("bonk", []) => vec![
+            Candidate::new("list", "pending bonks and the rule count"),
+            Candidate::new("all", "every bonk, distilled and dismissed too"),
+            Candidate::new("rules", "the bonk rules in force"),
+            Candidate::new(
+                "distill",
+                "draft rules from pending bonks on a fresh context",
+            ),
+            Candidate::new("apply", "write the drafted rules and mark the bonks"),
+            Candidate::new("discard", "drop the drafted rules"),
+        ],
         ("commit", []) => vec![
             Candidate::new("confirm", "commit the previewed changes"),
             Candidate::new("edit", "replace the commit message"),

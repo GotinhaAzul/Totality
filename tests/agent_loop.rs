@@ -6992,3 +6992,104 @@ async fn cancelling_during_a_tool_keeps_the_queued_message_for_the_prompt() {
         "a cancelled turn must leave the queue for the prompt"
     );
 }
+
+fn bonk_hits(session: &SessionHandle) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    let session = session.lock().unwrap();
+    session
+        .customs_on_path("bonk-hit")
+        .into_iter()
+        .filter_map(|entry| match &entry.kind {
+            totality::session::EntryKind::Custom(data) => Some(data.payload.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_block_bonk_rule_stops_the_call_and_tells_the_model_why() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/bonk-rules.toml"),
+        r#"
+[[rule]]
+id = "no-touch"
+message = "Do not create marker files with touch."
+pattern = '\btouch\b'
+tools = ["bash"]
+"#,
+    )
+    .unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "touch bonked.txt"})),
+            text_script("done"),
+        ],
+        config,
+    );
+    let (outcome, events) = run(&harness, "run it").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(
+        !dir.path().join("bonked.txt").exists(),
+        "the blocked command must not run"
+    );
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(is_error);
+    assert!(content.contains("bonk_rule"), "{content}");
+    assert!(
+        content.contains("Do not create marker files with touch."),
+        "{content}"
+    );
+    assert!(content.contains("did not run"), "{content}");
+    assert!(events.iter().any(
+        |event| matches!(event, AgentEvent::Notice(text) if text.contains("[bonk] blocked bash"))
+    ));
+    let hits = bonk_hits(&harness.session);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["rule"], "no-touch");
+    assert_eq!(hits[0]["action"], "block");
+}
+
+#[tokio::test]
+async fn a_warn_bonk_rule_lets_the_call_run_with_the_advice_in_front() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/bonk-rules.toml"),
+        r#"
+[[rule]]
+id = "prefer-printf"
+message = "Prefer printf over echo in scripts."
+pattern = '\becho\b'
+tools = ["bash"]
+action = "warn"
+"#,
+    )
+    .unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("bash", json!({"command": "echo hi > out.txt"})),
+            text_script("done"),
+        ],
+        config,
+    );
+    let (outcome, _) = run(&harness, "run it").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(
+        dir.path().join("out.txt").exists(),
+        "a warn rule runs the call"
+    );
+    let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
+    assert!(!is_error, "{content}");
+    assert!(
+        content.contains("[bonk rule \"prefer-printf\": Prefer printf over echo"),
+        "{content}"
+    );
+    assert_eq!(bonk_hits(&harness.session)[0]["action"], "warn");
+}
