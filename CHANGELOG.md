@@ -7,6 +7,23 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Changed
+
+- File work done through `bash` no longer slips past the gates. A file a
+  command changes without naming it (a script, a generator, `dd`,
+  `git checkout -- file`) is found by comparing the workspace before and after
+  the command and recorded as an `fs-change`, so the verify gate and review
+  nudge fire; before, a `sed -i` or a Python one-liner let a turn settle with
+  no verify. `sed -i`, `perl -i`, `ruby -i`, `tee`, and `cp` destinations are
+  now snapshotted first, so `undo` and `/rewind` restore them.
+- A plain `cat`, `head`, `tail`, or `sed -n` whose whole output reached the
+  model counts as a read for the read-before-edit guard.
+- A `bash` result whose command only did what `read`, `grep`, `glob`, `write`,
+  or `edit` does names that tool (at most twice a turn, only when it is
+  active) and records it as `details.native` in the session. The system
+  prompt now says to use the file tools for files and `bash` for running
+  programs.
+
 ## [0.4.0] - 2026-11-27
 
 A minor release bundling the interface and interaction work merged since

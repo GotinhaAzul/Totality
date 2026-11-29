@@ -158,6 +158,9 @@ pub struct RunProgress {
     pub presend_compaction_used: bool,
     /// Whether the advance notice for the todo gate was attached this turn.
     pub todo_notice_sent: bool,
+    /// Notes attached this turn to bash calls that only did a native tool's
+    /// job.
+    pub bash_native_notes: u32,
     /// Whether a no-progress checkpoint already asked for a different
     /// approach this turn. The first one pivots; the second ends the turn.
     pub pivot_used: bool,
@@ -185,6 +188,7 @@ impl RunProgress {
             verify_attempts: 0,
             review_nudged: false,
             todo_notice_sent: false,
+            bash_native_notes: 0,
             context_retry_used: false,
             last_stop: None,
             output_recoveries: 0,
@@ -1056,7 +1060,7 @@ fn is_operation(token: &str) -> bool {
 }
 
 /// Remove here-document bodies, which are code and differ between retries.
-fn strip_heredocs(command: &str) -> String {
+pub(crate) fn strip_heredocs(command: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut delimiter: Option<String> = None;
     for line in command.lines() {

@@ -150,8 +150,9 @@ pub(crate) struct BashSnapshot {
 pub(crate) const MAX_BASH_SNAPSHOTS: usize = 200;
 
 /// Snapshot the files a destructive `bash` command will change, before it
-/// runs. Parsing the plain-path cases is deliberate: `rm`, `mv`, `find
-/// -delete`, shell redirection, and `truncate`. `git clean` is not parsed
+/// runs. Parsing the plain-path cases is deliberate: `rm`, `mv`, `cp`, `find
+/// -delete`, shell redirection, `truncate`, `tee`, and the in-place editors
+/// `sed -i`, `perl -i`, and `ruby -i`. `git clean` is not parsed
 /// because the ignored set is only known by running git.
 pub(crate) fn bash_snapshots(ctx: &ToolContext, command: &str) -> Vec<BashSnapshot> {
     let mut targets: Vec<(std::path::PathBuf, bool)> = Vec::new();
@@ -356,9 +357,30 @@ fn destructive_targets(command: &str) -> Vec<(String, bool)> {
                     targets.push(((*destination).clone(), false));
                 }
             }
-            "truncate" => {
+            "truncate" | "tee" => {
                 for word in paths {
                     targets.push((word.clone(), false));
+                }
+            }
+            "cp" | "install" => {
+                if let Some(destination) = paths.last() {
+                    targets.push(((*destination).clone(), false));
+                }
+            }
+            // In-place editors rewrite every file they name. The script is
+            // the first positional unless `-e`/`-f` carries it.
+            "sed" if sed_edits_in_place(args) => {
+                for word in in_place_files(args, &["-e", "-f", "--expression", "--file"]) {
+                    targets.push((word, false));
+                }
+            }
+            "perl" | "ruby"
+                if args.iter().any(|word| {
+                    word.starts_with('-') && !word.starts_with("--") && word[1..].contains('i')
+                }) =>
+            {
+                for word in in_place_files(args, &["-e", "-E", "-I", "-M", "-m"]) {
+                    targets.push((word, false));
                 }
             }
             "find" if args.iter().any(|word| word == "-delete") => {
@@ -374,6 +396,53 @@ fn destructive_targets(command: &str) -> Vec<(String, bool)> {
         }
     }
     targets
+}
+
+/// `sed -i`, `-i.bak`, `-Ei`, or `--in-place`.
+fn sed_edits_in_place(args: &[String]) -> bool {
+    args.iter().any(|word| {
+        word == "--in-place"
+            || word.starts_with("--in-place=")
+            || (word.starts_with('-')
+                && !word.starts_with("--")
+                && (word.starts_with("-i")
+                    || word[1..].chars().all(|c| c.is_ascii_alphabetic()) && word.contains('i')))
+    })
+}
+
+/// The files an in-place editor rewrites: positionals after the script. A
+/// script given with one of `script_flags` leaves every positional a file.
+fn in_place_files(args: &[String], script_flags: &[&str]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut flagged_script = false;
+    let mut iter = args.iter();
+    while let Some(word) = iter.next() {
+        if script_flags.contains(&word.as_str()) {
+            flagged_script |= matches!(
+                word.as_str(),
+                "-e" | "-f" | "-E" | "--expression" | "--file"
+            );
+            iter.next();
+            continue;
+        }
+        if word.starts_with("--expression=") || word.starts_with("--file=") {
+            flagged_script = true;
+            continue;
+        }
+        if word.starts_with('-') {
+            // `perl -pie 's/a/b/'`: a cluster ending in `e` takes the script.
+            if !word.starts_with("--") && word.len() > 2 && word.ends_with('e') {
+                flagged_script = true;
+                iter.next();
+            }
+            continue;
+        }
+        files.push(word.clone());
+    }
+    if !flagged_script && !files.is_empty() {
+        files.remove(0);
+    }
+    files
 }
 
 /// The path named by one redirection word, or `Some("")` when the path is the
@@ -631,7 +700,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
         return Err(ToolResult::err(
             "NOTHING_TO_UNDO",
             format!(
-                "no snapshotted change to {display} on this branch to undo. A bash command is snapshotted only when it names a file with `rm`, `mv`, `find -delete`, `truncate`, or a redirection; fix other changes with edit."
+                "no snapshotted change to {display} on this branch to undo. A bash command is snapshotted only when it names a file with `rm`, `mv`, `cp`, `find -delete`, `truncate`, `tee`, `sed -i`, `perl -i`, or a redirection; fix other changes with edit."
             ),
         ));
     };
@@ -1016,5 +1085,65 @@ mod tests {
             result.content
         );
         assert_eq!(on_disk(&dir, "a.rs").unwrap(), "x\n");
+    }
+
+    #[test]
+    fn in_place_editors_name_the_files_they_rewrite() {
+        let named = |command: &str| -> Vec<String> {
+            destructive_targets(command)
+                .into_iter()
+                .map(|(path, removed)| {
+                    assert!(!removed, "{command}: an in-place edit removes nothing");
+                    path
+                })
+                .collect()
+        };
+        assert_eq!(named("sed -i 's/a/b/' a.rs b.rs"), ["a.rs", "b.rs"]);
+        assert_eq!(named("sed -i.bak -e 's/a/b/' -e 's/c/d/' a.rs"), ["a.rs"]);
+        assert_eq!(named("sed -Ei --expression=s/a/b/ a.rs"), ["a.rs"]);
+        assert_eq!(named("perl -pi -e 's/a/b/' a.rs"), ["a.rs"]);
+        assert_eq!(named("perl -pie 's/a/b/' a.rs"), ["a.rs"]);
+        assert_eq!(
+            named("echo x | tee -a log.txt out.txt"),
+            ["log.txt", "out.txt"]
+        );
+        assert_eq!(named("cp -f template.rs src/new.rs"), ["src/new.rs"]);
+        assert!(named("sed -n '1,5p' a.rs").is_empty());
+        assert!(named("perl -ne 'print' a.rs").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sed_in_place_edit_is_snapshotted_and_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::write(dir.path().join("a.rs"), "one\n").unwrap();
+        let result = crate::tools::bash::BashTool
+            .call(&ctx, json!({"command": "sed -i 's/one/two/' a.rs"}))
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("[snapshot] saved 1 file(s)"),
+            "{}",
+            result.content
+        );
+        for entry in result.details.as_ref().unwrap()["session"]
+            .as_array()
+            .unwrap()
+        {
+            let mut payload = entry.as_object().cloned().unwrap();
+            payload.remove("kind");
+            ctx.session
+                .lock()
+                .unwrap()
+                .append(EntryKind::Custom(CustomData {
+                    kind: "fs-change".into(),
+                    payload,
+                }))
+                .unwrap();
+        }
+        assert_eq!(on_disk(&dir, "a.rs").as_deref(), Some("two\n"));
+        let undone = UndoTool.call(&ctx, json!({"path": "a.rs"})).await;
+        assert!(!undone.is_error, "{}", undone.content);
+        assert_eq!(on_disk(&dir, "a.rs").as_deref(), Some("one\n"));
     }
 }

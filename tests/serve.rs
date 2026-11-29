@@ -896,9 +896,10 @@ action = "deny"
     // `ask` normally refuses a command, but the config allow rule decides first.
     let ask = server.create(json!({})).await;
     let frames = server.turn(&ask, "touch the marker").await;
+    // The created file is a change, so the harness's settle review runs too.
     let finished: Vec<&SseFrame> = frames
         .iter()
-        .filter(|frame| frame.event == "tool_finished")
+        .filter(|frame| frame.event == "tool_finished" && frame.data["name"] == "bash")
         .collect();
     assert_eq!(finished.len(), 1, "{frames:?}");
     assert_eq!(finished[0].data["is_error"], false, "{frames:?}");
