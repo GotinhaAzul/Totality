@@ -1187,6 +1187,29 @@ mod tests {
         )
     }
 
+    /// A request with the sampler and engine defaults most body tests share.
+    fn request(messages: Vec<ChatMessage>) -> ChatRequest {
+        ChatRequest {
+            model: "m".into(),
+            messages,
+            tools: vec![],
+            tool_choice: None,
+            parallel_tool_calls: None,
+            samplers: crate::provider::SamplerSettings {
+                temperature: Some(0.2),
+                top_p: Some(0.95),
+                ..Default::default()
+            },
+            engine: crate::provider::Engine::Generic,
+            response_schema: None,
+            max_tokens: 128,
+            stop: vec![],
+            extra_body: None,
+            include_usage: false,
+            reasoning_field: None,
+        }
+    }
+
     #[test]
     fn engine_truncation_signals_reach_usage() {
         let usage = usage_of(
@@ -1270,28 +1293,11 @@ mod tests {
             data: std::sync::Arc::new(b"foo".to_vec()),
             label: "a.png".into(),
         };
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![ChatMessage::User {
-                content: "look".into(),
-                images: vec![image],
-            }],
-            tools: vec![],
-            tool_choice: None,
-            parallel_tool_calls: None,
-            samplers: crate::provider::SamplerSettings {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                ..Default::default()
-            },
-            engine: crate::provider::Engine::Generic,
-            response_schema: None,
-            max_tokens: 16,
-            stop: vec![],
-            extra_body: None,
-            include_usage: false,
-            reasoning_field: None,
-        };
+        let mut req = request(vec![ChatMessage::User {
+            content: "look".into(),
+            images: vec![image],
+        }]);
+        req.max_tokens = 16;
         let body = build_body(&req, false).unwrap();
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0], json!({"type": "text", "text": "look"}));
@@ -1301,40 +1307,22 @@ mod tests {
 
     #[test]
     fn body_has_no_system_message_after_the_first() {
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![
-                ChatMessage::User {
-                    content: "hi".into(),
-                    images: Vec::new(),
-                },
-                ChatMessage::System {
-                    content: "summary".into(),
-                },
-                ChatMessage::Assistant {
-                    content: Some("ok".into()),
-                    tool_calls: vec![],
-                },
-                ChatMessage::System {
-                    content: "state".into(),
-                },
-            ],
-            tools: vec![],
-            tool_choice: None,
-            parallel_tool_calls: None,
-            samplers: crate::provider::SamplerSettings {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                ..Default::default()
+        let req = request(vec![
+            ChatMessage::User {
+                content: "hi".into(),
+                images: Vec::new(),
             },
-            engine: crate::provider::Engine::Generic,
-            response_schema: None,
-            max_tokens: 128,
-            stop: vec![],
-            extra_body: None,
-            include_usage: false,
-            reasoning_field: None,
-        };
+            ChatMessage::System {
+                content: "summary".into(),
+            },
+            ChatMessage::Assistant {
+                content: Some("ok".into()),
+                tool_calls: vec![],
+            },
+            ChatMessage::System {
+                content: "state".into(),
+            },
+        ]);
         let body = build_body(&req, false).unwrap();
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
@@ -1350,41 +1338,25 @@ mod tests {
 
     #[test]
     fn body_serializes_tool_calls_and_stream_options() {
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![
-                ChatMessage::System {
-                    content: "sys".into(),
-                },
-                ChatMessage::Assistant {
-                    content: None,
-                    tool_calls: vec![super::super::types::ToolCall {
-                        id: "call_1".into(),
-                        name: "read".into(),
-                        arguments: serde_json::json!({"path":"a.rs"}),
-                    }],
-                },
-                ChatMessage::Tool {
-                    call_id: "call_1".into(),
-                    content: "ok".into(),
-                },
-            ],
-            tools: vec![],
-            tool_choice: None,
-            parallel_tool_calls: None,
-            samplers: crate::provider::SamplerSettings {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                ..Default::default()
+        let mut req = request(vec![
+            ChatMessage::System {
+                content: "sys".into(),
             },
-            engine: crate::provider::Engine::Generic,
-            response_schema: None,
-            max_tokens: 128,
-            stop: vec!["<|im_end|>".into()],
-            extra_body: None,
-            include_usage: true,
-            reasoning_field: None,
-        };
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![super::super::types::ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path":"a.rs"}),
+                }],
+            },
+            ChatMessage::Tool {
+                call_id: "call_1".into(),
+                content: "ok".into(),
+            },
+        ]);
+        req.stop = vec!["<|im_end|>".into()];
+        req.include_usage = true;
         let body = build_body(&req, true).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
@@ -1401,28 +1373,12 @@ mod tests {
 
     #[test]
     fn sampler_profile_is_lowered_to_the_engine_wire_names() {
-        let mut req = ChatRequest {
-            model: "m".into(),
-            messages: vec![ChatMessage::user("hi")],
-            tools: vec![],
-            tool_choice: None,
-            parallel_tool_calls: None,
-            samplers: crate::provider::SamplerSettings {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                min_p: Some(0.05),
-                repeat_penalty: Some(1.05),
-                dry_multiplier: Some(0.8),
-                ..Default::default()
-            },
-            engine: crate::provider::Engine::LlamaCpp,
-            response_schema: None,
-            max_tokens: 16,
-            stop: vec![],
-            extra_body: None,
-            include_usage: false,
-            reasoning_field: None,
-        };
+        let mut req = request(vec![ChatMessage::user("hi")]);
+        req.samplers.min_p = Some(0.05);
+        req.samplers.repeat_penalty = Some(1.05);
+        req.samplers.dry_multiplier = Some(0.8);
+        req.engine = crate::provider::Engine::LlamaCpp;
+        req.max_tokens = 16;
         let body = build_body(&req, false).unwrap();
         assert_eq!(body["temperature"], json!(0.2));
         assert_eq!(body["min_p"], json!(0.05));
@@ -1444,24 +1400,10 @@ mod tests {
 
     #[test]
     fn extra_body_wins_over_a_sampler_field() {
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![ChatMessage::user("hi")],
-            tools: vec![],
-            tool_choice: None,
-            parallel_tool_calls: None,
-            samplers: crate::provider::SamplerSettings {
-                temperature: Some(0.2),
-                ..Default::default()
-            },
-            engine: crate::provider::Engine::Generic,
-            response_schema: None,
-            max_tokens: 16,
-            stop: vec![],
-            extra_body: Some(json!({"temperature": 0.9})),
-            include_usage: false,
-            reasoning_field: None,
-        };
+        let mut req = request(vec![ChatMessage::user("hi")]);
+        req.samplers.top_p = None;
+        req.max_tokens = 16;
+        req.extra_body = Some(json!({"temperature": 0.9}));
         let body = build_body(&req, false).unwrap();
         assert_eq!(body["temperature"], json!(0.9));
     }
