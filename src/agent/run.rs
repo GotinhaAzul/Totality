@@ -3426,30 +3426,6 @@ impl<'a> Batch<'a> {
         }
     }
 
-    async fn review_buffered(
-        &mut self,
-        ctx: &crate::tools::ToolContext,
-        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
-    ) {
-        finish_review(
-            self.core,
-            self.tx,
-            ctx,
-            self.cancel,
-            &mut self.buffered,
-            reviewer,
-            self.review_mode,
-            self.review_trigger.as_deref(),
-            &mut self.deferred,
-            &mut self.batch_chars,
-            &mut *self.progress,
-            &mut *self.loop_guard,
-            &mut self.inferred_mutations,
-            &mut self.inferred_files,
-        )
-        .await;
-    }
-
     /// One call: route its name, emit `ToolStarted`, decide, run, and shape
     /// the result.
     async fn run_call(
@@ -4437,85 +4413,39 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// Apply a batch of captured mutations after the frontend's hunk review.
-/// Appends the final tool results and events, records the decisions in the
-/// session, and reports rejected ranges in the tool result the model sees.
-#[allow(clippy::too_many_arguments)]
-async fn finish_review(
-    core: &std::sync::Arc<Core>,
-    tx: &UnboundedSender<AgentEvent>,
-    ctx: &crate::tools::ToolContext,
-    cancel: &CancellationToken,
-    buffered: &mut Vec<BufferedCall>,
-    reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
-    mode: crate::config::ReviewMode,
-    trigger: Option<&str>,
-    deferred: &mut Vec<CustomData>,
-    batch_chars: &mut usize,
-    progress: &mut RunProgress,
-    loop_guard: &mut LoopGuard,
-    inferred_mutations: &mut usize,
-    inferred_files: &mut HashSet<String>,
-) {
-    if buffered.is_empty() {
-        return;
-    }
-    let calls = std::mem::take(buffered);
-    let mut writes = Vec::new();
-    let mut owners = Vec::new();
-    for (index, call) in calls.iter().enumerate() {
-        for write in &call.writes {
-            writes.push(write.clone());
-            owners.push(index);
-        }
-    }
-    let set = crate::tools::hunk::HunkSet::new(writes, &ctx.cwd);
-    let total_hunks = set.views().len();
-    let decision = if total_hunks == 0 {
-        crate::tools::hunk::HunkDecision::accept_all(0)
-    } else {
-        reviewer
-            .review(crate::tools::hunk::HunkRequest {
-                hunks: set.views().to_vec(),
-                cancel: cancel.clone(),
-            })
-            .await
-    };
-    let committed = set.commit(&decision);
+/// The committed outcome of one hunk review, shared by every call it covered.
+struct ReviewedSet {
+    total_hunks: usize,
+    committed: Result<Vec<crate::tools::hunk::ProposalOutcome>, String>,
+    files: Vec<String>,
+    /// Per buffered call: the outcomes of that call's own writes.
+    per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>>,
+    applied: usize,
+    rejected: usize,
+    rejected_ranges: Vec<String>,
+}
 
-    let mut applied = 0usize;
-    let mut rejected = 0usize;
-    let mut rejected_ranges = Vec::new();
-    let mut files = set.files();
-    if files.is_empty() {
-        files = calls
-            .iter()
-            .filter_map(|call| call.writes.first())
-            .map(|write| {
-                write
-                    .path
-                    .strip_prefix(&ctx.cwd)
-                    .unwrap_or(&write.path)
-                    .to_string_lossy()
-                    .to_string()
-            })
-            .collect();
-    }
+/// What one buffered call reports once its hunks were applied or rejected.
+struct ReviewedCall {
+    result: ToolResult,
+    changed: bool,
+    final_hashes: Vec<String>,
+}
 
-    // Per-call outcomes. Today each tool produces one write; keep the mapping
-    // explicit so a future multi-file tool cannot silently mismatch.
-    let mut per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>> = vec![Vec::new(); calls.len()];
-    if let Ok(outcomes) = &committed {
-        for (index, outcome) in outcomes.iter().enumerate() {
-            per_call[owners[index]].push(outcome.clone());
-        }
-    }
-
-    for (index, call) in calls.iter().enumerate() {
+impl ReviewedSet {
+    /// Turn the review decision into this call's result. A rejection is an
+    /// error the model must not retry unchanged; a partial apply names the
+    /// rejected ranges.
+    fn apply_to(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        call: &BufferedCall,
+        index: usize,
+    ) -> ReviewedCall {
         let mut result = call.result.clone();
         let mut changed = false;
         let mut final_hashes: Vec<String> = Vec::new();
-        match &committed {
+        match &self.committed {
             Err(error) => {
                 result = ToolResult::err(
                     "REVIEW_FAILED",
@@ -4527,7 +4457,7 @@ async fn finish_review(
             Ok(_) => {
                 let call_writes: Vec<&crate::tools::hunk::PendingWrite> =
                     call.writes.iter().collect();
-                if per_call[index].len() != call_writes.len() {
+                if self.per_call[index].len() != call_writes.len() {
                     result = ToolResult::err(
                         "REVIEW_FAILED",
                         "the review returned fewer outcomes than proposed writes; nothing was written",
@@ -4536,7 +4466,7 @@ async fn finish_review(
                     let mut texts = Vec::new();
                     let mut call_rejected_ranges = Vec::new();
                     let mut call_applied = 0usize;
-                    for (write, outcome) in call_writes.iter().zip(&per_call[index]) {
+                    for (write, outcome) in call_writes.iter().zip(&self.per_call[index]) {
                         let display = write
                             .path
                             .strip_prefix(&ctx.cwd)
@@ -4546,7 +4476,7 @@ async fn finish_review(
                         call_applied += outcome.accepted;
                         if !outcome.rejected.is_empty() {
                             for (start, end) in &outcome.rejected {
-                                rejected += 1;
+                                self.rejected += 1;
                                 let label = if end < start {
                                     format!("{display} after line {}", start.saturating_sub(1))
                                 } else if start == end {
@@ -4555,14 +4485,14 @@ async fn finish_review(
                                     format!("{display} lines {start}-{end}")
                                 };
                                 call_rejected_ranges.push(label.clone());
-                                rejected_ranges.push(label);
+                                self.rejected_ranges.push(label);
                             }
                         }
                         if outcome.changed {
                             // A write outside the workspace is scratch, not
                             // progress the guards should credit.
                             changed |= inside_workspace(&ctx.cwd, &write.path);
-                            applied += outcome.accepted;
+                            self.applied += outcome.accepted;
                         }
                         if let Some(final_content) = &outcome.final_content {
                             // Hash the bytes that land on disk, encoding
@@ -4579,7 +4509,7 @@ async fn finish_review(
                         } else {
                             let write = call_writes[0];
                             let before = write.before.as_deref().unwrap_or("");
-                            let after = per_call[index][0]
+                            let after = self.per_call[index][0]
                                 .final_content
                                 .as_deref()
                                 .unwrap_or(&write.after);
@@ -4606,17 +4536,13 @@ async fn finish_review(
                             result.details = Some(details);
                         }
                     } else if !call_rejected_ranges.is_empty() {
-                        let where_ = if call_rejected_ranges.is_empty() {
-                            "the reviewed hunks".to_string()
-                        } else {
-                            call_rejected_ranges.join(", ")
-                        };
                         result = ToolResult::err(
                             "HUNK_REJECTED",
                             format!(
-                                "the user rejected the proposed change to {where_}. The file is \
+                                "the user rejected the proposed change to {}. The file is \
                                  unchanged. Do not retry the same change; ask what to change or \
-                                 explain the trade-off."
+                                 explain the trade-off.",
+                                call_rejected_ranges.join(", ")
                             ),
                         );
                         result.details = Some(json!({
@@ -4632,11 +4558,137 @@ async fn finish_review(
                 }
             }
         }
+        ReviewedCall {
+            result,
+            changed,
+            final_hashes,
+        }
+    }
+}
+
+impl Batch<'_> {
+    /// Apply a batch of captured mutations after the frontend's hunk review.
+    /// Asks which hunks to keep, writes the accepted ones atomically, then
+    /// appends the final tool results and events, records the decisions in the
+    /// session, and reports rejected ranges in the tool result the model sees.
+    async fn review_buffered(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
+    ) {
+        if self.buffered.is_empty() {
+            return;
+        }
+        let calls = std::mem::take(&mut self.buffered);
+        let mut reviewed = self.commit_review(ctx, reviewer, &calls).await;
+        for (index, call) in calls.iter().enumerate() {
+            self.deliver_reviewed_call(ctx, call, index, &mut reviewed)
+                .await;
+        }
+
+        let mut entry = CustomData::new("hunk-review")
+            .with("mode", self.review_mode.label())
+            .with("hunks", reviewed.total_hunks)
+            .with("applied", reviewed.applied)
+            .with("rejected", reviewed.rejected)
+            .with("files", reviewed.files.clone());
+        if let Some(trigger) = self.review_trigger.as_deref() {
+            entry = entry.with("trigger", trigger);
+        }
+        if !reviewed.rejected_ranges.is_empty() {
+            entry = entry.with("rejected_ranges", reviewed.rejected_ranges.clone());
+        }
+        if let Err(error) = &reviewed.committed {
+            entry = entry.with("error", error.to_string());
+        }
+        self.deferred.push(entry);
+    }
+
+    /// Ask the reviewer and commit the accepted hunks in one atomic write.
+    async fn commit_review(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
+        calls: &[BufferedCall],
+    ) -> ReviewedSet {
+        let mut writes = Vec::new();
+        let mut owners = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            for write in &call.writes {
+                writes.push(write.clone());
+                owners.push(index);
+            }
+        }
+        let set = crate::tools::hunk::HunkSet::new(writes, &ctx.cwd);
+        let total_hunks = set.views().len();
+        let decision = if total_hunks == 0 {
+            crate::tools::hunk::HunkDecision::accept_all(0)
+        } else {
+            reviewer
+                .review(crate::tools::hunk::HunkRequest {
+                    hunks: set.views().to_vec(),
+                    cancel: self.cancel.clone(),
+                })
+                .await
+        };
+        let committed = set.commit(&decision);
+
+        let mut files = set.files();
+        if files.is_empty() {
+            files = calls
+                .iter()
+                .filter_map(|call| call.writes.first())
+                .map(|write| {
+                    write
+                        .path
+                        .strip_prefix(&ctx.cwd)
+                        .unwrap_or(&write.path)
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .collect();
+        }
+
+        // Per-call outcomes. Today each tool produces one write; keep the
+        // mapping explicit so a future multi-file tool cannot silently
+        // mismatch.
+        let mut per_call: Vec<Vec<crate::tools::hunk::ProposalOutcome>> =
+            vec![Vec::new(); calls.len()];
+        if let Ok(outcomes) = &committed {
+            for (index, outcome) in outcomes.iter().enumerate() {
+                per_call[owners[index]].push(outcome.clone());
+            }
+        }
+        ReviewedSet {
+            total_hunks,
+            committed,
+            files,
+            per_call,
+            applied: 0,
+            rejected: 0,
+            rejected_ranges: Vec::new(),
+        }
+    }
+
+    /// Report one reviewed call: its result, its cap, its session entry, and
+    /// the progress and events the loop observes.
+    async fn deliver_reviewed_call(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        call: &BufferedCall,
+        index: usize,
+        reviewed: &mut ReviewedSet,
+    ) {
+        let ReviewedCall {
+            mut result,
+            changed,
+            final_hashes,
+        } = reviewed.apply_to(ctx, call, index);
 
         // The call ran against the capture and its hunks have now landed (or
         // been rejected): run post_tool exactly as for an unreviewed call.
         let post = crate::hooks::post_tool(
-            &hook_env(core),
+            &hook_env(self.core),
             &call.call.name,
             &call.args,
             &result.content,
@@ -4645,7 +4697,9 @@ async fn finish_review(
         )
         .await;
         for warning in &post.warnings {
-            let _ = tx.send(AgentEvent::Notice(format!("[hook] {warning}")));
+            let _ = self
+                .tx
+                .send(AgentEvent::Notice(format!("[hook] {warning}")));
             result.content = format!("[hook warning] {warning}\n\n{}", result.content);
         }
         for context in post.contexts {
@@ -4659,7 +4713,7 @@ async fn finish_review(
                 "hook {:?} blocked the {} result: {}. The change was not undone.",
                 block.hook, call.call.name, block.reason
             );
-            let _ = tx.send(AgentEvent::Notice(message.clone()));
+            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
             result = ToolResult::err("hook_block", message);
         }
         for note in &call.notes {
@@ -4672,7 +4726,7 @@ async fn finish_review(
         );
         let mut capped =
             context::cap_result_limited(&ctx.artifacts, &text, context::Preview::Head, ctx.caps);
-        if *batch_chars + capped.content.chars().count() > ctx.caps.batch {
+        if self.batch_chars + capped.content.chars().count() > ctx.caps.batch {
             match ctx.artifacts.write(&text) {
                 Ok(artifact) => {
                     capped.content = format!(
@@ -4687,14 +4741,14 @@ async fn finish_review(
             }
             capped.truncated = true;
         }
-        *batch_chars += capped.content.chars().count();
+        self.batch_chars += capped.content.chars().count();
         let tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: result.is_error,
             details: result.details.clone(),
         };
         let _ = append_tool_result(
-            &core.session,
+            &self.core.session,
             &call.call,
             &tool_result,
             capped.artifact.clone(),
@@ -4708,8 +4762,8 @@ async fn finish_review(
             .unwrap_or(ctx.cwd.as_path());
         let display = display_path(&ctx.cwd, write_path);
         if changed {
-            *inferred_mutations += 1;
-            inferred_files.insert(display.clone());
+            self.inferred_mutations += 1;
+            self.inferred_files.insert(display.clone());
             let mut details = result.details.clone().unwrap_or_else(|| json!({}));
             if let Some(object) = details.as_object_mut() {
                 if let Some(hash) = final_hashes.first() {
@@ -4717,7 +4771,7 @@ async fn finish_review(
                 }
                 object.insert("path".into(), json!(display));
             }
-            deferred.push(crate::tools::undo::fs_change_entry(
+            self.deferred.push(crate::tools::undo::fs_change_entry(
                 display.clone(),
                 Some(&details),
             ));
@@ -4727,7 +4781,7 @@ async fn finish_review(
         }
         let raw = arguments_raw(&call.call.arguments);
         let family = tool_family(&call.call.name, &raw);
-        let event = progress.record_tool_result(
+        let event = self.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
                 family: &family,
@@ -4739,9 +4793,9 @@ async fn finish_review(
             },
         );
         if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
-            loop_guard.record_progress();
+            self.loop_guard.record_progress();
         }
-        let _ = tx.send(AgentEvent::ToolFinished {
+        let _ = self.tx.send(AgentEvent::ToolFinished {
             call_id: call.call.id.clone(),
             name: call.call.name.clone(),
             is_error: tool_result.is_error,
@@ -4750,23 +4804,6 @@ async fn finish_review(
             artifact: capped.artifact,
         });
     }
-
-    let mut entry = CustomData::new("hunk-review")
-        .with("mode", mode.label())
-        .with("hunks", total_hunks)
-        .with("applied", applied)
-        .with("rejected", rejected)
-        .with("files", files.clone());
-    if let Some(trigger) = trigger {
-        entry = entry.with("trigger", trigger);
-    }
-    if !rejected_ranges.is_empty() {
-        entry = entry.with("rejected_ranges", rejected_ranges);
-    }
-    if let Err(error) = &committed {
-        entry = entry.with("error", error.to_string());
-    }
-    deferred.push(entry);
 }
 
 fn unique_file_count(existing: &[String], extra: &HashSet<String>) -> usize {
