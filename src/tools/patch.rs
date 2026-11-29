@@ -74,19 +74,7 @@ impl Tool for PatchTool {
             .get("path")
             .and_then(|value| value.as_str())
             .map(|raw| gate_path(raw, ctx.policy.edit_mode).to_string());
-        let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
-        let snapshot = match &resolved {
-            Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
-            None => crate::tools::lsp::EditSnapshot::default(),
-        };
-        let result = match run(ctx, &args) {
-            Ok(result) => result,
-            Err(err) => return err,
-        };
-        match resolved {
-            Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
-            None => result,
-        }
+        crate::tools::run_edit(ctx, &args, raw, run).await
     }
 }
 
@@ -169,14 +157,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
         .map_err(|err| ToolResult::err("PATCH_FAILED", format!("cannot write {display}: {err}")))?;
     record_own_write(ctx, &path);
 
-    let how = located
-        .how
-        .map(|how| format!("; {how}"))
-        .unwrap_or_default()
-        + &formatted
-            .by
-            .map(|by| format!("; formatted by {by}"))
-            .unwrap_or_default();
+    let how = crate::tools::edit_notes(located.how.as_deref(), formatted.by.as_deref());
     let text = format!(
         "patched {display} (occurrence {occurrence} of {total}, +{added} -{removed}{how})\n{diff}"
     );
@@ -722,16 +703,8 @@ fn apply_hash_ops(before: &str, lines: &[FileLine], ops: &[HashOp]) -> (String, 
 mod tests {
     use super::*;
     use crate::tools::read::ReadTool;
-    use crate::tools::write::test_context;
+    use crate::tools::write::{prepared, test_context};
     use serde_json::json;
-
-    async fn prepared(dir: &tempfile::TempDir, body: &str) -> ToolContext {
-        std::fs::write(dir.path().join("a.txt"), body).unwrap();
-        let ctx = test_context(dir.path());
-        let read = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
-        assert!(!read.is_error, "{}", read.content);
-        ctx
-    }
 
     #[tokio::test]
     async fn replaces_requested_occurrence() {

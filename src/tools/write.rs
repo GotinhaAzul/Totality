@@ -56,19 +56,7 @@ impl Tool for WriteTool {
             .get("path")
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
-        let snapshot = match &resolved {
-            Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
-            None => crate::tools::lsp::EditSnapshot::default(),
-        };
-        let result = match run(ctx, &args) {
-            Ok(result) => result,
-            Err(err) => return err,
-        };
-        match resolved {
-            Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
-            None => result,
-        }
+        crate::tools::run_edit(ctx, &args, raw, run).await
     }
 }
 
@@ -487,6 +475,21 @@ pub(crate) fn test_context(dir: &Path) -> ToolContext {
     }
 }
 
+/// Write `body` to `a.txt` and return a test context that has read it, as the
+/// editing tools require.
+#[cfg(test)]
+pub(crate) async fn prepared(dir: &tempfile::TempDir, body: &str) -> ToolContext {
+    use serde_json::json;
+
+    std::fs::write(dir.path().join("a.txt"), body).unwrap();
+    let ctx = test_context(dir.path());
+    let read = crate::tools::read::ReadTool
+        .call(&ctx, json!({"path": "a.txt"}))
+        .await;
+    assert!(!read.is_error, "{}", read.content);
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +499,20 @@ mod tests {
 
     fn numbered(count: usize) -> String {
         (1..=count).map(|n| format!("line{n}\n")).collect()
+    }
+
+    /// A write the read coverage must refuse; returns the refusal.
+    async fn coverage_denied(ctx: &ToolContext) -> ToolResult {
+        let denied = WriteTool
+            .call(ctx, json!({"path": "a.txt", "content": "gone\n"}))
+            .await;
+        assert!(denied.is_error, "{}", denied.content);
+        assert!(
+            denied.content.starts_with("[COVERAGE]"),
+            "{}",
+            denied.content
+        );
+        denied
     }
 
     #[tokio::test]
@@ -774,15 +791,7 @@ mod tests {
             .await;
         assert!(!read.is_error, "{}", read.content);
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("1-10"), "{}", denied.content);
         assert!(
             denied.content.contains("\"overwrite\": true"),
@@ -805,15 +814,7 @@ mod tests {
         assert!(!read.is_error, "{}", read.content);
         assert_eq!(read.details.unwrap()["end"].as_u64(), Some(150));
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("151-400"), "{}", denied.content);
         assert!(denied.content.contains("start=151"), "{}", denied.content);
         assert!(
@@ -937,15 +938,7 @@ mod tests {
             .await;
         assert!(!lock_reads(&ctx).is_fully_read(&path));
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("truncated"), "{}", denied.content);
     }
 }

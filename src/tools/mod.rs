@@ -297,6 +297,38 @@ impl ToolContext {
 }
 
 /// Lexically normalize `.` and `..` without touching the filesystem.
+/// Run an editing tool's body and attach the LSP diagnostics its before-edit
+/// snapshot asked for.
+pub(crate) async fn run_edit(
+    ctx: &ToolContext,
+    args: &Value,
+    raw: Option<String>,
+    run: fn(&ToolContext, &Value) -> Result<ToolResult, ToolResult>,
+) -> ToolResult {
+    let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
+    let snapshot = match &resolved {
+        Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
+        None => crate::tools::lsp::EditSnapshot::default(),
+    };
+    let result = match run(ctx, args) {
+        Ok(result) => result,
+        Err(err) => return err,
+    };
+    match resolved {
+        Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
+        None => result,
+    }
+}
+
+/// The parenthetical notes an edit reports: how the anchor was located and
+/// which formatter touched the file.
+pub(crate) fn edit_notes(located: Option<&str>, formatted_by: Option<&str>) -> String {
+    located.map(|how| format!("; {how}")).unwrap_or_default()
+        + &formatted_by
+            .map(|by| format!("; formatted by {by}"))
+            .unwrap_or_default()
+}
+
 pub fn normalize(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
