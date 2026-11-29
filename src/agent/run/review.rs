@@ -201,7 +201,7 @@ impl Batch<'_> {
         if let Err(error) = &reviewed.committed {
             entry = entry.with("error", error.to_string());
         }
-        self.deferred.push(entry);
+        self.state.deferred.push(entry);
     }
 
     /// Ask the reviewer and commit the accepted hunks in one atomic write.
@@ -227,7 +227,7 @@ impl Batch<'_> {
             reviewer
                 .review(crate::tools::hunk::HunkRequest {
                     hunks: set.views().to_vec(),
-                    cancel: self.cancel.clone(),
+                    cancel: self.env.cancel.clone(),
                 })
                 .await
         };
@@ -288,7 +288,7 @@ impl Batch<'_> {
         // The call ran against the capture and its hunks have now landed (or
         // been rejected): run post_tool exactly as for an unreviewed call.
         let post = crate::hooks::post_tool(
-            &hook_env(self.core),
+            &hook_env(self.env.core),
             &call.call.name,
             &call.args,
             &result.content,
@@ -298,6 +298,7 @@ impl Batch<'_> {
         .await;
         for warning in &post.warnings {
             let _ = self
+                .env
                 .tx
                 .send(AgentEvent::Notice(format!("[hook] {warning}")));
             result.content = format!("[hook warning] {warning}\n\n{}", result.content);
@@ -313,7 +314,7 @@ impl Batch<'_> {
                 "hook {:?} blocked the {} result: {}. The change was not undone.",
                 block.hook, call.call.name, block.reason
             );
-            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
+            let _ = self.env.tx.send(AgentEvent::Notice(message.clone()));
             result = ToolResult::err("hook_block", message);
         }
         for note in &call.notes {
@@ -326,7 +327,7 @@ impl Batch<'_> {
         );
         let mut capped =
             context::cap_result_limited(&ctx.artifacts, &text, context::Preview::Head, ctx.caps);
-        if self.batch_chars + capped.content.chars().count() > ctx.caps.batch {
+        if self.state.batch_chars + capped.content.chars().count() > ctx.caps.batch {
             match ctx.artifacts.write(&text) {
                 Ok(artifact) => {
                     capped.content = format!(
@@ -341,14 +342,14 @@ impl Batch<'_> {
             }
             capped.truncated = true;
         }
-        self.batch_chars += capped.content.chars().count();
+        self.state.batch_chars += capped.content.chars().count();
         let tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: result.is_error,
             details: result.details.clone(),
         };
         let _ = append_tool_result(
-            &self.core.session,
+            &self.env.core.session,
             &call.call,
             &tool_result,
             capped.artifact.clone(),
@@ -362,8 +363,8 @@ impl Batch<'_> {
             .unwrap_or(ctx.cwd.as_path());
         let display = display_path(&ctx.cwd, write_path);
         if changed {
-            self.inferred_mutations += 1;
-            self.inferred_files.insert(display.clone());
+            self.state.inferred_mutations += 1;
+            self.state.inferred_files.insert(display.clone());
             let mut details = result.details.clone().unwrap_or_else(|| json!({}));
             if let Some(object) = details.as_object_mut() {
                 if let Some(hash) = final_hashes.first() {
@@ -371,17 +372,19 @@ impl Batch<'_> {
                 }
                 object.insert("path".into(), json!(display));
             }
-            self.deferred.push(crate::tools::undo::fs_change_entry(
-                display.clone(),
-                Some(&details),
-            ));
+            self.state
+                .deferred
+                .push(crate::tools::undo::fs_change_entry(
+                    display.clone(),
+                    Some(&details),
+                ));
             if let Some(write) = call.writes.first() {
                 crate::tools::write::record_own_write(ctx, &write.path);
             }
         }
         let raw = arguments_raw(&call.call.arguments);
         let family = tool_family(&call.call.name, &raw);
-        let event = self.progress.record_tool_result(
+        let event = self.env.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
                 family: &family,
@@ -393,9 +396,9 @@ impl Batch<'_> {
             },
         );
         if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
-            self.loop_guard.record_progress();
+            self.env.loop_guard.record_progress();
         }
-        let _ = self.tx.send(AgentEvent::ToolFinished {
+        let _ = self.env.tx.send(AgentEvent::ToolFinished {
             call_id: call.call.id.clone(),
             name: call.call.name.clone(),
             is_error: tool_result.is_error,

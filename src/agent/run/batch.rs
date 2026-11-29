@@ -13,13 +13,12 @@ use crate::session::{CustomData, EntryKind, ToolCall};
 use crate::tools::{ToolResult, display_path};
 
 use super::support::{
-    BASH_NATIVE_NOTES, append_tool_result, arguments_raw, bash_native_note, credit_bash_reads,
-    guard_args, inside_workspace, note_gate_error, preview_block, reads_only, record_evidence,
-    summarize_args, tool_body, unique_file_count,
+    BASH_NATIVE_NOTES, append_tool_result, arguments_raw, bash_native_note, guard_args,
+    preview_block, reads_only, summarize_args, tool_body, unique_file_count,
 };
 use super::{AgentEvent, Core, hook_env};
 use crate::agent::gates::{self, LoopDecision, LoopGuard};
-use crate::agent::limits::{ProgressEvent, RunProgress, ToolOutcome, tool_family};
+use crate::agent::limits::RunProgress;
 
 pub(super) struct BatchOutcome {
     pub(super) cancelled: bool,
@@ -107,7 +106,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(8);
 /// loop below stays a few lines; each named step owns one part of the
 /// pipeline: routing, the pre-dispatch decision and gates, execution, and the
 /// post-processing that shapes what the model sees.
-pub(super) struct Batch<'a> {
+/// The borrowed environment every batch step reads and writes.
+pub(super) struct BatchEnv<'a> {
     pub(super) core: &'a std::sync::Arc<Core>,
     pub(super) tx: &'a UnboundedSender<AgentEvent>,
     pub(super) cancel: &'a CancellationToken,
@@ -116,8 +116,11 @@ pub(super) struct Batch<'a> {
     pub(super) gate_tools: gates::GateTools,
     pub(super) read_available: bool,
     pub(super) turn_start: Option<&'a str>,
-    pub(super) plan_mode: crate::config::TodoPlanMode,
-    pub(super) plan_verify: bool,
+}
+
+/// What the batch has accumulated so far: session entries, change accounting,
+/// and the flags the loop reads from its outcome.
+pub(super) struct BatchState {
     /// Session entries a tool asked for, flushed once the batch ends.
     pub(super) deferred: Vec<CustomData>,
     pub(super) inferred_mutations: usize,
@@ -136,6 +139,17 @@ pub(super) struct Batch<'a> {
     pub(super) end_turn: bool,
     pub(super) thread_split: Option<ThreadSplit>,
     pub(super) invalid_calls: u32,
+}
+
+/// Everything one tool batch accumulates while its calls run in order. The
+/// loop below stays a few lines; each named step owns one part of the
+/// pipeline: routing, the pre-dispatch decision and gates, execution, and the
+/// post-processing that shapes what the model sees.
+pub(super) struct Batch<'a> {
+    pub(super) env: BatchEnv<'a>,
+    pub(super) plan_mode: crate::config::TodoPlanMode,
+    pub(super) plan_verify: bool,
+    pub(super) state: BatchState,
     pub(super) review_mode: crate::config::ReviewMode,
     pub(super) reviewer: Option<std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>>,
     pub(super) review_trigger: Option<String>,
@@ -147,22 +161,22 @@ pub(super) struct Batch<'a> {
 
 /// One call's working state: the routed call, its tool, the repaired
 /// arguments, and the result before it is shaped for the model.
-struct CallRun {
-    call: ToolCall,
-    tool: Option<std::sync::Arc<dyn crate::tools::Tool>>,
-    raw: String,
-    summary_args: String,
-    started: Instant,
-    args_path: Option<String>,
-    evidence_args: Option<Value>,
-    result: ToolResult,
-    repaired: Option<Value>,
-    capture_start: Option<usize>,
-    pre_notes: Vec<String>,
-    executed: bool,
-    routed_note: Option<String>,
-    routed_from: Option<String>,
-    unknown_suggestion: Option<String>,
+pub(super) struct CallRun {
+    pub(super) call: ToolCall,
+    pub(super) tool: Option<std::sync::Arc<dyn crate::tools::Tool>>,
+    pub(super) raw: String,
+    pub(super) summary_args: String,
+    pub(super) started: Instant,
+    pub(super) args_path: Option<String>,
+    pub(super) evidence_args: Option<Value>,
+    pub(super) result: ToolResult,
+    pub(super) repaired: Option<Value>,
+    pub(super) capture_start: Option<usize>,
+    pub(super) pre_notes: Vec<String>,
+    pub(super) executed: bool,
+    pub(super) routed_note: Option<String>,
+    pub(super) routed_from: Option<String>,
+    pub(super) unknown_suggestion: Option<String>,
 }
 
 /// A call after name routing, plus what routing wants to tell the model.
@@ -257,29 +271,33 @@ impl<'a> Batch<'a> {
         turn_start: Option<&'a str>,
     ) -> Self {
         Self {
-            core,
-            tx,
-            cancel,
-            progress,
-            loop_guard,
-            gate_tools,
-            read_available,
-            turn_start,
+            env: BatchEnv {
+                core,
+                tx,
+                cancel,
+                progress,
+                loop_guard,
+                gate_tools,
+                read_available,
+                turn_start,
+            },
             plan_mode: core.config.gates.todo_plan,
             plan_verify: gate_tools.verify && !core.config.verify.steps.is_empty(),
-            deferred: Vec::new(),
-            inferred_mutations: 0,
-            inferred_files: HashSet::new(),
-            plan_present: false,
-            batch_files: Vec::new(),
-            batch_plan_derived: None,
-            guard_trip: None,
-            loop_recorded: false,
-            cancelled: false,
-            batch_chars: 0,
-            end_turn: false,
-            thread_split: None,
-            invalid_calls: 0,
+            state: BatchState {
+                deferred: Vec::new(),
+                inferred_mutations: 0,
+                inferred_files: HashSet::new(),
+                plan_present: false,
+                batch_files: Vec::new(),
+                batch_plan_derived: None,
+                guard_trip: None,
+                loop_recorded: false,
+                cancelled: false,
+                batch_chars: 0,
+                end_turn: false,
+                thread_split: None,
+                invalid_calls: 0,
+            },
             review_mode: crate::config::ReviewMode::Off,
             reviewer: None,
             review_trigger: None,
@@ -299,12 +317,12 @@ impl<'a> Batch<'a> {
         calls: &[ToolCall],
     ) -> BatchOutcome {
         for (position, original) in calls.iter().enumerate() {
-            if self.core.model_profile.one_call && position > 0 {
+            if self.env.core.model_profile.one_call && position > 0 {
                 self.reject_one_call(calls, original);
                 continue;
             }
-            if self.cancel.is_cancelled() {
-                self.cancelled = true;
+            if self.env.cancel.is_cancelled() {
+                self.state.cancelled = true;
                 self.append_not_run(
                     &calls[position..],
                     "cancelled",
@@ -313,7 +331,7 @@ impl<'a> Batch<'a> {
                 break;
             }
             self.run_call(ctx, active, position, original).await;
-            if self.guard_trip.is_some() {
+            if self.state.guard_trip.is_some() {
                 self.append_not_run(
                     &calls[position + 1..],
                     "loop_guard",
@@ -332,8 +350,8 @@ impl<'a> Batch<'a> {
             self.review_buffered(ctx, &reviewer).await;
         }
 
-        if let Ok(mut session) = self.core.session.lock() {
-            for custom in std::mem::take(&mut self.deferred) {
+        if let Ok(mut session) = self.env.core.session.lock() {
+            for custom in std::mem::take(&mut self.state.deferred) {
                 if let Err(err) = session.append(EntryKind::Custom(custom)) {
                     tracing::warn!(%err, "cannot append custom session entry");
                 }
@@ -344,13 +362,13 @@ impl<'a> Batch<'a> {
         // idle calls (a `sed -i`, a script writing a file the harness never
         // saw). Only a stall that survives the whole batch pivots or ends the
         // turn.
-        self.progress.recheck_workspace(&ctx.cwd);
+        self.env.progress.recheck_workspace(&ctx.cwd);
 
         BatchOutcome {
-            cancelled: self.cancelled,
-            end_turn: self.end_turn,
-            thread_split: self.thread_split,
-            invalid_calls: self.invalid_calls,
+            cancelled: self.state.cancelled,
+            end_turn: self.state.end_turn,
+            thread_split: self.state.thread_split,
+            invalid_calls: self.state.invalid_calls,
         }
     }
 
@@ -369,18 +387,18 @@ impl<'a> Batch<'a> {
         active: &[&str],
         calls: &[ToolCall],
     ) {
-        self.review_mode = self.core.config.review;
+        self.review_mode = self.env.core.config.review;
         self.reviewer = if self.review_mode == crate::config::ReviewMode::Off {
             None
         } else {
-            self.core.reviewer()
+            self.env.core.reviewer()
         };
         let mutation_calls = mutation_call_indexes(calls, active);
         if self.reviewer.is_some() {
             let mut files: HashSet<String> = gates::analyze_turn_since(
-                &self.core.session.lock().expect("session lock"),
+                &self.env.core.session.lock().expect("session lock"),
                 false,
-                self.turn_start,
+                self.env.turn_start,
             )
             .files
             .into_iter()
@@ -407,6 +425,7 @@ impl<'a> Batch<'a> {
                         let call = &calls[*index];
                         let name = routed_tool_name(&call.name, active);
                         let repaired = self
+                            .env
                             .core
                             .tools
                             .iter()
@@ -444,9 +463,9 @@ impl<'a> Batch<'a> {
 
     /// Calls beyond the first when the profile allows only one per message.
     fn reject_one_call(&mut self, calls: &[ToolCall], original: &ToolCall) {
-        self.invalid_calls += 1;
+        self.state.invalid_calls += 1;
         append_tool_result(
-            &self.core.session,
+            &self.env.core.session,
             original,
             &ToolResult::err(
                 "tool_call_invalid",
@@ -465,7 +484,7 @@ impl<'a> Batch<'a> {
     fn append_not_run(&mut self, remaining: &[ToolCall], code: &str, message: &str) {
         for call in remaining {
             append_tool_result(
-                &self.core.session,
+                &self.env.core.session,
                 call,
                 &ToolResult::err(code, message),
                 None,
@@ -487,12 +506,13 @@ impl<'a> Batch<'a> {
         let call = routed.call;
         let summary_args = summarize_args(&call.arguments);
         let started = Instant::now();
-        let _ = self.tx.send(AgentEvent::ToolStarted {
+        let _ = self.env.tx.send(AgentEvent::ToolStarted {
             call_id: call.id.clone(),
             name: call.name.clone(),
             summary: summary_args.clone(),
         });
         let tool = self
+            .env
             .core
             .tools
             .iter()
@@ -529,8 +549,8 @@ impl<'a> Batch<'a> {
     }
 
     fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
-        if self.core.permissions.mode() == crate::policy::PermissionMode::Plan
-            && self.core.registry.get(&run.call.name).is_some()
+        if self.env.core.permissions.mode() == crate::policy::PermissionMode::Plan
+            && self.env.core.registry.get(&run.call.name).is_some()
         {
             // Plan mode removed this tool; name the reason, not a typo.
             run.result = ToolResult::err(
@@ -582,7 +602,7 @@ impl<'a> Batch<'a> {
         }
         let args = repaired_args.args;
         run.args_path = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-            crate::agent::authorize::target_path(self.core, &run.call.name, raw).to_string()
+            crate::agent::authorize::target_path(self.env.core, &run.call.name, raw).to_string()
         });
         run.evidence_args = Some(args.clone());
         run.repaired = Some(args.clone());
@@ -598,7 +618,7 @@ impl<'a> Batch<'a> {
         args: &Value,
         run: &mut CallRun,
     ) {
-        let core = self.core;
+        let core = self.env.core;
         // The single pre-dispatch decision: permission policy, `pre_tool`
         // hooks, and provenance. A deny from any of them stops the call before
         // the harness gates. An ask or a provenance approval waits until the
@@ -607,7 +627,7 @@ impl<'a> Batch<'a> {
             crate::agent::authorize::decide(core, run.tool.as_deref().unwrap(), &run.call, args)
                 .await;
         for notice in verdict.notices {
-            let _ = self.tx.send(AgentEvent::Notice(notice));
+            let _ = self.env.tx.send(AgentEvent::Notice(notice));
         }
         run.pre_notes.extend(verdict.notes);
         let mut pending_provenance = verdict.provenance;
@@ -626,7 +646,8 @@ impl<'a> Batch<'a> {
         self.gate_security_scope(args, run);
         if !run.result.is_error
             && let Some(request) = pending_ask.take()
-            && let Err(denied) = crate::agent::authorize::confirm(core, request, self.cancel).await
+            && let Err(denied) =
+                crate::agent::authorize::confirm(core, request, self.env.cancel).await
         {
             run.result = denied;
         }
@@ -644,7 +665,7 @@ impl<'a> Batch<'a> {
             )
             .await
         {
-            let _ = self.tx.send(AgentEvent::Notice(denied.content.clone()));
+            let _ = self.env.tx.send(AgentEvent::Notice(denied.content.clone()));
             run.result = denied;
         }
     }
@@ -652,7 +673,7 @@ impl<'a> Batch<'a> {
     /// A changing call must be preceded by a `read` of the current bytes.
     fn gate_read_first(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
         if run.result.is_error
-            || !self.read_available
+            || !self.env.read_available
             || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
         {
             return;
@@ -669,6 +690,7 @@ impl<'a> Batch<'a> {
         };
         if resolved.exists()
             && !self
+                .env
                 .core
                 .reads
                 .lock()
@@ -689,18 +711,18 @@ impl<'a> Batch<'a> {
     /// `derive` records one from session facts and lets the change run.
     fn gate_todo_plan(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
         if run.result.is_error
-            || !self.gate_tools.todo
+            || !self.env.gate_tools.todo
             || self.plan_mode == crate::config::TodoPlanMode::Off
         {
             return;
         }
         let current = gates::analyze_turn_since(
-            &self.core.session.lock().expect("session lock"),
+            &self.env.core.session.lock().expect("session lock"),
             false,
-            self.turn_start,
+            self.env.turn_start,
         );
         let mut changed_files: Vec<String> = current.files.clone();
-        for file in &self.batch_files {
+        for file in &self.state.batch_files {
             if !changed_files.contains(file) {
                 changed_files.push(file.clone());
             }
@@ -710,7 +732,7 @@ impl<'a> Batch<'a> {
             .as_ref()
             .and_then(|raw| ctx.resolve(raw).ok())
             .map(|path| display_path(&ctx.cwd, &path));
-        let has_plan = self.plan_present || current.todo_plan_present;
+        let has_plan = self.state.plan_present || current.todo_plan_present;
         if self.plan_mode == crate::config::TodoPlanMode::Require {
             if let Some(block) =
                 gates::todo_edit_gate(&run.call.name, target.as_deref(), &changed_files, has_plan)
@@ -723,7 +745,10 @@ impl<'a> Batch<'a> {
             // model-written plan is never replaced.
             let first =
                 gates::plan_gate_fires(&run.call.name, target.as_deref(), &changed_files, has_plan);
-            let derived = self.batch_plan_derived.unwrap_or(current.todo_plan_derived);
+            let derived = self
+                .state
+                .batch_plan_derived
+                .unwrap_or(current.todo_plan_derived);
             let extend = has_plan
                 && derived
                 && matches!(run.call.name.as_str(), "edit" | "write" | "patch")
@@ -731,13 +756,13 @@ impl<'a> Batch<'a> {
                     .as_ref()
                     .is_some_and(|target| !changed_files.contains(target));
             if first || extend {
-                self.deferred.push(gates::derived_plan(
+                self.state.deferred.push(gates::derived_plan(
                     &changed_files,
                     target.as_deref(),
                     self.plan_verify,
                 ));
-                self.plan_present = true;
-                self.batch_plan_derived = Some(true);
+                self.state.plan_present = true;
+                self.state.batch_plan_derived = Some(true);
                 if first {
                     run.pre_notes.push(gates::DERIVED_PLAN_NOTICE.to_string());
                 }
@@ -760,14 +785,14 @@ impl<'a> Batch<'a> {
             return;
         };
         let Some(script) = crate::skills::bundled_script_in_command(
-            &self.core.paths,
-            self.core.config.trust,
+            &self.env.core.paths,
+            self.env.core.config.trust,
             &ctx.cwd,
             command,
         ) else {
             return;
         };
-        if self.core.approver.is_none() {
+        if self.env.core.approver.is_none() {
             run.result = ToolResult::err(
                 "SKILL_SCRIPT_APPROVAL",
                 crate::skills::approval_required(&script),
@@ -783,6 +808,7 @@ impl<'a> Batch<'a> {
             return;
         };
         let gate = self
+            .env
             .core
             .security
             .lock()
@@ -800,7 +826,7 @@ impl<'a> Batch<'a> {
         if run.result.is_error {
             return;
         }
-        let Some(approver) = &self.core.approver else {
+        let Some(approver) = &self.env.core.approver else {
             return;
         };
         if let crate::tools::ToolApproval::Deny(message) = approver
@@ -812,7 +838,7 @@ impl<'a> Batch<'a> {
             .await
         {
             crate::agent::authorize::log_decision(
-                self.core,
+                self.env.core,
                 &run.call,
                 run.tool.as_deref().unwrap(),
                 args,
@@ -857,7 +883,7 @@ impl<'a> Batch<'a> {
     /// The loop guard, then the tool call itself under the timeout and the
     /// cancel token.
     async fn execute(&mut self, ctx: &crate::tools::ToolContext, args: &Value, run: &mut CallRun) {
-        let core = self.core;
+        let core = self.env.core;
         let call_name = run.call.name.clone();
         let signature = format!(
             "{}:{}",
@@ -865,10 +891,10 @@ impl<'a> Batch<'a> {
             crate::agent::repair::canonical_json(&guard_args(&call_name, args))
         );
         let read_only = reads_only(core, &call_name, &run.raw);
-        match self.loop_guard.check_and_record(signature, read_only) {
+        match self.env.loop_guard.check_and_record(signature, read_only) {
             LoopDecision::Tripped { reason } => {
                 run.result = ToolResult::err("loop_guard", reason.clone());
-                self.guard_trip = Some(("loop_guard".into(), reason));
+                self.state.guard_trip = Some(("loop_guard".into(), reason));
             }
             LoopDecision::Ok => {
                 run.executed = true;
@@ -876,7 +902,7 @@ impl<'a> Batch<'a> {
                 let capture = self.capture.clone();
                 let capture_start = run.capture_start;
                 let call_id = run.call.id.clone();
-                let tx = self.tx.clone();
+                let tx = self.env.tx.clone();
                 let args = args.clone();
                 let fut = async move {
                     match (&capture, capture_start) {
@@ -907,7 +933,7 @@ impl<'a> Batch<'a> {
                         ),
                     )
                 };
-                let cancel = self.cancel;
+                let cancel = self.env.cancel;
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -966,8 +992,8 @@ impl<'a> Batch<'a> {
                         .resolve(path)
                         .map(|resolved| display_path(&ctx.cwd, &resolved))
                         .unwrap_or_else(|_| path.clone());
-                    if !self.batch_files.contains(&display) {
-                        self.batch_files.push(display);
+                    if !self.state.batch_files.contains(&display) {
+                        self.state.batch_files.push(display);
                     }
                 }
                 self.buffered.push(BufferedCall {
@@ -1015,7 +1041,7 @@ impl<'a> Batch<'a> {
         // instruction-shaped phrase in untrusted output. The detector only
         // adds visible text and a pending approval gate; it never rewrites the
         // content and never changes the tool set, scope, or endpoint.
-        let origin_tag = crate::provenance::origin_for(self.core, &run.call.name).tag();
+        let origin_tag = crate::provenance::origin_for(self.env.core, &run.call.name).tag();
         let mut provenance_warning = None;
         if run.executed
             && !run.result.is_error
@@ -1027,12 +1053,13 @@ impl<'a> Batch<'a> {
         }
         {
             let pending = self
+                .env
                 .core
                 .provenance
                 .lock()
                 .map(|state| state.pending().is_some())
                 .unwrap_or(false);
-            let _ = self.tx.send(AgentEvent::Provenance {
+            let _ = self.env.tx.send(AgentEvent::Provenance {
                 call_id: run.call.id.clone(),
                 origin: origin_tag.clone(),
                 warning: provenance_warning,
@@ -1061,7 +1088,7 @@ impl<'a> Batch<'a> {
             self.append_result(run, &evidence_output, duration_ms, &capped, &origin_tag);
         let (verified_ok, changed) = self.apply_details(ctx, run, &tool_result);
         self.record_progress(ctx, run, &tool_result, changed, verified_ok);
-        let _ = self.tx.send(AgentEvent::ToolFinished {
+        let _ = self.env.tx.send(AgentEvent::ToolFinished {
             call_id: run.call.id.clone(),
             name: run.call.name.clone(),
             is_error: tool_result.is_error,
@@ -1079,7 +1106,7 @@ impl<'a> Batch<'a> {
         duration_ms: u64,
     ) {
         let post = crate::hooks::post_tool(
-            &hook_env(self.core),
+            &hook_env(self.env.core),
             &call.name,
             args,
             &result.content,
@@ -1089,6 +1116,7 @@ impl<'a> Batch<'a> {
         .await;
         for warning in &post.warnings {
             let _ = self
+                .env
                 .tx
                 .send(AgentEvent::Notice(format!("[hook] {warning}")));
             result.content = format!("[hook warning] {warning}\n\n{}", result.content);
@@ -1104,7 +1132,7 @@ impl<'a> Batch<'a> {
                 "hook {:?} blocked the {} result: {}. The change was not undone.",
                 block.hook, call.name, block.reason
             );
-            let _ = self.tx.send(AgentEvent::Notice(message.clone()));
+            let _ = self.env.tx.send(AgentEvent::Notice(message.clone()));
             *result = ToolResult::err("hook_block", message);
         }
     }
@@ -1119,10 +1147,10 @@ impl<'a> Batch<'a> {
     ) -> String {
         let line = crate::provenance::warning_line(tag, detection);
         result.content = format!("{line}\n\n{}", result.content);
-        if let Ok(mut state) = self.core.provenance.lock() {
+        if let Ok(mut state) = self.env.core.provenance.lock() {
             state.note(tag, detection);
         }
-        if let Ok(mut session) = self.core.session.lock() {
+        if let Ok(mut session) = self.env.core.session.lock() {
             let data = CustomData::new("provenance-warning")
                 .with("origin", tag)
                 .with("patterns", json!(detection.patterns))
@@ -1141,9 +1169,9 @@ impl<'a> Batch<'a> {
     fn note_todo_advance(&mut self, run: &mut CallRun) {
         if !run.executed
             || run.result.is_error
-            || !self.gate_tools.todo
+            || !self.env.gate_tools.todo
             || self.plan_mode != crate::config::TodoPlanMode::Require
-            || self.progress.todo_notice_sent
+            || self.env.progress.todo_notice_sent
             || !matches!(run.call.name.as_str(), "edit" | "write" | "patch")
         {
             return;
@@ -1152,17 +1180,17 @@ impl<'a> Batch<'a> {
             return;
         };
         let current = gates::analyze_turn_since(
-            &self.core.session.lock().expect("session lock"),
+            &self.env.core.session.lock().expect("session lock"),
             false,
-            self.turn_start,
+            self.env.turn_start,
         );
-        let mut files = self.inferred_files.clone();
+        let mut files = self.state.inferred_files.clone();
         files.insert(path);
         if let Some(notice) = gates::todo_gate_notice(
             unique_file_count(&current.files, &files),
-            self.plan_present || current.todo_plan_present,
+            self.state.plan_present || current.todo_plan_present,
         ) {
-            self.progress.todo_notice_sent = true;
+            self.env.progress.todo_notice_sent = true;
             run.result.content.push_str(&format!("\n\n{notice}"));
         }
     }
@@ -1172,293 +1200,11 @@ impl<'a> Batch<'a> {
     fn note_bash_native(&mut self, active: &[&str], run: &mut CallRun) {
         if run.executed
             && run.call.name == "bash"
-            && self.progress.bash_native_notes < BASH_NATIVE_NOTES
+            && self.env.progress.bash_native_notes < BASH_NATIVE_NOTES
             && let Some(note) = bash_native_note(run.result.details.as_ref(), active)
         {
-            self.progress.bash_native_notes += 1;
+            self.env.progress.bash_native_notes += 1;
             run.result.content.push_str(&format!("\n\n{note}"));
-        }
-    }
-
-    /// Cap the result for the model, archive an over-budget batch entry, and
-    /// keep the read tracker and progress counters honest.
-    fn cap_result(
-        &mut self,
-        ctx: &crate::tools::ToolContext,
-        run: &CallRun,
-        cap_override: Option<usize>,
-        scan_output: &str,
-    ) -> context::CappedContent {
-        let content_chars = run.result.content.chars().count();
-        // Text the harness added around the tool's own output (the header,
-        // notes, hook warnings and context) gets room of its own: a tool that
-        // sized its output to the cap must not be cut, losing its trailer and
-        // the hook's context, because a hook appended a paragraph.
-        let added = content_chars.saturating_sub(scan_output.chars().count());
-        let result_caps = context::ResultCaps {
-            result: ctx.caps.result + added.min(ctx.caps.result),
-            ..ctx.caps
-        };
-        let mut capped = match cap_override {
-            Some(limit) if content_chars <= limit => context::CappedContent {
-                content: run.result.content.clone(),
-                artifact: None,
-                original_chars: content_chars,
-                truncated: false,
-            },
-            _ => {
-                let preview = if run.tool.as_deref().is_some_and(|tool| tool.preview_tail()) {
-                    context::Preview::HeadTail
-                } else {
-                    context::Preview::Head
-                };
-                context::cap_result_limited(
-                    &ctx.artifacts,
-                    &run.result.content,
-                    preview,
-                    result_caps,
-                )
-            }
-        };
-        if cap_override.is_none()
-            && self.batch_chars + capped.content.chars().count() > ctx.caps.batch
-        {
-            match ctx.artifacts.write(&run.result.content) {
-                Ok(artifact) => {
-                    capped.content = format!(
-                        "(batch cap; full result archived as {} · {} bytes · recall {} 1-120)",
-                        artifact.id, artifact.bytes, artifact.id
-                    );
-                    capped.artifact = Some(artifact.id);
-                }
-                Err(_) => {
-                    capped.content = capped.content.chars().take(200).collect::<String>();
-                }
-            }
-            capped.truncated = true;
-        }
-        // A read whose result was capped did not show the model the whole
-        // file. Record that so `write` requires an explicit overwrite.
-        if run.call.name == "read" && capped.truncated {
-            let mut targets: Vec<String> = run.args_path.iter().cloned().collect();
-            if let Some(list) = run
-                .evidence_args
-                .as_ref()
-                .unwrap_or(&run.call.arguments)
-                .get("paths")
-                .and_then(Value::as_array)
-            {
-                targets.extend(
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(|entry| crate::tools::read::entry_path(entry).to_string()),
-                );
-            }
-            for path in targets {
-                if let Ok(resolved) = ctx.resolve(&path) {
-                    crate::tools::write::lock_reads(ctx).mark_result_truncated(&resolved);
-                }
-            }
-        }
-        // A plain `cat`/`head`/`sed -n` through bash showed the model those
-        // lines, like a `read`, when the whole output reached it.
-        if run.call.name == "bash" && !capped.truncated {
-            credit_bash_reads(ctx, run.result.details.as_ref());
-        }
-        self.batch_chars += capped.content.chars().count();
-        capped
-    }
-
-    /// Append the capped result to the session and record its evidence entry.
-    fn append_result(
-        &mut self,
-        run: &CallRun,
-        evidence_output: &str,
-        duration_ms: u64,
-        capped: &context::CappedContent,
-        origin_tag: &str,
-    ) -> ToolResult {
-        if run.result.is_error {
-            note_gate_error(self.core, &run.result.content);
-        }
-        let tool_result = ToolResult {
-            content: capped.content.clone(),
-            is_error: run.result.is_error,
-            details: run.result.details.clone(),
-        };
-        let entry_id = append_tool_result(
-            &self.core.session,
-            &run.call,
-            &tool_result,
-            capped.artifact.clone(),
-            Some(origin_tag.to_string()),
-        );
-        if let (Some(tool), Some(args), Some(entry_id)) = (
-            run.tool.as_deref(),
-            run.evidence_args.as_ref(),
-            entry_id.as_deref(),
-        ) && tool.evidence_enabled()
-            && let Err(error) = record_evidence(
-                self.core,
-                tool,
-                &run.call,
-                args,
-                evidence_output,
-                run.result.is_error,
-                run.result.details.as_ref(),
-                entry_id,
-                duration_ms,
-            )
-        {
-            tracing::warn!(%error, tool = run.call.name, "evidence entry was not recorded");
-        }
-        tool_result
-    }
-
-    /// Fold the entries and flags a tool put in `details` into the batch:
-    /// session entries, end-turn, thread split, and change accounting.
-    fn apply_details(
-        &mut self,
-        ctx: &crate::tools::ToolContext,
-        run: &CallRun,
-        tool_result: &ToolResult,
-    ) -> (bool, bool) {
-        let mut verified_ok = false;
-        let mut changed = false;
-        if let Some(details) = &tool_result.details {
-            if let Some(entries) = details.get("session").and_then(|v| v.as_array()) {
-                for entry in entries {
-                    let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind.is_empty() {
-                        continue;
-                    }
-                    let mut payload = entry.as_object().cloned().unwrap_or_default();
-                    payload.remove("kind");
-                    let custom = CustomData {
-                        kind: kind.to_string(),
-                        payload,
-                    };
-                    if custom.kind == "verify-result"
-                        && crate::session::Session::counts_as_project_verify(&custom.payload)
-                        && custom.payload.get("passed").and_then(|v| v.as_bool()) == Some(true)
-                    {
-                        verified_ok = true;
-                    }
-                    if custom.kind == "todo-state"
-                        && custom
-                            .payload
-                            .get("tasks")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|tasks| !tasks.is_empty())
-                    {
-                        self.plan_present = true;
-                        self.batch_plan_derived = Some(
-                            custom.payload.get("source").and_then(|v| v.as_str())
-                                == Some(gates::DERIVED_PLAN_SOURCE),
-                        );
-                    }
-                    if custom.kind == "fs-change" {
-                        changed = true;
-                        let from_bash =
-                            custom.payload.get("bash").and_then(|value| value.as_bool())
-                                == Some(true);
-                        if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
-                            self.inferred_mutations += 1;
-                            if !from_bash {
-                                self.inferred_files.insert(path.to_string());
-                                if !self.batch_files.iter().any(|file| file == path) {
-                                    self.batch_files.push(path.to_string());
-                                }
-                            }
-                        }
-                    }
-                    self.deferred.push(custom);
-                }
-            }
-            if details.get("end_turn").and_then(|v| v.as_bool()) == Some(true) {
-                self.end_turn = true;
-            }
-            if details.get("thread_split").and_then(|v| v.as_bool()) == Some(true) {
-                self.thread_split = Some(ThreadSplit {
-                    kickoff: details
-                        .get("kickoff")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                });
-                self.end_turn = true;
-            }
-        }
-        if !tool_result.is_error
-            && matches!(run.call.name.as_str(), "write" | "edit" | "patch" | "undo")
-            && let Some(path) = &run.args_path
-        {
-            // A write to a path outside the session directory (including a
-            // temporary root) is scratch: it neither counts as progress nor
-            // clears the loop guard's counts.
-            changed = ctx
-                .resolve(path)
-                .map(|resolved| inside_workspace(&ctx.cwd, &resolved))
-                .unwrap_or(false);
-            self.inferred_mutations += 1;
-            self.inferred_files.insert(path.clone());
-            let display = if run.repaired.is_some() {
-                display_path(&ctx.cwd, &ctx.cwd.join(path))
-            } else {
-                path.clone()
-            };
-            let ordered = ctx
-                .resolve(path)
-                .map(|resolved| display_path(&ctx.cwd, &resolved))
-                .unwrap_or_else(|_| display.clone());
-            if !self.batch_files.contains(&ordered) {
-                self.batch_files.push(ordered);
-            }
-            self.deferred.push(crate::tools::undo::fs_change_entry(
-                display,
-                tool_result.details.as_ref(),
-            ));
-        }
-        (verified_ok, changed)
-    }
-
-    /// Record the outcome in the progress ledger and the loop guard.
-    fn record_progress(
-        &mut self,
-        ctx: &crate::tools::ToolContext,
-        run: &CallRun,
-        tool_result: &ToolResult,
-        changed: bool,
-        verified_ok: bool,
-    ) {
-        let family = tool_family(&run.call.name, &run.raw);
-        // The uncapped result: a capped preview names a fresh `out-N` artifact
-        // each time, which would make a repeated read look new.
-        let event = self.progress.record_tool_result(
-            &ctx.cwd,
-            ToolOutcome {
-                family: &family,
-                arguments: &run.raw,
-                result: &run.result.content,
-                is_error: tool_result.is_error,
-                changed_file: changed,
-                verified_ok,
-            },
-        );
-        if let Some((_, reason)) = &self.guard_trip
-            && !self.loop_recorded
-        {
-            // The loop guard is certain: it spends the idle budget at once, and
-            // the ledger's one stop rule pivots or ends the turn.
-            self.loop_recorded = true;
-            self.progress.record_loop(format!(
-                "{reason} The next step should use a different approach."
-            ));
-        }
-        if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
-            // A file change, a passing verification, or a workspace that moved
-            // under an idle streak is real progress; the loop guard must not
-            // count calls from before it.
-            self.loop_guard.record_progress();
         }
     }
 }

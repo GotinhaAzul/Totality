@@ -1,6 +1,7 @@
 //! One turn: stream the model, run tool batches, enforce guards, settle.
 
 mod batch;
+mod results;
 mod review;
 mod settle;
 mod stream;
