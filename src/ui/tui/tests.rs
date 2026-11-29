@@ -2297,11 +2297,8 @@ async fn arrows_pick_the_session_pattern_and_later_matching_calls_skip_the_quest
 #[test]
 fn slash_command_table_is_frozen() {
     let mut out = String::new();
-    for (name, summary) in COMMANDS {
-        let usage = match command_usage(name) {
-            "" => format!("/{name}"),
-            usage => usage.to_string(),
-        };
+    for command in COMMANDS {
+        let (name, summary, usage) = (command.name, command.summary, command.usage());
         out.push_str(&format!(
             "/{name}\n  summary: {summary}\n  usage: {usage}\n"
         ));
@@ -2309,7 +2306,7 @@ fn slash_command_table_is_frozen() {
     out.push_str("\nruns during a turn:\n");
     let mut lines: Vec<String> = COMMANDS
         .iter()
-        .map(|(name, _)| format!("/{name}"))
+        .map(|command| format!("/{}", command.name))
         .collect();
     lines.extend(
         [
@@ -2337,4 +2334,17 @@ fn slash_command_table_is_frozen() {
         std::fs::write(&path, &out).unwrap();
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
+}
+
+#[test]
+fn help_lists_every_command_once() {
+    let help = help_text();
+    let listed: Vec<&str> = help
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('/'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let names: Vec<String> = COMMANDS.iter().map(|c| format!("/{}", c.name)).collect();
+    assert_eq!(listed, names, "{help}");
 }

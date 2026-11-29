@@ -77,18 +77,19 @@ impl App {
     pub(super) fn command_help(&mut self, topic: &str) {
         let topic = topic.trim().trim_start_matches('/');
         if topic.is_empty() {
-            self.transcript.push_note("help", HELP, false);
+            self.transcript.push_note("help", help_text(), false);
             return;
         }
-        match COMMANDS.iter().find(|(name, _)| *name == topic) {
-            Some((name, description)) => {
-                let usage = match command_usage(name) {
-                    "" => format!("/{name}"),
-                    usage => usage.to_string(),
-                };
+        match find_command(topic) {
+            Some(command) => {
                 self.transcript.push_note(
                     "help",
-                    format!("/{name} — {description}\nusage: {usage}"),
+                    format!(
+                        "/{} — {}\nusage: {}",
+                        command.name,
+                        command.summary,
+                        command.usage()
+                    ),
                     false,
                 );
             }
@@ -114,7 +115,7 @@ impl App {
         }
         let available: Vec<String> = COMMANDS
             .iter()
-            .map(|(command, _)| format!("/{command}"))
+            .map(|command| format!("/{}", command.name))
             .collect();
         self.transcript.push_note(
             "unknown command",
@@ -525,7 +526,12 @@ impl App {
                 )
             }
             _ => {
-                self.set_notice(command_usage("plan"), Role::Error);
+                self.set_notice(
+                    find_command("plan")
+                        .map(SlashCommand::usage)
+                        .unwrap_or_default(),
+                    Role::Error,
+                );
                 return;
             }
         };

@@ -36,7 +36,7 @@ use crate::skills::SkillIndex;
 use crate::tools::hunk::HunkReviewer as _;
 use crate::tools::todo::{PlanStatus, plan_snapshot};
 use crate::ui::UiOptions;
-use crate::ui::complete::{self, Completion};
+use crate::ui::complete::{self, Completion, SlashCommand};
 use crate::ui::input::InputState;
 use crate::ui::render::{self, ActivityData, Transcript};
 use crate::ui::theme::{Role, Theme};
@@ -64,63 +64,121 @@ mod tests;
 use support::*;
 use terminal::*;
 
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("help", "list commands and key bindings"),
-    ("quit", "exit Totality"),
-    ("model", "pick a model from the endpoint or gateway"),
-    ("login", "configure the endpoint, model, and API key"),
-    ("profile", "pick the tool profile"),
-    ("theme", "pick a theme (live preview) or save it"),
-    (
+/// Every slash command: its `/help` summary and usage, and the completion list.
+/// Dispatch lives in `commands.rs`; `runs_during_turn` says what may run mid-turn.
+pub const COMMANDS: &[SlashCommand] = &[
+    SlashCommand::new("help", "list commands and key bindings", "/help [command]"),
+    SlashCommand::new("quit", "exit Totality", ""),
+    SlashCommand::new(
+        "model",
+        "pick a model from the endpoint or gateway",
+        "/model [name] [model-profile]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "login",
+        "configure the endpoint, model, and API key",
+        "/login [endpoint] [model] [api-key|-]   (no arguments: show status)",
+    ),
+    SlashCommand::new(
+        "profile",
+        "pick the tool profile",
+        "/profile [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "theme",
+        "pick a theme (live preview) or save it",
+        "/theme [name|save]   (no name: pick with live preview)",
+    ),
+    SlashCommand::new(
         "settings",
         "see and change every setting, and where config lives",
+        "/settings [where | <key> [value|-]]   (no argument: pick; - restores the default)",
     ),
-    ("tree", "browse the session tree and jump to any step"),
-    (
+    SlashCommand::new(
+        "tree",
+        "browse the session tree and jump to any step",
+        "/tree   (Enter go here · r rewind files too · R force · [ ] messages · . current)",
+    ),
+    SlashCommand::new(
         "bonk",
         "record what the agent did wrong; distill complaints into enforced rules",
+        "/bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)",
     ),
-    (
+    SlashCommand::new(
         "rewind",
         "pick a message to rewind files and the conversation to",
+        "/rewind [turns] [force]   (no argument: pick the message to go back before)",
     ),
-    ("fork", "checkout the latest assistant step"),
-    (
+    SlashCommand::new("fork", "checkout the latest assistant step", ""),
+    SlashCommand::new(
         "init",
         "draft AGENTS.md and verify steps for this workspace, then review",
+        "",
     ),
-    ("new", "start a fresh session"),
-    ("resume", "resume a previous session"),
-    ("sessions", "list and switch sessions"),
-    ("compact", "append a deterministic compaction"),
-    ("commit", "review, edit, or approve the staged commit"),
-    ("pr", "review or approve a pending pull request action"),
-    ("plan", "plan mode: investigate and propose, change nothing"),
-    (
+    SlashCommand::new("new", "start a fresh session", ""),
+    SlashCommand::new(
+        "resume",
+        "resume a previous session",
+        "/resume [id|last]   (no id: pick from a list)",
+    ),
+    SlashCommand::new("sessions", "list and switch sessions", ""),
+    SlashCommand::new("compact", "append a deterministic compaction", ""),
+    SlashCommand::new(
+        "commit",
+        "review, edit, or approve the staged commit",
+        "/commit [confirm|cancel|edit <message>]   (no argument: show or draft)",
+    ),
+    SlashCommand::new(
+        "pr",
+        "review or approve a pending pull request action",
+        "/pr [confirm|cancel]   (no argument: show the pending action)",
+    ),
+    SlashCommand::new(
+        "plan",
+        "plan mode: investigate and propose, change nothing",
+        "/plan [approve|exit]   (no argument: enter plan mode, or show the plan)",
+    ),
+    SlashCommand::new(
         "permissions",
         "choose what runs without asking, or approve after a provenance warning",
+        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)",
     ),
-    ("tools", "show the active tools"),
-    ("mcp", "show MCP server status"),
-    ("skill", "pick a skill and append its instructions"),
-    ("workflow", "pick a workflow to start on a new branch"),
-    ("sec", "engagement summary, scope, or report"),
-    ("trust", "show the trust state"),
-    (
+    SlashCommand::new("tools", "show the active tools", ""),
+    SlashCommand::new("mcp", "show MCP server status", ""),
+    SlashCommand::new(
+        "skill",
+        "pick a skill and append its instructions",
+        "/skill [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "workflow",
+        "pick a workflow to start on a new branch",
+        "/workflow [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "sec",
+        "engagement summary, scope, or report",
+        "/sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)",
+    ),
+    SlashCommand::new("trust", "show the trust state", "/trust [confirm]"),
+    SlashCommand::new(
         "verify",
         "show the verify steps, or accept the detected ones",
+        "/verify [accept]   (accept: save the detected steps for this project)",
     ),
-    ("export", "write the branch as Markdown"),
-    ("clear", "clear the transcript view"),
-    (
+    SlashCommand::new("export", "write the branch as Markdown", "/export [path]"),
+    SlashCommand::new("clear", "clear the transcript view", ""),
+    SlashCommand::new(
         "copy",
         "copy the last answer (or `code`: its last code block) to the clipboard",
+        "/copy [code]   (OSC 52; under tmux, set-clipboard must be on)",
     ),
-    (
+    SlashCommand::new(
         "scrollback",
         "write the transcript to the terminal's own scrollback",
+        "",
     ),
-    ("debug", "toggle the debug panel"),
+    SlashCommand::new("debug", "toggle the debug panel", ""),
 ];
 
 /// Whether a slash command line may run while a turn is in flight. These
@@ -143,53 +201,8 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     }
 }
 
-/// Argument syntax per command, for `/help <command>`.
-fn command_usage(name: &str) -> &'static str {
-    match name {
-        "help" => "/help [command]",
-        "model" => "/model [name] [model-profile]   (no name: pick from a list)",
-        "login" => "/login [endpoint] [model] [api-key|-]   (no arguments: show status)",
-        "profile" => "/profile [name]   (no name: pick from a list)",
-        "theme" => "/theme [name|save]   (no name: pick with live preview)",
-        "settings" => {
-            "/settings [where | <key> [value|-]]   (no argument: pick; - restores the default)"
-        }
-        "resume" => "/resume [id|last]   (no id: pick from a list)",
-        "rewind" => "/rewind [turns] [force]   (no argument: pick the message to go back before)",
-        "tree" => {
-            "/tree   (Enter go here · r rewind files too · R force · [ ] messages · . current)"
-        }
-        "skill" => "/skill [name]   (no name: pick from a list)",
-        "workflow" => "/workflow [name]   (no name: pick from a list)",
-        "sec" => {
-            "/sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)"
-        }
-        "trust" => "/trust [confirm]",
-        "bonk" => {
-            "/bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)"
-        }
-        "verify" => "/verify [accept]   (accept: save the detected steps for this project)",
-        "commit" => "/commit [confirm|cancel|edit <message>]   (no argument: show or draft)",
-        "pr" => "/pr [confirm|cancel]   (no argument: show the pending action)",
-        "plan" => "/plan [approve|exit]   (no argument: enter plan mode, or show the plan)",
-        "permissions" => {
-            "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)"
-        }
-        "export" => "/export [path]",
-        "copy" => "/copy [code]   (OSC 52; under tmux, set-clipboard must be on)",
-        _ => "",
-    }
-}
-
-const HELP: &str = "\
-Commands: /help [command] /quit /login [endpoint] [model] [api-key] /model [name]
-[model-profile] /profile [name] /theme [name|save] /settings [key [value]] /tree /rewind [turns] [force] /fork /new
-/resume [id|last] /sessions /compact /tools /mcp
-/commit [confirm|cancel|edit <message>] /pr [confirm|cancel] /plan [approve|exit]
-/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget]
-/skill [name] /workflow [name] /sec [...] /trust [confirm] /export [path]
-/bonk <complaint>|list|rules|distill|apply|discard
-/clear /debug /copy [code] /scrollback
+/// Key bindings, shown by `/help` after the generated command list.
+const HELP_KEYS: &str = "\
 A command that chooses from a list opens a picker when run without an
 argument: type to filter, arrows to move, Enter to pick.
 
@@ -207,6 +220,33 @@ Ctrl+C cancel a turn, clear the prompt, or (twice on an empty prompt) quit
 Hold Shift while dragging to select text ([ui] mouse = false disables
 mouse capture), /copy copies the last answer, and /scrollback writes the
 transcript to the terminal's own scrollback.";
+
+/// The command named `name`, if any.
+fn find_command(name: &str) -> Option<&'static SlashCommand> {
+    COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// `/help` with no topic: every command, wrapped, then the key bindings.
+fn help_text() -> String {
+    let mut text = String::from("Commands (/help <command> shows its usage):\n");
+    let mut line = String::new();
+    for command in COMMANDS {
+        if !line.is_empty() && line.len() + command.name.len() + 2 > 78 {
+            text.push_str(&line);
+            text.push('\n');
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push('/');
+        line.push_str(command.name);
+    }
+    text.push_str(&line);
+    text.push_str("\n\n");
+    text.push_str(HELP_KEYS);
+    text
+}
 
 /// Shortest gap between two frames while output streams (~60 fps). Input
 /// events draw immediately.
