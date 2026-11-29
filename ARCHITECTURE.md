@@ -2124,7 +2124,6 @@ first_token_timeout_secs = 120
 theme = "default"               # /theme <name> writes it
 color_mode = "auto"
 show_reasoning = false          # Ctrl+T writes it
-show_token_counts = true
 
 [session]
 dir = ""                        # default data dir
