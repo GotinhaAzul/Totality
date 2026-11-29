@@ -35,8 +35,6 @@ pub struct HeaderData {
     pub trust: bool,
     /// The context window is a fallback or an upper bound, not a measurement.
     pub window_guess: bool,
-    /// No verify steps are configured: the verify gate is off.
-    pub verify_off: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +62,13 @@ impl Default for FooterData {
             notice: None,
             notice_role: Role::Warning,
         }
+    }
+}
+
+impl FooterData {
+    /// Nothing to say: the footer row folds away.
+    pub fn is_empty(&self) -> bool {
+        self.notice.is_none() && self.hints.is_empty() && self.status.is_empty()
     }
 }
 
@@ -190,12 +195,12 @@ pub fn clip_end(text: &str, max: usize) -> String {
 
 struct HeaderFlags {
     profile: bool,
-    tool_mode: bool,
-    session: bool,
     throughput: bool,
     cache: bool,
-    gauge: bool,
 }
+
+/// The profile used when none is chosen; naming it adds nothing.
+const DEFAULT_PROFILE: &str = "coding";
 
 fn dot(theme: &Theme) -> Span<'static> {
     Span::styled(" · ", theme.style(Role::Border))
@@ -212,9 +217,8 @@ fn join(groups: Vec<Vec<Span<'static>>>, theme: &Theme) -> Vec<Span<'static>> {
     out
 }
 
-fn context_spans(data: &HeaderData, gauge: bool, theme: &Theme) -> Vec<Span<'static>> {
-    let used = format_tokens(data.used);
-    let window = format_tokens(data.window);
+/// `12.4k/64k`, quiet until the window fills: warning at 70%, error at 85%.
+fn context_spans(data: &HeaderData, theme: &Theme) -> Vec<Span<'static>> {
     let ratio = if data.window == 0 {
         0.0
     } else {
@@ -225,81 +229,65 @@ fn context_spans(data: &HeaderData, gauge: bool, theme: &Theme) -> Vec<Span<'sta
     } else if ratio >= 0.70 {
         Role::Warning
     } else {
-        Role::Success
+        Role::Muted
     };
-    let mut spans = Vec::new();
-    if gauge {
-        let cells = 8usize;
-        let filled = ((ratio.clamp(0.0, 1.0)) * cells as f64).ceil() as usize;
-        let filled = filled.min(cells);
-        spans.push(Span::styled("▰".repeat(filled), theme.style(role)));
-        spans.push(Span::styled(
-            "▱".repeat(cells - filled),
-            theme.style(Role::Border),
-        ));
-        spans.push(Span::styled(
-            format!(" {}% ", (ratio * 100.0).round().clamp(0.0, 999.0) as u32),
-            theme.style(role),
-        ));
-    }
-    let mut text = format!("{used}/{window}");
-    if data.completion > 0 {
-        text.push('+');
-        text.push_str(&format_tokens(data.completion));
-    }
-    if data.reasoning > 0 {
-        text.push_str(" think ");
-        text.push_str(&format_tokens(data.reasoning));
-    }
-    spans.push(Span::styled(text, theme.style(Role::Muted)));
+    let mut spans = vec![Span::styled(
+        format!(
+            "{}/{}",
+            format_tokens(data.used),
+            format_tokens(data.window)
+        ),
+        theme.style(role),
+    )];
     if data.window_guess {
         spans.push(Span::styled("?", theme.bold(Role::Warning)));
+    }
+    let mut live = String::new();
+    if data.completion > 0 {
+        live.push_str(" +");
+        live.push_str(&format_tokens(data.completion));
+    }
+    if data.reasoning > 0 {
+        live.push_str(" think ");
+        live.push_str(&format_tokens(data.reasoning));
+    }
+    if !live.is_empty() {
+        spans.push(Span::styled(live, theme.style(Role::Muted)));
     }
     spans
 }
 
+/// Only what is worth a glance: where you are and what answers. Defaults
+/// (the default profile, native tools, no repository) stay unsaid.
 fn header_sides(
     data: &HeaderData,
     cwd: &str,
     flags: &HeaderFlags,
     theme: &Theme,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-    let git_role = if !data.git.in_repo {
-        Role::Muted
-    } else if data.git.dirty {
-        Role::Warning
-    } else {
-        Role::Success
-    };
-    let mut left = vec![
-        vec![Span::styled(cwd.to_string(), theme.style(Role::Fg))],
-        vec![Span::styled(data.git.label(), theme.style(git_role))],
-    ];
-    if flags.profile && !data.profile.is_empty() {
+    let mut left = vec![vec![Span::styled(cwd.to_string(), theme.style(Role::Fg))]];
+    if data.git.in_repo {
+        let role = if data.git.dirty {
+            Role::Warning
+        } else {
+            Role::Muted
+        };
+        left.push(vec![Span::styled(data.git.label(), theme.style(role))]);
+    }
+    if flags.profile && !data.profile.is_empty() && data.profile != DEFAULT_PROFILE {
         left.push(vec![Span::styled(
             data.profile.clone(),
             theme.style(Role::Muted),
         )]);
     }
-    if flags.tool_mode && !data.tool_mode.is_empty() {
-        let role = if data.tool_mode.ends_with("repair") {
-            Role::Warning
-        } else {
-            Role::Muted
-        };
+    if data.tool_mode.ends_with("repair") {
         left.push(vec![Span::styled(
             data.tool_mode.clone(),
-            theme.style(role),
+            theme.style(Role::Warning),
         )]);
     }
     if !data.trust {
         left.push(vec![Span::styled("untrusted", theme.style(Role::Warning))]);
-    }
-    if data.verify_off {
-        left.push(vec![Span::styled(
-            "verify: not configured",
-            theme.style(Role::Muted),
-        )]);
     }
 
     let (model, model_role) = if data.logged_in {
@@ -309,7 +297,7 @@ fn header_sides(
     };
     let mut right = vec![
         vec![Span::styled(model, theme.bold(model_role))],
-        context_spans(data, flags.gauge, theme),
+        context_spans(data, theme),
     ];
     if flags.throughput && data.tok_s > 0.0 {
         right.push(vec![Span::styled(
@@ -323,12 +311,6 @@ fn header_sides(
     {
         right.push(vec![Span::styled(label, theme.style(role))]);
     }
-    if flags.session && !data.session.is_empty() {
-        right.push(vec![Span::styled(
-            data.session.clone(),
-            theme.style(Role::Muted),
-        )]);
-    }
     (join(left, theme), join(right, theme))
 }
 
@@ -337,11 +319,8 @@ fn header_sides(
 pub fn header_line(data: &HeaderData, width: usize, theme: &Theme) -> Line<'static> {
     let mut flags = HeaderFlags {
         profile: width >= 70,
-        tool_mode: width >= 80,
-        session: width >= 90,
-        throughput: width >= 100,
+        throughput: width >= 90,
         cache: width >= 90,
-        gauge: width >= 70,
     };
     let limit = width.max(1);
     let mut cwd = display_cwd(&data.cwd);
@@ -351,21 +330,15 @@ pub fn header_line(data: &HeaderData, width: usize, theme: &Theme) -> Line<'stat
     };
     let (mut left, mut right) = header_sides(data, &cwd, &flags, theme);
 
-    // Drop optional items in order: throughput, cache, session, profile, and
-    // the gauge. Working directory, model, and context always remain.
+    // Drop optional items in order: throughput, cache, profile. Working
+    // directory, model, and context always remain.
     while measure(&left, &right) > limit {
         if flags.throughput {
             flags.throughput = false;
         } else if flags.cache {
             flags.cache = false;
-        } else if flags.session {
-            flags.session = false;
-        } else if flags.tool_mode {
-            flags.tool_mode = false;
         } else if flags.profile {
             flags.profile = false;
-        } else if flags.gauge {
-            flags.gauge = false;
         } else {
             break;
         }

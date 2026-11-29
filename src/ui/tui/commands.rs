@@ -1759,7 +1759,7 @@ impl App {
                                 runtime.core = core.clone();
                             }
                             self.config = core.config.clone();
-                            self.header.verify_off = false;
+                            self.sync_banner();
                             self.set_notice(
                                 format!(
                                     "verify: saved {} in {}; the verify gate is active from the next turn",
@@ -1894,13 +1894,13 @@ impl App {
             SkillIndex::load(&paths, true).advertised_for(&crate::tools::active_packs(&core.tools));
         self.header.trust = true;
         // A trusted project may bring its own .harness/verify.toml.
-        self.header.verify_off = self.config.verify.steps.is_empty();
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
         self.window = core.effective_window().0;
         self.header.window = self.window;
         self.used_tokens = estimate_used(&core);
         self.header.used = self.used_tokens;
+        self.sync_banner();
         Ok(())
     }
 
