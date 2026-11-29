@@ -617,6 +617,30 @@ fn context_band(used_percent: f32) -> &'static str {
     }
 }
 
+/// A test session rooted at `dir`, with the `data` dir beside it.
+#[cfg(test)]
+pub(crate) fn test_session(dir: &std::path::Path, endpoint: &str) -> crate::session::Session {
+    use crate::session::{Session, SessionData};
+
+    let mut paths = crate::paths::Paths::discover(dir).unwrap();
+    paths.data_dir = dir.join("data");
+    Session::create(
+        &paths,
+        SessionData {
+            cwd: dir.display().to_string(),
+            endpoint: endpoint.into(),
+            model: "m".into(),
+            profile: "full".into(),
+            app: "test".into(),
+            redact: true,
+            context: None,
+            permissions: None,
+        },
+        true,
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,23 +648,63 @@ mod tests {
     use serde_json::json;
 
     fn session(dir: &std::path::Path) -> Session {
-        let mut paths = crate::paths::Paths::discover(dir).unwrap();
-        paths.data_dir = dir.join("data");
-        Session::create(
-            &paths,
-            SessionData {
-                cwd: dir.display().to_string(),
-                endpoint: "e".into(),
-                model: "m".into(),
-                profile: "full".into(),
-                app: "test".into(),
-                redact: true,
-                context: None,
-                permissions: None,
-            },
-            true,
-        )
-        .unwrap()
+        test_session(dir, "e")
+    }
+
+    fn push(session: &mut Session, kind: EntryKind) {
+        session.append(kind).unwrap();
+    }
+
+    fn user(session: &mut Session, content: impl Into<String>) {
+        push(
+            session,
+            EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: content.into(),
+            }),
+        );
+    }
+
+    /// One assistant turn that calls `read` on `path`.
+    fn read_call(session: &mut Session, id: &str, content: Option<&str>, path: &str) {
+        push(
+            session,
+            EntryKind::Assistant(AssistantData {
+                content: content.map(str::to_string),
+                tool_calls: Some(vec![crate::session::ToolCall {
+                    id: id.into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": path }),
+                }]),
+                ..AssistantData::default()
+            }),
+        );
+    }
+
+    fn result(session: &mut Session, call_id: &str, content: impl Into<String>) {
+        push(
+            session,
+            EntryKind::ToolResult(ToolResultData {
+                call_id: call_id.into(),
+                content: content.into(),
+                is_error: false,
+                details: None,
+                artifact: None,
+            }),
+        );
+    }
+
+    fn compaction(session: &mut Session, keep_from: Option<String>) {
+        push(
+            session,
+            EntryKind::Compaction(CompactionData {
+                summary: "[totality] summary".into(),
+                tokens_before: 100,
+                reason: "auto".into(),
+                thread_id: None,
+                keep_from,
+            }),
+        );
     }
 
     #[test]
@@ -705,16 +769,7 @@ mod tests {
             }))
             .unwrap();
         let read = image(session.artifacts.write_image(&png, "png").unwrap());
-        session
-            .append(EntryKind::Assistant(AssistantData {
-                tool_calls: Some(vec![crate::session::ToolCall {
-                    id: "c1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "ui.png"}),
-                }]),
-                ..AssistantData::default()
-            }))
-            .unwrap();
+        read_call(&mut session, "c1", None, "ui.png");
         session
             .append(EntryKind::ToolResult(ToolResultData {
                 call_id: "c1".into(),
@@ -754,25 +809,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
         for body in ["first body", "second body"] {
-            session
-                .append(EntryKind::Assistant(AssistantData {
-                    tool_calls: Some(vec![crate::session::ToolCall {
-                        id: "call_1".into(),
-                        name: "read".into(),
-                        arguments: json!({"path": body}),
-                    }]),
-                    ..AssistantData::default()
-                }))
-                .unwrap();
-            session
-                .append(EntryKind::ToolResult(ToolResultData {
-                    call_id: "call_1".into(),
-                    content: body.into(),
-                    is_error: false,
-                    details: None,
-                    artifact: None,
-                }))
-                .unwrap();
+            read_call(&mut session, "call_1", None, body);
+            result(&mut session, "call_1", body);
         }
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, None, &budget);
@@ -791,32 +829,9 @@ mod tests {
     fn assembly_pairs_tool_calls_with_results() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "read it".into(),
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::Assistant(AssistantData {
-                content: Some("checking".into()),
-                tool_calls: Some(vec![crate::session::ToolCall {
-                    id: "call_1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path":"a.rs"}),
-                }]),
-                ..AssistantData::default()
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::ToolResult(ToolResultData {
-                call_id: "call_1".into(),
-                content: "file body".into(),
-                is_error: false,
-                details: None,
-                artifact: None,
-            }))
-            .unwrap();
+        user(&mut session, "read it");
+        read_call(&mut session, "call_1", Some("checking"), "a.rs");
+        result(&mut session, "call_1", "file body");
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, None, &budget);
         assert_eq!(assembled.messages.len(), 4); // system, user, assistant, tool
@@ -829,40 +844,15 @@ mod tests {
     fn pair_validation_requires_one_result_per_call() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::Assistant(AssistantData {
-                tool_calls: Some(vec![crate::session::ToolCall {
-                    id: "call_0001".into(),
-                    name: "read".into(),
-                    arguments: json!({"path":"a.rs"}),
-                }]),
-                ..AssistantData::default()
-            }))
-            .unwrap();
+        read_call(&mut session, "call_0001", None, "a.rs");
         let err = validate_tool_pairs(&session).expect_err("missing result");
         assert_eq!(err.code(), "tool_result_missing");
         assert!(err.message.contains("call_0001"));
 
-        session
-            .append(EntryKind::ToolResult(ToolResultData {
-                call_id: "call_0001".into(),
-                content: "file body".into(),
-                is_error: false,
-                details: None,
-                artifact: None,
-            }))
-            .unwrap();
+        result(&mut session, "call_0001", "file body");
         assert!(validate_tool_pairs(&session).is_ok());
 
-        session
-            .append(EntryKind::ToolResult(ToolResultData {
-                call_id: "call_0001".into(),
-                content: "duplicate".into(),
-                is_error: false,
-                details: None,
-                artifact: None,
-            }))
-            .unwrap();
+        result(&mut session, "call_0001", "duplicate");
         let err = validate_tool_pairs(&session).expect_err("duplicate result");
         assert_eq!(err.code(), "tool_result_duplicate");
     }
@@ -871,15 +861,7 @@ mod tests {
     fn pair_validation_rejects_an_orphan_result() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::ToolResult(ToolResultData {
-                call_id: "call_0009".into(),
-                content: "orphan".into(),
-                is_error: false,
-                details: None,
-                artifact: None,
-            }))
-            .unwrap();
+        result(&mut session, "call_0009", "orphan");
         let err = validate_tool_pairs(&session).expect_err("orphan result");
         assert_eq!(err.code(), "tool_result_orphan");
     }
@@ -901,27 +883,9 @@ mod tests {
     fn compaction_is_folded_into_the_leading_system_message() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "old".into(),
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::Compaction(CompactionData {
-                summary: "[totality] summary".into(),
-                tokens_before: 100,
-                reason: "auto".into(),
-                thread_id: None,
-                keep_from: None,
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "new".into(),
-            }))
-            .unwrap();
+        user(&mut session, "old");
+        compaction(&mut session, None);
+        user(&mut session, "new");
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, Some("STATE"), &budget);
         // The state block rides on the last message, not the system head.
@@ -937,21 +901,8 @@ mod tests {
     fn attaching_state_later_matches_assembling_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::Compaction(CompactionData {
-                summary: "[totality] summary".into(),
-                tokens_before: 100,
-                reason: "auto".into(),
-                thread_id: None,
-                keep_from: None,
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "new ".repeat(50),
-            }))
-            .unwrap();
+        compaction(&mut session, None);
+        user(&mut session, "new ".repeat(50));
         let budget = TokenBudget::new(32768, 4096);
         let at_once = assemble("system", &session, Some("STATE block"), &budget);
         let mut later = assemble("system", &session, None, &budget);
@@ -968,53 +919,12 @@ mod tests {
     fn compacted_tool_turns_keep_the_system_message_leading() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "old".into(),
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::Compaction(CompactionData {
-                summary: "[totality] summary".into(),
-                tokens_before: 100,
-                reason: "auto".into(),
-                thread_id: None,
-                keep_from: None,
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "new".into(),
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::Assistant(AssistantData {
-                content: Some("working".into()),
-                tool_calls: Some(vec![crate::session::ToolCall {
-                    id: "call_1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path":"a.rs"}),
-                }]),
-                ..AssistantData::default()
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::ToolResult(ToolResultData {
-                call_id: "call_1".into(),
-                content: "file body".into(),
-                is_error: false,
-                details: None,
-                artifact: None,
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "next".into(),
-            }))
-            .unwrap();
+        user(&mut session, "old");
+        compaction(&mut session, None);
+        user(&mut session, "new");
+        read_call(&mut session, "call_1", Some("working"), "a.rs");
+        result(&mut session, "call_1", "file body");
+        user(&mut session, "next");
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, Some("STATE"), &budget);
         assert_leading_system(&assembled.messages, "system\n\n[totality] summary");
@@ -1037,12 +947,7 @@ mod tests {
     /// A long single agentic turn: one user instruction, then call/result
     /// pairs only. Returns the assistant entry ids.
     fn agentic_turn(session: &mut Session, steps: usize) -> Vec<String> {
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "task".into(),
-            }))
-            .unwrap();
+        user(session, "task");
         (0..steps)
             .map(|index| {
                 let call_id = format!("call_{index}");
@@ -1059,15 +964,7 @@ mod tests {
                     .unwrap()
                     .id
                     .clone();
-                session
-                    .append(EntryKind::ToolResult(ToolResultData {
-                        call_id,
-                        content: "body".into(),
-                        is_error: false,
-                        details: None,
-                        artifact: None,
-                    }))
-                    .unwrap();
+                result(session, &call_id, "body");
                 id
             })
             .collect()
@@ -1114,15 +1011,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
         let assistants = agentic_turn(&mut session, 6);
-        session
-            .append(EntryKind::Compaction(CompactionData {
-                summary: "[totality] summary".into(),
-                tokens_before: 100,
-                reason: "auto".into(),
-                thread_id: None,
-                keep_from: Some(assistants[3].clone()),
-            }))
-            .unwrap();
+        compaction(&mut session, Some(assistants[3].clone()));
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, Some("STATE"), &budget);
         assert_provider_valid(&assembled.messages);
