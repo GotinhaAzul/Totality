@@ -73,7 +73,7 @@ fn select_steps<'a>(
     ctx: &'a ToolContext,
     filter: Option<&str>,
 ) -> Result<Vec<&'a VerifyStep>, ToolResult> {
-    let steps: Vec<&VerifyStep> = ctx.verify.steps.iter().collect();
+    let steps: Vec<&VerifyStep> = ctx.policy.verify.steps.iter().collect();
     let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
         return Ok(steps);
     };
@@ -143,7 +143,7 @@ impl Tool for VerifyTool {
             }
             return targeted(ctx, &args).await;
         }
-        if ctx.verify.steps.is_empty() {
+        if ctx.policy.verify.steps.is_empty() {
             return no_verify_error(ctx);
         }
         let filter = optional_str(&args, "step");
@@ -249,10 +249,10 @@ impl Tool for VerifyTool {
         } else {
             content.push_str(&format!("all {} steps passed\n", runs.len()));
         }
-        if ctx.verify.is_detected() {
+        if ctx.policy.verify.is_detected() {
             content.push_str(&format!(
                 "(steps detected from {}; not saved)\n",
-                ctx.verify.detected_from.join(", ")
+                ctx.policy.verify.detected_from.join(", ")
             ));
         }
 
@@ -468,12 +468,11 @@ mod tests {
     use super::*;
     use crate::config::VerifyConfig;
     use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{ArtifactStore, Session, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker};
+
+    use crate::session::{Session, SessionData};
+
     use serde_json::json;
     use std::sync::{Arc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     fn test_ctx(steps: Vec<VerifyStep>) -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -497,30 +496,12 @@ mod tests {
             permissions: None,
         };
         let session = Session::create(&paths, header, true).expect("session");
-        let ctx = ToolContext {
-            cwd,
-            path_jail: true,
-            session: Arc::new(Mutex::new(session)),
-            artifacts: Arc::new(ArtifactStore::ephemeral()),
-            cancel: CancellationToken::new(),
-            trust: true,
-            verify: VerifyConfig {
-                steps,
-                ..Default::default()
-            },
-            profile: "test".into(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
+        let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
+        ctx.paths = paths;
+        ctx.policy.trust = true;
+        ctx.policy.verify = VerifyConfig {
+            steps,
+            ..Default::default()
         };
         (dir, ctx)
     }
@@ -624,7 +605,7 @@ mod tests {
     #[tokio::test]
     async fn detected_steps_run_and_say_where_they_came_from() {
         let (_dir, mut ctx) = test_ctx(vec![step("test", "exit 0")]);
-        ctx.verify.detected_from = vec!["Cargo.toml".into()];
+        ctx.policy.verify.detected_from = vec!["Cargo.toml".into()];
         let result = VerifyTool.call(&ctx, json!({})).await;
         assert!(result.content.contains("PASS test"), "{}", result.content);
         assert!(
@@ -667,7 +648,7 @@ mod tests {
         )
         .unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
-        assert!(ctx.verify.steps.is_empty());
+        assert!(ctx.policy.verify.steps.is_empty());
         let result = VerifyTool.call(&ctx, json!({"path": "test_x.py"})).await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.starts_with("PASS"), "{}", result.content);

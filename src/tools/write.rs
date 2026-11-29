@@ -58,7 +58,7 @@ impl Tool for WriteTool {
             .map(str::to_string);
         let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
         let snapshot = match &resolved {
-            Some(path) => ctx.lsp.snapshot_before_edit(ctx, path).await,
+            Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
             None => crate::tools::lsp::EditSnapshot::default(),
         };
         let result = match run(ctx, &args) {
@@ -343,7 +343,8 @@ fn describe_ranges(ranges: &[crate::tools::LineRange]) -> String {
 
 /// Borrow the read tracker without panicking on a poisoned lock.
 pub(crate) fn lock_reads(ctx: &ToolContext) -> MutexGuard<'_, ReadTracker> {
-    ctx.reads
+    ctx.services
+        .reads
         .lock()
         .unwrap_or_else(|err: PoisonError<_>| err.into_inner())
 }
@@ -455,13 +456,8 @@ pub(crate) fn refuse_new_placeholders(path: &Path, bytes: &[u8]) -> std::io::Res
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
     use std::sync::{Arc, Mutex};
 
-    use tokio_util::sync::CancellationToken;
-
-    use crate::config::VerifyConfig;
     use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{ArtifactStore, Session, SessionData};
-    use crate::tools::BgRegistry;
+    use crate::session::{Session, SessionData};
 
     let cwd = dir.canonicalize().expect("canonical temp dir");
     let paths = Paths {
@@ -483,27 +479,11 @@ pub(crate) fn test_context(dir: &Path) -> ToolContext {
         permissions: None,
     };
     let session = Session::create(&paths, header, true).expect("in-memory session");
+    let session = Arc::new(Mutex::new(session));
     ToolContext {
-        cwd,
-        path_jail: true,
-        session: Arc::new(Mutex::new(session)),
-        artifacts: Arc::new(ArtifactStore::ephemeral()),
-        cancel: CancellationToken::new(),
-        trust: false,
-        verify: VerifyConfig::default(),
-        profile: "test".into(),
-        edit_mode: crate::config::EditMode::Text,
-        packs: Vec::new(),
-        reads: Arc::new(Mutex::new(ReadTracker::default())),
-        bg: Arc::new(Mutex::new(BgRegistry::default())),
-        security: Arc::new(Mutex::new(SecurityState::default())),
         paths,
-        lsp: Arc::new(crate::tools::lsp::LspService::new()),
-        sandbox: None,
-        vision: Default::default(),
-        caps: Default::default(),
-        format_on_edit: false,
-        unrestricted: false,
+        session: session.clone(),
+        ..ToolContext::for_dir(cwd, session)
     }
 }
 

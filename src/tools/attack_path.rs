@@ -12,7 +12,7 @@ pub struct AttackPathTool;
 
 impl AttackPathTool {
     fn graph(ctx: &ToolContext) -> Result<(Graph, String), ToolResult> {
-        let mut state = match ctx.security.lock() {
+        let mut state = match ctx.services.security.lock() {
             Ok(state) => state,
             Err(_) => {
                 return Err(ToolResult::err(
@@ -211,7 +211,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
         {
-            let mut state = ctx.security.lock().unwrap();
+            let mut state = ctx.services.security.lock().unwrap();
             let engagement = state.ensure_engagement(&ctx.paths).unwrap();
             let mut scope = Scope::default();
             scope.add("example.com").unwrap();

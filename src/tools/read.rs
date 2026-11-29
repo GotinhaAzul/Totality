@@ -78,7 +78,7 @@ impl Tool for ReadTool {
 /// `[vision] model` otherwise, or an error naming how to enable either.
 async fn read_image(ctx: &ToolContext, raw: &str) -> ToolResult {
     use crate::media::Route;
-    let route = ctx.vision.route();
+    let route = ctx.services.vision.route();
     if let Route::Refused(reason) = &route {
         return ToolResult::err(
             "IMAGE_UNSUPPORTED",
@@ -92,7 +92,7 @@ async fn read_image(ctx: &ToolContext, raw: &str) -> ToolResult {
     let summary = loaded.summary();
     match route {
         Route::Describe(model) => {
-            let Some(describer) = ctx.vision.describer.as_ref() else {
+            let Some(describer) = ctx.services.vision.describer.as_ref() else {
                 return ToolResult::err("IMAGE_UNSUPPORTED", "no vision model is configured");
             };
             let data = crate::media::vision::image_data(&loaded, &display);
@@ -300,7 +300,7 @@ fn run_one(ctx: &ToolContext, args: &Value, budget: usize) -> Result<ToolResult,
     let encoding_note = encoding.note().map(|note| format!("{note}\n"));
     let lines = split_lines(&content);
     let total = lines.len();
-    let snapshot = (ctx.edit_mode == EditMode::Hash).then(|| snapshot_hash(&bytes));
+    let snapshot = (ctx.policy.edit_mode == EditMode::Hash).then(|| snapshot_hash(&bytes));
 
     let start_u64 = optional_u64(args, "start").unwrap_or(1).max(1);
     let start = usize::try_from(start_u64).unwrap_or(usize::MAX);
@@ -549,7 +549,7 @@ mod image_tests {
         assert!(refused.is_error);
         assert!(refused.content.contains("vision"), "{}", refused.content);
 
-        ctx.vision = std::sync::Arc::new(crate::media::VisionSettings {
+        ctx.services.vision = std::sync::Arc::new(crate::media::VisionSettings {
             native: true,
             ..Default::default()
         });

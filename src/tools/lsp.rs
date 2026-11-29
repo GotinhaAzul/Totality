@@ -2128,7 +2128,7 @@ done
     }
 
     async fn warm(ctx: &ToolContext, path: &str) {
-        let result = LspTool::with_service(ctx.lsp.clone())
+        let result = LspTool::with_service(ctx.services.lsp.clone())
             .call(ctx, json!({"action": "diagnostics", "path": path}))
             .await;
         assert!(!result.is_error, "warm-up failed: {}", result.content);
@@ -2141,8 +2141,8 @@ done
         let file = dir.path().join("src/lib.rs");
         std::fs::write(&file, "pub fn value() -> u32 { 1 }\n").expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(crate::config::LspGate::Warn);
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp.set_gate(crate::config::LspGate::Warn);
         warm(&ctx, "src/lib.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
@@ -2181,8 +2181,8 @@ done
         let original = "pub fn value() -> u32 { 1 }\n";
         std::fs::write(&file, original).expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         warm(&ctx, "src/lib.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
@@ -2233,8 +2233,8 @@ done
         let original = "value: int = 1\n";
         std::fs::write(&file, original).expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("pyright-langserver", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.services.lsp = fake_service("pyright-langserver", dir.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         warm(&ctx, "app.py").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "app.py"}))
@@ -2266,9 +2266,9 @@ done
         let original = "pub fn value() -> u32 { 1 }\n";
         std::fs::write(&file, original).expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.edit_mode = EditMode::Hash;
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.policy.edit_mode = EditMode::Hash;
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         warm(&ctx, "src/lib.rs").await;
         let read = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
@@ -2309,7 +2309,7 @@ done
         )
         .expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
         warm(&ctx, "src/lib.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
@@ -2346,8 +2346,8 @@ done
         )
         .expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         warm(&ctx, "src/lib.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
@@ -2380,8 +2380,8 @@ done
         let dir = tempfile::tempdir().expect("temp dir");
         rust_project(dir.path());
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         let result = crate::tools::write::WriteTool
             .call(
                 &ctx,
@@ -2403,8 +2403,8 @@ done
         )
         .expect("source");
         let mut ctx = crate::tools::write::test_context(loose.path());
-        ctx.lsp = fake_service("rust-analyzer", loose.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        ctx.services.lsp = fake_service("rust-analyzer", loose.path());
+        ctx.services.lsp.set_gate(LspGate::Block);
         warm(&ctx, "loose.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "loose.rs"}))
@@ -2435,7 +2435,7 @@ done
         )
         .expect("source");
         let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
+        ctx.services.lsp = fake_service("rust-analyzer", dir.path());
         warm(&ctx, "src/lib.rs").await;
         let _ = crate::tools::read::ReadTool
             .call(&ctx, json!({"path": "src/lib.rs"}))
