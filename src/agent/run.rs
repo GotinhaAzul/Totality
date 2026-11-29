@@ -232,24 +232,10 @@ async fn run_turn_inner(
     )
     .await;
     if !mentions.attachments.is_empty() {
-        let names: Vec<String> = mentions
-            .attachments
-            .iter()
-            .map(
-                |attachment| match (&attachment.image, &attachment.described_by) {
-                    (Some(image), Some(model)) => {
-                        format!(
-                            "{} ({}, described by {model})",
-                            attachment.path,
-                            image.summary()
-                        )
-                    }
-                    (Some(image), None) => format!("{} ({})", attachment.path, image.summary()),
-                    _ => attachment.path.clone(),
-                },
-            )
-            .collect();
-        let _ = tx.send(AgentEvent::Notice(format!("attached {}", names.join(", "))));
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "attached {}",
+            attachment_names(&mentions.attachments).join(", ")
+        )));
     }
     for skipped in &mentions.skipped {
         let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
@@ -415,6 +401,70 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     }
 }
 
+/// One phase's verdict: keep going in this iteration, restart the loop, or
+/// end the turn. `Restart` is the original `continue`; `Done` carries the
+/// outcome the orchestrator returns.
+enum Step<T = ()> {
+    Next(T),
+    Restart,
+    Done(TurnOutcome),
+}
+
+/// One turn's threaded state: the budget and prompt resolved before the loop,
+/// the progress ledgers, and the flags each phase reads and writes.
+struct TurnState<'a> {
+    core: &'a std::sync::Arc<Core>,
+    tx: &'a UnboundedSender<AgentEvent>,
+    cancel: &'a CancellationToken,
+    turn_start: Option<String>,
+    budget: TokenBudget,
+    static_prompt: StaticPrompt,
+    tool_specs_cost: ToolSpecCost,
+    tokenize: bool,
+    progress: RunProgress,
+    loop_guard: LoopGuard,
+    verify_configured: bool,
+    gate_tools: gates::GateTools,
+    read_available: bool,
+    /// The next assembly must compact, even under the threshold: a provider
+    /// rejected the prompt or the exact count did not fit.
+    pending_compaction: bool,
+    cache_watch: CacheWatch,
+    call_ledger: CallLedger,
+    compacted_since_model_call: bool,
+    invalid_tool_calls: u32,
+    one_call_reminded: bool,
+    /// One request with the profile's thinking control merged in, after a
+    /// length stop showed reasoning is eating the output budget. It is turned
+    /// back off as soon as that request is sent.
+    force_thinking_off: bool,
+    /// Probe the served window once per turn while it is still a guess.
+    window_probe_pending: bool,
+    /// The prompt prefix of the request in flight, for the cache watch.
+    request_prefix: Option<context::PromptPrefix>,
+}
+
+/// The names of attached files as the transcript notice shows them.
+fn attachment_names(attachments: &[crate::session::Attachment]) -> Vec<String> {
+    attachments
+        .iter()
+        .map(
+            |attachment| match (&attachment.image, &attachment.described_by) {
+                (Some(image), Some(model)) => format!(
+                    "{} ({}, described by {model})",
+                    attachment.path,
+                    image.summary()
+                ),
+                (Some(image), None) => format!("{} ({})", attachment.path, image.summary()),
+                _ => attachment.path.clone(),
+            },
+        )
+        .collect()
+}
+
+/// The turn loop: prepare, stream, route the model output, execute or settle,
+/// and finish. Every phase returns a [`Step`], so an early end is visible here
+/// and nowhere buried inside a branch.
 async fn run_loop(
     core: &std::sync::Arc<Core>,
     tx: &UnboundedSender<AgentEvent>,
@@ -422,56 +472,168 @@ async fn run_loop(
     turn_start: Option<String>,
     turn: TurnContext,
 ) -> TurnOutcome {
-    let mut progress = RunProgress::new(core.limits.clone());
-    let TurnContext {
-        mut budget,
-        static_prompt,
-        tool_specs_cost,
-        tokenize,
-        notice: _,
-        window_guessed,
-    } = turn;
-    let detected = core
-        .detected_window
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if detected > 0 && detected != budget.context_window {
-        budget = budget.resized_to(detected, core.budget.max_output_tokens);
-    }
-    // Probe the served window once per turn while it is still a guess.
-    let mut window_probe_pending = !core.window_source.is_reliable() && detected == 0;
-    let known_window = core
-        .server_window
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if known_window > 0 && known_window < budget.context_window {
-        budget = budget.shrunk_to(known_window);
-    }
-    if let Some((code, message)) = static_prompt_failure(&static_prompt, &budget, window_guessed) {
-        append_error(&core.session, &code, &message, false);
-        let _ = tx.send(AgentEvent::Error {
-            code: code.clone(),
-            message: message.clone(),
-            recoverable: false,
-        });
-        return TurnOutcome::budget(&code, message);
-    }
-    record_prompt_prefix(core);
-    let mut loop_guard = LoopGuard::new();
-    let verify_configured = !core.config.verify.steps.is_empty();
-    let gate_tools = gates::GateTools::from_names(core.tools.iter().map(|tool| tool.name()));
-    let read_available = core.tools.iter().any(|tool| tool.name() == "read");
-    let mut pending_compaction = false;
-    let mut cache_watch = CacheWatch::default();
-    let mut call_ledger = CallLedger::from_session(&core.session.lock().expect("session lock"));
-    let mut compacted_since_model_call = false;
-    let mut invalid_tool_calls = 0u32;
-    let mut one_call_reminded = false;
-    // One request with the profile's thinking control merged in, after a
-    // length stop showed reasoning is eating the output budget. It is turned
-    // back off as soon as that request is sent.
-    let mut force_thinking_off = false;
-
+    let mut state = match TurnState::begin(core, tx, cancel, turn_start, turn) {
+        Ok(state) => state,
+        Err(outcome) => return outcome,
+    };
     loop {
-        if cancel.is_cancelled() {
+        match state.check_guards().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let assembled = match state.assemble_prompt().await {
+            Step::Next(assembled) => assembled,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        match state.check_prompt_fits(&assembled).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let request = match state.build_request(&assembled) {
+            Step::Next(request) => request,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+
+        let (result, partial) = state.stream_request(&request, &assembled).await;
+        let mut assistant = match state.handle_stream_result(result, partial).await {
+            Step::Next(assistant) => assistant,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        state.note_reasoning_and_window(&assistant).await;
+        match state.check_truncation(&assistant, &assembled).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        state.watch_cache(&assistant);
+        match state.recover_and_retry(&mut assistant).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+
+        let has_calls = match state.record_assistant(&assistant) {
+            Step::Next(has_calls) => has_calls,
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        };
+        if !has_calls {
+            // A settle either continues with one message or ends the turn.
+            match state.settle().await {
+                Step::Done(outcome) => return outcome,
+                _ => continue,
+            }
+        }
+
+        let calls = assistant.tool_calls.clone().unwrap_or_default();
+        match state.tool_checkpoint(&calls).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        let batch = state.execute_tools(&calls).await;
+        match state.note_invalid_calls(&batch) {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.finish_batch(&batch).await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.apply_steering().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+        match state.stall_step().await {
+            Step::Next(()) => {}
+            Step::Restart => continue,
+            Step::Done(outcome) => return outcome,
+        }
+    }
+}
+
+impl<'a> TurnState<'a> {
+    /// Build the turn's state, applying the pre-loop window and budget checks.
+    fn begin(
+        core: &'a std::sync::Arc<Core>,
+        tx: &'a UnboundedSender<AgentEvent>,
+        cancel: &'a CancellationToken,
+        turn_start: Option<String>,
+        turn: TurnContext,
+    ) -> Result<Self, TurnOutcome> {
+        let TurnContext {
+            mut budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            notice: _,
+            window_guessed,
+        } = turn;
+        let detected = core
+            .detected_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if detected > 0 && detected != budget.context_window {
+            budget = budget.resized_to(detected, core.budget.max_output_tokens);
+        }
+        // Probe the served window once per turn while it is still a guess.
+        let window_probe_pending = !core.window_source.is_reliable() && detected == 0;
+        let known_window = core
+            .server_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if known_window > 0 && known_window < budget.context_window {
+            budget = budget.shrunk_to(known_window);
+        }
+        if let Some((code, message)) =
+            static_prompt_failure(&static_prompt, &budget, window_guessed)
+        {
+            append_error(&core.session, &code, &message, false);
+            let _ = tx.send(AgentEvent::Error {
+                code: code.clone(),
+                message: message.clone(),
+                recoverable: false,
+            });
+            return Err(TurnOutcome::budget(&code, message));
+        }
+        record_prompt_prefix(core);
+        Ok(Self {
+            core,
+            tx,
+            cancel,
+            turn_start,
+            budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            progress: RunProgress::new(core.limits.clone()),
+            loop_guard: LoopGuard::new(),
+            verify_configured: !core.config.verify.steps.is_empty(),
+            gate_tools: gates::GateTools::from_names(core.tools.iter().map(|tool| tool.name())),
+            read_available: core.tools.iter().any(|tool| tool.name() == "read"),
+            pending_compaction: false,
+            cache_watch: CacheWatch::default(),
+            call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
+            compacted_since_model_call: false,
+            invalid_tool_calls: 0,
+            one_call_reminded: false,
+            force_thinking_off: false,
+            window_probe_pending,
+            request_prefix: None,
+        })
+    }
+
+    /// Cancellation, the model-call budget checkpoint, and the stall check.
+    async fn check_guards(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.cancel.is_cancelled() {
             append_error(
                 &core.session,
                 StopReason::Cancelled.code(),
@@ -482,24 +644,26 @@ async fn run_loop(
                 code: "cancelled".into(),
                 message: StopReason::Cancelled.message().into(),
             });
-            return TurnOutcome::ok(TurnStatus::Cancelled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
-        match progress.model_checkpoint() {
+        match self.progress.model_checkpoint() {
             BudgetCheck::Ok => {}
-            BudgetCheck::Renewed(reason) => report_renewal(core.as_ref(), tx, &progress, reason),
-            BudgetCheck::Exhausted(reason) if progress.try_pivot() => {
-                if let Err(err) = request_pivot(core.as_ref(), tx, &progress, reason) {
-                    return TurnOutcome::error("session_write", err.to_string());
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(core.as_ref(), tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, reason) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
             }
             BudgetCheck::Exhausted(reason) => {
-                let message = progress.checkpoint_message(reason);
+                let message = self.progress.checkpoint_message(reason);
                 finish_with_summary(
-                    core,
+                    core.as_ref(),
                     tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "the budget checkpoint found no progress",
                 )
                 .await;
@@ -509,21 +673,30 @@ async fn run_loop(
                     message: message.clone(),
                     recoverable: true,
                 });
-                return TurnOutcome::ok(TurnStatus::Budget);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
-        if progress.stalled() && progress.try_pivot() {
-            if let Err(err) = request_pivot(core.as_ref(), tx, &progress, StopReason::Stalled) {
-                return TurnOutcome::error("session_write", err.to_string());
+        self.stall_step().await
+    }
+
+    /// Pivot or end the turn when the run stopped making progress. The same
+    /// check runs before a model call and after a tool batch.
+    async fn stall_step(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.progress.stalled() && self.progress.try_pivot() {
+            if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, StopReason::Stalled)
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-        } else if progress.stalled() {
-            let message = progress.stall_message();
+        } else if self.progress.stalled() {
+            let message = self.progress.stall_message();
             finish_with_summary(
-                core,
+                core.as_ref(),
                 tx,
-                cancel,
-                &budget,
-                tool_specs_cost,
+                self.cancel,
+                &self.budget,
+                self.tool_specs_cost,
                 "the run stopped making progress",
             )
             .await;
@@ -532,139 +705,187 @@ async fn run_loop(
                 code: "stalled".into(),
                 message,
             });
-            return TurnOutcome::ok(TurnStatus::Stalled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
         }
+        Step::Next(())
+    }
 
-        // Assemble context, compacting deterministically at 80% of the usable
-        // prompt (or after a provider context error).
-        let _ = tx.send(AgentEvent::State(AgentState::AssembleContext));
-        let findings = core.findings_summary();
-        let mut assembled = assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
+    /// Assemble the context and compact deterministically at 80% of the usable
+    /// prompt (or after a provider context error).
+    async fn assemble_prompt(&mut self) -> Step<crate::context::AssembledContext> {
+        let _ = self.tx.send(AgentEvent::State(AgentState::AssembleContext));
+        let findings = self.core.findings_summary();
+        let mut assembled = assemble_context(
+            self.core.as_ref(),
+            &self.budget,
+            findings.as_ref(),
+            self.tool_specs_cost,
+        );
 
-        let force_compact = pending_compaction;
-        pending_compaction = false;
-        if force_compact || budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-            let _ = tx.send(AgentEvent::State(AgentState::Compact));
-            // A provider rejection or an exact over-count means the estimate
-            // was wrong: keep no tail there, only on a routine compaction.
-            let reason = if force_compact {
-                "context_error"
-            } else {
-                "auto"
-            };
-            // Lifecycle hook: pre_compact may add context or veto the
-            // compaction. It cannot change the budget.
-            let compact_hooks =
-                crate::hooks::pre_compact(&hook_env(core), reason, assembled.estimated_tokens)
-                    .await;
-            hook_notices(tx, &compact_hooks);
-            if let Some(block) = compact_hooks.blocked {
-                let message = format!(
-                    "hook {:?} blocked compaction: {}. The prompt was not compacted.",
-                    block.hook, block.reason
-                );
-                append_error(&core.session, "hook_block", &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "hook_block".into(),
-                    message,
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Blocked);
-            }
-            let system_before_compaction = leading_system(&assembled).to_string();
-            let mut result = compact_session(
-                &core.session,
-                findings.as_ref(),
-                reason,
-                &budget,
-                !force_compact,
+        let force_compact = self.pending_compaction;
+        self.pending_compaction = false;
+        if !force_compact
+            && !self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            return Step::Next(assembled);
+        }
+        let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
+        // A provider rejection or an exact over-count means the estimate was
+        // wrong: keep no tail there, only on a routine compaction.
+        let reason = if force_compact {
+            "context_error"
+        } else {
+            "auto"
+        };
+        // Lifecycle hook: pre_compact may add context or veto the compaction.
+        // It cannot change the budget.
+        let compact_hooks =
+            crate::hooks::pre_compact(&hook_env(self.core), reason, assembled.estimated_tokens)
+                .await;
+        hook_notices(self.tx, &compact_hooks);
+        if let Some(block) = compact_hooks.blocked {
+            let message = format!(
+                "hook {:?} blocked compaction: {}. The prompt was not compacted.",
+                block.hook, block.reason
             );
-            if let Ok(compacted) = &result {
-                // A tail-less compaction starts the context path at the new
-                // compaction entry. Re-record the hook's context after it so
-                // the promise that hook context reaches the model still holds.
-                if !compacted.kept_tail {
+            append_error(&self.core.session, "hook_block", &message, true);
+            let _ = self.tx.send(AgentEvent::Error {
+                code: "hook_block".into(),
+                message,
+                recoverable: true,
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        let system_before_compaction = leading_system(&assembled).to_string();
+        let mut result = compact_session(
+            &self.core.session,
+            findings.as_ref(),
+            reason,
+            &self.budget,
+            !force_compact,
+        );
+        if let Ok(compacted) = &result {
+            // A tail-less compaction starts the context path at the new
+            // compaction entry. Re-record the hook's context after it so the
+            // promise that hook context reaches the model still holds.
+            if !compacted.kept_tail {
+                crate::hooks::record_contexts(
+                    &hook_env(self.core),
+                    crate::config::HookEvent::PreCompact,
+                    &compact_hooks,
+                );
+            }
+            assembled = assemble_context(
+                self.core.as_ref(),
+                &self.budget,
+                findings.as_ref(),
+                self.tool_specs_cost,
+            );
+            // The kept exchange is optional; drop it before declaring that
+            // compaction cannot converge.
+            if compacted.kept_tail
+                && self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+            {
+                result = compact_session(
+                    &self.core.session,
+                    findings.as_ref(),
+                    reason,
+                    &self.budget,
+                    false,
+                );
+                if result.is_ok() {
                     crate::hooks::record_contexts(
-                        &hook_env(core),
+                        &hook_env(self.core),
                         crate::config::HookEvent::PreCompact,
                         &compact_hooks,
                     );
-                }
-                assembled = assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
-                // The kept exchange is optional; drop it before declaring
-                // that compaction cannot converge.
-                if compacted.kept_tail
-                    && budget.exceeds_compaction_threshold(assembled.estimated_tokens)
-                {
-                    result =
-                        compact_session(&core.session, findings.as_ref(), reason, &budget, false);
-                    if result.is_ok() {
-                        crate::hooks::record_contexts(
-                            &hook_env(core),
-                            crate::config::HookEvent::PreCompact,
-                            &compact_hooks,
-                        );
-                        assembled =
-                            assemble_context(core, &budget, findings.as_ref(), tool_specs_cost);
-                    }
-                }
-            }
-            match result {
-                Ok(compacted) => {
-                    compacted_since_model_call = true;
-                    let system_after_compaction = leading_system(&assembled);
-                    let reuse = context::common_prefix_chars(
-                        &system_before_compaction,
-                        system_after_compaction,
+                    assembled = assemble_context(
+                        self.core.as_ref(),
+                        &self.budget,
+                        findings.as_ref(),
+                        self.tool_specs_cost,
                     );
-                    let reprefill = system_after_compaction
-                        .chars()
-                        .count()
-                        .saturating_sub(reuse);
-                    append_custom(
-                        &core.session,
-                        "cache-boundary",
-                        json!({
-                            "reason": reason,
-                            "reuse_prefix_chars": reuse,
-                            "reprefill_chars": reprefill,
-                            "chars_before": system_before_compaction.chars().count(),
-                            "chars_after": system_after_compaction.chars().count(),
-                        }),
-                    );
-                    let _ = tx.send(AgentEvent::Compacted {
-                        summary: compacted.summary,
-                        tokens_before: compacted.tokens_before,
-                    });
-                    // The exact count is the hard gate; check it before
-                    // declaring the compaction unable to converge.
-                    if tokenize
-                        && let Some(exact) = exact_prompt_tokens(core, &assembled).await
-                        && exact > budget.usable_prompt()
-                    {
-                        return end_context_truncated(core, tx, &budget, exact);
-                    }
-                    // A compaction that still leaves the fixed prompt and the
-                    // trimmed summary over the threshold cannot converge by
-                    // rewriting the same bytes. Running out of room again
-                    // later, after new work, is allowed to compact again.
-                    if budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-                        return end_budget_context(core, tx, &budget, &assembled, static_prompt);
-                    }
-                }
-                Err(err) => {
-                    let message = format!("compaction failed: {err}");
-                    append_error(&core.session, "compaction", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "compaction".into(),
-                        message: message.clone(),
-                        recoverable: true,
-                    });
                 }
             }
         }
+        match result {
+            Ok(compacted) => {
+                self.compacted_since_model_call = true;
+                let system_after_compaction = leading_system(&assembled);
+                let reuse = context::common_prefix_chars(
+                    &system_before_compaction,
+                    system_after_compaction,
+                );
+                let reprefill = system_after_compaction
+                    .chars()
+                    .count()
+                    .saturating_sub(reuse);
+                append_custom(
+                    &self.core.session,
+                    "cache-boundary",
+                    json!({
+                        "reason": reason,
+                        "reuse_prefix_chars": reuse,
+                        "reprefill_chars": reprefill,
+                        "chars_before": system_before_compaction.chars().count(),
+                        "chars_after": system_after_compaction.chars().count(),
+                    }),
+                );
+                let _ = self.tx.send(AgentEvent::Compacted {
+                    summary: compacted.summary,
+                    tokens_before: compacted.tokens_before,
+                });
+                // The exact count is the hard gate; check it before declaring
+                // the compaction unable to converge.
+                if self.tokenize
+                    && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), &assembled).await
+                    && exact > self.budget.usable_prompt()
+                {
+                    return Step::Done(end_context_truncated(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        exact,
+                    ));
+                }
+                // A compaction that still leaves the fixed prompt and the
+                // trimmed summary over the threshold cannot converge by
+                // rewriting the same bytes. Running out of room again later,
+                // after new work, is allowed to compact again.
+                if self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+                {
+                    return Step::Done(end_budget_context(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        &assembled,
+                        self.static_prompt,
+                    ));
+                }
+            }
+            Err(err) => {
+                let message = format!("compaction failed: {err}");
+                append_error(&self.core.session, "compaction", &message, true);
+                let _ = self.tx.send(AgentEvent::Error {
+                    code: "compaction".into(),
+                    message: message.clone(),
+                    recoverable: true,
+                });
+            }
+        }
+        Step::Next(assembled)
+    }
 
-        // Every call must have exactly one result before history is replayed.
+    /// Every call must have exactly one result before history is replayed, and
+    /// the exact tokenizer count is the hard pre-send gate.
+    async fn check_prompt_fits(&mut self, assembled: &crate::context::AssembledContext) -> Step {
+        let core = self.core;
         // A missing or duplicate pair would silently attach another call's
         // output; fail the turn before the request is sent instead.
         let pairs = context::validate_tool_pairs(&core.session.lock().expect("session lock"));
@@ -672,59 +893,74 @@ async fn run_loop(
             let code = err.code().to_string();
             let message = err.message;
             append_error(&core.session, &code, &message, false);
-            let _ = tx.send(AgentEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 code: code.clone(),
                 message: message.clone(),
                 recoverable: false,
             });
-            return TurnOutcome::error(&code, message);
+            return Step::Done(TurnOutcome::error(&code, message));
         }
-
-        // When the engine exposes /tokenize, measure the rendered prompt
-        // exactly before sending. The estimate is only a calibration guard;
-        // this is the hard gate that keeps a fitting request from being cut.
-        if tokenize && budget.exceeds_compaction_threshold(assembled.estimated_tokens) {
-            let exact = exact_prompt_tokens(core, &assembled).await;
+        // The estimate is only a calibration guard; this is the hard gate that
+        // keeps a fitting request from being cut.
+        if self.tokenize
+            && self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            let exact = exact_prompt_tokens(core.as_ref(), assembled).await;
             if let Some(exact) = exact
-                && exact > budget.usable_prompt()
+                && exact > self.budget.usable_prompt()
             {
-                if !progress.presend_compaction_used && !compacted_since_model_call {
-                    progress.presend_compaction_used = true;
-                    pending_compaction = true;
-                    let _ = tx.send(AgentEvent::Notice(format!(
+                if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
+                    self.progress.presend_compaction_used = true;
+                    self.pending_compaction = true;
+                    let _ = self.tx.send(AgentEvent::Notice(format!(
                         "the exact tokenizer count is {exact} tokens, but only {} fit the {} token window; compacting before sending.",
-                        budget.usable_prompt(),
-                        budget.context_window
+                        self.budget.usable_prompt(),
+                        self.budget.context_window
                     )));
-                    continue;
+                    return Step::Restart;
                 }
-                return end_context_truncated(core, tx, &budget, exact);
+                return Step::Done(end_context_truncated(
+                    core.as_ref(),
+                    self.tx,
+                    &self.budget,
+                    exact,
+                ));
             }
         }
+        Step::Next(())
+    }
 
-        // Pixels go only to a model with vision input on an allowed
-        // endpoint; anything else sees a placeholder (for example after a
-        // switch to a text-only model mid-session).
+    /// Build the request: vision-stripped messages, thinking control, and the
+    /// sampler settings. Records the prefix the cache watch compares.
+    fn build_request(&mut self, assembled: &crate::context::AssembledContext) -> Step<ChatRequest> {
+        let core = self.core;
+        // Pixels go only to a model with vision input on an allowed endpoint;
+        // anything else sees a placeholder (for example after a switch to a
+        // text-only model mid-session).
         let mut messages = assembled.messages.clone();
         if !core.vision.native {
             ChatMessage::strip_images(&mut messages, "the current model has no vision input");
         } else if let Some(reason) = &core.vision.blocked {
             ChatMessage::strip_images(&mut messages, reason);
         }
-        let request_prefix =
-            context::prompt_prefix(leading_system(&assembled), &core.tool_specs_json);
-        let extra_body = if force_thinking_off {
+        self.request_prefix = Some(context::prompt_prefix(
+            leading_system(assembled),
+            &core.tool_specs_json,
+        ));
+        let extra_body = if self.force_thinking_off {
             match core.model_profile.request_extra_body_thinking_off() {
                 Some(body) => Some(body),
-                None => {
-                    match core
-                        .model_profile
-                        .request_extra_body(!core.tool_specs.is_empty())
-                    {
-                        Ok(body) => body,
-                        Err(message) => return thinking_policy_error(core, tx, message),
+                None => match core
+                    .model_profile
+                    .request_extra_body(!core.tool_specs.is_empty())
+                {
+                    Ok(body) => body,
+                    Err(message) => {
+                        return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
                     }
-                }
+                },
             }
         } else {
             match core
@@ -732,7 +968,9 @@ async fn run_loop(
                 .request_extra_body(!core.tool_specs.is_empty())
             {
                 Ok(body) => body,
-                Err(message) => return thinking_policy_error(core, tx, message),
+                Err(message) => {
+                    return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
+                }
             }
         };
         let request = ChatRequest {
@@ -753,38 +991,43 @@ async fn run_loop(
             response_schema: core.structured.clone(),
             // The budget's reservation, capped to the window: asking for more
             // than the window holds makes some servers reject the request.
-            max_tokens: budget.max_output_tokens,
+            max_tokens: self.budget.max_output_tokens,
             stop: core.model_profile.stop.clone(),
             extra_body,
             include_usage: true,
             reasoning_field: core.model_profile.reasoning_field.clone(),
         };
-
-        progress.model_call_started();
-        let _ = tx.send(AgentEvent::State(AgentState::StreamModel));
-        let _ = tx.send(AgentEvent::Context {
+        self.progress.model_call_started();
+        let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));
+        let _ = self.tx.send(AgentEvent::Context {
             used: assembled.estimated_tokens,
-            window: budget.context_window,
+            window: self.budget.context_window,
         });
+        Step::Next(request)
+    }
 
-        // A transient failure (dropped connection, 5xx, 429, stalled
-        // stream) sends the same request again: nothing from the failed reply
-        // was appended and none of its tools ran. The partial text is logged,
-        // not replayed to the model. Retries do not count as model calls.
-        let mut retry = RetryState::new(&core.config.model);
-        let (result, mut partial) = loop {
+    /// Stream one reply, retrying transient failures. Nothing from a failed
+    /// reply is appended and none of its tools ran; the partial text is logged,
+    /// not replayed to the model. Retries do not count as model calls.
+    async fn stream_request(
+        &mut self,
+        request: &ChatRequest,
+        assembled: &crate::context::AssembledContext,
+    ) -> (Result<AssistantData, ProviderError>, Option<AssistantData>) {
+        let mut retry = RetryState::new(&self.core.config.model);
+        let (result, partial) = loop {
             let mut partial = None;
             let result = stream_assistant(
-                core,
+                self.core.as_ref(),
                 request.clone(),
-                tx,
-                cancel,
-                &mut budget,
+                self.tx,
+                self.cancel,
+                &mut self.budget,
                 assembled.estimated_tokens,
                 assembled.char_count,
-                tool_specs_cost,
+                self.tool_specs_cost,
                 &mut partial,
-                &mut call_ledger,
+                &mut self.call_ledger,
             )
             .await;
             let err = match result {
@@ -800,12 +1043,12 @@ async fn run_loop(
                 .map(|text| text.chars().count())
                 .unwrap_or(0);
             if partial_chars > 0 {
-                let _ = tx.send(AgentEvent::Discard {
+                let _ = self.tx.send(AgentEvent::Discard {
                     chars: partial_chars,
                 });
             }
             append_custom(
-                &core.session,
+                &self.core.session,
                 "model-retry",
                 json!({
                     "attempt": retry.attempts,
@@ -816,7 +1059,7 @@ async fn run_loop(
                     "discarded_chars": partial_chars,
                 }),
             );
-            let _ = tx.send(AgentEvent::Notice(format!(
+            let _ = self.tx.send(AgentEvent::Notice(format!(
                 "[retry {}/{}] model call failed ({}): {}; retrying in {:.1}s",
                 retry.attempts,
                 retry.max,
@@ -825,7 +1068,7 @@ async fn run_loop(
                 delay.as_secs_f64()
             )));
             tokio::select! {
-                _ = cancel.cancelled() => {
+                _ = self.cancel.cancelled() => {
                     break (
                         Err(ProviderError::new(ErrorClass::Cancelled, "generation cancelled")),
                         None,
@@ -834,9 +1077,20 @@ async fn run_loop(
                 _ = tokio::time::sleep(delay) => {}
             }
         };
-        progress.model_call_finished();
+        self.progress.model_call_finished();
+        (result, partial)
+    }
 
-        force_thinking_off = false;
+    /// Route a failed stream: cancellation, a too-small context window, a cut
+    /// tool call, or a plain error.
+    async fn handle_stream_result(
+        &mut self,
+        result: Result<AssistantData, ProviderError>,
+        mut partial: Option<AssistantData>,
+    ) -> Step<AssistantData> {
+        let core = self.core;
+        let tx = self.tx;
+        self.force_thinking_off = false;
         let assistant = match result {
             Ok(assistant) => assistant,
             Err(err) if err.class == ErrorClass::Cancelled => {
@@ -850,27 +1104,28 @@ async fn run_loop(
                     code: "cancelled".into(),
                     message: "generation cancelled".into(),
                 });
-                return TurnOutcome::ok(TurnStatus::Cancelled);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }
             Err(err)
-                if err.class == ErrorClass::ContextTooSmall && !progress.context_retry_used =>
+                if err.class == ErrorClass::ContextTooSmall
+                    && !self.progress.context_retry_used =>
             {
                 if let Some(partial) = partial.take()
                     && let Err(error) = append_assistant(&core.session, partial)
                 {
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
-                progress.context_retry_used = true;
-                pending_compaction = true;
+                self.progress.context_retry_used = true;
+                self.pending_compaction = true;
                 // llama.cpp names its real window in the rejection.
                 if let Some(window) = crate::provider::probe::window_from_overflow(&err.message)
-                    && window < budget.context_window
+                    && window < self.budget.context_window
                 {
                     core.remember_window(window);
                     core.server_window
                         .store(window, std::sync::atomic::Ordering::Relaxed);
-                    budget = budget.shrunk_to(window);
-                    window_probe_pending = false;
+                    self.budget = self.budget.shrunk_to(window);
+                    self.window_probe_pending = false;
                     let _ = tx.send(AgentEvent::WindowDetected {
                         window,
                         source: "the server's overflow error".into(),
@@ -878,9 +1133,9 @@ async fn run_loop(
                 }
                 let _ = tx.send(AgentEvent::Notice(format!(
                     "context window exceeded; compacting to fit {} tokens before retrying",
-                    budget.context_window
+                    self.budget.context_window
                 )));
-                continue;
+                return Step::Restart;
             }
             // The output limit cut a tool call before its JSON closed, so the
             // call was dropped and nothing ran. It has no id to pair with a
@@ -902,45 +1157,45 @@ async fn run_loop(
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
                 let code = err.class.code().to_string();
-                if progress.output_recoveries == 0 && !progress.output_raised {
-                    // A cut tool call is the same signal as a cut answer:
-                    // the reservation was small for this model.
-                    let target = budget.max_output_tokens.saturating_mul(2);
+                if self.progress.output_recoveries == 0 && !self.progress.output_raised {
+                    // A cut tool call is the same signal as a cut answer: the
+                    // reservation was small for this model.
+                    let target = self.budget.max_output_tokens.saturating_mul(2);
                     apply_output_raise(
-                        core,
-                        &mut budget,
-                        &mut progress,
-                        &static_prompt,
+                        core.as_ref(),
+                        &mut self.budget,
+                        &mut self.progress,
+                        &self.static_prompt,
                         target,
                         tx,
                     );
                 }
-                if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                    progress.output_recoveries += 1;
+                if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+                    self.progress.output_recoveries += 1;
                     append_error(&core.session, &code, &err.message, true);
                     let _ = tx.send(AgentEvent::RecordedNotice(format!(
                         "the model's tool call was cut off by the output token limit; asking it to split the call into smaller steps ({}/{MAX_OUTPUT_RECOVERIES})",
-                        progress.output_recoveries
+                        self.progress.output_recoveries
                     )));
                     if let Err(error) = append_user(&core.session, TRUNCATED_CALL_NUDGE) {
-                        return TurnOutcome::error("session_write", error.to_string());
+                        return Step::Done(TurnOutcome::error("session_write", error.to_string()));
                     }
-                    continue;
+                    return Step::Restart;
                 }
                 let message = "the model's tool call was cut off by the output token limit after the output-recovery allowance ran out; nothing was executed. Raise [model] max_output_tokens or split the task into smaller steps."
                     .to_string();
                 append_error(&core.session, &code, &message, false);
                 let _ = tx.send(AgentEvent::Guard { code, message });
                 finish_with_summary(
-                    core,
+                    core.as_ref(),
                     tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "repeated tool calls were cut off by the output limit",
                 )
                 .await;
-                return TurnOutcome::ok(TurnStatus::Stalled);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
             }
             Err(err) => {
                 if let Some(partial) = partial.take()
@@ -955,142 +1210,167 @@ async fn run_loop(
                     message: err.message.clone(),
                     recoverable: true,
                 });
-                return TurnOutcome::error(&code, err.message);
+                return Step::Done(TurnOutcome::error(&code, err.message));
             }
         };
+        Step::Next(assistant)
+    }
 
-        // A thinking model spends output tokens on reasoning before it emits
-        // anything. Once the engine reports reasoning, reserve the
-        // quarter-of-window cap for it instead of the 4k default.
+    /// A thinking model spends output tokens on reasoning before it emits
+    /// anything: reserve the quarter-of-window cap once the engine reports
+    /// reasoning. Then read the served window once per turn.
+    async fn note_reasoning_and_window(&mut self, assistant: &AssistantData) {
+        let core = self.core;
         raise_output_for_reasoning(
-            core,
-            &mut budget,
-            &mut progress,
-            &static_prompt,
-            &assistant,
-            tx,
+            core.as_ref(),
+            &mut self.budget,
+            &mut self.progress,
+            &self.static_prompt,
+            assistant,
+            self.tx,
         );
-
-        if window_probe_pending {
-            window_probe_pending = false;
-            if let Some(window) = detect_served_window(core).await {
+        if self.window_probe_pending {
+            self.window_probe_pending = false;
+            if let Some(window) = detect_served_window(core.as_ref()).await {
                 let known = core
                     .server_window
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let window = if known > 0 { window.min(known) } else { window };
                 core.remember_window(window);
-                budget = budget.resized_to(window, core.budget.max_output_tokens);
-                let _ = tx.send(AgentEvent::WindowDetected {
+                self.budget = self
+                    .budget
+                    .resized_to(window, core.budget.max_output_tokens);
+                let _ = self.tx.send(AgentEvent::WindowDetected {
                     window,
                     source: "llama.cpp after the first reply".into(),
                 });
-                context_window_event(tx, &budget, &assistant);
+                context_window_event(self.tx, &self.budget, assistant);
             }
         }
+    }
 
-        let signal = match detect_truncation(&mut budget, &assistant, assembled.estimated_tokens) {
-            Some(signal) => {
-                let exact = if signal.kind == SignalKind::Engine {
-                    None
-                } else {
-                    exact_prompt_tokens(core, &assembled).await
-                };
-                let mut check = core.usage_check.lock().expect("usage check lock");
-                let verdict = judge_truncation(
-                    signal,
-                    assistant.usage.as_ref(),
-                    assembled.estimated_tokens,
-                    exact,
-                    &budget,
-                    &mut check,
-                );
-                let warn = |check: &mut UsageCheck, code: &str, message: String| {
-                    if !check.warned {
-                        check.warned = true;
-                        append_custom(&core.session, code, json!({"message": message}));
-                        let _ = tx.send(AgentEvent::Notice(message));
-                    }
-                };
-                match verdict {
-                    TruncationVerdict::Confirmed(signal) => Some(signal),
-                    TruncationVerdict::UsageUnreliable(message) => {
-                        // `tot doctor` reports what the session observed.
-                        let key =
-                            crate::provider::probe::tool_probe_key(core.provider.as_ref(), None);
-                        if let Err(error) = crate::doctor::store_usage_mismatch(
-                            &core
-                                .paths
-                                .data_dir
-                                .join(crate::doctor::USAGE_MISMATCH_CACHE),
-                            &key,
-                            &message,
-                        ) {
-                            tracing::warn!(%error, "cannot record the usage mismatch");
+    /// Judge the reply's usage for a prompt the server may have cut. A
+    /// confirmed signal ends the turn: a reply written against a prompt the
+    /// server cut is not trustworthy.
+    async fn check_truncation(
+        &mut self,
+        assistant: &AssistantData,
+        assembled: &crate::context::AssembledContext,
+    ) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        let signal =
+            match detect_truncation(&mut self.budget, assistant, assembled.estimated_tokens) {
+                Some(signal) => {
+                    let exact = if signal.kind == SignalKind::Engine {
+                        None
+                    } else {
+                        exact_prompt_tokens(core.as_ref(), assembled).await
+                    };
+                    let mut check = core.usage_check.lock().expect("usage check lock");
+                    let verdict = judge_truncation(
+                        signal,
+                        assistant.usage.as_ref(),
+                        assembled.estimated_tokens,
+                        exact,
+                        &self.budget,
+                        &mut check,
+                    );
+                    let warn = |check: &mut UsageCheck, code: &str, message: String| {
+                        if !check.warned {
+                            check.warned = true;
+                            append_custom(&core.session, code, json!({"message": message}));
+                            let _ = tx.send(AgentEvent::Notice(message));
                         }
-                        // Always worth one notice, even after a suspicion.
-                        check.warned = false;
-                        warn(&mut check, "usage-unreliable", message);
-                        None
+                    };
+                    match verdict {
+                        TruncationVerdict::Confirmed(signal) => Some(signal),
+                        TruncationVerdict::UsageUnreliable(message) => {
+                            // `tot doctor` reports what the session observed.
+                            let key = crate::provider::probe::tool_probe_key(
+                                core.provider.as_ref(),
+                                None,
+                            );
+                            if let Err(error) = crate::doctor::store_usage_mismatch(
+                                &core
+                                    .paths
+                                    .data_dir
+                                    .join(crate::doctor::USAGE_MISMATCH_CACHE),
+                                &key,
+                                &message,
+                            ) {
+                                tracing::warn!(%error, "cannot record the usage mismatch");
+                            }
+                            // Always worth one notice, even after a suspicion.
+                            check.warned = false;
+                            warn(&mut check, "usage-unreliable", message);
+                            None
+                        }
+                        TruncationVerdict::Suspected(message) => {
+                            warn(&mut check, "truncation-suspected", message);
+                            None
+                        }
+                        TruncationVerdict::Dismissed => None,
                     }
-                    TruncationVerdict::Suspected(message) => {
-                        warn(&mut check, "truncation-suspected", message);
-                        None
+                }
+                None => {
+                    if let Ok(mut check) = core.usage_check.lock() {
+                        check.shortfall_streak = 0;
                     }
-                    TruncationVerdict::Dismissed => None,
+                    None
                 }
-            }
-            None => {
-                if let Ok(mut check) = core.usage_check.lock() {
-                    check.shortfall_streak = 0;
-                }
-                None
-            }
+            };
+        let Some(signal) = signal else {
+            return Step::Next(());
         };
-        if let Some(signal) = signal {
-            // A reply written against a prompt the server cut is not
-            // trustworthy: do not append it, and do not continue this branch
-            // silently.
-            if let Some(limit) = signal.limit
-                && limit < budget.context_window
-            {
-                core.server_window
-                    .store(limit, std::sync::atomic::Ordering::Relaxed);
-                core.remember_window(limit);
-                budget = budget.shrunk_to(limit);
-            }
-            let message = signal.message(&budget, assembled.estimated_tokens);
-            append_custom(
-                &core.session,
-                "context-truncated",
-                json!({
-                    "signal": signal.source,
-                    "prompt_tokens": signal.prompt_tokens,
-                    "estimated_tokens": assembled.estimated_tokens,
-                    "context_window": budget.context_window,
-                    "limit": signal.limit,
-                }),
-            );
-            append_error(&core.session, "context_truncated", &message, false);
-            let _ = tx.send(AgentEvent::Guard {
-                code: "context_truncated".into(),
-                message: message.clone(),
-            });
-            let _ = tx.send(AgentEvent::Notice(
-                "the turn ended because the prompt was truncated. Run /compact to rebuild a fitting summary, or /new to start a fresh branch; do not continue this one.".into(),
-            ));
-            return TurnOutcome::ok(TurnStatus::ContextTruncated);
+        if let Some(limit) = signal.limit
+            && limit < self.budget.context_window
+        {
+            core.server_window
+                .store(limit, std::sync::atomic::Ordering::Relaxed);
+            core.remember_window(limit);
+            self.budget = self.budget.shrunk_to(limit);
         }
-        if let Some(cold) = cache_watch.observe(
+        let message = signal.message(&self.budget, assembled.estimated_tokens);
+        append_custom(
+            &core.session,
+            "context-truncated",
+            json!({
+                "signal": signal.source,
+                "prompt_tokens": signal.prompt_tokens,
+                "estimated_tokens": assembled.estimated_tokens,
+                "context_window": self.budget.context_window,
+                "limit": signal.limit,
+            }),
+        );
+        append_error(&core.session, "context_truncated", &message, false);
+        let _ = tx.send(AgentEvent::Guard {
+            code: "context_truncated".into(),
+            message: message.clone(),
+        });
+        let _ = tx.send(AgentEvent::Notice(
+            "the turn ended because the prompt was truncated. Run /compact to rebuild a fitting summary, or /new to start a fresh branch; do not continue this one.".into(),
+        ));
+        Step::Done(TurnOutcome::ok(TurnStatus::ContextTruncated))
+    }
+
+    /// Report a prefix-cache streak that stayed cold for two consecutive calls.
+    fn watch_cache(&mut self, assistant: &AssistantData) {
+        let Some(prefix) = &self.request_prefix else {
+            return;
+        };
+        if let Some(cold) = self.cache_watch.observe(
             assistant.usage.as_ref(),
-            &request_prefix,
-            compacted_since_model_call.then_some("system block rewritten"),
+            prefix,
+            self.compacted_since_model_call
+                .then_some("system block rewritten"),
         ) {
             let message = format!(
                 "prompt cache hit {}% on two consecutive requests; likely invalidator: {}. Keep one session on one server slot and avoid changing the profile or tool list mid-session.",
                 cold.percent, cold.invalidator
             );
             append_custom(
-                &core.session,
+                &self.core.session,
                 "cache-cold",
                 json!({
                     "cache_percent": cold.percent,
@@ -1099,335 +1379,391 @@ async fn run_loop(
                     "cached_tokens": assistant.usage.as_ref().and_then(|usage| usage.cached_tokens),
                 }),
             );
-            let _ = tx.send(AgentEvent::Notice(message));
+            let _ = self.tx.send(AgentEvent::Notice(message));
         }
-        let mut assistant = assistant;
+    }
+
+    /// Repair a reply the model wrote badly, and either retry with a nudge or
+    /// end the turn when the recovery allowance is spent.
+    async fn recover_and_retry(&mut self, assistant: &mut AssistantData) -> Step {
+        let core = self.core;
+        let tx = self.tx;
         // A successful reply means the current context fits. A later fill can
         // compact or retry on its own allowance instead of a per-turn budget.
-        compacted_since_model_call = false;
-        progress.recovered_context();
+        self.compacted_since_model_call = false;
+        self.progress.recovered_context();
         let recovery = recover_output(
-            core,
-            &mut assistant,
-            &mut progress,
-            &mut call_ledger,
-            budget.max_output_tokens,
+            core.as_ref(),
+            assistant,
+            &mut self.progress,
+            &mut self.call_ledger,
+            self.budget.max_output_tokens,
         );
         if let Some(notice) = recovery.notice {
             let _ = tx.send(AgentEvent::Notice(notice));
         }
-        if let Some(nudge) = recovery.nudge {
-            if recovery.structured_invalid {
-                if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                    progress.output_recoveries += 1;
-                    if let Err(err) = append_assistant(&core.session, assistant)
-                        .and_then(|()| append_user(&core.session, &nudge))
-                    {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    continue;
-                }
-                if let Err(err) = append_assistant(&core.session, assistant) {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                let message = format!(
-                    "structured output did not match the requested schema after {} repairs; no invalid JSON was accepted",
-                    progress.output_recoveries
-                );
-                append_error(&core.session, "structured_output", &message, true);
-                let _ = tx.send(AgentEvent::Error {
-                    code: "structured_output".into(),
-                    message: message.clone(),
-                    recoverable: true,
-                });
-                return TurnOutcome::ok(TurnStatus::Blocked);
-            }
-            // Before repeating the same nudge, change something. A cut reply
-            // usually means the reservation was too small, so the first
-            // length stop doubles it; if that is not possible and the model
-            // profile names a thinking control, one retry runs with thinking
-            // off. Only then does the unchanged nudge repeat.
-            let mut retried = false;
-            if recovery.length_stop && !progress.output_raised {
-                let target = budget.max_output_tokens.saturating_mul(2);
-                let (old, new) = apply_output_raise(
-                    core,
-                    &mut budget,
-                    &mut progress,
-                    &static_prompt,
-                    target,
-                    tx,
-                );
-                retried = new > old;
-            }
-            if !retried
-                && recovery.length_stop
-                && !progress.thinking_retry_used
-                && !force_thinking_off
-                && !core.model_profile.thinking_off(!core.tool_specs.is_empty())
-                && core
-                    .model_profile
-                    .request_extra_body_thinking_off()
-                    .is_some()
-            {
-                progress.thinking_retry_used = true;
-                force_thinking_off = true;
-                retried = true;
-                let _ = tx.send(AgentEvent::Notice(
-                    "retrying once with thinking off through the profile's thinking_control: reasoning was using the whole output budget"
-                        .into(),
-                ));
-            }
-            if retried {
-                progress.output_recoveries += 1;
-                if let Err(err) = append_assistant(&core.session, assistant)
+        let Some(nudge) = recovery.nudge else {
+            return Step::Next(());
+        };
+        if recovery.structured_invalid {
+            if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+                self.progress.output_recoveries += 1;
+                if let Err(err) = append_assistant(&core.session, assistant.clone())
                     .and_then(|()| append_user(&core.session, &nudge))
                 {
-                    return TurnOutcome::error("session_write", err.to_string());
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                continue;
+                return Step::Restart;
             }
-            if progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
-                progress.output_recoveries += 1;
-                if let Err(err) = append_assistant(&core.session, assistant)
-                    .and_then(|()| append_user(&core.session, &nudge))
-                {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                continue;
+            if let Err(err) = append_assistant(&core.session, assistant.clone()) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-            if recovery.degenerate {
-                let _ = append_assistant(&core.session, assistant);
-                let message = "the model kept repeating itself; stopped. Try again, lower the temperature, or raise the repetition penalty in the model profile's extra_body.";
-                append_error(&core.session, "repetition", message, true);
-                let _ = tx.send(AgentEvent::Guard {
-                    code: "repetition".into(),
-                    message: message.into(),
-                });
-                return TurnOutcome::ok(TurnStatus::Stalled);
-            }
-            // The recovery allowance is gone and the last reply was not an
-            // answer. Ending `Done` here reported success for a turn that
-            // produced nothing; a budget stop with the reason is the truth.
-            if recovery.empty_reply || recovery.length_stop {
-                let _ = append_assistant(&core.session, assistant);
-                let code = if recovery.empty_reply {
-                    "empty_reply"
-                } else {
-                    "output_limit"
-                };
-                let message = format!(
-                    "the model returned no usable reply after {MAX_OUTPUT_RECOVERIES} output recoveries ({code}): {} The turn ended without a result; raise [model] max_output_tokens or [model] context_window, or turn thinking off with the profile's thinking_control.",
-                    if recovery.empty_reply {
-                        "the last replies were empty"
-                    } else {
-                        "the last replies were cut at the output limit"
-                    }
-                );
-                append_error(&core.session, code, &message, false);
-                let _ = tx.send(AgentEvent::Error {
-                    code: code.into(),
-                    message: message.clone(),
-                    recoverable: false,
-                });
-                return TurnOutcome::budget(code, message);
-            }
+            let message = format!(
+                "structured output did not match the requested schema after {} repairs; no invalid JSON was accepted",
+                self.progress.output_recoveries
+            );
+            append_error(&core.session, "structured_output", &message, true);
+            let _ = tx.send(AgentEvent::Error {
+                code: "structured_output".into(),
+                message: message.clone(),
+                recoverable: true,
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
-        let has_calls = assistant
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty());
+        // Before repeating the same nudge, change something. A cut reply
+        // usually means the reservation was too small, so the first length
+        // stop doubles it; if that is not possible and the model profile names
+        // a thinking control, one retry runs with thinking off. Only then does
+        // the unchanged nudge repeat.
+        let mut retried = false;
+        if recovery.length_stop && !self.progress.output_raised {
+            let target = self.budget.max_output_tokens.saturating_mul(2);
+            let (old, new) = apply_output_raise(
+                core.as_ref(),
+                &mut self.budget,
+                &mut self.progress,
+                &self.static_prompt,
+                target,
+                tx,
+            );
+            retried = new > old;
+        }
+        if !retried
+            && recovery.length_stop
+            && !self.progress.thinking_retry_used
+            && !self.force_thinking_off
+            && !core.model_profile.thinking_off(!core.tool_specs.is_empty())
+            && core
+                .model_profile
+                .request_extra_body_thinking_off()
+                .is_some()
+        {
+            self.progress.thinking_retry_used = true;
+            self.force_thinking_off = true;
+            retried = true;
+            let _ = tx.send(AgentEvent::Notice(
+                "retrying once with thinking off through the profile's thinking_control: reasoning was using the whole output budget"
+                    .into(),
+            ));
+        }
+        if retried {
+            self.progress.output_recoveries += 1;
+            if let Err(err) = append_assistant(&core.session, assistant.clone())
+                .and_then(|()| append_user(&core.session, &nudge))
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            return Step::Restart;
+        }
+        if self.progress.output_recoveries < MAX_OUTPUT_RECOVERIES {
+            self.progress.output_recoveries += 1;
+            if let Err(err) = append_assistant(&core.session, assistant.clone())
+                .and_then(|()| append_user(&core.session, &nudge))
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            return Step::Restart;
+        }
+        if recovery.degenerate {
+            let _ = append_assistant(&core.session, assistant.clone());
+            let message = "the model kept repeating itself; stopped. Try again, lower the temperature, or raise the repetition penalty in the model profile's extra_body.";
+            append_error(&core.session, "repetition", message, true);
+            let _ = tx.send(AgentEvent::Guard {
+                code: "repetition".into(),
+                message: message.into(),
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
+        }
+        // The recovery allowance is gone and the last reply was not an
+        // answer. Ending `Done` here reported success for a turn that
+        // produced nothing; a budget stop with the reason is the truth.
+        if recovery.empty_reply || recovery.length_stop {
+            let _ = append_assistant(&core.session, assistant.clone());
+            let code = if recovery.empty_reply {
+                "empty_reply"
+            } else {
+                "output_limit"
+            };
+            let message = format!(
+                "the model returned no usable reply after {MAX_OUTPUT_RECOVERIES} output recoveries ({code}): {} The turn ended without a result; raise [model] max_output_tokens or [model] context_window, or turn thinking off with the profile's thinking_control.",
+                if recovery.empty_reply {
+                    "the last replies were empty"
+                } else {
+                    "the last replies were cut at the output limit"
+                }
+            );
+            append_error(&core.session, code, &message, false);
+            let _ = tx.send(AgentEvent::Error {
+                code: code.into(),
+                message: message.clone(),
+                recoverable: false,
+            });
+            return Step::Done(TurnOutcome::budget(code, message));
+        }
+        Step::Next(())
+    }
+
+    /// Report usage and append the assistant entry. The bool says whether the
+    /// reply carried tool calls.
+    fn record_assistant(&mut self, assistant: &AssistantData) -> Step<bool> {
         if let Some(usage) = &assistant.usage {
-            let _ = tx.send(AgentEvent::Context {
+            let _ = self.tx.send(AgentEvent::Context {
                 used: usage.prompt_tokens,
-                window: budget.context_window,
+                window: self.budget.context_window,
             });
         }
-        if let Err(err) = append_assistant(&core.session, assistant.clone()) {
+        if let Err(err) = append_assistant(&self.core.session, assistant.clone()) {
             let message = format!("cannot append assistant entry: {err}");
-            let _ = tx.send(AgentEvent::Error {
+            let _ = self.tx.send(AgentEvent::Error {
                 code: "session_write".into(),
                 message: message.clone(),
                 recoverable: false,
             });
-            return TurnOutcome::error("session_write", message);
+            return Step::Done(TurnOutcome::error("session_write", message));
         }
+        Step::Next(
+            assistant
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty()),
+        )
+    }
 
-        if !has_calls {
-            let _ = tx.send(AgentEvent::State(AgentState::SettleGates));
-            let facts = gates::analyze_turn_since(
-                &core.session.lock().expect("session lock"),
-                verify_configured,
-                turn_start.as_deref(),
+    /// The turn facts since its opening message.
+    fn turn_facts(&self) -> gates::TurnFacts {
+        gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            self.verify_configured,
+            self.turn_start.as_deref(),
+        )
+    }
+
+    /// Settle a reply that carried no tool calls: plan mode, bonk `fix` rules,
+    /// the auto-settle checks, then the settle gates.
+    async fn settle(&mut self) -> Step {
+        let _ = self.tx.send(AgentEvent::State(AgentState::SettleGates));
+        let facts = self.turn_facts();
+        // Plan mode: the turn settles only once a todo plan exists, and the
+        // plan is stored as a session entry the user can read.
+        if self.core.permissions.mode() == crate::policy::PermissionMode::Plan {
+            return self.plan_mode_settle(&facts);
+        }
+        if let Some(step) = self.bonk_settle_gate() {
+            return step;
+        }
+        let mut facts = facts;
+        if let Some(step) = self.auto_settle_gate(&mut facts).await {
+            return step;
+        }
+        self.apply_settle_decision(&facts)
+    }
+
+    fn plan_mode_settle(&mut self, facts: &gates::TurnFacts) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if !facts.todo_plan_present && self.gate_tools.todo {
+            if self.progress.can_continue_settle() {
+                self.progress.settle_continuations += 1;
+                let message = "[totality] plan mode: record your proposal now with the todo tool, action \"plan\", one task per step you propose. Nothing may change until the user runs /plan approve.";
+                if let Err(err) = append_user(&core.session, message) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+                }
+                let _ = tx.send(AgentEvent::Notice(message.into()));
+                return Step::Restart;
+            }
+            let message = "plan mode: the turn ended without a todo plan after reminders. Ask again for a plan; nothing was changed.".to_string();
+            count_gate_error(core.as_ref(), "gate_block");
+            append_error(&core.session, "gate_block", &message, true);
+            let _ = tx.send(AgentEvent::Error {
+                code: "gate_block".into(),
+                message,
+                recoverable: true,
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        let entry = {
+            let session = core.session.lock().expect("session lock");
+            crate::tools::todo::plan_entry(&session, "proposed")
+        };
+        if let Ok(mut session) = core.session.lock()
+            && let Err(err) = session.append(EntryKind::Custom(entry))
+        {
+            tracing::warn!(%err, "cannot record the plan in the session");
+        }
+        Step::Done(TurnOutcome::ok(TurnStatus::Done))
+    }
+
+    /// Bonk `fix` rules: a file change that tripped one landed; the turn does
+    /// not settle while the flagged text is still there.
+    fn bonk_settle_gate(&mut self) -> Option<Step> {
+        let core = self.core;
+        let tx = self.tx;
+        let unfixed = {
+            let session = core.session.lock().expect("session lock");
+            crate::bonk::outstanding(&session, self.turn_start.as_deref(), &core.paths.cwd)
+        };
+        if unfixed.is_empty() {
+            return None;
+        }
+        if self.progress.can_continue_settle() {
+            self.progress.settle_continuations += 1;
+            let message = crate::bonk::fix_gate_message(&unfixed);
+            if let Err(err) = append_user(&core.session, &message) {
+                return Some(Step::Done(TurnOutcome::error(
+                    "session_write",
+                    err.to_string(),
+                )));
+            }
+            let _ = tx.send(AgentEvent::Notice(message));
+            return Some(Step::Restart);
+        }
+        let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
+        let message = format!(
+            "settled with text the bonk rules flag still in place ({})",
+            rules.join(", ")
+        );
+        append_custom(
+            &core.session,
+            "guard-trip",
+            json!({"code": "bonk_unfixed", "message": message}),
+        );
+        let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
+        None
+    }
+
+    /// Auto-settle: run verify and review here instead of asking the model to
+    /// relay them. Clean results settle on the answer the model already wrote;
+    /// a failure or a flagged review continues with one message that carries
+    /// both results.
+    async fn auto_settle_gate(&mut self, facts: &mut gates::TurnFacts) -> Option<Step> {
+        let core = self.core;
+        let tx = self.tx;
+        if !core.config.gates.auto_settle
+            || core.permissions.mode() == crate::policy::PermissionMode::Plan
+        {
+            return None;
+        }
+        let checks = gates::auto_checks(facts, &self.progress, self.gate_tools);
+        if !checks.verify && !checks.review {
+            return None;
+        }
+        let caps = context::ResultCaps::for_usable_prompt(self.budget.usable_prompt())
+            .with_overrides(
+                core.config.budgets.result_cap_chars,
+                core.config.budgets.batch_cap_chars,
             );
-            // Plan mode: the turn settles only once a todo plan exists, and
-            // the plan is stored as a session entry the user can read.
-            if core.permissions.mode() == crate::policy::PermissionMode::Plan {
-                if !facts.todo_plan_present && gate_tools.todo {
-                    if progress.can_continue_settle() {
-                        progress.settle_continuations += 1;
-                        let message = "[totality] plan mode: record your proposal now with the todo tool, action \"plan\", one task per step you propose. Nothing may change until the user runs /plan approve.";
-                        if let Err(err) = append_user(&core.session, message) {
-                            return TurnOutcome::error("session_write", err.to_string());
-                        }
-                        let _ = tx.send(AgentEvent::Notice(message.into()));
-                        continue;
+        let outcome = auto_settle(core, tx, self.cancel, &mut self.progress, checks, caps).await;
+        if self.cancel.is_cancelled() {
+            append_error(&core.session, "cancelled", "settle checks cancelled", true);
+            return Some(Step::Done(TurnOutcome::ok(TurnStatus::Cancelled)));
+        }
+        if let Some(message) = outcome
+            && self.progress.can_continue_settle()
+        {
+            self.progress.settle_continuations += 1;
+            if let Err(err) = append_user(&core.session, &message) {
+                return Some(Step::Done(TurnOutcome::error(
+                    "session_write",
+                    err.to_string(),
+                )));
+            }
+            return Some(Step::Restart);
+        }
+        *facts = self.turn_facts();
+        None
+    }
+
+    fn apply_settle_decision(&mut self, facts: &gates::TurnFacts) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        match gates::settle(facts, &mut self.progress, self.gate_tools) {
+            SettleDecision::Done => {
+                if facts.todo_plan_derived {
+                    let settled = gates::settled_derived_plan(
+                        facts,
+                        self.gate_tools.verify && self.verify_configured,
+                    );
+                    let mut session = core.session.lock().expect("session lock");
+                    let current = session
+                        .latest_custom_on_path("todo-state")
+                        .and_then(|entry| match &entry.kind {
+                            EntryKind::Custom(custom) => custom.payload.get("tasks").cloned(),
+                            _ => None,
+                        });
+                    if current.as_ref() != settled.payload.get("tasks")
+                        && let Err(error) = session.append(EntryKind::Custom(settled))
+                    {
+                        tracing::warn!(%error, "cannot record the settled plan");
                     }
-                    let message = "plan mode: the turn ended without a todo plan after reminders. Ask again for a plan; nothing was changed.".to_string();
-                    count_gate_error(core, "gate_block");
-                    append_error(&core.session, "gate_block", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "gate_block".into(),
-                        message,
-                        recoverable: true,
-                    });
-                    return TurnOutcome::ok(TurnStatus::Blocked);
                 }
-                let entry = {
-                    let session = core.session.lock().expect("session lock");
-                    crate::tools::todo::plan_entry(&session, "proposed")
-                };
-                if let Ok(mut session) = core.session.lock()
-                    && let Err(err) = session.append(EntryKind::Custom(entry))
+                if self.gate_tools.verify
+                    && self.verify_configured
+                    && facts.unverified_mutations
+                    && self.progress.verify_attempts >= self.progress.limits.verify_attempts
                 {
-                    tracing::warn!(%err, "cannot record the plan in the session");
-                }
-                return TurnOutcome::ok(TurnStatus::Done);
-            }
-            // Bonk `fix` rules: a file change that tripped one landed; the
-            // turn does not settle while the flagged text is still there.
-            let unfixed = {
-                let session = core.session.lock().expect("session lock");
-                crate::bonk::outstanding(&session, turn_start.as_deref(), &core.paths.cwd)
-            };
-            if !unfixed.is_empty() {
-                if progress.can_continue_settle() {
-                    progress.settle_continuations += 1;
-                    let message = crate::bonk::fix_gate_message(&unfixed);
-                    if let Err(err) = append_user(&core.session, &message) {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    let _ = tx.send(AgentEvent::Notice(message));
-                    continue;
-                }
-                let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
-                let message = format!(
-                    "settled with text the bonk rules flag still in place ({})",
-                    rules.join(", ")
-                );
-                append_custom(
-                    &core.session,
-                    "guard-trip",
-                    json!({"code": "bonk_unfixed", "message": message}),
-                );
-                let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
-            }
-            // Auto-settle: run verify and review here instead of asking the
-            // model to relay them. Clean results settle on the answer the
-            // model already wrote; a failure or a flagged review continues
-            // with one message that carries both results.
-            let mut facts = facts;
-            if core.config.gates.auto_settle
-                && core.permissions.mode() != crate::policy::PermissionMode::Plan
-            {
-                let checks = gates::auto_checks(&facts, &progress, gate_tools);
-                if checks.verify || checks.review {
-                    let caps = context::ResultCaps::for_usable_prompt(budget.usable_prompt())
-                        .with_overrides(
-                            core.config.budgets.result_cap_chars,
-                            core.config.budgets.batch_cap_chars,
-                        );
-                    let outcome = auto_settle(core, tx, cancel, &mut progress, checks, caps).await;
-                    if cancel.is_cancelled() {
-                        append_error(&core.session, "cancelled", "settle checks cancelled", true);
-                        return TurnOutcome::ok(TurnStatus::Cancelled);
-                    }
-                    match outcome {
-                        Some(message) if progress.can_continue_settle() => {
-                            progress.settle_continuations += 1;
-                            if let Err(err) = append_user(&core.session, &message) {
-                                return TurnOutcome::error("session_write", err.to_string());
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    facts = gates::analyze_turn_since(
-                        &core.session.lock().expect("session lock"),
-                        verify_configured,
-                        turn_start.as_deref(),
+                    append_custom(
+                        &core.session,
+                        "guard-trip",
+                        json!({
+                            "code": "verify_unverified",
+                            "message": "settled with changes newer than the last passing verification",
+                        }),
                     );
                 }
+                Step::Done(TurnOutcome::ok(TurnStatus::Done))
             }
-            match gates::settle(&facts, &mut progress, gate_tools) {
-                SettleDecision::Done => {
-                    if facts.todo_plan_derived {
-                        let settled = gates::settled_derived_plan(
-                            &facts,
-                            gate_tools.verify && verify_configured,
-                        );
-                        let mut session = core.session.lock().expect("session lock");
-                        let current =
-                            session
-                                .latest_custom_on_path("todo-state")
-                                .and_then(|entry| match &entry.kind {
-                                    EntryKind::Custom(custom) => {
-                                        custom.payload.get("tasks").cloned()
-                                    }
-                                    _ => None,
-                                });
-                        if current.as_ref() != settled.payload.get("tasks")
-                            && let Err(error) = session.append(EntryKind::Custom(settled))
-                        {
-                            tracing::warn!(%error, "cannot record the settled plan");
-                        }
-                    }
-                    if gate_tools.verify
-                        && verify_configured
-                        && facts.unverified_mutations
-                        && progress.verify_attempts >= progress.limits.verify_attempts
-                    {
-                        append_custom(
-                            &core.session,
-                            "guard-trip",
-                            json!({
-                                "code": "verify_unverified",
-                                "message": "settled with changes newer than the last passing verification",
-                            }),
-                        );
-                    }
-                    return TurnOutcome::ok(TurnStatus::Done);
+            SettleDecision::Continue { message, .. } => {
+                if let Err(err) = append_user(&core.session, &message) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                SettleDecision::Continue { message, .. } => {
-                    if let Err(err) = append_user(&core.session, &message) {
-                        return TurnOutcome::error("session_write", err.to_string());
-                    }
-                    let _ = tx.send(AgentEvent::Notice(message));
-                    continue;
-                }
-                SettleDecision::Block { message } => {
-                    count_gate_error(core, "gate_block");
-                    append_error(&core.session, "gate_block", &message, true);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "gate_block".into(),
-                        message: message.clone(),
-                        recoverable: true,
-                    });
-                    return TurnOutcome::ok(TurnStatus::Blocked);
-                }
+                let _ = tx.send(AgentEvent::Notice(message));
+                Step::Restart
+            }
+            SettleDecision::Block { message } => {
+                count_gate_error(core.as_ref(), "gate_block");
+                append_error(&core.session, "gate_block", &message, true);
+                let _ = tx.send(AgentEvent::Error {
+                    code: "gate_block".into(),
+                    message: message.clone(),
+                    recoverable: true,
+                });
+                Step::Done(TurnOutcome::ok(TurnStatus::Blocked))
             }
         }
+    }
 
-        let calls = assistant.tool_calls.clone().unwrap_or_default();
-        match progress.tool_checkpoint(calls.len() as u32) {
+    /// The tool-call budget checkpoint. The batch is more of the approach that
+    /// stopped working, so an exhausted checkpoint skips it.
+    async fn tool_checkpoint(&mut self, calls: &[ToolCall]) -> Step {
+        match self.progress.tool_checkpoint(calls.len() as u32) {
             BudgetCheck::Ok => {}
-            BudgetCheck::Renewed(reason) => report_renewal(core.as_ref(), tx, &progress, reason),
-            BudgetCheck::Exhausted(reason) if progress.try_pivot() => {
-                // The batch is more of the approach that stopped working:
-                // skip it and let the model choose a different one.
-                for call in &calls {
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(self.core.as_ref(), self.tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                for call in calls {
                     append_tool_result(
-                        &core.session,
+                        &self.core.session,
                         call,
                         &ToolResult::err(
                             "budget_tools",
@@ -1437,15 +1773,16 @@ async fn run_loop(
                         Some(crate::provenance::tool_tag(&call.name)),
                     );
                 }
-                if let Err(err) = request_pivot(core.as_ref(), tx, &progress, reason) {
-                    return TurnOutcome::error("session_write", err.to_string());
+                if let Err(err) = request_pivot(self.core.as_ref(), self.tx, &self.progress, reason)
+                {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
                 }
-                continue;
+                return Step::Restart;
             }
             BudgetCheck::Exhausted(reason) => {
-                for call in &calls {
+                for call in calls {
                     append_tool_result(
-                        &core.session,
+                        &self.core.session,
                         call,
                         &ToolResult::err(
                             "budget_tools",
@@ -1455,205 +1792,187 @@ async fn run_loop(
                         Some(crate::provenance::tool_tag(&call.name)),
                     );
                 }
-                let message = progress.checkpoint_message(reason);
+                let message = self.progress.checkpoint_message(reason);
                 finish_with_summary(
-                    core,
-                    tx,
-                    cancel,
-                    &budget,
-                    tool_specs_cost,
+                    self.core.as_ref(),
+                    self.tx,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
                     "the tool-call checkpoint found no progress",
                 )
                 .await;
-                append_error(&core.session, reason.code(), &message, true);
-                let _ = tx.send(AgentEvent::Error {
+                append_error(&self.core.session, reason.code(), &message, true);
+                let _ = self.tx.send(AgentEvent::Error {
                     code: reason.code().into(),
                     message,
                     recoverable: true,
                 });
-                return TurnOutcome::ok(TurnStatus::Budget);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
+        Step::Next(())
+    }
 
-        let _ = tx.send(AgentEvent::State(AgentState::ToolBatch));
+    async fn execute_tools(&mut self, calls: &[ToolCall]) -> BatchOutcome {
+        let _ = self.tx.send(AgentEvent::State(AgentState::ToolBatch));
         let batch = execute_batch(
-            core,
-            tx,
-            cancel,
-            &mut progress,
-            &mut loop_guard,
-            &calls,
-            gate_tools,
-            read_available,
-            turn_start.as_deref(),
-            context::ResultCaps::for_usable_prompt(budget.usable_prompt()).with_overrides(
-                core.config.budgets.result_cap_chars,
-                core.config.budgets.batch_cap_chars,
+            self.core,
+            self.tx,
+            self.cancel,
+            &mut self.progress,
+            &mut self.loop_guard,
+            calls,
+            self.gate_tools,
+            self.read_available,
+            self.turn_start.as_deref(),
+            context::ResultCaps::for_usable_prompt(self.budget.usable_prompt()).with_overrides(
+                self.core.config.budgets.result_cap_chars,
+                self.core.config.budgets.batch_cap_chars,
             ),
         )
         .await;
-        let _ = tx.send(AgentEvent::State(AgentState::PostTool));
+        let _ = self.tx.send(AgentEvent::State(AgentState::PostTool));
+        batch
+    }
 
-        invalid_tool_calls += batch.invalid_calls;
-        if invalid_tool_calls >= 3 {
+    /// Count calls the one-call rule rejected; nudge once, then stop.
+    fn note_invalid_calls(&mut self, batch: &BatchOutcome) -> Step {
+        self.invalid_tool_calls += batch.invalid_calls;
+        if self.invalid_tool_calls >= 3 {
             let message = "three tool calls were rejected by the one_call rule in this turn; stopping instead of looping. Start a new turn and send exactly one tool call per message.";
-            append_error(&core.session, "tool_call_invalid", message, true);
-            let _ = tx.send(AgentEvent::Error {
+            append_error(&self.core.session, "tool_call_invalid", message, true);
+            let _ = self.tx.send(AgentEvent::Error {
                 code: "tool_call_invalid".into(),
                 message: message.into(),
                 recoverable: true,
             });
-            return TurnOutcome::error("tool_call_invalid", message);
+            return Step::Done(TurnOutcome::error("tool_call_invalid", message));
         }
-        if invalid_tool_calls >= 2 && !one_call_reminded {
-            one_call_reminded = true;
+        if self.invalid_tool_calls >= 2 && !self.one_call_reminded {
+            self.one_call_reminded = true;
             let reminder = "[totality] one_call: one JSON object, one tool per assistant message. Extra calls were rejected and did not run; send a single tool call now.";
-            if let Err(err) = append_user(&core.session, reminder) {
-                return TurnOutcome::error("session_write", err.to_string());
+            if let Err(err) = append_user(&self.core.session, reminder) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
             }
-            let _ = tx.send(AgentEvent::RecordedNotice(reminder.into()));
+            let _ = self.tx.send(AgentEvent::RecordedNotice(reminder.into()));
         }
+        Step::Next(())
+    }
 
+    /// Finish a batch: cancellation, an explicit end-of-turn, or a thread
+    /// split that compacts before the new branch.
+    async fn finish_batch(&mut self, batch: &BatchOutcome) -> Step {
+        let core = self.core;
+        let tx = self.tx;
         // A cancel can arrive while the tool runs without setting
         // `batch.cancelled` (the batch only checks at call boundaries). Stop
         // before taking steering, so a queued message is not consumed by a
         // turn that is already ending; the TUI restores it to the prompt.
-        if batch.cancelled || cancel.is_cancelled() {
+        if batch.cancelled || self.cancel.is_cancelled() {
             append_error(
                 &core.session,
                 "cancelled",
                 "turn cancelled during a tool batch",
                 true,
             );
-            return TurnOutcome::ok(TurnStatus::Cancelled);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
-        if batch.end_turn {
-            if let Some(request) = batch.thread_split {
-                let mut compacted = false;
-                let findings = core.findings_summary();
-                // A split exists to start fresh: keep no tail.
-                match compact_session(
-                    &core.session,
-                    findings.as_ref(),
-                    "thread_split",
-                    &budget,
-                    false,
-                ) {
-                    Ok(compacted_entry) => {
-                        compacted = true;
-                        let _ = tx.send(AgentEvent::Compacted {
-                            summary: compacted_entry.summary,
-                            tokens_before: compacted_entry.tokens_before,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.send(AgentEvent::Notice(format!(
-                            "thread compaction failed: {err}"
-                        )));
-                    }
-                }
-                if let Some(kickoff) = request.kickoff {
-                    let _ = append_user(&core.session, &kickoff);
-                }
-                let _ = tx.send(AgentEvent::Notice(if compacted {
-                    "thread split: context compacted; the old branch remains in /tree".into()
-                } else {
-                    "thread split: context compaction failed; the old branch remains in /tree"
-                        .into()
-                }));
-                return TurnOutcome::ok(TurnStatus::Done);
-            }
-            return TurnOutcome::ok(TurnStatus::Done);
+        if !batch.end_turn {
+            return Step::Next(());
         }
-        // Messages the user sent while the batch ran steer the next request.
-        // They are real user messages: resolve @path attachments and run the
-        // user_prompt hook just like the turn's opening message.
-        let steered = core.take_steering();
-        if !steered.is_empty() {
-            let attachment_budget = budget.chars_for(budget.usable_prompt() / 4);
-            let mut pending = steered.into_iter();
-            while let Some(text) = pending.next() {
-                let mentions = super::mentions::resolve_with(
-                    &core.tool_context(),
-                    &text,
-                    attachment_budget,
-                    core.config.prompt.attach_named_files,
-                )
-                .await;
-                if !mentions.attachments.is_empty() {
-                    let names: Vec<String> = mentions
-                        .attachments
-                        .iter()
-                        .map(
-                            |attachment| match (&attachment.image, &attachment.described_by) {
-                                (Some(image), Some(model)) => {
-                                    format!(
-                                        "{} ({}, described by {model})",
-                                        attachment.path,
-                                        image.summary()
-                                    )
-                                }
-                                (Some(image), None) => {
-                                    format!("{} ({})", attachment.path, image.summary())
-                                }
-                                _ => attachment.path.clone(),
-                            },
-                        )
-                        .collect();
-                    let _ = tx.send(AgentEvent::Notice(format!("attached {}", names.join(", "))));
-                }
-                for skipped in &mentions.skipped {
-                    let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
-                }
-                if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
-                    return TurnOutcome::error("session_write", err.to_string());
-                }
-                let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
-                hook_notices(tx, &prompt_hooks);
-                if let Some(block) = prompt_hooks.blocked {
-                    let message = format!(
-                        "hook {:?} blocked this steer: {}. The model was not called.",
-                        block.hook, block.reason
-                    );
-                    append_error(&core.session, "hook_block", &message, false);
-                    let _ = tx.send(AgentEvent::Error {
-                        code: "hook_block".into(),
-                        message,
-                        recoverable: false,
+        if let Some(request) = &batch.thread_split {
+            let mut compacted = false;
+            let findings = core.findings_summary();
+            // A split exists to start fresh: keep no tail.
+            match compact_session(
+                &core.session,
+                findings.as_ref(),
+                "thread_split",
+                &self.budget,
+                false,
+            ) {
+                Ok(compacted_entry) => {
+                    compacted = true;
+                    let _ = tx.send(AgentEvent::Compacted {
+                        summary: compacted_entry.summary,
+                        tokens_before: compacted_entry.tokens_before,
                     });
-                    // Put it and anything behind it back for the prompt.
-                    core.steer(text);
-                    for rest in pending {
-                        core.steer(rest);
-                    }
-                    return TurnOutcome::ok(TurnStatus::Blocked);
                 }
-                let _ = tx.send(AgentEvent::Steered(text));
+                Err(err) => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "thread compaction failed: {err}"
+                    )));
+                }
             }
-            progress.user_steered();
+            if let Some(kickoff) = &request.kickoff {
+                let _ = append_user(&core.session, kickoff);
+            }
+            let _ = tx.send(AgentEvent::Notice(if compacted {
+                "thread split: context compacted; the old branch remains in /tree".into()
+            } else {
+                "thread split: context compaction failed; the old branch remains in /tree".into()
+            }));
         }
-        if progress.stalled() && progress.try_pivot() {
-            if let Err(err) = request_pivot(core.as_ref(), tx, &progress, StopReason::Stalled) {
-                return TurnOutcome::error("session_write", err.to_string());
-            }
-        } else if progress.stalled() {
-            let message = progress.stall_message();
-            finish_with_summary(
-                core,
-                tx,
-                cancel,
-                &budget,
-                tool_specs_cost,
-                "the run stopped making progress",
+        Step::Done(TurnOutcome::ok(TurnStatus::Done))
+    }
+
+    /// Messages the user sent while the batch ran steer the next request.
+    /// They are real user messages: resolve `@path` attachments and run the
+    /// `user_prompt` hook just like the turn's opening message.
+    async fn apply_steering(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        let steered = core.take_steering();
+        if steered.is_empty() {
+            return Step::Next(());
+        }
+        let attachment_budget = self.budget.chars_for(self.budget.usable_prompt() / 4);
+        let mut pending = steered.into_iter();
+        while let Some(text) = pending.next() {
+            let mentions = super::mentions::resolve_with(
+                &core.tool_context(),
+                &text,
+                attachment_budget,
+                core.config.prompt.attach_named_files,
             )
             .await;
-            append_error(&core.session, StopReason::Stalled.code(), &message, true);
-            let _ = tx.send(AgentEvent::Guard {
-                code: "stalled".into(),
-                message,
-            });
-            return TurnOutcome::ok(TurnStatus::Stalled);
+            if !mentions.attachments.is_empty() {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "attached {}",
+                    attachment_names(&mentions.attachments).join(", ")
+                )));
+            }
+            for skipped in &mentions.skipped {
+                let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
+            }
+            if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
+            hook_notices(tx, &prompt_hooks);
+            if let Some(block) = prompt_hooks.blocked {
+                let message = format!(
+                    "hook {:?} blocked this steer: {}. The model was not called.",
+                    block.hook, block.reason
+                );
+                append_error(&core.session, "hook_block", &message, false);
+                let _ = tx.send(AgentEvent::Error {
+                    code: "hook_block".into(),
+                    message,
+                    recoverable: false,
+                });
+                // Put it and anything behind it back for the prompt.
+                core.steer(text);
+                for rest in pending {
+                    core.steer(rest);
+                }
+                return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+            }
+            let _ = tx.send(AgentEvent::Steered(text));
         }
+        self.progress.user_steered();
+        Step::Next(())
     }
 }
 
