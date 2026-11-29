@@ -1,0 +1,202 @@
+{
+  "specs": [
+    {
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files at once). PNG, JPEG, and WebP images are shown to models with vision input.",
+      "name": "read",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "end": {
+            "description": "Last line to return, inclusive (up to 800 lines after start).",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Lines to return when end is absent (default 150, max 800).",
+            "type": "integer"
+          },
+          "path": {
+            "description": "File to read, relative to the working directory.",
+            "type": "string"
+          },
+          "paths": {
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "start": {
+            "description": "First line to return, 1-based.",
+            "type": "integer"
+          },
+          "symbol": {
+            "description": "Instead of a range: a declaration name (fn, class, Type::method) whose whole extent to return.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
+      "name": "grep",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "description": "Match case exactly (default false).",
+            "type": "boolean"
+          },
+          "context": {
+            "description": "Lines of context before and after each match (0-5).",
+            "type": "integer"
+          },
+          "glob": {
+            "description": "Only search files matching this glob, e.g. \"**/*.rs\".",
+            "type": "string"
+          },
+          "max_matches": {
+            "description": "Stop after this many matches (default 200).",
+            "type": "integer"
+          },
+          "path": {
+            "description": "File or directory to search (default: working directory).",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Rust regex to search for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
+      "name": "glob",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Directory to search (default: working directory).",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Glob to match, e.g. \"**/*.rs\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Replace exact text in an existing file (read it first). `old` must match once unless replace_all or occurrence says which match.",
+      "name": "edit",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "description": "Replacement text; empty deletes the match.",
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "Replace only the nth match, 1-based. Cannot be combined with replace_all.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "old": {
+            "description": "Exact text to replace; must appear verbatim.",
+            "type": "string"
+          },
+          "path": {
+            "description": "File to edit, relative to the working directory.",
+            "type": "string"
+          },
+          "replace_all": {
+            "description": "Replace every occurrence of `old` (default false).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Shell command run with bash -lc",
+            "type": "string"
+          },
+          "cwd": {
+            "description": "Working directory, relative to the session cwd",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds (default 120). Use bg for servers and watchers.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Plan and track tasks.",
+      "name": "todo",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "plan replaces the list and starts task 1; start/done take task; list shows state.",
+            "enum": [
+              "plan",
+              "start",
+              "done",
+              "list"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "description": "done: what was finished and how it was checked.",
+            "type": "string"
+          },
+          "task": {
+            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task.",
+            "type": "string"
+          },
+          "tasks": {
+            "description": "plan: ordered task titles.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "warnings": []
+}

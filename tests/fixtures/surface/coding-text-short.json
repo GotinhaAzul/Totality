@@ -1,0 +1,525 @@
+{
+  "specs": [
+    {
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
+      "name": "read",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "end": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "start": {
+            "type": "integer"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Create or replace a file atomically.",
+      "name": "write",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Replace exact text in an existing file (read it first).",
+      "name": "edit",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "type": "string"
+          },
+          "occurrence": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "old": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to st….",
+      "name": "undo",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "timeout": {
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
+      "name": "grep",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "context": {
+            "type": "integer"
+          },
+          "glob": {
+            "type": "string"
+          },
+          "max_matches": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
+      "name": "glob",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Plan and track tasks.",
+      "name": "todo",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "plan",
+              "start",
+              "done",
+              "list"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          },
+          "tasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt).",
+      "name": "skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run configured verification steps, or one test file/test with path or test.",
+      "name": "verify",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "step": {
+            "type": "string"
+          },
+          "test": {
+            "type": "string"
+          },
+          "timeout": {
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Read an archived tool-output range.",
+      "name": "recall",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "type": "string"
+          },
+          "end": {
+            "type": "integer"
+          },
+          "start": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifact"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Split, note, close, or inspect the active thread.",
+      "name": "thread",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "split",
+              "note",
+              "close",
+              "status"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "objective": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
+      "name": "bg",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "status",
+              "logs",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lines": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first.",
+      "name": "repo_map",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "maximum": 8000,
+            "minimum": 600,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Language-server outline, definitions, references, diagnostics, hover.",
+      "name": "lsp",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "outline",
+              "definition",
+              "references",
+              "diagnostics",
+              "hover"
+            ],
+            "type": "string"
+          },
+          "column": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Review working-tree changes and risks.",
+      "name": "review",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "maximum": 400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "staged": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch,….",
+      "name": "git",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "stage",
+              "unstage",
+              "commit_message",
+              "commit",
+              "branch",
+              "worktree",
+              "undo",
+              "rewrite_history"
+            ],
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              "create",
+              "switch",
+              "list",
+              "add",
+              "remove"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stash": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), check….",
+      "name": "pr",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "draft",
+              "checks",
+              "review",
+              "comment"
+            ],
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "issue": {
+            "type": "string"
+          },
+          "number": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "override_verify": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "warnings": []
+}

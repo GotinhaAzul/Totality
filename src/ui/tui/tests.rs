@@ -2291,3 +2291,51 @@ async fn arrows_pick_the_session_pattern_and_later_matching_calls_skip_the_quest
     app.run_command("/permissions forget 1").await;
     assert!(app.core().unwrap().permissions.session_rules().is_empty());
 }
+
+/// Freezes the slash-command contract: every command's summary, `/help`
+/// usage, and which lines may run while a turn is in flight.
+/// Regenerate after an intended change: `UPDATE_SNAPSHOTS=1 cargo test --lib slash_command_table`.
+#[test]
+fn slash_command_table_is_frozen() {
+    let mut out = String::new();
+    for (name, summary) in COMMANDS {
+        let usage = match command_usage(name) {
+            "" => format!("/{name}"),
+            usage => usage.to_string(),
+        };
+        out.push_str(&format!(
+            "/{name}\n  summary: {summary}\n  usage: {usage}\n"
+        ));
+    }
+    out.push_str("\nruns during a turn:\n");
+    let mut lines: Vec<String> = COMMANDS
+        .iter()
+        .map(|(name, _)| format!("/{name}"))
+        .collect();
+    lines.extend(
+        [
+            "/bonk distill",
+            "/bonk apply",
+            "/bonk the agent lied",
+            "/permissions approve",
+            "/permissions why",
+            "/permissions rules",
+            "/permissions forget 2",
+            "/permissions yolo",
+            "/trust confirm",
+            "/trust",
+            "/copy code",
+            "/model x",
+        ]
+        .map(String::from),
+    );
+    for line in lines {
+        out.push_str(&format!("  {line}: {}\n", runs_during_turn(&line)));
+    }
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/slash_commands.txt");
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        std::fs::write(&path, &out).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
+}
