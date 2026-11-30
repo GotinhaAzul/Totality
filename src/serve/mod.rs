@@ -43,8 +43,6 @@ use crate::config::Config;
 use crate::host::Host;
 use crate::paths::Paths;
 
-pub use api::PermissionMode;
-
 /// Options from `tot serve`.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {

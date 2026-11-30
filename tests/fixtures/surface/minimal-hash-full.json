@@ -1,0 +1,116 @@
+{
+  "specs": [
+    {
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files at once). PNG, JPEG, and WebP images are shown to models with vision input.",
+      "name": "read",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "end": {
+            "description": "Last line to return, inclusive (up to 800 lines after start).",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Lines to return when end is absent (default 150, max 800).",
+            "type": "integer"
+          },
+          "path": {
+            "description": "File to read, relative to the working directory.",
+            "type": "string"
+          },
+          "paths": {
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "start": {
+            "description": "First line to return, 1-based.",
+            "type": "integer"
+          },
+          "symbol": {
+            "description": "Instead of a range: a declaration name (fn, class, Type::method) whose whole extent to return.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Shell command run with bash -lc",
+            "type": "string"
+          },
+          "cwd": {
+            "description": "Working directory, relative to the session cwd",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds (default 120). Use bg for servers and watchers.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run configured verification steps, or one test file/test with path or test.",
+      "name": "verify",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Run the detected runner for this test file instead of the configured steps.",
+            "type": "string"
+          },
+          "step": {
+            "description": "Run only this configured step (e.g. \"test\"); omit to run all.",
+            "type": "string"
+          },
+          "test": {
+            "description": "Test name filter for a targeted run.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Targeted run: seconds, default and maximum 600.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt). No arguments lists skills; {\"name\"} loads one; {\"name\",\"reference\"} loads one of its reference documents.",
+      "name": "skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Skill to load, e.g. security-blue. Omit to list skills.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Optional reference document of that skill, e.g. references/hardening.md.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

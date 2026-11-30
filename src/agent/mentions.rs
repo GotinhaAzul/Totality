@@ -270,7 +270,7 @@ fn attach_named(
 /// character cost against the attachment budget.
 async fn attach_image(ctx: &ToolContext, raw: &str) -> Result<(Attachment, usize), String> {
     let (image_ref, loaded, display) = store_image(ctx, raw)?;
-    match ctx.vision.route() {
+    match ctx.services.vision.route() {
         Route::Native => {
             let cost = image_data(&loaded, &display).estimated_tokens() * 7 / 2;
             Ok((
@@ -285,6 +285,7 @@ async fn attach_image(ctx: &ToolContext, raw: &str) -> Result<(Attachment, usize
         }
         Route::Describe(model) => {
             let describer = ctx
+                .services
                 .vision
                 .describer
                 .as_ref()
@@ -318,12 +319,16 @@ pub(crate) fn store_image(
     raw: &str,
 ) -> Result<(ImageRef, image::LoadedImage, String), String> {
     let path = ctx.resolve(raw).map_err(|result| result.content)?;
-    if let Route::Refused(reason) = ctx.vision.route() {
+    if let Route::Refused(reason) = ctx.services.vision.route() {
         return Err(reason);
     }
     let display = display_path(&ctx.cwd, &path);
-    let loaded = image::load(&path, ctx.vision.max_bytes, ctx.vision.keep_exif)
-        .map_err(|error| error.to_string())?;
+    let loaded = image::load(
+        &path,
+        ctx.services.vision.max_bytes,
+        ctx.services.vision.keep_exif,
+    )
+    .map_err(|error| error.to_string())?;
     let id = ctx
         .artifacts
         .write_image(&loaded.bytes, loaded.format.extension())
@@ -475,7 +480,7 @@ mod tests {
 
     fn vision_context(dir: &std::path::Path, native: bool) -> ToolContext {
         let mut ctx = test_context(dir);
-        ctx.vision = std::sync::Arc::new(crate::media::VisionSettings {
+        ctx.services.vision = std::sync::Arc::new(crate::media::VisionSettings {
             native,
             ..Default::default()
         });
@@ -543,7 +548,7 @@ mod tests {
         config.model.endpoint = endpoint;
         config.vision.model = "vl-model".into();
         let mut ctx = test_context(dir.path());
-        ctx.vision = std::sync::Arc::new(crate::media::VisionSettings::resolve(
+        ctx.services.vision = std::sync::Arc::new(crate::media::VisionSettings::resolve(
             &config,
             Some(false),
             None,
@@ -583,7 +588,9 @@ mod tests {
         );
 
         let mut ctx = vision_context(dir.path(), true);
-        std::sync::Arc::get_mut(&mut ctx.vision).unwrap().max_bytes = 8;
+        std::sync::Arc::get_mut(&mut ctx.services.vision)
+            .unwrap()
+            .max_bytes = 8;
         let resolved = resolve(&ctx, "@shot.png", 100_000).await;
         assert!(
             resolved.skipped[0].contains("over the"),

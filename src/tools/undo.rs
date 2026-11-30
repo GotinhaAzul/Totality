@@ -631,12 +631,7 @@ struct Change {
 /// Harness changes to `display` on the active branch, oldest first, minus
 /// those already reverted.
 fn change_stack(ctx: &ToolContext, display: &str) -> Result<Vec<Change>, ToolResult> {
-    let session = ctx.session.lock().map_err(|_| {
-        ToolResult::err(
-            "session_lock",
-            "session lock is poisoned; restart the harness",
-        )
-    })?;
+    let session = crate::tools::lock_session(ctx)?;
     let mut stack: Vec<Change> = Vec::new();
     for entry in session.branch_entries() {
         let EntryKind::Custom(custom) = &entry.kind else {

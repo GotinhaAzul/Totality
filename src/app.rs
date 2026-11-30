@@ -9,19 +9,24 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Core, RunLimits, WindowSource, prompt};
-use crate::config::Config;
-use crate::context::{StaticPrompt, TokenBudget, ToolSpecCost};
+use crate::agent::agents_md::AgentsMd;
+use crate::agent::{ContextWindow, Core, Model, RunLimits, ToolSurface, WindowSource, prompt};
+use crate::config::{Config, ModelProfile};
+use crate::context::{OutputReservation, StaticPrompt, TokenBudget, ToolSpecCost};
 use crate::external;
+use crate::media::VisionSettings;
 use crate::paths::Paths;
-use crate::provider::{OpenAiCompatProvider, Provider, probe};
+use crate::policy::{Permissions, Policy};
+use crate::provider::{Engine, OpenAiCompatProvider, Provider, StructuredRequest, ToolSpec, probe};
 use crate::security::SecurityState;
 use crate::session::{
     APP_VERSION, CustomData, EntryKind, Session, SessionContextWindow, SessionData,
     SessionPermissions,
 };
 use crate::skills::SkillIndex;
-use crate::tools::{BgRegistry, ReadTracker, SessionHandle, SessionHandle as Handle, ToolRegistry};
+use crate::tools::{
+    BgRegistry, ReadTracker, SchemaChoice, SessionHandle, SessionHandle as Handle, ToolRegistry,
+};
 
 #[derive(Clone, Default)]
 pub struct RuntimeOptions {
@@ -165,136 +170,105 @@ async fn ensure_endpoint(
     }
 }
 
-/// Resolve the model, open the session, and assemble the core.
-pub async fn create_runtime(
-    mut config: Config,
-    paths: Paths,
-    options: RuntimeOptions,
-) -> Result<Runtime> {
-    if options.no_session && (options.resume.is_some() || options.continue_last) {
-        bail!("--no-session cannot be combined with --continue or --resume");
-    }
-
+/// Resolve the model, endpoint bring-up, and startup warnings. With a model
+/// and a start command, bring-up is deferred so the TUI opens at once; the
+/// first turn waits for the gate.
+async fn resolve_startup_model(config: &mut Config) -> Result<(String, bool, Vec<String>)> {
     if let Ok(endpoint) = crate::paths::env_var("ENDPOINT")
         && !endpoint.trim().is_empty()
     {
         config.model.endpoint = endpoint;
     }
-
     let mut model = config.model.model.trim().to_string();
     let start_command = config.model.start_command.trim().to_string();
     // With a model already selected, endpoint bring-up runs in the background
     // so the TUI opens at once; the first turn waits for the gate. With no
     // model it still runs first: auto-selection needs a reachable endpoint.
     let deferred_start = !model.is_empty() && !start_command.is_empty();
-    let mut startup_warnings = Vec::new();
+    let mut warnings = Vec::new();
     if !deferred_start {
         let probe_provider = OpenAiCompatProvider::new(&config.model, model.clone())?;
         if let Err(error) = ensure_endpoint(&probe_provider, &config.model).await {
             tracing::warn!(%error, "model endpoint is not available");
-            startup_warnings.push(format!("model endpoint is not available: {error}"));
+            warnings.push(format!("model endpoint is not available: {error}"));
         }
         if model.is_empty() {
             // The TUI must open without a model so the user can configure one
-            // with /login. Auto-select only when the endpoint is reachable and
-            // names one model; every other outcome becomes a warning.
+            // with /login. Auto-select only when the endpoint names one model;
+            // every other outcome becomes a warning.
             let api = crate::provider::endpoint_urls(&config.model.endpoint).api;
             let probed =
                 tokio::time::timeout(Duration::from_secs(3), probe::list_models(&probe_provider))
                     .await;
             match probed {
                 Ok(Ok(models)) => match models.len() {
-                    0 => startup_warnings.push(format!(
+                    0 => warnings.push(format!(
                         "not logged in: {api}/models reports no models; load a model, then run /login"
                     )),
                     1 => model = models[0].clone(),
-                    _ => startup_warnings.push(format!(
+                    _ => warnings.push(format!(
                         "not logged in: {api}/models exposes multiple models ({}); run /login <endpoint> <model>",
                         models.join(", ")
                     )),
                 },
-                Ok(Err(error)) => startup_warnings.push(format!(
+                Ok(Err(error)) => warnings.push(format!(
                     "not logged in: no model is set and {api}/models failed: {error}. Start the inference server, then run /login"
                 )),
-                Err(_) => startup_warnings.push(format!(
+                Err(_) => warnings.push(format!(
                     "not logged in: no model is set and {api}/models did not answer within 3s. Start the inference server, then run /login"
                 )),
             }
         }
     }
-    config.model.model = model.clone();
-    let probe_provider = OpenAiCompatProvider::new(&config.model, model.clone())?;
+    Ok((model, deferred_start, warnings))
+}
 
-    let (_, mut profile) = config.model_profile();
-    if let Some(warning) = profile.reasoning_field_warning() {
-        tracing::warn!("{warning}");
-        startup_warnings.push(warning);
+struct SessionSetup<'a> {
+    paths: &'a Paths,
+    options: &'a RuntimeOptions,
+    config: &'a Config,
+    model: &'a str,
+    redact: bool,
+    window_truth: Option<&'a probe::WindowTruth>,
+    output: OutputReservation,
+    permissions: &'a Permissions,
+    session_permissions: &'a SessionPermissions,
+    startup_warnings: Vec<String>,
+    window_notice: Option<String>,
+}
+
+/// Open the resume target or a new session, record this run's permissions,
+/// redaction mode, sandbox, and window facts, and return the shared sandbox.
+fn prepare_session(
+    setup: SessionSetup<'_>,
+) -> Result<(Session, Option<Arc<crate::sandbox::Sandbox>>)> {
+    if !setup.options.no_session {
+        setup.paths.ensure_dirs()?;
     }
-    let window_cache: Arc<Mutex<std::collections::HashMap<String, u32>>> = Default::default();
-    let resolved = resolve_window_truth(&config, &probe_provider, &window_cache).await;
-    let context_window = resolved.window;
-    let window_source = resolved.source;
-    let window_truth = resolved.truth;
-    let configured_window = resolved.configured;
-    // A thinking model spends output tokens on reasoning; reserve the
-    // quarter-of-window cap instead of the 4096 default.
-    let thinking =
-        profile.thinking == crate::config::ThinkingPolicy::On || profile.reasoning_field.is_some();
-    let output = crate::context::output_reservation(
-        context_window,
-        config.model.max_output_tokens,
-        thinking,
-    );
-    let provider: Arc<dyn Provider> =
-        Arc::new(OpenAiCompatProvider::new(&config.model, model.clone())?);
-    warn_if_remote(&config.model.endpoint);
-
-    let redact = !options.no_redact;
-    let security = Arc::new(Mutex::new(SecurityState::load_with_redact(
-        &paths,
-        options.engagement.clone(),
-        redact,
-    )?));
-
-    let policy =
-        crate::policy::Policy::compile(&config.permissions.rules).map_err(anyhow::Error::msg)?;
-    let permissions = Arc::new(crate::policy::Permissions::new(
-        policy,
-        config.permissions.mode,
-    ));
-    let session_permissions = SessionPermissions {
-        mode: permissions.mode().label().to_string(),
-        rules_hash: permissions.policy().hash().to_string(),
-        rules: permissions.policy().len(),
-    };
-
-    if !options.no_session {
-        paths.ensure_dirs()?;
-    }
-    let session_path = if let Some(path) = &options.resume {
+    let session_path = if let Some(path) = &setup.options.resume {
         Some(path.clone())
-    } else if options.continue_last {
-        Session::latest_path(&paths)?
+    } else if setup.options.continue_last {
+        Session::latest_path(setup.paths)?
     } else {
         None
     };
     let mut session = match session_path {
         Some(path) => {
-            let mut session = Session::open_with(&path, Some(redact))
+            let mut session = Session::open_with(&path, Some(setup.redact))
                 .with_context(|| format!("cannot resume {}", path.display()))?;
             if let Some(header) = session.header().cloned() {
-                if header.endpoint != config.model.endpoint {
+                if header.endpoint != setup.config.model.endpoint {
                     let warning = format!(
                         "resumed session used endpoint {}; now using {}",
-                        header.endpoint, config.model.endpoint
+                        header.endpoint, setup.config.model.endpoint
                     );
                     tracing::warn!("{warning}");
                     session.warnings.push(warning);
                 }
-                if header.model != model {
+                if header.model != setup.model {
                     let warning = format!(
-                        "resumed session used model {}; now using {model}",
-                        header.model
+                        "resumed session used model {}; now using {}",
+                        header.model, setup.model
                     );
                     tracing::warn!("{warning}");
                     session.warnings.push(warning);
@@ -303,18 +277,18 @@ pub async fn create_runtime(
             session
         }
         None => Session::create(
-            &paths,
+            setup.paths,
             SessionData {
-                cwd: paths.cwd.display().to_string(),
-                endpoint: config.model.endpoint.clone(),
-                model: model.clone(),
-                profile: config.profile_name().to_string(),
+                cwd: setup.paths.cwd.display().to_string(),
+                endpoint: setup.config.model.endpoint.clone(),
+                model: setup.model.to_string(),
+                profile: setup.config.profile_name().to_string(),
                 app: APP_VERSION.to_string(),
-                redact,
-                context: session_context(window_truth.as_ref(), output),
-                permissions: Some(session_permissions.clone()),
+                redact: setup.redact,
+                context: session_context(setup.window_truth, setup.output),
+                permissions: Some(setup.session_permissions.clone()),
             },
-            options.no_session,
+            setup.options.no_session,
         )?,
     };
     // A resumed session keeps its original header; record the policy this
@@ -322,17 +296,17 @@ pub async fn create_runtime(
     if session
         .header()
         .and_then(|header| header.permissions.as_ref())
-        != Some(&session_permissions)
+        != Some(setup.session_permissions)
         && let Err(error) = session.append(EntryKind::Custom(
             CustomData::new("permissions")
-                .with("mode", session_permissions.mode.as_str())
-                .with("rules_hash", session_permissions.rules_hash.as_str())
-                .with("rules", session_permissions.rules),
+                .with("mode", setup.session_permissions.mode.as_str())
+                .with("rules_hash", setup.session_permissions.rules_hash.as_str())
+                .with("rules", setup.session_permissions.rules),
         ))
     {
         tracing::warn!(%error, "cannot record the permission mode in the session");
     }
-    let mode = permissions.mode();
+    let mode = setup.permissions.mode();
     if mode.explicit_only() {
         // Config files cannot select these; only the explicit flag reaches here.
         let label = mode.label();
@@ -349,15 +323,15 @@ pub async fn create_runtime(
             "--skip-ask: every tool call runs without asking; deny rules, the provenance approval, and the destructive git guard still apply".into()
         });
     }
-    session.warnings.extend(startup_warnings);
+    session.warnings.extend(setup.startup_warnings);
     let recorded_redact = session.header().map(|header| header.redact).unwrap_or(true);
-    if recorded_redact != redact {
+    if recorded_redact != setup.redact {
         if let Err(error) = session.append(EntryKind::Custom(
-            CustomData::new("redaction").with("enabled", redact),
+            CustomData::new("redaction").with("enabled", setup.redact),
         )) {
             tracing::warn!(%error, "cannot record the redaction mode in the session");
         }
-        if redact {
+        if setup.redact {
             session
                 .warnings
                 .push("secret redaction was re-enabled for this resumed no-redact session".into());
@@ -368,41 +342,39 @@ pub async fn create_runtime(
             );
         }
     }
-    let window_notice = window_notice(window_truth.as_ref(), configured_window);
-    if let Some(notice) = &window_notice {
-        session.warnings.push(notice.clone());
+    if let Some(notice) = setup.window_notice {
+        session.warnings.push(notice);
     }
-
     // Build the OS sandbox before any turn. A requested sandbox that cannot
     // start is a hard error; it never silently falls back to unsandboxed
     // execution. `--no-sandbox` is the explicit escape hatch.
-    let sandbox = if config.sandbox == crate::config::SandboxMode::Off {
+    let sandbox = if setup.config.sandbox == crate::config::SandboxMode::Off {
         None
     } else {
-        let sandbox = crate::sandbox::Sandbox::new(config.sandbox, paths.cwd.clone())
+        let sandbox = crate::sandbox::Sandbox::new(setup.config.sandbox, setup.paths.cwd.clone())
             .map_err(anyhow::Error::msg)?;
         Some(Arc::new(sandbox))
     };
-    if config.sandbox_explicit {
+    if setup.config.sandbox_explicit {
         let backend = sandbox
             .as_ref()
             .map(|sandbox| sandbox.label())
             .unwrap_or("off");
         if let Err(error) = session.append(EntryKind::Custom(
             CustomData::new("sandbox")
-                .with("mode", config.sandbox.label())
+                .with("mode", setup.config.sandbox.label())
                 .with("backend", backend),
         )) {
             tracing::warn!(%error, "cannot record the sandbox mode in the session");
         }
-        if config.sandbox == crate::config::SandboxMode::Off {
+        if setup.config.sandbox == crate::config::SandboxMode::Off {
             session.warnings.push(
                 "sandbox disabled explicitly with --no-sandbox; bash can read ~/.ssh, write anywhere, and use the network"
                     .into(),
             );
         }
     }
-    if let Some(context) = session_context(window_truth.as_ref(), output) {
+    if let Some(context) = session_context(setup.window_truth, setup.output) {
         let payload = serde_json::to_value(&context)
             .ok()
             .and_then(|value| value.as_object().cloned())
@@ -414,163 +386,224 @@ pub async fn create_runtime(
             tracing::warn!(%error, "cannot record the context window in the session");
         }
     }
+    Ok((session, sandbox))
+}
 
-    let mut registry = ToolRegistry::builtin();
-    registry.lsp().set_gate(config.lsp.gate);
-    registry.configure_git(&config.git);
-    registry.configure_fetch(&config.fetch);
-    let mcp = Arc::new(crate::mcp::McpManager::new());
+/// A runtime with its config resolved, endpoint reachable, and session open.
+struct FreshRuntime {
+    config: Config,
+    paths: Paths,
+    options: RuntimeOptions,
+    model: String,
+    provider: Arc<dyn Provider>,
+    profile: ModelProfile,
+    resolved: ResolvedWindow,
+    output: OutputReservation,
+    window_cache: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    security: Arc<Mutex<SecurityState>>,
+    permissions: Arc<Permissions>,
+    sandbox: Option<Arc<crate::sandbox::Sandbox>>,
+    session: Session,
+    deferred_start: bool,
+    registry: ToolRegistry,
+    mcp: Arc<crate::mcp::McpManager>,
+}
+
+/// Resolve the config and endpoint, open the session, and prepare its header.
+async fn open_fresh_runtime(
+    mut config: Config,
+    paths: Paths,
+    options: RuntimeOptions,
+) -> Result<FreshRuntime> {
+    if options.no_session && (options.resume.is_some() || options.continue_last) {
+        bail!("--no-session cannot be combined with --continue or --resume");
+    }
+    let (model, deferred_start, mut startup_warnings) = resolve_startup_model(&mut config).await?;
+    config.model.model = model.clone();
+    let probe_provider = OpenAiCompatProvider::new(&config.model, model.clone())?;
+
+    let (_, profile) = config.model_profile();
+    if let Some(warning) = profile.reasoning_field_warning() {
+        tracing::warn!("{warning}");
+        startup_warnings.push(warning);
+    }
+    let window_cache: Arc<Mutex<std::collections::HashMap<String, u32>>> = Default::default();
+    let resolved = resolve_window_truth(&config, &probe_provider, &window_cache).await;
+    let output = output_reservation_for(&config, &profile, resolved.window);
+    let provider: Arc<dyn Provider> =
+        Arc::new(OpenAiCompatProvider::new(&config.model, model.clone())?);
+    warn_if_remote(&config.model.endpoint);
+
+    let redact = !options.no_redact;
+    let security = Arc::new(Mutex::new(SecurityState::load_with_redact(
+        &paths,
+        options.engagement.clone(),
+        redact,
+    )?));
+    let permissions = Arc::new(Permissions::new(
+        compile_policy(&config)?,
+        config.permissions.mode,
+    ));
+    let session_permissions = session_permissions_of(&permissions);
+    let window_notice = window_notice(resolved.truth.as_ref(), resolved.configured);
+    let (session, sandbox) = prepare_session(SessionSetup {
+        paths: &paths,
+        options: &options,
+        config: &config,
+        model: &model,
+        redact,
+        window_truth: resolved.truth.as_ref(),
+        output,
+        permissions: &permissions,
+        session_permissions: &session_permissions,
+        startup_warnings,
+        window_notice,
+    })?;
+    Ok(FreshRuntime {
+        registry: build_registry(&config),
+        mcp: Arc::new(crate::mcp::McpManager::new()),
+        config,
+        paths,
+        options,
+        model,
+        provider,
+        profile,
+        resolved,
+        output,
+        window_cache,
+        security,
+        permissions,
+        sandbox,
+        session,
+        deferred_start,
+    })
+}
+
+/// The tool surface and prompt resolved from the endpoint.
+struct FreshSurface {
+    tools: Vec<Arc<dyn crate::tools::Tool>>,
+    tool_specs: Vec<ToolSpec>,
+    engine: Engine,
+    structured: Option<StructuredRequest>,
+    planned: PlannedPrompt,
+}
+
+/// Probe the tool surface, select tools, resolve the engine, and plan the
+/// prompt for a runtime that is already open.
+async fn build_fresh_surface(
+    fresh: &mut FreshRuntime,
+) -> Result<(FreshSurface, Option<probe::ToolProbe>)> {
     // With a background `model.start_command`, the server may not be up yet;
     // probing would stall the TUI for the request timeout. The probe runs on
     // the next rebuild (model switch/profile reload) instead. It runs before
     // tool selection, so its evidence can choose the surface.
-    let tool_probe = if deferred_start {
+    let tool_probe = if fresh.deferred_start {
         None
     } else {
-        resolve_tool_probe(provider.as_ref(), &paths, &mut profile, &mut Vec::new()).await
+        resolve_tool_probe(
+            fresh.provider.as_ref(),
+            &fresh.paths,
+            &mut fresh.profile,
+            &mut Vec::new(),
+        )
+        .await
     };
     if let Some(probe) = &tool_probe
-        && let Some(line) = derive_surface(&mut config, probe)
+        && let Some(line) = derive_surface(&mut fresh.config, probe)
     {
-        profile = config.model_profile().1;
-        session.warnings.push(line.clone());
-        if let Err(error) = session.append(EntryKind::Custom(
-            CustomData::new("profile-change")
-                .with("profile", config.profile_name())
-                .with("source", "tool-probe")
-                .with("evidence", probe.outcome.code()),
-        )) {
-            tracing::warn!(%error, "cannot record the derived surface in the session");
-        }
+        fresh.profile = fresh.config.model_profile().1;
+        record_profile_change(&fresh.config, line, probe, &mut fresh.session);
     }
-    let (tools, mcp_warnings) = select_tools(&registry, &config, &paths, &mcp).await?;
-    let tools = permissions.filter_tools(tools, &registry);
-    session.warnings.extend(mcp_warnings);
-    let mut tool_specs = ToolRegistry::specs_with(&tools, profile.short_tool_schemas());
+    let (tools, mcp_warnings) =
+        select_tools(&fresh.registry, &fresh.config, &fresh.paths, &fresh.mcp).await?;
+    let tools = fresh.permissions.filter_tools(tools, &fresh.registry);
+    fresh.session.warnings.extend(mcp_warnings);
+    let mut tool_specs = ToolRegistry::specs_with(&tools, fresh.profile.short_tool_schemas());
     if let Some(probe) = &tool_probe {
-        apply_tool_probe(probe, &mut profile, &mut tool_specs);
+        apply_tool_probe(probe, &mut fresh.profile, &mut tool_specs);
+        record_tool_probe(&mut fresh.session, probe);
     }
-    if let Some(probe) = &tool_probe {
-        if let Some(warning) = probe.warning() {
-            session.warnings.push(warning.clone());
-        }
-        let payload = serde_json::json!({
-            "outcome": probe.outcome.code(),
-            "mode": probe.mode,
-            "model": probe.model,
-            "build": probe.build,
-            "message": probe.message,
-            "checked": probe.checked,
-        });
-        if let Some(object) = payload.as_object() {
-            let mut data = CustomData::new("tool-probe");
-            for (key, value) in object {
-                data.payload.insert(key.clone(), value.clone());
-            }
-            if let Err(error) = session.append(EntryKind::Custom(data)) {
-                tracing::warn!(%error, "cannot record the tool probe in the session");
-            }
-        }
-    }
-    let engine = crate::provider::Engine::resolve(provider.as_ref(), &config.model.engine).await;
-    let samplers = crate::provider::SamplerSettings::resolve(&config.model, &profile);
-    for warning in samplers.warnings(engine) {
-        tracing::warn!("{warning}");
-        session.warnings.push(warning);
-    }
+    let engine = Engine::resolve(fresh.provider.as_ref(), &fresh.config.model.engine).await;
+    fresh
+        .session
+        .warnings
+        .extend(sampler_warnings(&fresh.config, &fresh.profile, engine));
     let structured = resolve_structured(
-        &config,
-        &paths,
-        provider.as_ref(),
+        &fresh.config,
+        &fresh.paths,
+        fresh.provider.as_ref(),
         engine,
         !tool_specs.is_empty(),
-        &mut session.warnings,
+        &mut fresh.session.warnings,
     )
     .await?;
-    let skills =
-        SkillIndex::load(&paths, config.trust).advertised_for(&crate::tools::active_packs(&tools));
-    let repo_brief = registry
-        .repo()
-        .brief(&paths.cwd, crate::tools::repo_map::BRIEF_BUDGET);
-    let agents = crate::agent::agents_md::AgentsMd::load(&paths.cwd, config.prompt.agents_md);
-    for warning in &agents.warnings {
+    let planned = plan_prompt(PromptPlanning {
+        config: &fresh.config,
+        paths: &fresh.paths,
+        provider: fresh.provider.as_ref(),
+        registry: &fresh.registry,
+        tools: &tools,
+        tool_specs: &mut tool_specs,
+        profile: &fresh.profile,
+        tool_probe: tool_probe.as_ref(),
+        structured: structured.as_ref(),
+        context_window: fresh.resolved.window,
+        output: fresh.output,
+        chars_per_token: None,
+    })
+    .await;
+    Ok((
+        FreshSurface {
+            tools,
+            tool_specs,
+            engine,
+            structured,
+            planned,
+        },
+        tool_probe,
+    ))
+}
+
+/// Record the remaining warnings and assemble the runtime core.
+async fn assemble_fresh_runtime(
+    fresh: FreshRuntime,
+    surface: FreshSurface,
+    tool_probe: Option<probe::ToolProbe>,
+) -> Result<Runtime> {
+    let FreshRuntime {
+        config,
+        paths,
+        options,
+        model,
+        provider,
+        profile,
+        resolved,
+        output: _,
+        window_cache,
+        security,
+        permissions,
+        sandbox,
+        mut session,
+        deferred_start,
+        registry,
+        mcp,
+    } = fresh;
+    let FreshSurface {
+        tools,
+        tool_specs,
+        engine,
+        structured,
+        planned,
+    } = surface;
+    for warning in &planned.agents.warnings {
         if !session.warnings.contains(warning) {
             session.warnings.push(warning.clone());
         }
     }
-    let system_prompt = prompt::build_system_prompt_with_agents(
-        &config,
-        &paths,
-        &skills,
-        &tools,
-        Some(&repo_brief),
-        &agents,
-    );
-    // A server without native tool calls still lists the tools in the system
-    // prompt; name the exact wire format the repair layer can execute.
-    let mut system_prompt = system_prompt;
-    if let Some(text) = repair_protocol(tool_probe.as_ref(), &tools, !tool_specs.is_empty()) {
-        system_prompt.push_str(&text);
+    if let Some(choice) = &planned.schema_choice {
+        record_schema_choice(&mut session, choice);
     }
-    if let Some(text) = structured_protocol(structured.as_ref()) {
-        system_prompt.push_str(&text);
-    }
-    let mut budget = TokenBudget::new(context_window, output.tokens);
-    let sampled = tokio::time::timeout(
-        Duration::from_secs(2),
-        probe::token_count(&probe_provider, &system_prompt),
-    )
-    .await
-    .ok()
-    .flatten();
-    let tokenize = sampled.is_some();
-    if let Some(tokens) = sampled
-        && tokens > 0
-    {
-        budget.calibrate(
-            system_prompt.chars().count(),
-            tokens.min(u32::MAX as usize) as u32,
-        );
-    }
-    if profile.tool_schemas() == crate::config::ToolSchemas::Auto
-        && let Some(choice) =
-            crate::tools::choose_schemas(&tools, &mut tool_specs, &system_prompt, &budget)
-    {
-        record_schema_choice(&mut session, &choice);
-    }
-    let tool_specs_json = if tool_specs.is_empty() {
-        String::new()
-    } else {
-        crate::provider::tools_json(&tool_specs)
-    };
-    let mut tool_specs_cost = ToolSpecCost::from_json(&tool_specs_json, &budget);
-    if tokenize && !tool_specs_json.is_empty() {
-        tool_specs_cost =
-            measure_tool_specs(&probe_provider, &tool_specs_json, tool_specs_cost).await;
-    }
-    // Measure the static prompt with the calibrated ratio, not the initial
-    // 3.5-chars-per-token guess.
-    let static_prompt = measure_static_prompt(
-        &budget,
-        &system_prompt,
-        tool_specs_cost,
-        Some(repo_brief.as_str()),
-    );
-    if static_prompt.total > budget.usable_prompt() {
-        session.warnings.push(format!(
-            "static prompt is {} tokens but only {} fit the {} token window; turns will be refused until the profile or context is reduced",
-            static_prompt.total,
-            budget.usable_prompt(),
-            budget.context_window
-        ));
-    } else if u64::from(static_prompt.total) * 2 > u64::from(budget.usable_prompt()) {
-        session.warnings.push(format!(
-            "static prompt uses {:.0}% of the usable prompt ({} of {} tokens)",
-            static_prompt.percent_of(budget.usable_prompt()),
-            static_prompt.total,
-            budget.usable_prompt()
-        ));
-    }
+    warn_static_prompt(&mut session, &planned.static_prompt, &planned.budget);
     let limits = RunLimits::from(&config.budgets);
     for warning in &session.warnings {
         tracing::warn!("{warning}");
@@ -582,7 +615,6 @@ pub async fn create_runtime(
         &session,
     )));
     let session_handle: Handle = Arc::new(Mutex::new(session));
-
     // The gateway may be down. Start it in the background so the TUI does not
     // wait for the command and its retry window; turns wait on the gate.
     let startup = if deferred_start {
@@ -612,7 +644,6 @@ pub async fn create_runtime(
     } else {
         None
     };
-
     // With a deferred bring-up the server may not be up yet; only an explicit
     // profile setting counts then.
     let detected = if profile.vision.is_none() && !deferred_start {
@@ -620,49 +651,56 @@ pub async fn create_runtime(
     } else {
         None
     };
-    let vision = Arc::new(crate::media::VisionSettings::resolve(
-        &config,
-        profile.vision,
-        detected,
-    ));
+    let vision = Arc::new(VisionSettings::resolve(&config, profile.vision, detected));
+    let window_notice = window_notice(resolved.truth.as_ref(), resolved.configured);
+    let services = crate::tools::Services {
+        lsp: registry.lsp(),
+        bg,
+        sandbox,
+        vision,
+        reads,
+        security,
+    };
     let core = Core {
         config,
         paths,
-        provider,
-        registry,
-        tools,
-        tool_specs,
-        tool_specs_json,
-        tool_specs_cost,
+        surface: ToolSurface {
+            registry,
+            tools,
+            tool_specs,
+            tool_specs_json: planned.tool_specs_json,
+            tool_specs_cost: planned.tool_specs_cost,
+        },
         session: session_handle.clone(),
         artifacts,
-        reads,
-        bg,
-        security,
+        services,
         provenance,
-        sandbox: sandbox.clone(),
-        budget,
-        static_prompt,
-        tokenize,
+        model: Model {
+            provider,
+            model_profile: profile,
+            engine,
+            structured,
+            tool_probe,
+            tokenize: planned.tokenize,
+            budget: planned.budget,
+            static_prompt: planned.static_prompt,
+        },
         limits,
-        system_prompt,
-        repo_brief,
-        model_profile: profile,
-        vision,
-        tool_probe,
-        engine,
-        structured,
+        system_prompt: planned.system_prompt,
+        repo_brief: planned.repo_brief,
         cancel: CancellationToken::new(),
         tool_timeout: Duration::from_secs(660),
         path_jail: options.path_jail,
-        server_window: Default::default(),
-        usage_check: Default::default(),
-        window_source,
-        window_truth,
-        window_notice,
-        window_notice_sent: std::sync::Once::new(),
-        detected_window: Default::default(),
-        window_cache,
+        window: ContextWindow {
+            server_window: Default::default(),
+            usage_check: Default::default(),
+            window_source: resolved.source,
+            window_truth: resolved.truth,
+            window_notice,
+            window_notice_sent: std::sync::Once::new(),
+            detected_window: Default::default(),
+            window_cache,
+        },
         startup,
         mcp,
         approver: options.approver.clone(),
@@ -676,6 +714,232 @@ pub async fn create_runtime(
         core: Arc::new(core),
         session: session_handle,
     })
+}
+
+/// Probe the tool surface, select tools, build the prompt, and assemble the
+/// runtime core.
+async fn finish_fresh_runtime(mut fresh: FreshRuntime) -> Result<Runtime> {
+    let (surface, tool_probe) = build_fresh_surface(&mut fresh).await?;
+    assemble_fresh_runtime(fresh, surface, tool_probe).await
+}
+
+/// Resolve the model, open the session, and assemble the core.
+pub async fn create_runtime(
+    config: Config,
+    paths: Paths,
+    options: RuntimeOptions,
+) -> Result<Runtime> {
+    finish_fresh_runtime(open_fresh_runtime(config, paths, options).await?).await
+}
+
+/// Built-in tools with the configured git, fetch, and LSP gates.
+fn build_registry(config: &Config) -> ToolRegistry {
+    let mut registry = ToolRegistry::builtin();
+    registry.lsp().set_gate(config.lsp.gate);
+    registry.configure_git(&config.git);
+    registry.configure_fetch(&config.fetch);
+    registry
+}
+
+fn compile_policy(config: &Config) -> Result<Policy> {
+    Policy::compile(&config.permissions.rules).map_err(anyhow::Error::msg)
+}
+
+fn session_permissions_of(permissions: &Permissions) -> SessionPermissions {
+    SessionPermissions {
+        mode: permissions.mode().label().to_string(),
+        rules_hash: permissions.policy().hash().to_string(),
+        rules: permissions.policy().len(),
+    }
+}
+
+/// Output tokens reserved from the thinking policy.
+fn output_reservation_for(
+    config: &Config,
+    profile: &ModelProfile,
+    context_window: u32,
+) -> OutputReservation {
+    let thinking =
+        profile.thinking == crate::config::ThinkingPolicy::On || profile.reasoning_field.is_some();
+    crate::context::output_reservation(context_window, config.model.max_output_tokens, thinking)
+}
+
+/// Record a tool surface derived from the conformance probe.
+fn record_profile_change(
+    config: &Config,
+    line: String,
+    probe: &probe::ToolProbe,
+    session: &mut Session,
+) {
+    session.warnings.push(line);
+    if let Err(error) = session.append(EntryKind::Custom(
+        CustomData::new("profile-change")
+            .with("profile", config.profile_name())
+            .with("source", "tool-probe")
+            .with("evidence", probe.outcome.code()),
+    )) {
+        tracing::warn!(%error, "cannot record the derived surface in the session");
+    }
+}
+
+/// Record the conformance result and its warning on the session.
+fn record_tool_probe(session: &mut Session, probe: &probe::ToolProbe) {
+    if let Some(warning) = probe.warning() {
+        session.warnings.push(warning.clone());
+    }
+    let payload = serde_json::json!({
+        "outcome": probe.outcome.code(),
+        "mode": probe.mode,
+        "model": probe.model,
+        "build": probe.build,
+        "message": probe.message,
+        "checked": probe.checked,
+    });
+    if let Some(object) = payload.as_object() {
+        let mut data = CustomData::new("tool-probe");
+        for (key, value) in object {
+            data.payload.insert(key.clone(), value.clone());
+        }
+        if let Err(error) = session.append(EntryKind::Custom(data)) {
+            tracing::warn!(%error, "cannot record the tool probe in the session");
+        }
+    }
+}
+
+/// Sampler fields the engine rejects, logged as they are produced.
+fn sampler_warnings(config: &Config, profile: &ModelProfile, engine: Engine) -> Vec<String> {
+    let warnings =
+        crate::provider::SamplerSettings::resolve(&config.model, profile).warnings(engine);
+    for warning in &warnings {
+        tracing::warn!("{warning}");
+    }
+    warnings
+}
+
+struct PlannedPrompt {
+    system_prompt: String,
+    repo_brief: String,
+    budget: TokenBudget,
+    tokenize: bool,
+    agents: AgentsMd,
+    schema_choice: Option<SchemaChoice>,
+    tool_specs_json: String,
+    tool_specs_cost: ToolSpecCost,
+    static_prompt: StaticPrompt,
+}
+
+struct PromptPlanning<'a> {
+    config: &'a Config,
+    paths: &'a Paths,
+    provider: &'a dyn Provider,
+    registry: &'a ToolRegistry,
+    tools: &'a [Arc<dyn crate::tools::Tool>],
+    tool_specs: &'a mut Vec<ToolSpec>,
+    profile: &'a ModelProfile,
+    tool_probe: Option<&'a probe::ToolProbe>,
+    structured: Option<&'a StructuredRequest>,
+    context_window: u32,
+    output: OutputReservation,
+    chars_per_token: Option<f64>,
+}
+
+/// Build the prompt, calibrate the budget, choose the schema shape, and
+/// measure the request's fixed costs. The caller records the returned
+/// warnings and schema choice in its own order.
+async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
+    let tool_specs = plan.tool_specs;
+    let skills = SkillIndex::load(plan.paths, plan.config.trust)
+        .advertised_for(&crate::tools::active_packs(plan.tools));
+    let repo_brief = plan
+        .registry
+        .repo()
+        .brief(&plan.paths.cwd, crate::tools::repo_map::BRIEF_BUDGET);
+    let agents = AgentsMd::load(&plan.paths.cwd, plan.config.prompt.agents_md);
+    let mut system_prompt = prompt::build_system_prompt_with_agents(
+        plan.config,
+        plan.paths,
+        &skills,
+        plan.tools,
+        Some(repo_brief.as_str()),
+        &agents,
+    );
+    if let Some(text) = repair_protocol(plan.tool_probe, plan.tools, !tool_specs.is_empty()) {
+        system_prompt.push_str(&text);
+    }
+    if let Some(text) = structured_protocol(plan.structured) {
+        system_prompt.push_str(&text);
+    }
+    let mut budget = TokenBudget::new(plan.context_window, plan.output.tokens);
+    if let Some(chars_per_token) = plan.chars_per_token {
+        budget.chars_per_token = chars_per_token;
+    }
+    let sampled = tokio::time::timeout(
+        Duration::from_secs(2),
+        probe::token_count(plan.provider, &system_prompt),
+    )
+    .await
+    .ok()
+    .flatten();
+    if let Some(tokens) = sampled
+        && tokens > 0
+    {
+        budget.calibrate(
+            system_prompt.chars().count(),
+            tokens.min(u32::MAX as usize) as u32,
+        );
+    }
+    let tokenize = sampled.is_some();
+    let schema_choice = if plan.profile.tool_schemas() == crate::config::ToolSchemas::Auto {
+        crate::tools::choose_schemas(plan.tools, tool_specs, &system_prompt, &budget)
+    } else {
+        None
+    };
+    let tool_specs_json = if tool_specs.is_empty() {
+        String::new()
+    } else {
+        crate::provider::tools_json(tool_specs)
+    };
+    let mut tool_specs_cost = ToolSpecCost::from_json(&tool_specs_json, &budget);
+    if tokenize && !tool_specs_json.is_empty() {
+        tool_specs_cost =
+            measure_tool_specs(plan.provider, &tool_specs_json, tool_specs_cost).await;
+    }
+    let static_prompt = measure_static_prompt(
+        &budget,
+        &system_prompt,
+        tool_specs_cost,
+        Some(repo_brief.as_str()),
+    );
+    PlannedPrompt {
+        system_prompt,
+        repo_brief,
+        budget,
+        tokenize,
+        agents,
+        schema_choice,
+        tool_specs_json,
+        tool_specs_cost,
+        static_prompt,
+    }
+}
+
+/// Warn when the static prompt will not fit, or will use most of the window.
+fn warn_static_prompt(session: &mut Session, static_prompt: &StaticPrompt, budget: &TokenBudget) {
+    if static_prompt.total > budget.usable_prompt() {
+        session.warnings.push(format!(
+            "static prompt is {} tokens but only {} fit the {} token window; turns will be refused until the profile or context is reduced",
+            static_prompt.total,
+            budget.usable_prompt(),
+            budget.context_window
+        ));
+    } else if u64::from(static_prompt.total) * 2 > u64::from(budget.usable_prompt()) {
+        session.warnings.push(format!(
+            "static prompt uses {:.0}% of the usable prompt ({} of {} tokens)",
+            static_prompt.percent_of(budget.usable_prompt()),
+            static_prompt.total,
+            budget.usable_prompt()
+        ));
+    }
 }
 
 /// Built-in packs, explicit profile tools, external tools, and MCP tools for
@@ -718,11 +982,9 @@ pub async fn select_tools(
         }
         true
     });
-    let selection = registry
+    let mut tools = registry
         .select_for(&profile, config.model_profile().1.edit_mode, &pool)
         .map_err(anyhow::Error::msg)?;
-    warnings.extend(selection.warnings);
-    let mut tools = selection.tools;
     let mut push = |tool: &Arc<dyn crate::tools::Tool>| {
         if !tools.iter().any(|t| t.name() == tool.name()) {
             tools.push(tool.clone());
@@ -756,86 +1018,76 @@ pub async fn select_tools(
     Ok((tools, warnings))
 }
 
-/// Rebuild the core between turns after a config change (`/model`,
-/// `/profile`, `/theme`), reusing the open session and run state.
-pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Core>> {
-    let model = if config.model.model.trim().is_empty() {
-        old.provider.model().to_string()
-    } else {
-        config.model.model.trim().to_string()
-    };
-    config.model.model = model.clone();
-    let provider: Arc<dyn Provider> = Arc::new(OpenAiCompatProvider::new(&config.model, model)?);
-    // Same endpoint and model: keep the detected window and any truncation
-    // limit seen from the server instead of probing again.
-    let same_target = old.provider.model() == provider.model()
-        && old.config.model.endpoint == config.model.endpoint;
-    let resolved = resolve_window_truth(&config, provider.as_ref(), &old.window_cache).await;
-    let context_window = resolved.window;
-    let window_source = resolved.source;
-    let window_truth = resolved.truth;
-    let window_notice = window_notice(window_truth.as_ref(), resolved.configured);
-    let (server_window, detected_window) = if same_target {
-        (old.server_window.clone(), old.detected_window.clone())
-    } else {
-        Default::default()
-    };
-    let mut registry = ToolRegistry::builtin();
-    registry.lsp().set_gate(config.lsp.gate);
-    registry.configure_git(&config.git);
-    registry.configure_fetch(&config.fetch);
-    // Rules change only when the config files do (for example `/trust`
-    // loading the project config); workflows and profiles cannot touch them.
-    let policy =
-        crate::policy::Policy::compile(&config.permissions.rules).map_err(anyhow::Error::msg)?;
-    let permissions = if policy.hash() == old.permissions.policy().hash() {
-        old.permissions.clone()
-    } else {
-        let permissions = Arc::new(old.permissions.with_policy(policy));
-        if let Ok(mut session) = old.session.lock()
-            && let Err(error) = session.append(EntryKind::Custom(
-                CustomData::new("permissions")
-                    .with("mode", permissions.mode().label())
-                    .with("rules_hash", permissions.policy().hash())
-                    .with("rules", permissions.policy().len()),
-            ))
-        {
-            tracing::warn!(%error, "cannot record the permission rules in the session");
-        }
-        permissions
-    };
+/// Reuse the running permission state unless the rule set changed; record a
+/// new rule set on the session. Rules change only when the config files do.
+fn rebuild_permissions(old: &Core, policy: Policy) -> Arc<Permissions> {
+    if policy.hash() == old.permissions.policy().hash() {
+        return old.permissions.clone();
+    }
+    let permissions = Arc::new(old.permissions.with_policy(policy));
+    if let Ok(mut session) = old.session.lock()
+        && let Err(error) = session.append(EntryKind::Custom(
+            CustomData::new("permissions")
+                .with("mode", permissions.mode().label())
+                .with("rules_hash", permissions.policy().hash())
+                .with("rules", permissions.policy().len()),
+        ))
+    {
+        tracing::warn!(%error, "cannot record the permission rules in the session");
+    }
+    permissions
+}
+
+/// The tool surface and prompt a rebuild produces from the new config.
+struct RebuiltSurface {
+    tool_probe: Option<probe::ToolProbe>,
+    tools: Vec<Arc<dyn crate::tools::Tool>>,
+    tool_specs: Vec<ToolSpec>,
+    engine: Engine,
+    structured: Option<StructuredRequest>,
+    planned: PlannedPrompt,
+    model_profile: ModelProfile,
+    sampler_warnings: Vec<String>,
+    structured_warnings: Vec<String>,
+}
+
+/// Probe the new target, choose the surface and tools, and plan the prompt.
+/// MCP warnings and derived-surface notes are recorded on the session here;
+/// the remaining warnings are returned for the caller's order.
+async fn rebuild_surface(
+    old: &Core,
+    config: &mut Config,
+    provider: &dyn Provider,
+    registry: &ToolRegistry,
+    permissions: &Permissions,
+    same_target: bool,
+    context_window: u32,
+) -> Result<RebuiltSurface> {
     // Same target: keep the conformance result unless it never ran. A model
-    // switch probes again so the mode tracks the newly loaded server, and a
-    // surface derived from the old server's probe is derived again.
-    let tool_probe = if same_target && old.tool_probe.is_some() {
-        old.tool_probe.clone()
+    // switch probes again so the mode tracks the newly loaded server.
+    let tool_probe = if same_target && old.model.tool_probe.is_some() {
+        old.model.tool_probe.clone()
     } else {
         let mut scratch = config.model_profile().1;
-        resolve_tool_probe(provider.as_ref(), &old.paths, &mut scratch, &mut Vec::new()).await
+        resolve_tool_probe(provider, &old.paths, &mut scratch, &mut Vec::new()).await
     };
     // A new server is probed again; a profile the user picked since is theirs.
     if !same_target || config.profile_name != DERIVED_PROFILE {
-        undo_derived_surface(&mut config);
+        undo_derived_surface(config);
     }
+    // A surface derived from the old server's probe is derived again, but only
+    // a changed target is worth a fresh notice on the session.
     if let Some(probe) = &tool_probe
-        && let Some(line) = derive_surface(&mut config, probe)
+        && let Some(line) = derive_surface(config, probe)
         && !same_target
         && let Ok(mut session) = old.session.lock()
     {
-        session.warnings.push(line);
-        if let Err(error) = session.append(EntryKind::Custom(
-            CustomData::new("profile-change")
-                .with("profile", config.profile_name())
-                .with("source", "tool-probe")
-                .with("evidence", probe.outcome.code()),
-        )) {
-            tracing::warn!(%error, "cannot record the derived surface in the session");
-        }
+        record_profile_change(config, line, probe, &mut session);
     }
-    let (tools, mcp_warnings) = select_tools(&registry, &config, &old.paths, &old.mcp).await?;
+    let (tools, mcp_warnings) = select_tools(registry, config, &old.paths, &old.mcp).await?;
     // Plan mode filters every rebuild, so a workflow or profile switch cannot
     // bring a mutating tool back while it is active.
-    let tools = permissions.filter_tools(tools, &registry);
+    let tools = permissions.filter_tools(tools, registry);
     if !mcp_warnings.is_empty() {
         for warning in &mcp_warnings {
             tracing::warn!("{warning}");
@@ -845,168 +1097,176 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
         }
     }
     let (_, mut model_profile) = config.model_profile();
-    let thinking = model_profile.thinking == crate::config::ThinkingPolicy::On
-        || model_profile.reasoning_field.is_some();
-    let output = crate::context::output_reservation(
-        context_window,
-        config.model.max_output_tokens,
-        thinking,
-    );
+    let output = output_reservation_for(config, &model_profile, context_window);
     let mut tool_specs = ToolRegistry::specs_with(&tools, model_profile.short_tool_schemas());
-    let skills = SkillIndex::load(&old.paths, config.trust)
-        .advertised_for(&crate::tools::active_packs(&tools));
-    let repo_brief = registry
-        .repo()
-        .brief(&old.paths.cwd, crate::tools::repo_map::BRIEF_BUDGET);
-    let agents = crate::agent::agents_md::AgentsMd::load(&old.paths.cwd, config.prompt.agents_md);
-    if let Ok(mut session) = old.session.lock() {
-        for warning in &agents.warnings {
-            if !session.warnings.contains(warning) {
-                session.warnings.push(warning.clone());
-            }
-        }
-    }
-    let mut system_prompt = prompt::build_system_prompt_with_agents(
-        &config,
-        &old.paths,
-        &skills,
-        &tools,
-        Some(&repo_brief),
-        &agents,
-    );
     if let Some(probe) = &tool_probe {
         apply_tool_probe(probe, &mut model_profile, &mut tool_specs);
     }
     let engine = if same_target {
-        old.engine
+        old.model.engine
     } else {
-        crate::provider::Engine::resolve(provider.as_ref(), &config.model.engine).await
+        Engine::resolve(provider, &config.model.engine).await
     };
-    if !same_target {
-        let samplers = crate::provider::SamplerSettings::resolve(&config.model, &model_profile);
-        for warning in samplers.warnings(engine) {
-            tracing::warn!("{warning}");
-            if let Ok(mut session) = old.session.lock() {
-                session.warnings.push(warning);
-            }
-        }
-    }
+    let sampler_warnings = if same_target {
+        Vec::new()
+    } else {
+        sampler_warnings(config, &model_profile, engine)
+    };
     let mut structured_warnings = Vec::new();
     let structured = resolve_structured(
-        &config,
+        config,
         &old.paths,
-        provider.as_ref(),
+        provider,
         engine,
         !tool_specs.is_empty(),
         &mut structured_warnings,
     )
     .await?;
-    if !structured_warnings.is_empty()
-        && let Ok(mut session) = old.session.lock()
-    {
-        session.warnings.extend(structured_warnings);
-    }
-    if let Some(text) = repair_protocol(tool_probe.as_ref(), &tools, !tool_specs.is_empty()) {
-        system_prompt.push_str(&text);
-    }
-    if let Some(text) = structured_protocol(structured.as_ref()) {
-        system_prompt.push_str(&text);
-    }
-    let mut budget = TokenBudget::new(context_window, output.tokens);
-    if same_target {
+    let planned = plan_prompt(PromptPlanning {
+        config,
+        paths: &old.paths,
+        provider,
+        registry,
+        tools: &tools,
+        tool_specs: &mut tool_specs,
+        profile: &model_profile,
+        tool_probe: tool_probe.as_ref(),
+        structured: structured.as_ref(),
+        context_window,
+        output,
         // The tokenizer calibration only holds for the same model.
-        budget.chars_per_token = old.budget.chars_per_token;
-    }
-    let sampled = tokio::time::timeout(
-        Duration::from_secs(2),
-        probe::token_count(provider.as_ref(), &system_prompt),
-    )
-    .await
-    .ok()
-    .flatten();
-    let tokenize = sampled.is_some();
-    if let Some(tokens) = sampled
-        && tokens > 0
-    {
-        budget.calibrate(
-            system_prompt.chars().count(),
-            tokens.min(u32::MAX as usize) as u32,
-        );
-    }
-    if model_profile.tool_schemas() == crate::config::ToolSchemas::Auto
-        && let Some(choice) =
-            crate::tools::choose_schemas(&tools, &mut tool_specs, &system_prompt, &budget)
-        && let Ok(mut session) = old.session.lock()
-    {
-        record_schema_choice(&mut session, &choice);
-    }
-    let tool_specs_json = if tool_specs.is_empty() {
-        String::new()
+        chars_per_token: same_target.then_some(old.model.budget.chars_per_token),
+    })
+    .await;
+    Ok(RebuiltSurface {
+        tool_probe,
+        tools,
+        tool_specs,
+        engine,
+        structured,
+        planned,
+        model_profile,
+        sampler_warnings,
+        structured_warnings,
+    })
+}
+
+/// Rebuild the core between turns after a config change (`/model`,
+/// `/profile`, `/theme`), reusing the open session and run state.
+pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Core>> {
+    let model = if config.model.model.trim().is_empty() {
+        old.model.provider.model().to_string()
     } else {
-        crate::provider::tools_json(&tool_specs)
+        config.model.model.trim().to_string()
     };
-    let mut tool_specs_cost = ToolSpecCost::from_json(&tool_specs_json, &budget);
-    if tokenize && !tool_specs_json.is_empty() {
-        tool_specs_cost =
-            measure_tool_specs(provider.as_ref(), &tool_specs_json, tool_specs_cost).await;
+    config.model.model = model.clone();
+    let provider: Arc<dyn Provider> = Arc::new(OpenAiCompatProvider::new(&config.model, model)?);
+    // Same endpoint and model: keep the detected window and any truncation
+    // limit seen from the server instead of probing again.
+    let same_target = old.model.provider.model() == provider.model()
+        && old.config.model.endpoint == config.model.endpoint;
+    let resolved = resolve_window_truth(&config, provider.as_ref(), &old.window.window_cache).await;
+    let (server_window, detected_window) = if same_target {
+        (
+            old.window.server_window.clone(),
+            old.window.detected_window.clone(),
+        )
+    } else {
+        Default::default()
+    };
+    let registry = build_registry(&config);
+    let permissions = rebuild_permissions(old, compile_policy(&config)?);
+    let RebuiltSurface {
+        tool_probe,
+        tools,
+        tool_specs,
+        engine,
+        structured,
+        planned,
+        model_profile,
+        sampler_warnings,
+        structured_warnings,
+    } = rebuild_surface(
+        old,
+        &mut config,
+        provider.as_ref(),
+        &registry,
+        &permissions,
+        same_target,
+        resolved.window,
+    )
+    .await?;
+    if let Ok(mut session) = old.session.lock() {
+        for warning in &planned.agents.warnings {
+            if !session.warnings.contains(warning) {
+                session.warnings.push(warning.clone());
+            }
+        }
+        session.warnings.extend(sampler_warnings);
+        session.warnings.extend(structured_warnings);
+        if let Some(choice) = &planned.schema_choice {
+            record_schema_choice(&mut session, choice);
+        }
     }
-    let static_prompt = measure_static_prompt(
-        &budget,
-        &system_prompt,
-        tool_specs_cost,
-        Some(repo_brief.as_str()),
-    );
     let limits = RunLimits::from(&config.budgets);
     let detected = if model_profile.vision.is_some() {
         None
     } else if same_target {
-        Some(old.vision.native)
+        Some(old.services.vision.native)
     } else {
         probe::detect_vision(provider.as_ref()).await
     };
-    let vision = Arc::new(crate::media::VisionSettings::resolve(
+    let vision = Arc::new(VisionSettings::resolve(
         &config,
         model_profile.vision,
         detected,
     ));
+    let window_notice = window_notice(resolved.truth.as_ref(), resolved.configured);
+    let services = crate::tools::Services {
+        lsp: registry.lsp(),
+        vision,
+        ..old.services.clone()
+    };
     Ok(Arc::new(Core {
         config,
         paths: old.paths.clone(),
-        provider,
-        registry,
-        tools,
-        tool_specs,
-        tool_specs_json,
-        tool_specs_cost,
+        surface: ToolSurface {
+            registry,
+            tools,
+            tool_specs,
+            tool_specs_json: planned.tool_specs_json,
+            tool_specs_cost: planned.tool_specs_cost,
+        },
         session: old.session.clone(),
         artifacts: old.artifacts.clone(),
-        reads: old.reads.clone(),
-        bg: old.bg.clone(),
-        security: old.security.clone(),
+        services,
         provenance: old.provenance.clone(),
-        sandbox: old.sandbox.clone(),
-        budget,
-        static_prompt,
-        tokenize,
+        model: Model {
+            provider,
+            model_profile,
+            engine,
+            structured,
+            tool_probe,
+            tokenize: planned.tokenize,
+            budget: planned.budget,
+            static_prompt: planned.static_prompt,
+        },
         limits,
-        system_prompt,
-        repo_brief,
-        model_profile,
-        vision,
-        tool_probe,
-        engine,
-        structured,
+        system_prompt: planned.system_prompt,
+        repo_brief: planned.repo_brief,
         cancel: old.cancel.clone(),
         tool_timeout: old.tool_timeout,
         path_jail: old.path_jail,
-        server_window,
-        usage_check: Default::default(),
-        window_source,
-        window_truth,
-        window_notice,
-        window_notice_sent: std::sync::Once::new(),
-        detected_window,
-        window_cache: old.window_cache.clone(),
+        window: ContextWindow {
+            server_window,
+            usage_check: Default::default(),
+            window_source: resolved.source,
+            window_truth: resolved.truth,
+            window_notice,
+            window_notice_sent: std::sync::Once::new(),
+            detected_window,
+            window_cache: old.window.window_cache.clone(),
+        },
         mcp: old.mcp.clone(),
         approver: old.approver.clone(),
         reviewer: std::sync::RwLock::new(old.reviewer()),
@@ -1150,7 +1410,7 @@ async fn resolve_window_truth(
     if provider.model().trim().is_empty() {
         return fallback();
     }
-    let key = Core::window_key(&config.model.endpoint, provider.model());
+    let key = ContextWindow::window_key(&config.model.endpoint, provider.model());
     let mut truth =
         tokio::time::timeout(Duration::from_secs(3), probe::probe_context_truth(provider))
             .await
@@ -1556,7 +1816,7 @@ mod tests {
 
         // Several models behind the gateway: /slots is ambiguous at startup.
         let core = runtime.core.clone();
-        assert_eq!(core.window_source, WindowSource::Default);
+        assert_eq!(core.window.window_source, WindowSource::Default);
         assert!(!core.effective_window().1.is_reliable());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1593,7 +1853,7 @@ mod tests {
         let gemma = rebuild_core(&spark, back).await.unwrap();
         assert_eq!(gemma.effective_window().0, 65_536);
         assert_eq!(
-            gemma.window_source,
+            gemma.window.window_source,
             WindowSource::Probed(probe::WindowProbe::Remembered)
         );
     }
@@ -1633,7 +1893,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let probe = runtime.core.tool_probe.as_ref().expect("probe ran");
+        let probe = runtime.core.model.tool_probe.as_ref().expect("probe ran");
         assert_eq!(
             probe.outcome,
             probe::ToolProbeOutcome::Rejected400,
@@ -1641,20 +1901,26 @@ mod tests {
             probe.outcome
         );
         assert_eq!(
-            runtime.core.model_profile.tool_mode,
+            runtime.core.model.model_profile.tool_mode,
             crate::config::ToolMode::Repair
         );
         assert!(
-            runtime.core.tool_specs.is_empty(),
+            runtime.core.surface.tool_specs.is_empty(),
             "a 400 must stop sending tool definitions"
         );
-        let names: Vec<&str> = runtime.core.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = runtime
+            .core
+            .surface
+            .tools
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
         assert_eq!(
             names,
             vec!["read", "grep", "glob", "edit", "bash", "todo"],
             "nothing pinned: the probe evidence selects the strict surface"
         );
-        assert!(runtime.core.model_profile.one_call);
+        assert!(runtime.core.model.model_profile.one_call);
         assert!(
             runtime
                 .core

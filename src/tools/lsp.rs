@@ -1398,19 +1398,41 @@ fn collect_markup(value: &Value, parts: &mut Vec<String>) {
     }
 }
 
+/// The 1-based start position, LSP code suffix and first message line of a
+/// diagnostic, ready to print.
+fn diagnostic_parts(diagnostic: &Value) -> (u64, u64, String, String) {
+    let position = |field: &str| {
+        diagnostic
+            .pointer(&format!("/range/start/{field}"))
+            .and_then(Value::as_u64)
+            .map(|value| value + 1)
+            .unwrap_or(0)
+    };
+    let code = diagnostic.get("code").and_then(|code| {
+        code.as_str()
+            .map(str::to_string)
+            .or_else(|| code.as_u64().map(|number| number.to_string()))
+    });
+    let code = code.map(|code| format!(" [{code}]")).unwrap_or_default();
+    let message = diagnostic
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    (
+        position("line"),
+        position("character"),
+        code,
+        message.to_string(),
+    )
+}
+
 fn render_diagnostics(diagnostics: &[Value]) -> String {
     let mut out = String::new();
     for diagnostic in diagnostics.iter().take(MAX_DIAGNOSTICS) {
-        let line = diagnostic
-            .pointer("/range/start/line")
-            .and_then(Value::as_u64)
-            .map(|line| line + 1)
-            .unwrap_or(0);
-        let column = diagnostic
-            .pointer("/range/start/character")
-            .and_then(Value::as_u64)
-            .map(|column| column + 1)
-            .unwrap_or(0);
+        let (line, column, code, message) = diagnostic_parts(diagnostic);
         let severity = match diagnostic.get("severity").and_then(Value::as_u64) {
             Some(1) => "error",
             Some(2) => "warning",
@@ -1418,21 +1440,10 @@ fn render_diagnostics(diagnostics: &[Value]) -> String {
             Some(4) => "hint",
             _ => "diagnostic",
         };
-        let code = diagnostic.get("code").and_then(|code| {
-            code.as_str()
-                .map(str::to_string)
-                .or_else(|| code.as_u64().map(|number| number.to_string()))
-        });
-        let code = code.map(|code| format!(" [{code}]")).unwrap_or_default();
-        let message = diagnostic
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
-        let message = clip(message, 200);
-        out.push_str(&format!("{line}:{column} {severity}{code} {message}\n"));
+        out.push_str(&format!(
+            "{line}:{column} {severity}{code} {}\n",
+            clip(&message, 200)
+        ));
     }
     if diagnostics.len() > MAX_DIAGNOSTICS {
         out.push_str(&format!(
@@ -1465,37 +1476,15 @@ fn render_edit_diagnostics(server: &str, diagnostics: &[Value]) -> String {
     }
     let mut out = format!("diagnostics ({server}):\n");
     for diagnostic in relevant.iter().take(MAX_EDIT_DIAGNOSTICS) {
-        let line = diagnostic
-            .pointer("/range/start/line")
-            .and_then(Value::as_u64)
-            .map(|line| line + 1)
-            .unwrap_or(0);
-        let column = diagnostic
-            .pointer("/range/start/character")
-            .and_then(Value::as_u64)
-            .map(|column| column + 1)
-            .unwrap_or(0);
+        let (line, column, code, message) = diagnostic_parts(diagnostic);
         let severity = if diagnostic.get("severity").and_then(Value::as_u64) == Some(2) {
             "warning"
         } else {
             "error"
         };
-        let code = diagnostic.get("code").and_then(|code| {
-            code.as_str()
-                .map(str::to_string)
-                .or_else(|| code.as_u64().map(|number| number.to_string()))
-        });
-        let code = code.map(|code| format!(" [{code}]")).unwrap_or_default();
-        let message = diagnostic
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
         out.push_str(&format!(
             "  {line}:{column} {severity}{code} {}\n",
-            clip(message, 160)
+            clip(&message, 160)
         ));
     }
     if relevant.len() > MAX_EDIT_DIAGNOSTICS {
@@ -1618,6 +1607,23 @@ impl LspClient {
         }
     }
 
+    /// Read one message within `remaining`; `None` means the read timed out.
+    /// A closed or broken pipe marks the server dead.
+    async fn read_before(&mut self, remaining: Duration) -> Result<Option<Value>, RpcFailure> {
+        match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
+            Ok(Ok(Some(message))) => Ok(Some(message)),
+            Ok(Ok(None)) => {
+                self.dead = true;
+                Err(RpcFailure::Closed)
+            }
+            Ok(Err(error)) => {
+                self.dead = true;
+                Err(RpcFailure::Error(format!("read failed: {error}")))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Read and dispatch messages until a JSON-RPC response arrives. Server
     /// notifications are stored (diagnostics) or ignored; server requests get
     /// minimal replies.
@@ -1627,19 +1633,9 @@ impl LspClient {
             if remaining.is_zero() {
                 return Err(RpcFailure::Timeout);
             }
-            let message =
-                match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
-                    Ok(Ok(Some(message))) => message,
-                    Ok(Ok(None)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Closed);
-                    }
-                    Ok(Err(error)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Error(format!("read failed: {error}")));
-                    }
-                    Err(_) => return Err(RpcFailure::Timeout),
-                };
+            let Some(message) = self.read_before(remaining).await? else {
+                return Err(RpcFailure::Timeout);
+            };
 
             if let Some(method) = message.get("method").and_then(Value::as_str) {
                 if method == "textDocument/publishDiagnostics" {
@@ -1703,19 +1699,9 @@ impl LspClient {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            let message =
-                match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
-                    Ok(Ok(Some(message))) => message,
-                    Ok(Ok(None)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Closed);
-                    }
-                    Ok(Err(error)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Error(format!("read failed: {error}")));
-                    }
-                    Err(_) => return Ok(false),
-                };
+            let Some(message) = self.read_before(remaining).await? else {
+                return Ok(false);
+            };
 
             if let Some(method) = message.get("method").and_then(Value::as_str) {
                 if method == "textDocument/publishDiagnostics" {
@@ -2128,25 +2114,64 @@ done
     }
 
     async fn warm(ctx: &ToolContext, path: &str) {
-        let result = LspTool::with_service(ctx.lsp.clone())
+        let result = LspTool::with_service(ctx.services.lsp.clone())
             .call(ctx, json!({"action": "diagnostics", "path": path}))
             .await;
         assert!(!result.is_error, "warm-up failed: {}", result.content);
     }
 
-    #[tokio::test]
-    async fn warn_appends_only_a_new_error_after_a_warm_edit() {
+    /// A temporary Rust project whose `src/lib.rs` holds `source`.
+    fn rust_file(source: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
         rust_project(dir.path());
         let file = dir.path().join("src/lib.rs");
-        std::fs::write(&file, "pub fn value() -> u32 { 1 }\n").expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(crate::config::LspGate::Warn);
-        warm(&ctx, "src/lib.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
+        std::fs::write(&file, source).expect("source");
+        (dir, file)
+    }
+
+    /// A context whose LSP is the fake `server`, optionally gated.
+    fn lsp_context(
+        dir: &std::path::Path,
+        server: &'static str,
+        gate: Option<crate::config::LspGate>,
+    ) -> ToolContext {
+        let mut ctx = crate::tools::write::test_context(dir);
+        ctx.services.lsp = fake_service(server, dir);
+        if let Some(gate) = gate {
+            ctx.services.lsp.set_gate(gate);
+        }
+        ctx
+    }
+
+    /// The block gate must refuse the edit, name the regression and restore
+    /// the file.
+    fn assert_rolled_back(result: &ToolResult, file: &std::path::Path, original: &str) {
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.starts_with("[EDIT_REGRESSION]"),
+            "{}",
+            result.content
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    }
+
+    async fn read_path(ctx: &ToolContext, path: &str) {
+        let read = crate::tools::read::ReadTool
+            .call(ctx, json!({"path": path}))
             .await;
+        assert!(!read.is_error, "{}", read.content);
+    }
+
+    #[tokio::test]
+    async fn warn_appends_only_a_new_error_after_a_warm_edit() {
+        let (dir, file) = rust_file("pub fn value() -> u32 { 1 }\n");
+        let ctx = lsp_context(
+            dir.path(),
+            "rust-analyzer",
+            Some(crate::config::LspGate::Warn),
+        );
+        warm(&ctx, "src/lib.rs").await;
+        read_path(&ctx, "src/lib.rs").await;
 
         let result = crate::tools::edit::EditTool
             .call(
@@ -2175,18 +2200,11 @@ done
     async fn block_rolls_back_a_rust_type_error() {
         use crate::config::LspGate;
 
-        let dir = tempfile::tempdir().expect("temp dir");
-        rust_project(dir.path());
-        let file = dir.path().join("src/lib.rs");
         let original = "pub fn value() -> u32 { 1 }\n";
-        std::fs::write(&file, original).expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let (dir, file) = rust_file(original);
+        let ctx = lsp_context(dir.path(), "rust-analyzer", Some(LspGate::Block));
         warm(&ctx, "src/lib.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
-            .await;
+        read_path(&ctx, "src/lib.rs").await;
 
         let result = crate::tools::edit::EditTool
             .call(
@@ -2232,13 +2250,9 @@ done
         let file = dir.path().join("app.py");
         let original = "value: int = 1\n";
         std::fs::write(&file, original).expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("pyright-langserver", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let ctx = lsp_context(dir.path(), "pyright-langserver", Some(LspGate::Block));
         warm(&ctx, "app.py").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "app.py"}))
-            .await;
+        read_path(&ctx, "app.py").await;
 
         let result = crate::tools::edit::EditTool
             .call(
@@ -2246,13 +2260,7 @@ done
                 json!({"path": "app.py", "old": "1", "new": "\"TOT_BAD\""}),
             )
             .await;
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with("[EDIT_REGRESSION]"),
-            "{}",
-            result.content
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_rolled_back(&result, &file, original);
     }
 
     #[tokio::test]
@@ -2265,15 +2273,10 @@ done
         let file = dir.path().join("src/lib.rs");
         let original = "pub fn value() -> u32 { 1 }\n";
         std::fs::write(&file, original).expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.edit_mode = EditMode::Hash;
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let mut ctx = lsp_context(dir.path(), "rust-analyzer", Some(LspGate::Block));
+        ctx.policy.edit_mode = EditMode::Hash;
         warm(&ctx, "src/lib.rs").await;
-        let read = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
-            .await;
-        assert!(!read.is_error, "{}", read.content);
+        read_path(&ctx, "src/lib.rs").await;
 
         let snapshot = snapshot_hash(original.as_bytes());
         let result = crate::tools::patch::PatchTool
@@ -2290,30 +2293,15 @@ done
                 }),
             )
             .await;
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with("[EDIT_REGRESSION]"),
-            "{}",
-            result.content
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_rolled_back(&result, &file, original);
     }
 
     #[tokio::test]
     async fn clean_edit_adds_no_diagnostic_text() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        rust_project(dir.path());
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "pub fn value() -> u32 { 1 }\n",
-        )
-        .expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
+        let (dir, _) = rust_file("pub fn value() -> u32 { 1 }\n");
+        let ctx = lsp_context(dir.path(), "rust-analyzer", None);
         warm(&ctx, "src/lib.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
-            .await;
+        read_path(&ctx, "src/lib.rs").await;
 
         let result = crate::tools::edit::EditTool
             .call(&ctx, json!({"path": "src/lib.rs", "old": "1", "new": "2"}))
@@ -2338,20 +2326,10 @@ done
     async fn pre_existing_errors_are_not_repeated_or_blocking() {
         use crate::config::LspGate;
 
-        let dir = tempfile::tempdir().expect("temp dir");
-        rust_project(dir.path());
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "pub fn value() -> u32 { TOT_BAD }\n",
-        )
-        .expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let (dir, _) = rust_file("pub fn value() -> u32 { TOT_BAD }\n");
+        let ctx = lsp_context(dir.path(), "rust-analyzer", Some(LspGate::Block));
         warm(&ctx, "src/lib.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
-            .await;
+        read_path(&ctx, "src/lib.rs").await;
 
         let result = crate::tools::edit::EditTool
             .call(
@@ -2379,9 +2357,7 @@ done
         // Cold server in a real project: no snapshot, no block.
         let dir = tempfile::tempdir().expect("temp dir");
         rust_project(dir.path());
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let ctx = lsp_context(dir.path(), "rust-analyzer", Some(LspGate::Block));
         let result = crate::tools::write::WriteTool
             .call(
                 &ctx,
@@ -2402,13 +2378,9 @@ done
             "pub fn value() -> u32 { 1 }\n",
         )
         .expect("source");
-        let mut ctx = crate::tools::write::test_context(loose.path());
-        ctx.lsp = fake_service("rust-analyzer", loose.path());
-        ctx.lsp.set_gate(LspGate::Block);
+        let ctx = lsp_context(loose.path(), "rust-analyzer", Some(LspGate::Block));
         warm(&ctx, "loose.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "loose.rs"}))
-            .await;
+        read_path(&ctx, "loose.rs").await;
         let result = crate::tools::edit::EditTool
             .call(
                 &ctx,
@@ -2427,19 +2399,10 @@ done
     async fn warm_gate_stays_under_the_latency_target() {
         use std::time::Instant;
 
-        let dir = tempfile::tempdir().expect("temp dir");
-        rust_project(dir.path());
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "pub fn value() -> u32 { 0 }\n",
-        )
-        .expect("source");
-        let mut ctx = crate::tools::write::test_context(dir.path());
-        ctx.lsp = fake_service("rust-analyzer", dir.path());
+        let (dir, _) = rust_file("pub fn value() -> u32 { 0 }\n");
+        let ctx = lsp_context(dir.path(), "rust-analyzer", None);
         warm(&ctx, "src/lib.rs").await;
-        let _ = crate::tools::read::ReadTool
-            .call(&ctx, json!({"path": "src/lib.rs"}))
-            .await;
+        read_path(&ctx, "src/lib.rs").await;
 
         let mut latencies = Vec::new();
         for value in 1..=5 {

@@ -7,15 +7,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
-use totality::config::{GitConfig, VerifyConfig};
+use totality::config::GitConfig;
 use totality::paths::Paths;
-use totality::security::SecurityState;
 use totality::session::{Session, SessionData};
 use totality::tools::git::GitTool;
 use totality::tools::pr::PrTool;
 use totality::tools::review::ReviewTool;
-use totality::tools::{BgRegistry, ReadTracker, Tool, ToolContext};
+use totality::tools::{Tool, ToolContext};
 
 fn git_available() -> bool {
     Command::new("git")
@@ -100,29 +98,11 @@ impl Fixture {
         let session = Session::create(&paths, header, true).expect("in-memory session");
         let artifacts = session.artifacts.clone();
         let session = Arc::new(Mutex::new(session));
-        let ctx = ToolContext {
-            cwd,
-            // The boundary, not the path jail, must refuse parent paths.
-            path_jail: false,
-            session,
-            artifacts,
-            cancel: CancellationToken::new(),
-            trust: false,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::default())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
-            paths,
-            lsp: Arc::new(totality::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-            edit_mode: totality::config::EditMode::Text,
-        };
+        let mut ctx = ToolContext::for_dir(cwd, session);
+        // The boundary, not the path jail, must refuse parent paths.
+        ctx.path_jail = false;
+        ctx.artifacts = artifacts;
+        ctx.paths = paths;
         Some(Fixture {
             _temp: temp,
             parent,

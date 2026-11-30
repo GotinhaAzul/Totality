@@ -56,19 +56,7 @@ impl Tool for WriteTool {
             .get("path")
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
-        let snapshot = match &resolved {
-            Some(path) => ctx.lsp.snapshot_before_edit(ctx, path).await,
-            None => crate::tools::lsp::EditSnapshot::default(),
-        };
-        let result = match run(ctx, &args) {
-            Ok(result) => result,
-            Err(err) => return err,
-        };
-        match resolved {
-            Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
-            None => result,
-        }
+        crate::tools::run_edit(ctx, &args, raw, run).await
     }
 }
 
@@ -343,7 +331,8 @@ fn describe_ranges(ranges: &[crate::tools::LineRange]) -> String {
 
 /// Borrow the read tracker without panicking on a poisoned lock.
 pub(crate) fn lock_reads(ctx: &ToolContext) -> MutexGuard<'_, ReadTracker> {
-    ctx.reads
+    ctx.services
+        .reads
         .lock()
         .unwrap_or_else(|err: PoisonError<_>| err.into_inner())
 }
@@ -453,58 +442,26 @@ pub(crate) fn refuse_new_placeholders(path: &Path, bytes: &[u8]) -> std::io::Res
 
 #[cfg(test)]
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
-    use std::sync::{Arc, Mutex};
-
-    use tokio_util::sync::CancellationToken;
-
-    use crate::config::VerifyConfig;
-    use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{ArtifactStore, Session, SessionData};
-    use crate::tools::BgRegistry;
-
     let cwd = dir.canonicalize().expect("canonical temp dir");
-    let paths = Paths {
-        config_dir: cwd.join(".tot-config"),
-        data_dir: cwd.join(".tot-data"),
-        cwd: cwd.clone(),
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
-    let header = SessionData {
-        cwd: cwd.display().to_string(),
-        endpoint: "test".into(),
-        model: "test".into(),
-        profile: "test".into(),
-        app: "test".into(),
-        redact: true,
-        context: None,
-        permissions: None,
-    };
-    let session = Session::create(&paths, header, true).expect("in-memory session");
-    ToolContext {
-        cwd,
-        path_jail: true,
-        session: Arc::new(Mutex::new(session)),
-        artifacts: Arc::new(ArtifactStore::ephemeral()),
-        cancel: CancellationToken::new(),
-        trust: false,
-        verify: VerifyConfig::default(),
-        profile: "test".into(),
-        edit_mode: crate::config::EditMode::Text,
-        packs: Vec::new(),
-        reads: Arc::new(Mutex::new(ReadTracker::default())),
-        bg: Arc::new(Mutex::new(BgRegistry::default())),
-        security: Arc::new(Mutex::new(SecurityState::default())),
-        paths,
-        lsp: Arc::new(crate::tools::lsp::LspService::new()),
-        sandbox: None,
-        vision: Default::default(),
-        caps: Default::default(),
-        format_on_edit: false,
-        unrestricted: false,
-    }
+    let mut ctx = crate::tools::test_session_context(cwd);
+    ctx.paths.config_dir = ctx.cwd.join(".tot-config");
+    ctx.paths.data_dir = ctx.cwd.join(".tot-data");
+    ctx
+}
+
+/// Write `body` to `a.txt` and return a test context that has read it, as the
+/// editing tools require.
+#[cfg(test)]
+pub(crate) async fn prepared(dir: &tempfile::TempDir, body: &str) -> ToolContext {
+    use serde_json::json;
+
+    std::fs::write(dir.path().join("a.txt"), body).unwrap();
+    let ctx = test_context(dir.path());
+    let read = crate::tools::read::ReadTool
+        .call(&ctx, json!({"path": "a.txt"}))
+        .await;
+    assert!(!read.is_error, "{}", read.content);
+    ctx
 }
 
 #[cfg(test)]
@@ -516,6 +473,20 @@ mod tests {
 
     fn numbered(count: usize) -> String {
         (1..=count).map(|n| format!("line{n}\n")).collect()
+    }
+
+    /// A write the read coverage must refuse; returns the refusal.
+    async fn coverage_denied(ctx: &ToolContext) -> ToolResult {
+        let denied = WriteTool
+            .call(ctx, json!({"path": "a.txt", "content": "gone\n"}))
+            .await;
+        assert!(denied.is_error, "{}", denied.content);
+        assert!(
+            denied.content.starts_with("[COVERAGE]"),
+            "{}",
+            denied.content
+        );
+        denied
     }
 
     #[tokio::test]
@@ -794,15 +765,7 @@ mod tests {
             .await;
         assert!(!read.is_error, "{}", read.content);
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("1-10"), "{}", denied.content);
         assert!(
             denied.content.contains("\"overwrite\": true"),
@@ -825,15 +788,7 @@ mod tests {
         assert!(!read.is_error, "{}", read.content);
         assert_eq!(read.details.unwrap()["end"].as_u64(), Some(150));
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("151-400"), "{}", denied.content);
         assert!(denied.content.contains("start=151"), "{}", denied.content);
         assert!(
@@ -957,15 +912,7 @@ mod tests {
             .await;
         assert!(!lock_reads(&ctx).is_fully_read(&path));
 
-        let denied = WriteTool
-            .call(&ctx, json!({"path": "a.txt", "content": "gone\n"}))
-            .await;
-        assert!(denied.is_error, "{}", denied.content);
-        assert!(
-            denied.content.starts_with("[COVERAGE]"),
-            "{}",
-            denied.content
-        );
+        let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("truncated"), "{}", denied.content);
     }
 }

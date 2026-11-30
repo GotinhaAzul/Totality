@@ -137,26 +137,21 @@ impl BgTool {
             Err(err) => return err,
         };
 
-        let gate = match ctx.security.lock() {
-            Ok(security) => security.gate(&command),
-            Err(_) => {
-                return ToolResult::err(
-                    "internal",
-                    "security state lock is poisoned; restart the session",
-                );
-            }
+        let gate = match crate::tools::security_gate(ctx, &command) {
+            Ok(gate) => gate,
+            Err(err) => return err,
         };
         if let Err(message) = gate {
             return ToolResult::err("SEC_SCOPE", message);
         }
-        if !ctx.unrestricted
+        if !ctx.policy.unrestricted
             && let Some(message) = crate::tools::git::destructive_git(&command)
         {
             return ToolResult::err("GIT_DESTRUCTIVE", message);
         }
 
         let (id, log_path) = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -187,7 +182,7 @@ impl BgTool {
             Err(err) => return log_error(err),
         };
 
-        let mut cmd = match shell_command(&command, &ctx.cwd, ctx.sandbox.as_deref()) {
+        let mut cmd = match shell_command(&command, &ctx.cwd, ctx.services.sandbox.as_deref()) {
             Ok(cmd) => cmd,
             Err(message) => return sandbox_error(&message),
         };
@@ -195,7 +190,7 @@ impl BgTool {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
-                let hint = if ctx.sandbox.is_some() {
+                let hint = if ctx.services.sandbox.is_some() {
                     "the sandbox backend failed to start the command; fix the backend or rerun with --no-sandbox"
                 } else {
                     "check that bash is installed"
@@ -222,7 +217,7 @@ impl BgTool {
 
         let started = Instant::now();
         {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -257,7 +252,7 @@ impl BgTool {
 
     fn status(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
         let wanted = optional_str(args, "id");
-        let mut registry = match ctx.bg.lock() {
+        let mut registry = match ctx.services.bg.lock() {
             Ok(registry) => registry,
             Err(_) => return poisoned(),
         };
@@ -313,7 +308,7 @@ impl BgTool {
             .clamp(1, MAX_LOG_LINES) as usize;
 
         let (log_path, running, exit_code) = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -371,7 +366,7 @@ impl BgTool {
         };
 
         let removed = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };

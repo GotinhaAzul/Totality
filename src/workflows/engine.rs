@@ -679,8 +679,89 @@ pub async fn execute(
     on_event: &mut dyn FnMut(&Event),
 ) -> RunReport {
     let redactor = crate::security::redact::Redactor::new(options.redact);
-    let mut events = Vec::new();
+    let mut run = match begin_run(spec, &options, &redactor, on_event) {
+        Ok(run) => run,
+        Err(report) => return *report,
+    };
+    if let Err(report) = run.save(on_event) {
+        return *report;
+    }
 
+    for step in &spec.steps {
+        if let Err(report) = run.step(step, executor, on_event).await {
+            return *report;
+        }
+    }
+
+    if let Err(report) = run.check_final_artifacts(on_event) {
+        return *report;
+    }
+    run.finish(on_event)
+}
+
+/// A report that stopped a phase early; the caller returns it from `execute`.
+type Stop = Box<RunReport>;
+
+/// The run's mutable state, threaded through each phase of `execute`.
+struct RunCtx<'a> {
+    spec: &'a crate::workflows::WorkflowSpec,
+    options: &'a RunOptions,
+    redactor: &'a crate::security::redact::Redactor,
+    journal: Journal,
+    facts: Facts,
+    events: Vec<Event>,
+}
+
+impl RunCtx<'_> {
+    fn emit(&mut self, on_event: &mut dyn FnMut(&Event), event: Event) {
+        push(&mut self.events, on_event, event);
+    }
+
+    /// Refresh the derived facts after the journal changed.
+    fn sync_facts(&mut self) {
+        self.facts.steps_completed = count_completed(&self.journal);
+        self.journal.facts = self.facts.clone();
+    }
+
+    /// Persist the journal, turning a write error into a failed report.
+    fn save(&mut self, on_event: &mut dyn FnMut(&Event)) -> Result<(), Stop> {
+        match save_state(&mut self.journal, self.options) {
+            Ok(()) => Ok(()),
+            Err(message) => Err(self.fail(state_failure(message), on_event)),
+        }
+    }
+
+    /// End the run with `failure`, consuming its state into the report. The
+    /// caller returns immediately, so the emptied fields are never read.
+    fn fail(&mut self, failure: WorkflowFailure, on_event: &mut dyn FnMut(&Event)) -> Stop {
+        let journal = std::mem::replace(&mut self.journal, Journal::new(&self.spec.name));
+        let events = std::mem::take(&mut self.events);
+        Box::new(fail(
+            journal,
+            events,
+            failure,
+            self.options,
+            self.redactor,
+            on_event,
+        ))
+    }
+
+    /// End the run as cancelled, consuming its state into the report.
+    fn cancel(&mut self, step: Option<String>, on_event: &mut dyn FnMut(&Event)) -> Stop {
+        let journal = std::mem::replace(&mut self.journal, Journal::new(&self.spec.name));
+        let events = std::mem::take(&mut self.events);
+        Box::new(cancel(journal, events, step, self.options, on_event))
+    }
+}
+
+/// Load or create the journal and state the run, emitting `WorkflowStarted`.
+fn begin_run<'a>(
+    spec: &'a crate::workflows::WorkflowSpec,
+    options: &'a RunOptions,
+    redactor: &'a crate::security::redact::Redactor,
+    on_event: &mut dyn FnMut(&Event),
+) -> Result<RunCtx<'a>, Stop> {
+    let mut events = Vec::new();
     let mut journal = if options.resume && options.journal_path.is_file() {
         match Journal::load(&options.journal_path) {
             Ok(journal) if journal.workflow == spec.name => journal,
@@ -697,7 +778,6 @@ pub async fn execute(
                     step: None,
                     message,
                 };
-                let mut events = events;
                 push(
                     &mut events,
                     on_event,
@@ -707,25 +787,29 @@ pub async fn execute(
                         message: redactor.redact_owned(&failure.message),
                     },
                 );
-                return RunReport {
+                return Err(Box::new(RunReport {
                     journal: Journal::new(&spec.name),
                     events,
                     failure: Some(failure),
-                };
+                }));
             }
             Err(message) => {
-                return fail(
-                    Journal::new(&spec.name),
+                let mut run = RunCtx {
+                    spec,
+                    options,
+                    redactor,
+                    journal: Journal::new(&spec.name),
+                    facts: Facts::default(),
                     events,
+                };
+                return Err(run.fail(
                     WorkflowFailure {
                         code: "workflow_state_invalid",
                         step: None,
                         message,
                     },
-                    &options,
-                    &redactor,
                     on_event,
-                );
+                ));
             }
         }
     } else {
@@ -745,8 +829,15 @@ pub async fn execute(
     facts.steps_completed = count_completed(&journal);
     journal.facts = facts.clone();
 
-    push(
-        &mut events,
+    let mut run = RunCtx {
+        spec,
+        options,
+        redactor,
+        journal,
+        facts,
+        events,
+    };
+    run.emit(
         on_event,
         Event::WorkflowStarted {
             workflow: spec.name.clone(),
@@ -754,45 +845,44 @@ pub async fn execute(
             resumed: options.resume,
         },
     );
-    if let Err(message) = save_state(&mut journal, &options) {
-        return fail(
-            journal,
-            events,
-            state_failure(message),
-            &options,
-            &redactor,
-            on_event,
-        );
-    }
+    Ok(run)
+}
 
-    for step in &spec.steps {
+impl RunCtx<'_> {
+    /// Decide whether `step` still runs, then dispatch to its approval gate or
+    /// prompt attempts. `Ok(())` means the workflow continues to the next step.
+    async fn step(
+        &mut self,
+        step: &StepSpec,
+        executor: &mut dyn StepExecutor,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> Result<(), Stop> {
         let fingerprint = step_fingerprint(step);
-        let prior = journal.step(&step.id).cloned();
+        let prior = self.journal.step(&step.id).cloned();
         let unchanged = prior
             .as_ref()
             .is_some_and(|record| record.fingerprint == fingerprint);
-        if options.resume
+        if self.options.resume
             && unchanged
             && prior.as_ref().is_some_and(|record| {
                 matches!(record.status, StepState::Completed | StepState::Skipped)
             })
         {
-            push(
-                &mut events,
+            self.emit(
                 on_event,
                 Event::StepSkipped {
                     step: step.id.clone(),
                     reason: "completed in an earlier run".into(),
                 },
             );
-            continue;
+            return Ok(());
         }
 
         // Everything that reaches this point is about to run. Mark it
         // Pending before any work so a crash during a fresh run cannot leave
         // a stale Completed record from an earlier invocation.
         {
-            let record = journal.ensure_step(&step.id);
+            let record = self.journal.ensure_step(&step.id);
             record.fingerprint = fingerprint.clone();
             record.status = StepState::Pending;
             record.detail = None;
@@ -800,157 +890,151 @@ pub async fn execute(
                 record.attempts = 0;
             }
         }
-        if let Err(message) = save_state(&mut journal, &options) {
-            return fail(
-                journal,
-                events,
-                state_failure(message),
-                &options,
-                &redactor,
-                on_event,
-            );
-        }
+        self.save(on_event)?;
 
         if step
             .when
             .as_ref()
-            .is_some_and(|condition| !condition.evaluate(&facts))
+            .is_some_and(|condition| !condition.evaluate(&self.facts))
         {
-            let record = journal.ensure_step(&step.id);
+            let record = self.journal.ensure_step(&step.id);
             record.status = StepState::Skipped;
             record.detail = Some("condition was false".into());
             record.finished_at = Some(now());
-            facts.steps_completed = count_completed(&journal);
-            journal.facts = facts.clone();
-            if let Err(message) = save_state(&mut journal, &options) {
-                return fail(
-                    journal,
-                    events,
-                    state_failure(message),
-                    &options,
-                    &redactor,
-                    on_event,
-                );
-            }
-            push(
-                &mut events,
+            self.sync_facts();
+            self.save(on_event)?;
+            self.emit(
                 on_event,
                 Event::StepSkipped {
                     step: step.id.clone(),
                     reason: "condition was false".into(),
                 },
             );
-            continue;
+            return Ok(());
         }
 
         if step.is_approval() {
-            let message = step.message.clone().unwrap_or_default();
-            push(
-                &mut events,
-                on_event,
-                Event::ApprovalRequested {
-                    step: step.id.clone(),
-                    message: message.clone(),
-                },
-            );
-            let decision = executor.approve(step).await;
-            journal.approvals.push(ApprovalRecord {
+            return self.approval_step(step, executor, on_event).await;
+        }
+        self.prompt_step(step, executor, on_event, fingerprint, prior, unchanged)
+            .await
+    }
+
+    /// Record one approval decision and settle the step from it.
+    async fn approval_step(
+        &mut self,
+        step: &StepSpec,
+        executor: &mut dyn StepExecutor,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> Result<(), Stop> {
+        let message = step.message.clone().unwrap_or_default();
+        self.emit(
+            on_event,
+            Event::ApprovalRequested {
+                step: step.id.clone(),
+                message: message.clone(),
+            },
+        );
+        let decision = executor.approve(step).await;
+        self.journal.approvals.push(ApprovalRecord {
+            step: step.id.clone(),
+            decision,
+            at: now(),
+        });
+        self.emit(
+            on_event,
+            Event::ApprovalRecorded {
                 step: step.id.clone(),
                 decision,
-                at: now(),
-            });
-            push(
-                &mut events,
+            },
+        );
+        match decision {
+            Approval::Accepted => self.approval_accepted(step, on_event),
+            Approval::Denied => Err(self.approval_denied(step, message, on_event)),
+            Approval::Cancelled => {
+                let record = self.journal.ensure_step(&step.id);
+                record.status = StepState::Pending;
+                record.detail = Some("cancelled".into());
+                Err(self.cancel(Some(step.id.clone()), on_event))
+            }
+        }
+    }
+
+    fn approval_accepted(
+        &mut self,
+        step: &StepSpec,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> Result<(), Stop> {
+        if let Some(reason) = missing_artifacts(&step.artifacts, &self.options.cwd) {
+            let record = self.journal.ensure_step(&step.id);
+            record.status = StepState::Failed;
+            record.attempts = 1;
+            record.detail = Some("accepted, but an artifact is missing".into());
+            record.finished_at = Some(now());
+            self.journal.facts = self.facts.clone();
+            return Err(self.fail(
+                WorkflowFailure {
+                    code: "workflow_artifact_missing",
+                    step: Some(step.id.clone()),
+                    message: reason,
+                },
                 on_event,
-                Event::ApprovalRecorded {
-                    step: step.id.clone(),
-                    decision,
+            ));
+        }
+        for artifact in &step.artifacts {
+            self.emit(
+                on_event,
+                Event::ArtifactChecked {
+                    artifact: artifact.clone(),
+                    ok: true,
                 },
             );
-            match decision {
-                Approval::Accepted => {
-                    if let Some(reason) = missing_artifacts(&step.artifacts, &options.cwd) {
-                        let record = journal.ensure_step(&step.id);
-                        record.status = StepState::Failed;
-                        record.attempts = 1;
-                        record.detail = Some("accepted, but an artifact is missing".into());
-                        record.finished_at = Some(now());
-                        journal.facts = facts.clone();
-                        return fail(
-                            journal,
-                            events,
-                            WorkflowFailure {
-                                code: "workflow_artifact_missing",
-                                step: Some(step.id.clone()),
-                                message: reason,
-                            },
-                            &options,
-                            &redactor,
-                            on_event,
-                        );
-                    }
-                    for artifact in &step.artifacts {
-                        push(
-                            &mut events,
-                            on_event,
-                            Event::ArtifactChecked {
-                                artifact: artifact.clone(),
-                                ok: true,
-                            },
-                        );
-                    }
-                    let record = journal.ensure_step(&step.id);
-                    record.status = StepState::Completed;
-                    record.attempts = 1;
-                    record.detail = Some("accepted".into());
-                    record.finished_at = Some(now());
-                    facts.steps_completed = count_completed(&journal);
-                    journal.facts = facts.clone();
-                    if let Err(message) = save_state(&mut journal, &options) {
-                        return fail(
-                            journal,
-                            events,
-                            state_failure(message),
-                            &options,
-                            &redactor,
-                            on_event,
-                        );
-                    }
-                }
-                Approval::Denied => {
-                    let record = journal.ensure_step(&step.id);
-                    record.status = StepState::Failed;
-                    record.attempts = 1;
-                    record.detail = Some("denied".into());
-                    record.finished_at = Some(now());
-                    journal.facts = facts.clone();
-                    return fail(
-                        journal,
-                        events,
-                        WorkflowFailure {
-                            code: "workflow_approval_denied",
-                            step: Some(step.id.clone()),
-                            message: message.clone(),
-                        },
-                        &options,
-                        &redactor,
-                        on_event,
-                    );
-                }
-                Approval::Cancelled => {
-                    let record = journal.ensure_step(&step.id);
-                    record.status = StepState::Pending;
-                    record.detail = Some("cancelled".into());
-                    return cancel(journal, events, Some(step.id.clone()), &options, on_event);
-                }
-            }
-            continue;
         }
+        let record = self.journal.ensure_step(&step.id);
+        record.status = StepState::Completed;
+        record.attempts = 1;
+        record.detail = Some("accepted".into());
+        record.finished_at = Some(now());
+        self.sync_facts();
+        self.save(on_event)
+    }
 
+    fn approval_denied(
+        &mut self,
+        step: &StepSpec,
+        message: String,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> Stop {
+        let record = self.journal.ensure_step(&step.id);
+        record.status = StepState::Failed;
+        record.attempts = 1;
+        record.detail = Some("denied".into());
+        record.finished_at = Some(now());
+        self.journal.facts = self.facts.clone();
+        self.fail(
+            WorkflowFailure {
+                code: "workflow_approval_denied",
+                step: Some(step.id.clone()),
+                message,
+            },
+            on_event,
+        )
+    }
+
+    /// Run a prompt step's attempts, retrying while the budget allows.
+    async fn prompt_step(
+        &mut self,
+        step: &StepSpec,
+        executor: &mut dyn StepExecutor,
+        on_event: &mut dyn FnMut(&Event),
+        fingerprint: String,
+        prior: Option<StepRecord>,
+        unchanged: bool,
+    ) -> Result<(), Stop> {
         // A step left Pending by a crash continues its budget. A Failed step
         // is only resumed by a human `--resume`, which starts a fresh budget
         // for this invocation; the journal keeps the cumulative attempt count.
-        let mut attempt = if options.resume
+        let mut attempt = if self.options.resume
             && unchanged
             && prior
                 .as_ref()
@@ -961,13 +1045,11 @@ pub async fn execute(
             0
         };
         if attempt > step.retry {
-            let record = journal.ensure_step(&step.id);
+            let record = self.journal.ensure_step(&step.id);
             record.status = StepState::Failed;
             record.finished_at = Some(now());
-            journal.facts = facts.clone();
-            return fail(
-                journal,
-                events,
+            self.journal.facts = self.facts.clone();
+            return Err(self.fail(
                 WorkflowFailure {
                     code: "workflow_step_failed",
                     step: Some(step.id.clone()),
@@ -976,17 +1058,14 @@ pub async fn execute(
                         if attempt == 1 { "" } else { "s" }
                     ),
                 },
-                &options,
-                &redactor,
                 on_event,
-            );
+            ));
         }
 
         let mut previous: Option<String> = None;
         loop {
             attempt += 1;
-            push(
-                &mut events,
+            self.emit(
                 on_event,
                 Event::StepStarted {
                     step: step.id.clone(),
@@ -994,44 +1073,20 @@ pub async fn execute(
                 },
             );
             {
-                let record = journal.ensure_step(&step.id);
+                let record = self.journal.ensure_step(&step.id);
                 record.attempts = record.attempts.saturating_add(1);
                 record.fingerprint = fingerprint.clone();
             }
-            if let Err(message) = save_state(&mut journal, &options) {
-                return fail(
-                    journal,
-                    events,
-                    state_failure(message),
-                    &options,
-                    &redactor,
-                    on_event,
-                );
-            }
+            self.save(on_event)?;
 
             let report = executor.prompt(step, attempt, previous.as_deref()).await;
-            facts = report.facts.clone();
-            facts.steps_completed = count_completed(&journal);
+            self.facts = report.facts.clone();
+            self.sync_facts();
 
-            let unmet = match &report.status {
-                StepStatus::Cancelled => {
-                    return cancel(journal, events, Some(step.id.clone()), &options, on_event);
-                }
-                StepStatus::Failed { code, message } => Some(format!("{code}: {message}")),
-                StepStatus::Succeeded => requirement_failure(step, &report, &options.cwd),
-            };
-
-            let artifact_failure = if unmet.is_none() {
-                missing_artifacts(&step.artifacts, &options.cwd)
-            } else {
-                None
-            };
-
-            match (unmet, artifact_failure) {
-                (None, None) => {
+            match attempt_outcome(step, &report, &self.options.cwd) {
+                AttemptOutcome::Succeeded => {
                     for artifact in &step.artifacts {
-                        push(
-                            &mut events,
+                        self.emit(
                             on_event,
                             Event::ArtifactChecked {
                                 artifact: artifact.clone(),
@@ -1039,42 +1094,30 @@ pub async fn execute(
                             },
                         );
                     }
-                    let record = journal.ensure_step(&step.id);
+                    let record = self.journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
                     record.detail = report
                         .detail
                         .as_deref()
-                        .map(|detail| redactor.redact_owned(detail));
+                        .map(|detail| self.redactor.redact_owned(detail));
                     record.finished_at = Some(now());
-                    facts.steps_completed = count_completed(&journal);
-                    journal.facts = facts.clone();
-                    if let Err(message) = save_state(&mut journal, &options) {
-                        return fail(
-                            journal,
-                            events,
-                            state_failure(message),
-                            &options,
-                            &redactor,
-                            on_event,
-                        );
-                    }
-                    push(
-                        &mut events,
+                    self.sync_facts();
+                    self.save(on_event)?;
+                    self.emit(
                         on_event,
                         Event::StepSucceeded {
                             step: step.id.clone(),
                             attempts: attempt,
                         },
                     );
-                    break;
+                    return Ok(());
                 }
-                (unmet, artifact) => {
-                    let reason = unmet
-                        .or(artifact)
-                        .unwrap_or_else(|| "step requirement unmet".into());
+                AttemptOutcome::Cancelled => {
+                    return Err(self.cancel(Some(step.id.clone()), on_event));
+                }
+                AttemptOutcome::Unmet(reason) => {
                     if attempt < step.retry + 1 {
-                        push(
-                            &mut events,
+                        self.emit(
                             on_event,
                             Event::StepRetry {
                                 step: step.id.clone(),
@@ -1085,63 +1128,82 @@ pub async fn execute(
                         previous = Some(reason);
                         continue;
                     }
-                    let record = journal.ensure_step(&step.id);
+                    let record = self.journal.ensure_step(&step.id);
                     record.status = StepState::Failed;
-                    record.detail = Some(redactor.redact_owned(&reason));
+                    record.detail = Some(self.redactor.redact_owned(&reason));
                     record.finished_at = Some(now());
-                    journal.facts = facts.clone();
-                    return fail(
-                        journal,
-                        events,
+                    self.journal.facts = self.facts.clone();
+                    return Err(self.fail(
                         WorkflowFailure {
                             code: "workflow_step_failed",
                             step: Some(step.id.clone()),
                             message: reason,
                         },
-                        &options,
-                        &redactor,
                         on_event,
-                    );
+                    ));
                 }
             }
         }
     }
 
-    // Every artifact that belongs to a completed step must still exist, and
-    // top-level artifacts are checked last. A later step cannot delete an
-    // earlier step's declared output and still report success.
-    let mut required: Vec<String> = spec.artifacts.clone();
-    for step in &spec.steps {
-        if journal
-            .step(&step.id)
-            .is_some_and(|record| record.status == StepState::Completed)
-        {
-            required.extend(step.artifacts.iter().cloned());
+    /// Check every artifact after the last step, reopening the owner of a
+    /// missing one so `--resume` can recreate it.
+    fn check_final_artifacts(&mut self, on_event: &mut dyn FnMut(&Event)) -> Result<(), Stop> {
+        // Every artifact that belongs to a completed step must still exist,
+        // and top-level artifacts are checked last. A later step cannot
+        // delete an earlier step's declared output and still report success.
+        let required = self.required_artifacts();
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|artifact| !artifact_ok(&self.options.cwd, artifact))
+            .cloned()
+            .collect();
+        for artifact in &required {
+            self.emit(
+                on_event,
+                Event::ArtifactChecked {
+                    artifact: artifact.clone(),
+                    ok: artifact_ok(&self.options.cwd, artifact),
+                },
+            );
         }
-    }
-    let mut seen = std::collections::HashSet::new();
-    required.retain(|artifact| seen.insert(artifact.clone()));
-    let missing: Vec<&String> = required
-        .iter()
-        .filter(|artifact| !artifact_ok(&options.cwd, artifact))
-        .collect();
-    for artifact in &required {
-        push(
-            &mut events,
-            on_event,
-            Event::ArtifactChecked {
-                artifact: artifact.clone(),
-                ok: artifact_ok(&options.cwd, artifact),
-            },
-        );
-    }
-    if !missing.is_empty() {
+        if missing.is_empty() {
+            return Ok(());
+        }
+
         // The steps are recorded as completed, so a plain resume would skip
-        // them and fail this same check again. Reopen the step that owns each
-        // missing artifact (or the last completed prompt step for a top-level
-        // artifact) so `--resume` can recreate it.
+        // them and fail this same check again. Reopen each owner instead.
+        self.reopen_artifact_owners(&missing);
+        let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+        Err(self.fail(
+            WorkflowFailure {
+                code: "workflow_artifact_missing",
+                step: None,
+                message: format!("declared artifacts missing or empty: {}", names.join(", ")),
+            },
+            on_event,
+        ))
+    }
+
+    fn required_artifacts(&self) -> Vec<String> {
+        let mut required = self.spec.artifacts.clone();
+        for step in &self.spec.steps {
+            if self
+                .journal
+                .step(&step.id)
+                .is_some_and(|record| record.status == StepState::Completed)
+            {
+                required.extend(step.artifacts.iter().cloned());
+            }
+        }
+        let mut seen = HashSet::new();
+        required.retain(|artifact| seen.insert(artifact.clone()));
+        required
+    }
+
+    fn reopen_artifact_owners(&mut self, missing: &[String]) {
         let mut owners: HashMap<String, Vec<String>> = HashMap::new();
-        for step in &spec.steps {
+        for step in &self.spec.steps {
             // An approval gate cannot recreate a file; reopen the prompt step
             // that can.
             if step.is_approval() {
@@ -1155,7 +1217,7 @@ pub async fn execute(
             }
         }
         let mut reopen: Vec<String> = Vec::new();
-        for artifact in &missing {
+        for artifact in missing {
             if let Some(ids) = owners.get(artifact.as_str()) {
                 for id in ids {
                     if !reopen.contains(id) {
@@ -1165,9 +1227,10 @@ pub async fn execute(
             }
         }
         if reopen.is_empty()
-            && let Some(step) = spec.steps.iter().rev().find(|step| {
+            && let Some(step) = self.spec.steps.iter().rev().find(|step| {
                 !step.is_approval()
-                    && journal
+                    && self
+                        .journal
                         .step(&step.id)
                         .is_some_and(|record| record.status == StepState::Completed)
             })
@@ -1175,7 +1238,7 @@ pub async fn execute(
             reopen.push(step.id.clone());
         }
         for id in &reopen {
-            let record = journal.ensure_step(id);
+            let record = self.journal.ensure_step(id);
             if record.status == StepState::Completed {
                 record.status = StepState::Pending;
                 record.attempts = 0;
@@ -1184,46 +1247,51 @@ pub async fn execute(
                 record.finished_at = None;
             }
         }
-        facts.steps_completed = count_completed(&journal);
-        journal.facts = facts.clone();
-        let names: Vec<&str> = missing.iter().map(|name| name.as_str()).collect();
-        return fail(
-            journal,
-            events,
-            WorkflowFailure {
-                code: "workflow_artifact_missing",
-                step: None,
-                message: format!("declared artifacts missing or empty: {}", names.join(", ")),
-            },
-            &options,
-            &redactor,
-            on_event,
-        );
+        self.sync_facts();
     }
 
-    journal.status = RunState::Completed;
-    journal.facts = facts;
-    if let Err(message) = save_state(&mut journal, &options) {
-        return fail(
-            journal,
-            events,
-            state_failure(message),
-            &options,
-            &redactor,
+    fn finish(mut self, on_event: &mut dyn FnMut(&Event)) -> RunReport {
+        self.journal.status = RunState::Completed;
+        self.journal.facts = self.facts.clone();
+        if let Err(report) = self.save(on_event) {
+            return *report;
+        }
+        self.emit(
             on_event,
+            Event::WorkflowFinished {
+                status: RunState::Completed,
+            },
         );
+        RunReport {
+            journal: self.journal,
+            events: self.events,
+            failure: None,
+        }
     }
-    push(
-        &mut events,
-        on_event,
-        Event::WorkflowFinished {
-            status: RunState::Completed,
-        },
-    );
-    RunReport {
-        journal,
-        events,
-        failure: None,
+}
+
+/// What one prompt attempt came to.
+enum AttemptOutcome {
+    Succeeded,
+    Cancelled,
+    /// The failure that blocks completion and, when retries remain, the reason
+    /// fed to the next attempt.
+    Unmet(String),
+}
+
+fn attempt_outcome(step: &StepSpec, report: &StepReport, cwd: &Path) -> AttemptOutcome {
+    match &report.status {
+        StepStatus::Cancelled => AttemptOutcome::Cancelled,
+        StepStatus::Failed { code, message } => AttemptOutcome::Unmet(format!("{code}: {message}")),
+        StepStatus::Succeeded => {
+            if let Some(reason) = requirement_failure(step, report, cwd) {
+                return AttemptOutcome::Unmet(reason);
+            }
+            match missing_artifacts(&step.artifacts, cwd) {
+                Some(reason) => AttemptOutcome::Unmet(reason),
+                None => AttemptOutcome::Succeeded,
+            }
+        }
     }
 }
 
@@ -1653,6 +1721,17 @@ mod tests {
         }
     }
 
+    /// Run `spec` against `fake`, journaling to `path` under `dir`.
+    async fn run(
+        spec: &WorkflowSpec,
+        path: PathBuf,
+        dir: &Path,
+        resume: bool,
+        fake: &mut Fake,
+    ) -> RunReport {
+        execute(spec, options(path, dir, resume), fake, &mut |_| {}).await
+    }
+
     #[tokio::test]
     async fn a_failing_required_step_ends_the_workflow_and_names_it() {
         let (dir, path) = temp_journal();
@@ -1681,13 +1760,7 @@ mod tests {
             )],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_step_failed");
         assert_eq!(failure.step.as_deref(), Some("reproduce"));
@@ -1707,13 +1780,7 @@ mod tests {
             vec![],
         );
         let spec = spec(vec![prompt_step("test", 2, Requirement::None)], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(fake.calls.len(), 3);
         assert_eq!(
@@ -1743,13 +1810,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert_eq!(fake.calls.len(), 3);
         assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
     }
@@ -1765,13 +1826,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
         assert_eq!(fake.approval_calls, vec!["push"]);
         let journal = Journal::load(&path).unwrap();
@@ -1781,13 +1836,7 @@ mod tests {
 
         let (dir, path) = temp_journal();
         let mut fake = Fake::new(vec![], vec![Approval::Denied]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_approval_denied");
         assert_eq!(failure.step.as_deref(), Some("push"));
@@ -1804,13 +1853,7 @@ mod tests {
             vec![prompt_step("work", 0, Requirement::None)],
             vec!["out/report.md".into()],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_artifact_missing");
         assert!(failure.message.contains("out/report.md"));
@@ -1821,24 +1864,12 @@ mod tests {
         std::fs::write(dir.path().join("out/report.md"), "").unwrap();
         let (_, path) = temp_journal();
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_artifact_missing");
 
         std::fs::write(dir.path().join("out/report.md"), "done\n").unwrap();
         let (_, path) = temp_journal();
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
     }
 
@@ -1860,13 +1891,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
         assert_eq!(
             fake.calls
@@ -1877,13 +1902,7 @@ mod tests {
         );
 
         let mut fake = Fake::new(vec![StepReport::succeeded(Facts::default())], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2018,13 +2037,7 @@ mod tests {
         other.save(&path).unwrap();
         let mut fake = Fake::new(vec![], vec![]);
         let spec = spec(vec![prompt_step("one", 0, Requirement::None)], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_state_mismatch");
         let untouched = Journal::load(&path).unwrap();
         assert_eq!(untouched.workflow, "other");
@@ -2045,13 +2058,7 @@ mod tests {
             vec![],
         );
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2072,13 +2079,7 @@ mod tests {
         let first = approval_step("push");
         let workflow = spec(vec![first.clone()], vec![]);
         let mut fake = Fake::new(vec![], vec![Approval::Accepted]);
-        let report = execute(
-            &workflow,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&workflow, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
 
         // Same id, different question: the gate must be asked again.
@@ -2086,13 +2087,7 @@ mod tests {
         changed.message = Some("Push to production?".into());
         let workflow = spec(vec![changed], vec![]);
         let mut fake = Fake::new(vec![], vec![Approval::Denied]);
-        let report = execute(
-            &workflow,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&workflow, path.clone(), dir.path(), true, &mut fake).await;
         assert_eq!(fake.approval_calls, vec!["push"]);
         assert_eq!(report.failure.unwrap().code, "workflow_approval_denied");
         assert_eq!(Journal::load(&path).unwrap().approvals.len(), 2);
@@ -2111,13 +2106,7 @@ mod tests {
         }
         journal.save(&path).unwrap();
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec(vec![step], vec![]),
-            options(path, dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec(vec![step], vec![]), path, dir.path(), true, &mut fake).await;
         assert!(fake.calls.is_empty(), "the budget is already exhausted");
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_step_failed");
@@ -2141,13 +2130,7 @@ mod tests {
         });
         // The first step's artifact check passes; the second prompt attempt
         // removes it before the final check.
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_artifact_missing");
         assert!(failure.message.contains("out.txt"));
@@ -2162,13 +2145,7 @@ mod tests {
             content: "recreated\n".into(),
             at: 1,
         });
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2186,11 +2163,12 @@ mod tests {
         let mut gate = approval_step("push");
         gate.artifacts = vec!["out/report.md".into()];
         let mut fake = Fake::new(vec![], vec![Approval::Accepted]);
-        let report = execute(
+        let report = run(
             &spec(vec![gate], vec![]),
-            options(path, dir.path(), false),
+            path,
+            dir.path(),
+            false,
             &mut fake,
-            &mut |_| {},
         )
         .await;
         let failure = report.failure.unwrap();

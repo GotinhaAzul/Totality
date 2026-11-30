@@ -449,14 +449,9 @@ fn start(ctx: &ToolContext, args: &Value) -> ToolResult {
         );
     };
     let mut state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
@@ -489,14 +484,9 @@ fn done(ctx: &ToolContext, args: &Value) -> ToolResult {
         .map(|note| note.trim().to_string())
         .filter(|note| !note.is_empty());
     let mut state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
@@ -552,14 +542,9 @@ fn done(ctx: &ToolContext, args: &Value) -> ToolResult {
 
 fn list(ctx: &ToolContext) -> ToolResult {
     let state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
@@ -574,14 +559,10 @@ fn list(ctx: &ToolContext) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::VerifyConfig;
-    use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{ArtifactStore, CustomData, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker};
+
+    use crate::session::CustomData;
+
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
-    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn task_numbers_name_tasks_by_position() {
@@ -603,48 +584,8 @@ mod tests {
 
     fn test_ctx() -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cwd = dir.path().to_path_buf();
-        let paths = Paths {
-            config_dir: cwd.join(".config"),
-            data_dir: cwd.join(".data"),
-            cwd: cwd.clone(),
-            project_id: "test".into(),
-            sessions_dir_override: None,
-            home_dir: None,
-        };
-        let header = SessionData {
-            cwd: cwd.display().to_string(),
-            endpoint: "test".into(),
-            model: "test".into(),
-            profile: "test".into(),
-            app: "test".into(),
-            redact: true,
-            context: None,
-            permissions: None,
-        };
-        let session = Session::create(&paths, header, true).expect("session");
-        let ctx = ToolContext {
-            cwd,
-            path_jail: true,
-            session: Arc::new(Mutex::new(session)),
-            artifacts: Arc::new(ArtifactStore::ephemeral()),
-            cancel: CancellationToken::new(),
-            trust: true,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-        };
+        let mut ctx = crate::tools::test_session_context(dir.path().to_path_buf());
+        ctx.policy.trust = true;
         (dir, ctx)
     }
 

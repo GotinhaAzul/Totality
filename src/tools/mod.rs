@@ -155,7 +155,7 @@ impl ToolResult {
         if self.is_error || crate::tools::hunk::capturing() {
             return self;
         }
-        let Some(verdict) = ctx.lsp.check_edit(ctx, path, &snapshot).await else {
+        let Some(verdict) = ctx.services.lsp.check_edit(ctx, path, &snapshot).await else {
             return self;
         };
         if let Some(regression) = verdict.regression {
@@ -172,35 +172,28 @@ impl ToolResult {
     }
 }
 
-/// Everything a tool may touch. Cloning is cheap; fields are shared.
-#[derive(Clone)]
-pub struct ToolContext {
-    pub cwd: PathBuf,
-    pub path_jail: bool,
-    pub session: SessionHandle,
-    pub artifacts: Arc<ArtifactStore>,
-    pub cancel: CancellationToken,
-    pub trust: bool,
-    pub verify: VerifyConfig,
-    pub profile: String,
-    /// The active model profile's edit format. `read` annotates and `patch`
-    /// accepts anchors only in [`crate::config::EditMode::Hash`].
-    pub edit_mode: crate::config::EditMode,
-    /// Packs active in this context; used to keep the skill index focused.
-    pub packs: Vec<String>,
-    pub reads: Arc<Mutex<ReadTracker>>,
-    pub bg: Arc<Mutex<bg::BgRegistry>>,
-    pub security: Arc<Mutex<SecurityState>>,
-    pub paths: Paths,
+/// Long-lived service handles shared by every tool call in a session.
+#[derive(Clone, Default)]
+pub struct Services {
     /// Shared language-server clients used by `lsp` and post-edit diagnostics.
     pub lsp: Arc<lsp::LspService>,
+    pub bg: Arc<Mutex<bg::BgRegistry>>,
     /// OS sandbox for `bash` and `bg`. `None` means unsandboxed.
     pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
     /// How images reach the model; `read` uses it for image files.
     pub vision: Arc<crate::media::VisionSettings>,
-    /// Result caps for this turn. Tools that size their own output fit it
-    /// within [`crate::context::ResultCaps::tool_budget`].
-    pub caps: crate::context::ResultCaps,
+    pub reads: Arc<Mutex<ReadTracker>>,
+    pub security: Arc<Mutex<SecurityState>>,
+}
+
+/// Config-derived switches that shape how tools behave for a turn.
+#[derive(Clone, Default)]
+pub struct ToolPolicy {
+    pub trust: bool,
+    pub verify: VerifyConfig,
+    /// The active model profile's edit format. `read` annotates and `patch`
+    /// accepts anchors only in [`crate::config::EditMode::Hash`].
+    pub edit_mode: crate::config::EditMode,
     /// Format edited content with the project's formatter (`[format] on_edit`).
     pub format_on_edit: bool,
     /// The `yolo` permission mode is active: `bash` and `bg` skip the
@@ -208,7 +201,53 @@ pub struct ToolContext {
     pub unrestricted: bool,
 }
 
+/// Everything a tool may touch. Cloning is cheap; fields are shared.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub path_jail: bool,
+    pub paths: Paths,
+    pub session: SessionHandle,
+    pub artifacts: Arc<ArtifactStore>,
+    pub cancel: CancellationToken,
+    /// Result caps for this turn. Tools that size their own output fit it
+    /// within [`crate::context::ResultCaps::tool_budget`].
+    pub caps: crate::context::ResultCaps,
+    /// Packs active in this context; used to keep the skill index focused.
+    pub packs: Vec<String>,
+    pub services: Services,
+    pub policy: ToolPolicy,
+}
+
 impl ToolContext {
+    /// A test fixture context rooted at `cwd` that shares `session`.
+    ///
+    /// Defaults match the common test literals: the path jail is on, no packs
+    /// or caps, and services and policy are fresh. Callers override the
+    /// fields their fixture customizes.
+    pub fn for_dir(cwd: PathBuf, session: SessionHandle) -> Self {
+        let paths = Paths {
+            config_dir: cwd.join(".tot-config"),
+            data_dir: cwd.join(".tot-data"),
+            cwd: cwd.clone(),
+            project_id: "test".into(),
+            sessions_dir_override: None,
+            home_dir: None,
+        };
+        Self {
+            cwd,
+            path_jail: true,
+            paths,
+            session,
+            artifacts: Arc::new(ArtifactStore::ephemeral()),
+            cancel: CancellationToken::new(),
+            caps: Default::default(),
+            packs: Vec::new(),
+            services: Services::default(),
+            policy: ToolPolicy::default(),
+        }
+    }
+
     /// Resolve a path against the working directory and enforce the jail.
     pub fn resolve(&self, path: &str) -> Result<PathBuf, ToolResult> {
         if path.trim().is_empty() {
@@ -258,6 +297,85 @@ impl ToolContext {
 }
 
 /// Lexically normalize `.` and `..` without touching the filesystem.
+/// Lock the security state, or report the prescriptive error.
+pub(crate) fn lock_security(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::security::SecurityState>, ToolResult> {
+    ctx.services
+        .security
+        .lock()
+        .map_err(|_| ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot"))
+}
+
+/// Why the policy gate in the security state refuses `command`, if it does.
+pub(crate) fn security_gate(
+    ctx: &ToolContext,
+    command: &str,
+) -> Result<Result<(), String>, ToolResult> {
+    let security = ctx.services.security.lock().map_err(|_| {
+        ToolResult::err(
+            "internal",
+            "security state lock is poisoned; restart the session",
+        )
+    })?;
+    Ok(security.gate(command))
+}
+
+/// Lock the session, or return the prescriptive error when the lock was
+/// poisoned by a panicking holder.
+pub(crate) fn lock_session(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::session::Session>, ToolResult> {
+    ctx.session.lock().map_err(|_| {
+        ToolResult::err(
+            "session_lock",
+            "session lock is poisoned; restart the harness",
+        )
+    })
+}
+
+/// Run an editing tool's body and attach the LSP diagnostics its before-edit
+/// snapshot asked for.
+pub(crate) async fn run_edit(
+    ctx: &ToolContext,
+    args: &Value,
+    raw: Option<String>,
+    run: fn(&ToolContext, &Value) -> Result<ToolResult, ToolResult>,
+) -> ToolResult {
+    let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
+    let snapshot = match &resolved {
+        Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
+        None => crate::tools::lsp::EditSnapshot::default(),
+    };
+    let result = match run(ctx, args) {
+        Ok(result) => result,
+        Err(err) => return err,
+    };
+    match resolved {
+        Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
+        None => result,
+    }
+}
+
+/// The next walked entry that is a file, skipping walk errors and
+/// directories.
+pub(crate) fn file_entry(
+    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+) -> Option<ignore::DirEntry> {
+    let entry = entry.ok()?;
+    entry.file_type().filter(|kind| kind.is_file())?;
+    Some(entry)
+}
+
+/// The parenthetical notes an edit reports: how the anchor was located and
+/// which formatter touched the file.
+pub(crate) fn edit_notes(located: Option<&str>, formatted_by: Option<&str>) -> String {
+    located.map(|how| format!("; {how}")).unwrap_or_default()
+        + &formatted_by
+            .map(|by| format!("; formatted by {by}"))
+            .unwrap_or_default()
+}
+
 pub fn normalize(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -273,6 +391,81 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The session header the tool test fixtures share.
+#[cfg(test)]
+pub(crate) fn test_header(cwd: &std::path::Path) -> crate::session::SessionData {
+    crate::session::SessionData {
+        cwd: cwd.display().to_string(),
+        endpoint: "test".into(),
+        model: "test".into(),
+        profile: "test".into(),
+        app: "test".into(),
+        redact: true,
+        context: None,
+        permissions: None,
+    }
+}
+
+/// A test fixture context rooted at `cwd` with an in-memory session and a
+/// `Paths` layout under `.config`/`.data`. Callers adjust the policy fields
+/// their fixture customizes.
+#[cfg(test)]
+pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::session::Session;
+
+    let paths = Paths {
+        config_dir: cwd.join(".config"),
+        data_dir: cwd.join(".data"),
+        cwd: cwd.clone(),
+        project_id: "test".into(),
+        sessions_dir_override: None,
+        home_dir: None,
+    };
+    let session = Session::create(&paths, test_header(&cwd), true).expect("session");
+    let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
+    ctx.paths = paths;
+    ctx
+}
+
+/// A test fixture context with a loaded security engagement, used by the
+/// security-facing tool tests.
+#[cfg(test)]
+pub(crate) fn security_test_context(dir: &std::path::Path) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::security::SecurityState;
+    use crate::session::Session;
+
+    let mut paths = Paths::discover(dir).unwrap();
+    paths.data_dir = dir.join("data");
+    paths.config_dir = dir.join("config");
+    paths.ensure_dirs().unwrap();
+    let session = Session::create(&paths, test_header(&paths.cwd), true).unwrap();
+    let artifacts = session.artifacts.clone();
+    let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
+    let mut ctx = ToolContext::for_dir(paths.cwd.clone(), Arc::new(Mutex::new(session)));
+    ctx.path_jail = false;
+    ctx.artifacts = artifacts;
+    ctx.paths = paths;
+    ctx.services.security = Arc::new(Mutex::new(security));
+    ctx
+}
+
+/// Feed one scanner report for `example.com` into the engagement's surface
+/// inventory.
+#[cfg(test)]
+pub(crate) fn ingest_scan(ctx: &ToolContext, command: &str, report: &str) {
+    use crate::security::scope::Scope;
+
+    let mut state = ctx.services.security.lock().unwrap();
+    let engagement = state.ensure_engagement(&ctx.paths).unwrap();
+    let mut scope = Scope::default();
+    scope.add("example.com").unwrap();
+    engagement.surface.ingest(command, report, &scope, "e1");
 }
 
 /// An inclusive 1-based line span.
@@ -546,13 +739,6 @@ pub struct ToolRegistry {
     repo: Arc<repo_map::RepoIndex>,
 }
 
-/// What a profile selects, plus compatibility warnings for names that are now
-/// an argument of another tool.
-pub struct Selection {
-    pub tools: Vec<Arc<dyn Tool>>,
-    pub warnings: Vec<String>,
-}
-
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -643,23 +829,17 @@ impl ToolRegistry {
         external: &[Arc<dyn Tool>],
     ) -> Result<Vec<Arc<dyn Tool>>, String> {
         self.select_for(profile, EditMode::Text, external)
-            .map(|selection| selection.tools)
     }
 
     /// Resolve packs plus explicit tool names. Unknown names are errors that
     /// name the available tools. `edit_mode` decides whether `patch` (the
-    /// hash-anchored editor) joins the surface.
-    ///
-    /// A profile that still lists `test`, or `patch` in text mode, loads with
-    /// a deprecation warning that names the replacement: `verify` with a
-    /// `path`/`test` target, and `edit` with `occurrence`.
+    /// hash-anchored editor) joins through its pack; naming it always does.
     pub fn select_for(
         &self,
         profile: &ProfileConfig,
         edit_mode: EditMode,
         external: &[Arc<dyn Tool>],
-    ) -> Result<Selection, String> {
-        let mut warnings: Vec<String> = Vec::new();
+    ) -> Result<Vec<Arc<dyn Tool>>, String> {
         let mut packs = Vec::new();
         for pack in &profile.packs {
             let pack = match pack.as_str() {
@@ -687,23 +867,6 @@ impl ToolRegistry {
             }
         }
         for name in &profile.tools {
-            let name = match name.as_str() {
-                "test" => {
-                    warnings.push(
-                        "tool `test` is deprecated; it is now `verify` with \"path\" or \"test\" for one file or test"
-                            .to_string(),
-                    );
-                    "verify"
-                }
-                "patch" if edit_mode != EditMode::Hash => {
-                    warnings.push(
-                        "tool `patch` is deprecated in text edit mode; use `edit` (pass \"occurrence\" to replace the nth match). `patch` stays available in hash edit mode"
-                            .to_string(),
-                    );
-                    "edit"
-                }
-                other => other,
-            };
             let found = self
                 .get(name)
                 .or_else(|| external.iter().find(|tool| tool.name() == name).cloned());
@@ -723,10 +886,7 @@ impl ToolRegistry {
                 }
             }
         }
-        Ok(Selection {
-            tools: selected,
-            warnings,
-        })
+        Ok(selected)
     }
 
     pub fn specs(tools: &[Arc<dyn Tool>]) -> Vec<ToolSpec> {
@@ -1112,34 +1272,26 @@ mod tests {
         let text = registry
             .select_for(&profile, EditMode::Text, &[])
             .expect("text selection");
-        let names: Vec<&str> = text.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = text.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"edit"));
         assert!(!names.contains(&"patch"), "{names:?}");
         assert!(!names.contains(&"test"), "{names:?}");
-        assert!(text.warnings.is_empty());
 
         let hash = registry
             .select_for(&profile, EditMode::Hash, &[])
             .expect("hash selection");
-        let names: Vec<&str> = hash.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = hash.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"patch"), "{names:?}");
         assert!(names.contains(&"edit"), "{names:?}");
         assert!(!names.contains(&"test"), "{names:?}");
 
-        // A profile that still names a removed tool loads and says what to
-        // use instead.
-        profile.tools = vec!["test".into(), "patch".into()];
-        let legacy = registry
+        // A retired name is an unknown tool, not a silent alias.
+        profile.tools = vec!["test".into()];
+        let error = registry
             .select_for(&profile, EditMode::Text, &[])
-            .expect("legacy profile loads");
-        let names: Vec<&str> = legacy.tools.iter().map(|tool| tool.name()).collect();
-        assert!(names.contains(&"verify"), "{names:?}");
-        assert!(names.contains(&"edit"), "{names:?}");
-        assert_eq!(legacy.warnings.len(), 2, "{:?}", legacy.warnings);
-        assert!(legacy.warnings[0].contains("`test` is deprecated"));
-        assert!(legacy.warnings[0].contains("`verify`"));
-        assert!(legacy.warnings[1].contains("`patch` is deprecated"));
-        assert!(legacy.warnings[1].contains("`edit`"));
+            .err()
+            .expect("`test` is not a tool");
+        assert!(error.contains("unknown tool \"test\""), "{error}");
     }
 
     /// The loop guard keeps its own name-and-action table; a tool that declares

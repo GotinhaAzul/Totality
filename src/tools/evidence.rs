@@ -14,11 +14,9 @@ pub struct EvidenceTool;
 impl EvidenceTool {
     fn list(ctx: &ToolContext, args: &Value) -> ToolResult {
         let limit = optional_u64(args, "limit").unwrap_or(50).clamp(1, 500) as usize;
-        let mut state = match ctx.security.lock() {
+        let mut state = match crate::tools::lock_security(ctx) {
             Ok(state) => state,
-            Err(_) => {
-                return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
-            }
+            Err(err) => return err,
         };
         let engagement = match state.ensure_engagement(&ctx.paths) {
             Ok(engagement) => engagement,
@@ -76,11 +74,9 @@ impl EvidenceTool {
                 );
             }
         };
-        let mut state = match ctx.security.lock() {
+        let mut state = match crate::tools::lock_security(ctx) {
             Ok(state) => state,
-            Err(_) => {
-                return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
-            }
+            Err(err) => return err,
         };
         let engagement = match state.ensure_engagement(&ctx.paths) {
             Ok(engagement) => engagement,
@@ -139,11 +135,9 @@ impl EvidenceTool {
                 );
             }
         };
-        let mut state = match ctx.security.lock() {
+        let mut state = match crate::tools::lock_security(ctx) {
             Ok(state) => state,
-            Err(_) => {
-                return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
-            }
+            Err(err) => return err,
         };
         let engagement = match state.ensure_engagement(&ctx.paths) {
             Ok(engagement) => engagement,
@@ -244,7 +238,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
         {
-            let mut state = ctx.security.lock().unwrap();
+            let mut state = ctx.services.security.lock().unwrap();
             let engagement = state.ensure_engagement(&ctx.paths).unwrap();
             let now = Utc::now();
             engagement

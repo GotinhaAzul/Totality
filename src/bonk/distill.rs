@@ -590,7 +590,7 @@ pub async fn draft(core: &Core, cancel: CancellationToken) -> Result<Proposal, S
         shown.push('\n');
         shown.push_str(&text);
     }
-    let format = crate::init::reply_format(core.engine, "bonk_rules", &reply_schema());
+    let format = crate::init::reply_format(core.model.engine, "bonk_rules", &reply_schema());
     let reply = crate::init::ask_no_tools(core, messages(&bonks, Some(&shown)), format, &cancel)
         .await
         .and_then(|text| parse_reply(&text));

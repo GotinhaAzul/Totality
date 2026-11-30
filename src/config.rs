@@ -193,7 +193,6 @@ impl Config {
                 model_profile: Some("auto".into()),
                 prompt: None,
                 description: Some("Coding and security, all built-in packs".into()),
-                theme: None,
             },
         );
         cfg.profiles.insert(
@@ -204,7 +203,6 @@ impl Config {
                 model_profile: None,
                 prompt: None,
                 description: Some("Coding only".into()),
-                theme: None,
             },
         );
         cfg.profiles.insert(
@@ -215,7 +213,6 @@ impl Config {
                 model_profile: None,
                 prompt: None,
                 description: Some("Security only".into()),
-                theme: None,
             },
         );
         cfg.profiles.insert(
@@ -231,7 +228,6 @@ impl Config {
                 model_profile: None,
                 prompt: None,
                 description: Some("read, bash, verify, skill".into()),
-                theme: None,
             },
         );
         // Small, tested surface for weak tool callers: six flat tools, one
@@ -253,7 +249,6 @@ impl Config {
                 description: Some(
                     "Weak-model defaults: six flat tools, one tool call per message".into(),
                 ),
-                theme: None,
             },
         );
         // The mini-swe-agent shape: one shell tool and a documented
@@ -268,7 +263,6 @@ impl Config {
                 description: Some(
                     "Experimental: bash only; read, edit, and test through commands".into(),
                 ),
-                theme: None,
             },
         );
         cfg.model_profiles.insert(
@@ -518,7 +512,6 @@ impl Config {
                 model_profile: Some("auto".into()),
                 prompt: None,
                 description: None,
-                theme: None,
             });
         self.profiles.get(self.profile_name()).unwrap_or(&FALLBACK)
     }
@@ -927,7 +920,6 @@ pub struct UiConfig {
     pub theme: String,
     pub color_mode: ColorMode,
     pub show_reasoning: bool,
-    pub show_token_counts: bool,
     /// Capture the mouse so the wheel scrolls the conversation. Terminal text
     /// selection then needs Shift (Option on macOS) held while dragging.
     pub mouse: bool,
@@ -942,7 +934,6 @@ impl Default for UiConfig {
             theme: "default".into(),
             color_mode: ColorMode::Auto,
             show_reasoning: false,
-            show_token_counts: true,
             mouse: true,
             bell: true,
         }
@@ -1396,7 +1387,6 @@ pub struct ProfileConfig {
     pub model_profile: Option<String>,
     pub prompt: Option<PathBuf>,
     pub description: Option<String>,
-    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1432,8 +1422,6 @@ pub struct ModelProfile {
     pub dry_base: Option<f32>,
     pub xtc_probability: Option<f32>,
     pub seed: Option<i64>,
-    /// Hint for tool schema style; the harness always sends JSON schema.
-    pub native_tools: Option<bool>,
     /// The model accepts images as content parts. `None` asks the server
     /// (llama.cpp `/props`), else assumes text only.
     pub vision: Option<bool>,
@@ -1481,7 +1469,6 @@ impl Default for ModelProfile {
             dry_base: None,
             xtc_probability: None,
             seed: None,
-            native_tools: None,
             vision: None,
             thinking: ThinkingPolicy::Auto,
             thinking_control: None,

@@ -60,19 +60,7 @@ impl Tool for EditTool {
             .get("path")
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
-        let snapshot = match &resolved {
-            Some(path) => ctx.lsp.snapshot_before_edit(ctx, path).await,
-            None => crate::tools::lsp::EditSnapshot::default(),
-        };
-        let result = match run(ctx, &args) {
-            Ok(result) => result,
-            Err(err) => return err,
-        };
-        match resolved {
-            Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
-            None => result,
-        }
+        crate::tools::run_edit(ctx, &args, raw, run).await
     }
 }
 
@@ -177,14 +165,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
     record_own_write(ctx, &path);
 
     let plural = if replacements == 1 { "" } else { "s" };
-    let how = located
-        .how
-        .map(|how| format!("; {how}"))
-        .unwrap_or_default()
-        + &formatted
-            .by
-            .map(|by| format!("; formatted by {by}"))
-            .unwrap_or_default();
+    let how = crate::tools::edit_notes(located.how, formatted.by);
     let text = format!(
         "edited {display} ({replacements} replacement{plural}, +{added} -{removed}{how})\n{diff}"
     );
@@ -617,16 +598,8 @@ fn numbered_window(lines: &[&str], start: usize, count: usize, max: usize) -> St
 mod tests {
     use super::*;
     use crate::tools::read::ReadTool;
-    use crate::tools::write::test_context;
+    use crate::tools::write::{prepared, test_context};
     use serde_json::json;
-
-    async fn prepared(dir: &tempfile::TempDir, body: &str) -> ToolContext {
-        std::fs::write(dir.path().join("a.txt"), body).unwrap();
-        let ctx = test_context(dir.path());
-        let read = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
-        assert!(!read.is_error, "{}", read.content);
-        ctx
-    }
 
     async fn edit(ctx: &ToolContext, old: &str, new: &str) -> ToolResult {
         EditTool
@@ -648,7 +621,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
         let mut ctx = test_context(dir.path());
-        ctx.format_on_edit = true;
+        ctx.policy.format_on_edit = true;
         let read = ReadTool.call(&ctx, json!({"path": "lib.rs"})).await;
         assert!(!read.is_error, "{}", read.content);
 

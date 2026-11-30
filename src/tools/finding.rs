@@ -667,7 +667,7 @@ fn last_tool_result(ctx: &ToolContext) -> Option<(String, String, Option<String>
 }
 
 fn lock_security(ctx: &ToolContext) -> Result<MutexGuard<'_, SecurityState>, ToolResult> {
-    ctx.security.lock().map_err(|_| {
+    ctx.services.security.lock().map_err(|_| {
         ToolResult::err(
             "SECURITY_IO",
             "security state is poisoned; restart tot so the findings ledger is reloaded",
@@ -890,55 +890,13 @@ impl Tool for FindingTool {
 mod tests {
     use super::*;
     use std::path::Path as FsPath;
-    use std::sync::{Arc, Mutex};
 
-    use crate::config::VerifyConfig;
-    use crate::paths::Paths;
-    use crate::session::{EntryKind, Session, SessionData, ToolResultData};
-    use crate::tools::{BgRegistry, ReadTracker};
+    use crate::session::{EntryKind, ToolResultData};
+
     use serde_json::json;
-    use tokio_util::sync::CancellationToken;
 
     fn context(dir: &FsPath) -> ToolContext {
-        let mut paths = Paths::discover(dir).unwrap();
-        paths.data_dir = dir.join("data");
-        paths.config_dir = dir.join("config");
-        paths.ensure_dirs().unwrap();
-        let header = SessionData {
-            cwd: paths.cwd.display().to_string(),
-            endpoint: "test".into(),
-            model: "test".into(),
-            profile: "test".into(),
-            app: "test".into(),
-            redact: true,
-            context: None,
-            permissions: None,
-        };
-        let session = Session::create(&paths, header, true).unwrap();
-        let artifacts = session.artifacts.clone();
-        let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
-        ToolContext {
-            cwd: paths.cwd.clone(),
-            path_jail: false,
-            session: Arc::new(Mutex::new(session)),
-            artifacts,
-            cancel: CancellationToken::new(),
-            trust: false,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(security)),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-        }
+        crate::tools::security_test_context(dir)
     }
 
     #[tokio::test]
@@ -1039,7 +997,7 @@ mod tests {
             added.content
         );
 
-        let state = ctx.security.lock().unwrap();
+        let state = ctx.services.security.lock().unwrap();
         let finding = &state.engagement.as_ref().unwrap().findings[0];
         assert!(finding.evidence.as_deref().unwrap().contains("alert(1)"));
         let reference = finding.evidence_ref.as_ref().unwrap();
@@ -1075,7 +1033,7 @@ mod tests {
             )
             .await;
         assert!(!updated.is_error, "{}", updated.content);
-        let state = ctx.security.lock().unwrap();
+        let state = ctx.services.security.lock().unwrap();
         let engagement = state.engagement.as_ref().unwrap();
         let stored = std::fs::read_to_string(engagement.findings_path()).unwrap();
         assert!(!stored.contains(&key), "{stored}");
@@ -1090,7 +1048,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         {
-            let mut state = ctx.security.lock().unwrap();
+            let mut state = ctx.services.security.lock().unwrap();
             let engagement = state.ensure_engagement(&ctx.paths).unwrap();
             let now = Utc::now();
             engagement
@@ -1128,7 +1086,7 @@ mod tests {
             .await;
         assert!(!added.is_error, "{}", added.content);
         {
-            let state = ctx.security.lock().unwrap();
+            let state = ctx.services.security.lock().unwrap();
             let finding = &state.engagement.as_ref().unwrap().findings[0];
             assert!(
                 finding
@@ -1243,7 +1201,7 @@ mod tests {
         assert_eq!(details["verification"]["verdict"], "confirmed");
         assert_eq!(details["evidence"].as_array().unwrap().len(), 1);
 
-        let state = ctx.security.lock().unwrap();
+        let state = ctx.services.security.lock().unwrap();
         let finding = &state.engagement.as_ref().unwrap().findings[0];
         assert_eq!(
             finding.verification.as_ref().unwrap().status,
@@ -1311,7 +1269,7 @@ mod tests {
             "{}",
             verified.content
         );
-        let state = ctx.security.lock().unwrap();
+        let state = ctx.services.security.lock().unwrap();
         let finding = &state.engagement.as_ref().unwrap().findings[0];
         assert_eq!(finding.status, Status::Open);
         assert_eq!(

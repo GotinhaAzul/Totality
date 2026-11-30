@@ -1,0 +1,671 @@
+{
+  "specs": [
+    {
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files at once). PNG, JPEG, and WebP images are shown to models with vision input.",
+      "name": "read",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "end": {
+            "description": "Last line to return, inclusive (up to 800 lines after start).",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Lines to return when end is absent (default 150, max 800).",
+            "type": "integer"
+          },
+          "path": {
+            "description": "File to read, relative to the working directory.",
+            "type": "string"
+          },
+          "paths": {
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "start": {
+            "description": "First line to return, 1-based.",
+            "type": "integer"
+          },
+          "symbol": {
+            "description": "Instead of a range: a declaration name (fn, class, Type::method) whose whole extent to return.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Create or replace a file atomically. Replacing an existing file requires a full read of it, unless overwrite is true.",
+      "name": "write",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_empty": {
+            "description": "Permit emptying an existing non-empty file. Not needed to create an empty file or to rewrite one that is already empty.",
+            "type": "boolean"
+          },
+          "content": {
+            "description": "Full file content. May be empty when creating a file, such as __init__.py or .gitkeep.",
+            "type": "string"
+          },
+          "overwrite": {
+            "description": "Replace a partially-read file anyway; the file must still be unchanged since the last read. Use only when the read intentionally covered part of the file.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "File to write, relative to the working directory.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Replace exact text in an existing file (read it first). `old` must match once unless replace_all or occurrence says which match.",
+      "name": "edit",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "description": "Replacement text; empty deletes the match.",
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "Replace only the nth match, 1-based. Cannot be combined with replace_all.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "old": {
+            "description": "Exact text to replace; must appear verbatim.",
+            "type": "string"
+          },
+          "path": {
+            "description": "File to edit, relative to the working directory.",
+            "type": "string"
+          },
+          "replace_all": {
+            "description": "Replace every occurrence of `old` (default false).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead.",
+      "name": "patch",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "description": "Text mode: exact text to find; must appear verbatim.",
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "Text mode: which match to replace, 1-based (default 1).",
+            "type": "integer"
+          },
+          "ops": {
+            "description": "Hash mode: operations against the snapshot and line hashes from read.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "count": {
+                  "description": "Lines in the block (default 1).",
+                  "type": "integer"
+                },
+                "hash": {
+                  "description": "8-hex line hash from read.",
+                  "type": "string"
+                },
+                "line": {
+                  "description": "1-based line anchor.",
+                  "type": "integer"
+                },
+                "op": {
+                  "enum": [
+                    "PUT",
+                    "CUT",
+                    "REM",
+                    "MV"
+                  ],
+                  "type": "string"
+                },
+                "text": {
+                  "description": "PUT: replacement lines; empty deletes.",
+                  "type": "string"
+                },
+                "to": {
+                  "description": "MV: move the block after this 1-based line.",
+                  "type": "integer"
+                },
+                "to_hash": {
+                  "description": "MV: 8-hex hash of the destination line.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "line",
+                "hash"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "File to patch. In hash edit mode use PATH#SNAPSHOT from read.",
+            "type": "string"
+          },
+          "replacement": {
+            "description": "Text mode: text that replaces the anchor; empty deletes it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to step further back.",
+      "name": "undo",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "File whose last harness change to revert.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Shell command run with bash -lc",
+            "type": "string"
+          },
+          "cwd": {
+            "description": "Working directory, relative to the session cwd",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds (default 120). Use bg for servers and watchers.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
+      "name": "grep",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "description": "Match case exactly (default false).",
+            "type": "boolean"
+          },
+          "context": {
+            "description": "Lines of context before and after each match (0-5).",
+            "type": "integer"
+          },
+          "glob": {
+            "description": "Only search files matching this glob, e.g. \"**/*.rs\".",
+            "type": "string"
+          },
+          "max_matches": {
+            "description": "Stop after this many matches (default 200).",
+            "type": "integer"
+          },
+          "path": {
+            "description": "File or directory to search (default: working directory).",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Rust regex to search for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
+      "name": "glob",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Directory to search (default: working directory).",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Glob to match, e.g. \"**/*.rs\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Plan and track tasks.",
+      "name": "todo",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "plan replaces the list and starts task 1; start/done take task; list shows state.",
+            "enum": [
+              "plan",
+              "start",
+              "done",
+              "list"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "description": "done: what was finished and how it was checked.",
+            "type": "string"
+          },
+          "task": {
+            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task.",
+            "type": "string"
+          },
+          "tasks": {
+            "description": "plan: ordered task titles.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt). No arguments lists skills; {\"name\"} loads one; {\"name\",\"reference\"} loads one of its reference documents.",
+      "name": "skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Skill to load, e.g. security-blue. Omit to list skills.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Optional reference document of that skill, e.g. references/hardening.md.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run configured verification steps, or one test file/test with path or test.",
+      "name": "verify",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Run the detected runner for this test file instead of the configured steps.",
+            "type": "string"
+          },
+          "step": {
+            "description": "Run only this configured step (e.g. \"test\"); omit to run all.",
+            "type": "string"
+          },
+          "test": {
+            "description": "Test name filter for a targeted run.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Targeted run: seconds, default and maximum 600.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Read an archived tool-output range.",
+      "name": "recall",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "description": "Artifact id named in a truncated result, e.g. \"out-3\".",
+            "type": "string"
+          },
+          "end": {
+            "description": "Last line, inclusive (default 120).",
+            "type": "integer"
+          },
+          "start": {
+            "description": "First line, 1-based (default 1).",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifact"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Split, note, close, or inspect the active thread.",
+      "name": "thread",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "split starts a fresh thread and compacts context; note records a fact; close ends the thread.",
+            "enum": [
+              "split",
+              "note",
+              "close",
+              "status"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "description": "note: fact to keep; close: one-line outcome.",
+            "type": "string"
+          },
+          "objective": {
+            "description": "split: goal and first open step for the new thread.",
+            "type": "string"
+          },
+          "title": {
+            "description": "split: short name for the new thread.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
+      "name": "bg",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "status",
+              "logs",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "command": {
+            "description": "start: shell command to run in the background.",
+            "type": "string"
+          },
+          "id": {
+            "description": "logs/stop: process id from start, e.g. bg-1; status lists all when omitted.",
+            "type": "string"
+          },
+          "lines": {
+            "description": "logs: trailing lines to show.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first. The system prompt carries only a short index; call this for the full view and narrow with a path.",
+      "name": "repo_map",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "description": "Character budget.",
+            "maximum": 8000,
+            "minimum": 600,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Optional file or directory to map.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Language-server outline, definitions, references, diagnostics, hover.",
+      "name": "lsp",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "outline",
+              "definition",
+              "references",
+              "diagnostics",
+              "hover"
+            ],
+            "type": "string"
+          },
+          "column": {
+            "description": "1-based column.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "line": {
+            "description": "1-based line.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Source file to query.",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Find the position by symbol name instead of line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Review working-tree changes and risks.",
+      "name": "review",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "description": "Diff lines to show, default and maximum 400.",
+            "maximum": 400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "staged": {
+            "description": "Review the index instead of the working tree.",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch, worktree, undo, rewrite_history (remove paths from every branch and tag, with backup and verification). Read status/diff/log/blame with bash.",
+      "name": "git",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "stage",
+              "unstage",
+              "commit_message",
+              "commit",
+              "branch",
+              "worktree",
+              "undo",
+              "rewrite_history"
+            ],
+            "type": "string"
+          },
+          "base": {
+            "description": "start point (default HEAD).",
+            "type": "string"
+          },
+          "branch": {
+            "description": "worktree add: branch (created if missing).",
+            "type": "string"
+          },
+          "message": {
+            "description": "commit: subject, blank line, body saying why.",
+            "type": "string"
+          },
+          "name": {
+            "description": "branch name.",
+            "type": "string"
+          },
+          "op": {
+            "description": "branch: create|switch|list; worktree: add|remove|list.",
+            "enum": [
+              "create",
+              "switch",
+              "list",
+              "add",
+              "remove"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "worktree add: directory.",
+            "type": "string"
+          },
+          "paths": {
+            "description": "stage/unstage: workspace files. rewrite_history: files or directories to remove from all history.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stash": {
+            "description": "switch: stash changes first.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), checks (fail/pending/pass), review (read-only), comment (user approves). Never merges.",
+      "name": "pr",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "draft",
+              "checks",
+              "review",
+              "comment"
+            ],
+            "type": "string"
+          },
+          "base": {
+            "description": "draft: base (default branch).",
+            "type": "string"
+          },
+          "body": {
+            "description": "comment: text.",
+            "type": "string"
+          },
+          "issue": {
+            "description": "draft: issue number or URL.",
+            "type": "string"
+          },
+          "number": {
+            "description": "PR number (default: this branch).",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "override_verify": {
+            "description": "draft: reason to skip verify.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "draft: what and why, risks.",
+            "type": "string"
+          },
+          "title": {
+            "description": "draft: title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

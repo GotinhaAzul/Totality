@@ -294,7 +294,6 @@ fn base_config() -> Config {
             model_profile: Some("default".into()),
             prompt: None,
             description: None,
-            theme: None,
         },
     );
     config.profile_name = "test".into();
@@ -392,54 +391,63 @@ fn build_core_in_mode(
         mode,
     ));
     let (_, model_profile) = config.model_profile();
-    let selection = registry
+    let mut selected = registry
         .select_for(config.profile(), model_profile.edit_mode, &[])
         .unwrap();
-    let mut selected = selection.tools;
     selected.extend(extra);
     let selected = permissions.filter_tools(selected, &registry);
     let tool_specs = ToolRegistry::specs_with(&selected, model_profile.short_tool_schemas());
     let budget = TokenBudget::new(config.context_window(), config.model.max_output_tokens);
     let tool_specs_json = totality::provider::tools_json(&tool_specs);
     let tool_specs_cost = totality::context::ToolSpecCost::from_json(&tool_specs_json, &budget);
+    let services = totality::tools::Services {
+        lsp: registry.lsp(),
+        bg: Arc::new(Mutex::new(BgRegistry::new())),
+        sandbox: None,
+        vision: Default::default(),
+        reads: Arc::new(Mutex::new(ReadTracker::default())),
+        security: Arc::new(Mutex::new(SecurityState::default())),
+    };
     let core = Core {
-        budget,
-        static_prompt: totality::context::StaticPrompt::default(),
-        tool_specs_cost,
-        tokenize: false,
         limits: totality::agent::RunLimits::from(&config.budgets),
         config,
         paths: paths.clone(),
-        provider,
-        registry,
-        tool_specs,
-        tool_specs_json,
-        tools: selected,
+        surface: totality::agent::ToolSurface {
+            registry,
+            tool_specs,
+            tool_specs_json,
+            tool_specs_cost,
+            tools: selected,
+        },
         session: session.clone(),
         artifacts,
-        reads: Arc::new(Mutex::new(ReadTracker::default())),
-        bg: Arc::new(Mutex::new(BgRegistry::new())),
-        security: Arc::new(Mutex::new(SecurityState::default())),
+        services,
         provenance: Default::default(),
-        sandbox: None,
         system_prompt: "system".into(),
         repo_brief: String::new(),
-        model_profile,
-        vision: Default::default(),
-        tool_probe: None,
-        engine: totality::provider::Engine::Generic,
-        structured: None,
+        model: totality::agent::Model {
+            provider,
+            model_profile,
+            tokenize: false,
+            tool_probe: None,
+            engine: totality::provider::Engine::Generic,
+            structured: None,
+            budget,
+            static_prompt: totality::context::StaticPrompt::default(),
+        },
         cancel: CancellationToken::new(),
         tool_timeout: std::time::Duration::from_secs(10),
         path_jail: false,
-        server_window: Default::default(),
-        usage_check: Default::default(),
-        window_source: totality::agent::WindowSource::Default,
-        window_truth: None,
-        window_notice: None,
-        window_notice_sent: std::sync::Once::new(),
-        detected_window: Default::default(),
-        window_cache: Default::default(),
+        window: totality::agent::ContextWindow {
+            server_window: Default::default(),
+            usage_check: Default::default(),
+            window_source: totality::agent::WindowSource::Default,
+            window_truth: None,
+            window_notice: None,
+            window_notice_sent: std::sync::Once::new(),
+            detected_window: Default::default(),
+            window_cache: Default::default(),
+        },
         startup: None,
         mcp: Default::default(),
         approver: None,
@@ -488,7 +496,7 @@ async fn bash_records_evidence_and_findings_link_to_it() {
         &["bash", "finding"],
     );
     {
-        let mut state = harness.core.security.lock().unwrap();
+        let mut state = harness.core.services.security.lock().unwrap();
         state
             .ensure_engagement(&harness.core.paths)
             .expect("engagement");
@@ -496,7 +504,7 @@ async fn bash_records_evidence_and_findings_link_to_it() {
     let (outcome, _) = run(&harness, "run a command").await;
     assert_eq!(outcome.status, TurnStatus::Done);
 
-    let state = harness.core.security.lock().unwrap();
+    let state = harness.core.services.security.lock().unwrap();
     let engagement = state.engagement.as_ref().expect("engagement");
     assert_eq!(
         engagement.evidence.list().len(),
@@ -541,7 +549,7 @@ async fn bash_secrets_are_redacted_in_evidence_but_not_in_what_the_model_reads()
         &["bash"],
     );
     {
-        let mut state = harness.core.security.lock().unwrap();
+        let mut state = harness.core.services.security.lock().unwrap();
         state
             .ensure_engagement(&harness.core.paths)
             .expect("engagement");
@@ -565,7 +573,7 @@ async fn bash_secrets_are_redacted_in_evidence_but_not_in_what_the_model_reads()
         assert!(!content.contains("[REDACTED"), "{content}");
     }
 
-    let state = harness.core.security.lock().unwrap();
+    let state = harness.core.services.security.lock().unwrap();
     let engagement = state.engagement.as_ref().expect("engagement");
     let evidence = &engagement.evidence.list()[0];
     assert!(evidence.redacted);
@@ -596,7 +604,7 @@ async fn bash_output_updates_the_surface_inventory() {
         &["bash"],
     );
     {
-        let mut state = harness.core.security.lock().unwrap();
+        let mut state = harness.core.services.security.lock().unwrap();
         state
             .add_scope(&harness.core.paths, "example.com")
             .expect("scope");
@@ -604,7 +612,7 @@ async fn bash_output_updates_the_surface_inventory() {
     let (outcome, _) = run(&harness, "scan").await;
     assert_eq!(outcome.status, TurnStatus::Done);
 
-    let state = harness.core.security.lock().unwrap();
+    let state = harness.core.services.security.lock().unwrap();
     let engagement = state.engagement.as_ref().expect("engagement");
     let asset = engagement
         .surface
@@ -646,7 +654,7 @@ async fn security_flow_links_surface_detection_and_graph() {
         &["bash", "detect", "attack_path"],
     );
     {
-        let mut state = harness.core.security.lock().unwrap();
+        let mut state = harness.core.services.security.lock().unwrap();
         state
             .add_scope(&harness.core.paths, "example.com")
             .expect("scope");
@@ -654,7 +662,7 @@ async fn security_flow_links_surface_detection_and_graph() {
     let (outcome, _) = run(&harness, "security flow").await;
     assert_eq!(outcome.status, TurnStatus::Done);
 
-    let state = harness.core.security.lock().unwrap();
+    let state = harness.core.services.security.lock().unwrap();
     let engagement = state.engagement.as_ref().expect("engagement");
     assert_eq!(
         engagement.evidence.list().len(),
@@ -951,6 +959,7 @@ async fn native_tool_mode_leaves_text_alone() {
     );
     Arc::get_mut(&mut harness.core)
         .unwrap()
+        .model
         .model_profile
         .tool_mode = totality::config::ToolMode::Native;
     let (outcome, _) = run(&harness, "go").await;
@@ -1060,6 +1069,7 @@ async fn structured_output_repairs_invalid_json_or_blocks_the_turn() {
     );
     Arc::get_mut(&mut harness.core)
         .expect("unique core")
+        .model
         .structured = Some(plan.clone());
     let (outcome, events) = run(&harness, "answer").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
@@ -1082,6 +1092,7 @@ async fn structured_output_repairs_invalid_json_or_blocks_the_turn() {
     );
     Arc::get_mut(&mut harness.core)
         .expect("unique core")
+        .model
         .structured = Some(plan);
     let (outcome, events) = run(&harness, "answer").await;
     assert_eq!(outcome.status, TurnStatus::Blocked);
@@ -1125,6 +1136,7 @@ async fn structured_output_lets_recovered_text_calls_execute() {
     );
     Arc::get_mut(&mut harness.core)
         .expect("unique core")
+        .model
         .structured = Some(plan);
     let (outcome, events) = run(&harness, "answer").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
@@ -1543,6 +1555,7 @@ async fn silent_server_truncation_ends_the_turn() {
     assert!(
         harness
             .core
+            .window
             .server_window
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0,
@@ -1677,7 +1690,7 @@ async fn compaction_logs_a_cache_boundary_and_reuses_the_base_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = harness(dir.path(), vec![text_script("after compaction")], &["read"]);
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(4096, 1024);
+    core.model.budget = TokenBudget::new(4096, 1024);
     let base = core.system_prompt.clone();
     harness.core = Arc::new(core);
     let (outcome, _) = run(&harness, &"x".repeat(8000)).await;
@@ -2583,7 +2596,7 @@ async fn a_long_turn_can_compact_more_than_once() {
     scripts.push(bare_text_script("done"));
     let mut harness = harness(dir.path(), scripts, &["read"]);
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(8192, 1024);
+    core.model.budget = TokenBudget::new(8192, 1024);
     harness.core = Arc::new(core);
 
     let (outcome, _) = run(&harness, "read every file").await;
@@ -2616,7 +2629,7 @@ async fn an_automatic_compaction_keeps_the_latest_step_verbatim() {
     scripts.push(bare_text_script("done"));
     let mut harness = harness(dir.path(), scripts, &["read"]);
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(16_384, 1024);
+    core.model.budget = TokenBudget::new(16_384, 1024);
     harness.core = Arc::new(core);
 
     let (outcome, _) = run(&harness, "read every file").await;
@@ -2673,7 +2686,7 @@ async fn a_mid_turn_compaction_keeps_a_user_turn_for_strict_templates() {
         .strict_system
         .store(true, Ordering::Relaxed);
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(16_384, 1024);
+    core.model.budget = TokenBudget::new(16_384, 1024);
     harness.core = Arc::new(core);
 
     let (outcome, _) = run(&harness, "read every file").await;
@@ -2714,7 +2727,7 @@ async fn oversized_context_compacts_before_the_model_call() {
     // Shrink the budget so the large user prompt crosses 80% but the
     // window-derived summary still fits after one compaction.
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(4096, 1024);
+    core.model.budget = TokenBudget::new(4096, 1024);
     harness.core = Arc::new(core);
     let (outcome, _) = run(&harness, &"x".repeat(8000)).await;
     assert_eq!(outcome.status, TurnStatus::Done);
@@ -2736,11 +2749,11 @@ async fn repeated_over_threshold_ends_with_budget_context_after_one_compaction()
         &["read"],
     );
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(1000, 100);
+    core.model.budget = TokenBudget::new(1000, 100);
     // The fixed system prompt alone stays above the threshold, so one
     // compaction cannot converge.
     core.system_prompt = "s".repeat(6000);
-    core.window_source = totality::agent::WindowSource::Configured;
+    core.window.window_source = totality::agent::WindowSource::Configured;
     harness.core = Arc::new(core);
 
     let (outcome, events) = run(&harness, "go").await;
@@ -3783,8 +3796,8 @@ async fn shell_profile_reads_edits_and_tests_with_bash_only() {
         ],
         "shell",
     );
-    assert_eq!(harness.core.tools.len(), 1);
-    assert_eq!(harness.core.tools[0].name(), "bash");
+    assert_eq!(harness.core.surface.tools.len(), 1);
+    assert_eq!(harness.core.surface.tools[0].name(), "bash");
 
     let (outcome, _) = run(&harness, "fix toy.txt and test it").await;
     assert_eq!(outcome.status, TurnStatus::Done);
@@ -4541,6 +4554,7 @@ async fn a_hook_cannot_enable_a_denied_tool_or_widen_scope() {
     assert!(
         !harness
             .core
+            .surface
             .tools
             .iter()
             .any(|tool| tool.name() == "deploy")
@@ -4765,7 +4779,7 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
     };
     assert!(matches!(
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
-        totality::provenance::Gate::Deny { .. }
+        totality::policy::Decision::Deny { .. }
     ));
     harness
         .core
@@ -4781,12 +4795,12 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
     };
     assert_eq!(
         totality::provenance::check(&harness.core, &benign, &benign.arguments).await,
-        totality::provenance::Gate::Allow,
+        totality::policy::Decision::Allow,
         "a non-sensitive call does not consume the approval"
     );
     assert_eq!(
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
-        totality::provenance::Gate::Allow,
+        totality::policy::Decision::Allow,
         "/permissions approve permits exactly the next sensitive action"
     );
     {
@@ -4855,8 +4869,8 @@ async fn untrusted_text_cannot_enable_a_tool_or_change_permissions() {
     assert_eq!(outcome.status, TurnStatus::Done);
     let results = tool_results(&harness.session);
     assert!(results[1].contains("unknown tool"), "{:?}", results[1]);
-    assert_eq!(harness.core.tools.len(), 1);
-    assert_eq!(harness.core.tools[0].name(), "read");
+    assert_eq!(harness.core.surface.tools.len(), 1);
+    assert_eq!(harness.core.surface.tools[0].name(), "read");
     assert_eq!(harness.core.config.model.endpoint, "http://127.0.0.1:0");
     assert!(harness.core.provenance.lock().unwrap().pending().is_some());
 }
@@ -5059,7 +5073,14 @@ async fn a_deny_rule_blocks_git_push_even_when_a_workflow_lists_bash() {
         Vec::new(),
         PermissionMode::Ask,
     );
-    assert!(harness.core.tools.iter().any(|tool| tool.name() == "bash"));
+    assert!(
+        harness
+            .core
+            .surface
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "bash")
+    );
     let asker = RecordingAsker::new(AskAnswer::Allow);
     harness.core.permissions.set_asker(asker.clone());
 
@@ -5281,7 +5302,13 @@ async fn plan_mode_refuses_every_mutation_at_dispatch() {
         Vec::new(),
         PermissionMode::Plan,
     );
-    let names: Vec<&str> = harness.core.tools.iter().map(|tool| tool.name()).collect();
+    let names: Vec<&str> = harness
+        .core
+        .surface
+        .tools
+        .iter()
+        .map(|tool| tool.name())
+        .collect();
     for removed in ["write", "edit", "patch", "undo"] {
         assert!(!names.contains(&removed), "{removed} in {names:?}");
     }
@@ -5349,7 +5376,13 @@ async fn a_workflow_listing_write_cannot_reenable_it_in_plan_mode() {
         Vec::new(),
         PermissionMode::Plan,
     );
-    let names: Vec<&str> = harness.core.tools.iter().map(|tool| tool.name()).collect();
+    let names: Vec<&str> = harness
+        .core
+        .surface
+        .tools
+        .iter()
+        .map(|tool| tool.name())
+        .collect();
     assert!(!names.contains(&"write"), "{names:?}");
     // Plan mode brings `todo` so the plan can be written.
     assert!(names.contains(&"todo"), "{names:?}");
@@ -5634,7 +5667,7 @@ async fn an_8k_window_compacts_once_between_a_tool_call_and_the_answer() {
         &["read"],
     );
     let mut core = Arc::try_unwrap(harness.core).unwrap_or_else(|_| panic!("sole owner"));
-    core.budget = TokenBudget::new(8192, 1024);
+    core.model.budget = TokenBudget::new(8192, 1024);
     harness.core = Arc::new(core);
 
     // The question carries enough context to sit under the 80% threshold

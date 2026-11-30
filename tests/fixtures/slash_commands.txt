@@ -1,0 +1,142 @@
+/help
+  summary: list commands and key bindings
+  usage: /help [command]
+/quit
+  summary: exit Totality
+  usage: /quit
+/model
+  summary: pick a model from the endpoint or gateway
+  usage: /model [name] [model-profile]   (no name: pick from a list)
+/login
+  summary: configure the endpoint, model, and API key
+  usage: /login [endpoint] [model] [api-key|-]   (no arguments: show status)
+/profile
+  summary: pick the tool profile
+  usage: /profile [name]   (no name: pick from a list)
+/theme
+  summary: pick a theme (live preview) or save it
+  usage: /theme [name|save]   (no name: pick with live preview)
+/settings
+  summary: see and change every setting, and where config lives
+  usage: /settings [where | <key> [value|-]]   (no argument: pick; - restores the default)
+/tree
+  summary: browse the session tree and jump to any step
+  usage: /tree   (Enter go here · r rewind files too · R force · [ ] messages · . current)
+/bonk
+  summary: record what the agent did wrong; distill complaints into enforced rules
+  usage: /bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)
+/rewind
+  summary: pick a message to rewind files and the conversation to
+  usage: /rewind [turns] [force]   (no argument: pick the message to go back before)
+/fork
+  summary: checkout the latest assistant step
+  usage: /fork
+/init
+  summary: draft AGENTS.md and verify steps for this workspace, then review
+  usage: /init
+/new
+  summary: start a fresh session
+  usage: /new
+/resume
+  summary: resume a previous session
+  usage: /resume [id|last]   (no id: pick from a list)
+/sessions
+  summary: list and switch sessions
+  usage: /sessions
+/compact
+  summary: append a deterministic compaction
+  usage: /compact
+/commit
+  summary: review, edit, or approve the staged commit
+  usage: /commit [confirm|cancel|edit <message>]   (no argument: show or draft)
+/pr
+  summary: review or approve a pending pull request action
+  usage: /pr [confirm|cancel]   (no argument: show the pending action)
+/plan
+  summary: plan mode: investigate and propose, change nothing
+  usage: /plan [approve|exit]   (no argument: enter plan mode, or show the plan)
+/permissions
+  summary: choose what runs without asking, or approve after a provenance warning
+  usage: /permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)
+/tools
+  summary: show the active tools
+  usage: /tools
+/mcp
+  summary: show MCP server status
+  usage: /mcp
+/skill
+  summary: pick a skill and append its instructions
+  usage: /skill [name]   (no name: pick from a list)
+/workflow
+  summary: pick a workflow to start on a new branch
+  usage: /workflow [name]   (no name: pick from a list)
+/sec
+  summary: engagement summary, scope, or report
+  usage: /sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)
+/trust
+  summary: show the trust state
+  usage: /trust [confirm]
+/verify
+  summary: show the verify steps, or accept the detected ones
+  usage: /verify [accept]   (accept: save the detected steps for this project)
+/export
+  summary: write the branch as Markdown
+  usage: /export [path]
+/clear
+  summary: clear the transcript view
+  usage: /clear
+/copy
+  summary: copy the last answer (or `code`: its last code block) to the clipboard
+  usage: /copy [code]   (OSC 52; under tmux, set-clipboard must be on)
+/scrollback
+  summary: write the transcript to the terminal's own scrollback
+  usage: /scrollback
+/debug
+  summary: toggle the debug panel
+  usage: /debug
+
+runs during a turn:
+  /help: true
+  /quit: true
+  /model: false
+  /login: false
+  /profile: false
+  /theme: false
+  /settings: false
+  /tree: false
+  /bonk: true
+  /rewind: false
+  /fork: false
+  /init: false
+  /new: false
+  /resume: false
+  /sessions: false
+  /compact: false
+  /commit: false
+  /pr: false
+  /plan: false
+  /permissions: false
+  /tools: false
+  /mcp: false
+  /skill: false
+  /workflow: false
+  /sec: false
+  /trust: true
+  /verify: false
+  /export: false
+  /clear: false
+  /copy: true
+  /scrollback: false
+  /debug: true
+  /bonk distill: false
+  /bonk apply: false
+  /bonk the agent lied: true
+  /permissions approve: true
+  /permissions why: true
+  /permissions rules: true
+  /permissions forget 2: true
+  /permissions yolo: false
+  /trust confirm: false
+  /trust: true
+  /copy code: true
+  /model x: false

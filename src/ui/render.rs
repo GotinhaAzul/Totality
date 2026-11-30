@@ -2017,6 +2017,32 @@ pub struct Scene<'a> {
     pub busy: bool,
 }
 
+#[cfg(test)]
+impl<'a> Scene<'a> {
+    /// A scene with empty chrome, for tests that render one element.
+    pub fn bare(
+        header: HeaderData,
+        transcript: &'a Transcript,
+        input: &'a TextArea<'static>,
+        footer: FooterData,
+    ) -> Self {
+        Self {
+            header,
+            transcript,
+            input,
+            debug_lines: Vec::new(),
+            footer,
+            completions: Vec::new(),
+            completion_index: 0,
+            completion_title: "",
+            modal: None,
+            activity: None,
+            plan: Vec::new(),
+            busy: false,
+        }
+    }
+}
+
 impl Scene<'_> {
     pub fn layout_spec(&self, width: u16) -> LayoutSpec {
         let text_width = width.saturating_sub(PROMPT_WIDTH + 1) as usize;
@@ -2447,16 +2473,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn joined(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(lines)
     }
 
     #[test]
@@ -2855,20 +2872,7 @@ mod tests {
         transcript.prepare(80, &theme, false);
         terminal
             .draw(|frame| {
-                let scene = Scene {
-                    header: header.clone(),
-                    transcript: &transcript,
-                    input: &input,
-                    debug_lines: Vec::new(),
-                    footer: footer.clone(),
-                    completions: Vec::new(),
-                    completion_index: 0,
-                    completion_title: "",
-                    modal: None,
-                    activity: None,
-                    plan: Vec::new(),
-                    busy: false,
-                };
+                let scene = Scene::bare(header.clone(), &transcript, &input, footer.clone());
                 draw(frame, &scene, &theme);
             })
             .unwrap();
@@ -2888,33 +2892,28 @@ mod tests {
         transcript.prepare(100, &theme, false);
         terminal
             .draw(|frame| {
-                let scene = Scene {
-                    header: HeaderData {
+                let mut scene = Scene::bare(
+                    HeaderData {
                         cwd: "/tmp/p".into(),
                         model: "m".into(),
                         logged_in: true,
                         window: 1000,
                         ..HeaderData::default()
                     },
-                    transcript: &transcript,
-                    input: &input,
-                    debug_lines: Vec::new(),
-                    footer: FooterData::default(),
-                    completions: Vec::new(),
-                    completion_index: 0,
-                    completion_title: "",
-                    modal: None,
-                    activity: Some(ActivityData {
-                        spinner: "⠋",
-                        label: "Running bash".into(),
-                        detail: "cargo test".into(),
-                        meta: "12s · esc to interrupt".into(),
-                        role: Role::Accent,
-                        attention: false,
-                    }),
-                    plan: vec![("write tests".into(), PlanStatus::InProgress)],
-                    busy: true,
-                };
+                    &transcript,
+                    &input,
+                    FooterData::default(),
+                );
+                scene.activity = Some(ActivityData {
+                    spinner: "⠋",
+                    label: "Running bash".into(),
+                    detail: "cargo test".into(),
+                    meta: "12s · esc to interrupt".into(),
+                    role: Role::Accent,
+                    attention: false,
+                });
+                scene.plan = vec![("write tests".into(), PlanStatus::InProgress)];
+                scene.busy = true;
                 draw(frame, &scene, &theme);
             })
             .unwrap();
@@ -2945,18 +2944,7 @@ mod tests {
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        let buffer = terminal.backend().buffer();
-        let area = *buffer.area();
-        let mut out = String::new();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                if let Some(cell) = buffer.cell((x, y)) {
-                    out.push_str(cell.symbol());
-                }
-            }
-            out.push('\n');
-        }
-        out
+        crate::ui::buffer_text(terminal)
     }
 }
 
@@ -2987,16 +2975,7 @@ mod perf_bench {
     }
 
     fn text(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::lines_text(lines)
     }
 
     /// The incremental rebuild must paint exactly what a from-scratch build
