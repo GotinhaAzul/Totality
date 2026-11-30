@@ -537,6 +537,14 @@ mod tests {
         crate::context::test_session(dir, "http://127.0.0.1:8080")
     }
 
+    fn fs_change(session: &mut Session, path: &str) {
+        session
+            .append(EntryKind::Custom(
+                CustomData::new("fs-change").with("path", path),
+            ))
+            .unwrap();
+    }
+
     #[test]
     fn summary_contains_spec_sections() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,11 +570,7 @@ mod tests {
                 artifact: None,
             }))
             .unwrap();
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
+        fs_change(&mut session, "src/parser.rs");
         let summary = build_summary(
             &session,
             None,
@@ -793,11 +797,7 @@ mod tests {
                     .with("open", "keep the objective and open tasks".repeat(4)),
             ))
             .unwrap();
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
+        fs_change(&mut session, "src/parser.rs");
         user(&mut session, "x ".repeat(4000));
 
         let findings = FindingSummary {
@@ -828,11 +828,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
         user(&mut session, "Fix the parser bug and rerun tests");
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
+        fs_change(&mut session, "src/parser.rs");
         let fixed = build_summary(&session, None, COMPACTION_BUDGET_CHARS);
         let windowed = build_summary(&session, None, limits);
         assert_eq!(fixed.summary, windowed.summary);

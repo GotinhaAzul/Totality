@@ -165,7 +165,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
     record_own_write(ctx, &path);
 
     let plural = if replacements == 1 { "" } else { "s" };
-    let how = crate::tools::edit_notes(located.how.as_deref(), formatted.by.as_deref());
+    let how = crate::tools::edit_notes(located.how, formatted.by);
     let text = format!(
         "edited {display} ({replacements} replacement{plural}, +{added} -{removed}{how})\n{diff}"
     );

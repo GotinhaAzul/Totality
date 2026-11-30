@@ -157,7 +157,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
         .map_err(|err| ToolResult::err("PATCH_FAILED", format!("cannot write {display}: {err}")))?;
     record_own_write(ctx, &path);
 
-    let how = crate::tools::edit_notes(located.how.as_deref(), formatted.by.as_deref());
+    let how = crate::tools::edit_notes(located.how, formatted.by);
     let text = format!(
         "patched {display} (occurrence {occurrence} of {total}, +{added} -{removed}{how})\n{diff}"
     );
