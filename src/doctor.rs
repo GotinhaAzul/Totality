@@ -729,13 +729,7 @@ pub fn store_cached(path: &Path, key: &str, manifest: &DoctorManifest) -> std::i
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     cache.insert(key.to_string(), manifest.clone());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cache).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(path, &cache)
 }
 
 /// Context warnings and the clamp fix for a configured window. Pure so the
@@ -906,13 +900,7 @@ pub fn store_usage_mismatch(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     cache.insert(key.to_string(), message.to_string());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cache).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(path, &cache)
 }
 
 /// The recorded mismatch for `key`, if any.

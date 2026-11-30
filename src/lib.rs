@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod host;
 pub mod html_text;
 pub mod init;
+pub mod json_store;
 pub mod mcp;
 pub mod media;
 pub mod paths;
