@@ -7,6 +7,14 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+A minor release about the harness checking and keeping the work: durable
+state (background jobs that survive a restart, a state block on every
+request, expiring checks, and a rollback ledger for self-tuning changes),
+`/bonk` rules, gates that see file changes made through `bash`, and a quieter
+TUI. Internals were split into smaller modules with no change in behaviour.
+
 ### Added
 
 - Durable state (#219):
@@ -79,6 +87,11 @@ release may change defaults when the change is called out below.
   active) and records it as `details.native` in the session. The system
   prompt now says to use the file tools for files and `bash` for running
   programs.
+- Internal: the agent loop, CLI dispatch, workflow engine, and context
+  assembly are split into smaller modules, and dead dependencies and
+  duplicate types are gone (#178). No behaviour change.
+- Dependencies: hyper 1.13.0, clap 4.6.10, anyhow 1.0.105, ignore 0.4.35,
+  globset 0.4.22.
 
 ## [0.4.0] - 2026-11-27
 
@@ -868,7 +881,8 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/GotinhaAzul/Totality/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/GotinhaAzul/Totality/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/GotinhaAzul/Totality/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/GotinhaAzul/LocalHarness/compare/v0.1.0...v0.2.0
