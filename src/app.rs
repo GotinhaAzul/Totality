@@ -419,7 +419,6 @@ pub async fn create_runtime(
     registry.lsp().set_gate(config.lsp.gate);
     registry.configure_git(&config.git);
     registry.configure_fetch(&config.fetch);
-    registry.configure_todo(&config.gates);
     let mcp = Arc::new(crate::mcp::McpManager::new());
     // With a background `model.start_command`, the server may not be up yet;
     // probing would stall the TUI for the request timeout. The probe runs on
@@ -785,7 +784,6 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
     registry.lsp().set_gate(config.lsp.gate);
     registry.configure_git(&config.git);
     registry.configure_fetch(&config.fetch);
-    registry.configure_todo(&config.gates);
     // Rules change only when the config files do (for example `/trust`
     // loading the project config); workflows and profiles cannot touch them.
     let policy =

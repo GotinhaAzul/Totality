@@ -582,8 +582,7 @@ pub fn state_block(
     state_block_with(session, findings, used_percent, &LiveState::default())
 }
 
-/// Short state block sent at the end of every request: the active mission,
-/// the workflow step, background jobs, open todos, files changed since the
+/// Short state block sent at the end of every request: the workflow step, background jobs, open todos, files changed since the
 /// last verify, verify, thread, findings, and budget. It rides on the last
 /// message so the system prompt stays byte-stable, and keeps a long turn
 /// from forgetting live work after a compaction.
@@ -595,20 +594,6 @@ pub fn state_block_with(
 ) -> String {
     // (priority, row): a lower priority number is kept longer.
     let mut rows: Vec<(u8, String)> = Vec::new();
-
-    if let Some(mission) = crate::tools::mission::active(session) {
-        let criteria: Vec<String> = mission
-            .criteria
-            .iter()
-            .filter(|criterion| !criterion.builtin)
-            .map(|criterion| criterion.text.clone())
-            .collect();
-        let mut row = format!("mission: {}", mission.goal);
-        if !criteria.is_empty() {
-            row.push_str(&format!(" (criteria: {})", criteria.join("; ")));
-        }
-        rows.push((0, row));
-    }
 
     if let Some(custom) = current_workflow_step(session) {
         let text = |key: &str| {
@@ -1161,19 +1146,14 @@ mod tests {
                     .with("log", "/tmp/bg-1.log"),
             ))
             .unwrap();
-        let mut mission = custom(crate::tools::mission::MISSION_ENTRY);
-        mission.payload =
-            crate::tools::mission::Mission::new("ship parser", Vec::new(), true).payload();
-        session.append(EntryKind::Custom(mission)).unwrap();
         let live = LiveState {
             running_jobs: vec![("bg-2".into(), "cargo watch".into())],
         };
         let block = state_block_with(&session, None, 10.0, &live);
         assert!(
-            block.starts_with("[totality] state\nmission: ship parser"),
+            block.starts_with("[totality] state\njobs: bg-2 cargo watch"),
             "{block}"
         );
-        assert!(block.contains("bg-2 cargo watch"), "{block}");
         assert!(
             block.contains("bg-1 unknown, from an earlier run (log /tmp/bg-1.log)"),
             "{block}"
@@ -1184,7 +1164,7 @@ mod tests {
         assert!(!block.contains("old.rs"), "{block}");
         assert!(block.ends_with("context: under 50% of usable prompt"));
 
-        // Over budget: low-priority rows go first; mission and budget stay.
+        // Over budget: low-priority rows go first; jobs and budget stay.
         let crowded = LiveState {
             running_jobs: (0..40)
                 .map(|n| (format!("bg-{n}"), "x".repeat(50)))
@@ -1199,7 +1179,7 @@ mod tests {
         }
         let block = state_block_with(&session, None, 10.0, &crowded);
         assert!(block.chars().count() <= STATE_BLOCK_CHARS, "{block}");
-        assert!(block.contains("mission: ship parser"), "{block}");
+        assert!(block.contains("jobs: bg-0"), "{block}");
         assert!(block.ends_with("context: under 50% of usable prompt"));
     }
 

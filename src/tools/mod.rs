@@ -22,7 +22,6 @@ pub mod iocs;
 pub mod live;
 pub(crate) mod locations;
 pub mod lsp;
-pub mod mission;
 pub mod patch;
 pub mod pr;
 pub(crate) mod procenv;
@@ -625,14 +624,6 @@ impl ToolRegistry {
             registry.register(tool);
         }
         registry
-    }
-
-    /// Apply `[gates] missions`: without missions, `todo` keeps its small
-    /// string-only schema.
-    pub fn configure_todo(&mut self, gates: &crate::config::GatesConfig) {
-        if !gates.missions {
-            self.register(Arc::new(todo::BasicTodoTool));
-        }
     }
 
     /// Apply `[git]` approval settings to the `git` and `pr` tools.

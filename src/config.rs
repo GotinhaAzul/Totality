@@ -102,12 +102,6 @@ pub struct GatesConfig {
     pub verify_detected: bool,
     /// What happens when a run without a plan edits its third distinct file.
     pub todo_plan: TodoPlanMode,
-    /// Offer `todo` missions and plan-step checks. Off gives `todo` its small
-    /// string-only schema and no mission gate.
-    pub missions: bool,
-    /// Most times the mission gate may send a turn back before it ends the
-    /// turn as blocked. Counted apart from the verify and review gates.
-    pub mission_retries: u32,
 }
 
 impl Default for GatesConfig {
@@ -116,8 +110,6 @@ impl Default for GatesConfig {
             auto_settle: true,
             verify_detected: true,
             todo_plan: TodoPlanMode::default(),
-            missions: true,
-            mission_retries: 3,
         }
     }
 }

@@ -9,27 +9,23 @@ release may change defaults when the change is called out below.
 
 ### Added
 
-- Durable state and checked completion (#219):
+- Durable state (#219):
   - Background jobs survive a restart. `bg` records a `bg-job` entry when a
     job starts and a `bg-exit` entry when it ends; a resumed session lists a
     job the old process left behind as `unknown` with its log path, never
     reruns it, and never reuses its id. `bg logs` still reads its log.
   - A `[totality] state` block now ends every request, not only requests
-    after a compaction: the active mission, the workflow step, background
-    jobs, open todos, files changed since the last verify, verify status, and
-    the context band. It rides on the last message, so the system prompt and
-    the prefix hash do not change, and it is capped at 1200 characters,
-    dropping lower-priority rows first.
-  - Missions: `todo` action `mission` sets a goal whose criteria only passing
-    checks complete (a `bash` command that exited 0 after the last change, a
-    file, or a passing verify, plus built-in "verify passes", "nothing changed
-    since verify", and "no open todos"). A turn does not settle while a check
-    fails, and the gate names the next action. `todo check` reports progress
-    and `todo abandon` ends a mission with a reason. A plan task can name a
-    check and is marked done only when it passes.
+    after a compaction: the workflow step, background jobs, open todos,
+    files changed since the last verify, verify status, and the context
+    band. It rides on the last message, so the system prompt and the prefix
+    hash do not change, and it is capped at 1200 characters, dropping
+    lower-priority rows first. `[prompt] state_block = "always" |
+    "after_compaction" | "off"` chooses when it is sent.
   - Saved checks expire. A completed workflow step stores the SHA-256 of each
-    artifact it was checked against; a resume that finds one changed reports
-    the stale check once and reruns the step. Compaction actions cite their
+    artifact it was checked against; a resume that finds one changed outside
+    the workflow reports the stale check once and reruns the step (a later
+    step changing an earlier step's artifact during a run is the workflow's
+    own change and moves the saved hash). Compaction actions cite their
     entry (`[e42]`), and the compaction stores entry ids, call ids, and file
     hashes; a cited file that changed is reported once at the next prompt.
   - `tot changes list|diff|rollback`: a ledger of self-tuning changes (bonk
@@ -38,22 +34,11 @@ release may change defaults when the change is called out below.
     changed underneath it. Rule files are trial-loaded and skills are loaded
     from their staged copy before they replace what is in force. Blobs are
     kept for the latest 20 changes per target.
-  - Settings for weaker local models: `[gates] missions = false` (small
-    strings-only `todo` schema, no mission gate), `[gates] mission_retries`
-    (the mission gate's own allowance, default 3), and `[prompt] state_block
-    = "always" | "after_compaction" | "off"`.
   - Settings suggestions (`[ui] suggestions`, default on): after a turn, the
-    harness reads what went wrong (a mission gate that kept failing,
-    malformed `todo` calls, repeated compactions in a small window) and shows
-    a one-line `[suggestion]` naming the setting that would help, once per
-    session.
-  - Mission command checks match `bash` runs that differ only in whitespace,
-    a leading `cd <working dir> &&`, or a trailing `2>&1`; a check that pipes
-    without `pipefail` is refused. Files a command changes itself no longer
-    invalidate its check, and changes from a later command do.
-  - A workflow step that changes an earlier step's artifact during a run
-    moves that step's saved hash with it, so a resume reruns a step only for
-    changes made outside the workflow.
+    harness reads what went wrong in it and shows a one-line `[suggestion]`
+    naming the setting that would help, once per session. The first rule:
+    repeated compactions in a small window suggest
+    `[prompt] state_block = "after_compaction"`.
 
 - `/bonk` and `tot bonk`: turn corrections into rules the harness enforces
   (see [docs/bonk.md](docs/bonk.md)). `/bonk <complaint>` records what the

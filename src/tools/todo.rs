@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::session::{EntryKind, Session};
-use crate::tools::mission::{self, Check, Mission, MissionStatus};
 use crate::tools::{Tool, ToolContext, ToolPack, ToolResult, optional_str, required_str};
 
 /// Plans are capped; the harness enforces the cap, not the model.
@@ -51,8 +50,6 @@ impl TaskStatus {
 struct Task {
     content: String,
     status: TaskStatus,
-    /// What must pass before this task can be marked done.
-    check: Option<Check>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,14 +71,10 @@ impl TodoState {
             .tasks
             .iter()
             .map(|task| {
-                let mut value = json!({
+                json!({
                     "content": task.content,
                     "status": task.status.as_str(),
-                });
-                if let Some(check) = &task.check {
-                    value["check"] = serde_json::to_value(check).unwrap_or(Value::Null);
-                }
-                value
+                })
             })
             .collect();
         let mut payload = Map::new();
@@ -117,15 +110,11 @@ impl TodoState {
         out.push('\n');
         for (index, task) in self.tasks.iter().enumerate() {
             out.push_str(&format!(
-                "{}. {} {}",
+                "{}. {} {}\n",
                 index + 1,
                 task.status.glyph(),
                 task.content
             ));
-            if let Some(check) = &task.check {
-                out.push_str(&format!(" [check: {}]", check.label()));
-            }
-            out.push('\n');
         }
         if let Some(note) = &self.note
             && !note.trim().is_empty()
@@ -150,7 +139,6 @@ fn parse_task(value: &Value) -> Option<Task> {
         Value::String(content) if !content.trim().is_empty() => Some(Task {
             content: content.trim().to_string(),
             status: TaskStatus::Pending,
-            check: None,
         }),
         Value::Object(_) => {
             let content = value
@@ -167,15 +155,7 @@ fn parse_task(value: &Value) -> Option<Task> {
                 .and_then(|v| v.as_str())
                 .map(TaskStatus::parse)
                 .unwrap_or(TaskStatus::Pending);
-            // A stored check is in its tagged form.
-            let check = value
-                .get("check")
-                .and_then(|check| serde_json::from_value::<Check>(check.clone()).ok());
-            Some(Task {
-                content,
-                status,
-                check,
-            })
+            Some(Task { content, status })
         }
         _ => None,
     }
@@ -359,12 +339,10 @@ impl Tool for TodoTool {
     fn schema(&self) -> Value {
         crate::tools::object_schema(
             json!({
-                "action": {"type": "string", "enum": ["plan", "start", "done", "list", "mission", "check", "abandon"], "description": "plan replaces the list and starts task 1; start/done take task; list shows state. mission sets a goal whose criteria only passing checks complete; check evaluates it; abandon ends it with a reason."},
-                "tasks": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"content": {"type": "string"}, "check": {"type": "object", "description": "{\"command\":\"...\"} (bash ran it, exit 0), {\"file\":\"path\",\"contains\":\"...\"}, or {\"verify\":true}"}}, "required": ["content"]}]}, "description": "plan: ordered task titles; a task object with a check is done only when the check passes."},
+                "action": {"type": "string", "enum": ["plan", "start", "done", "list"], "description": "plan replaces the list and starts task 1; start/done take task; list shows state."},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "plan: ordered task titles."},
                 "task": {"type": "string", "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."},
-                "note": {"type": "string", "description": "done: what was finished and how it was checked. abandon: why the mission ends unmet."},
-                "goal": {"type": "string", "description": "mission: one sentence."},
-                "criteria": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "command": {"type": "string"}, "file": {"type": "string"}, "contains": {"type": "string"}, "verify": {"type": "boolean"}}, "required": ["text"]}, "description": "mission: each criterion names one check: command, file (+contains), or verify."}
+                "note": {"type": "string", "description": "done: what was finished and how it was checked."}
             }),
             &["action"],
         )
@@ -391,61 +369,10 @@ impl Tool for TodoTool {
             "start" => start(ctx, &args),
             "done" => done(ctx, &args),
             "list" => list(ctx),
-            "mission" => set_mission(ctx, &args),
-            "check" => check_mission(ctx),
-            "abandon" => abandon_mission(ctx, &args),
             other => ToolResult::err(
                 "invalid_args",
-                format!(
-                    "unknown action {other:?}; actions are plan, start, done, list, mission, check, abandon"
-                ),
+                format!("unknown action {other:?}; actions are plan, start, done, list"),
             ),
-        }
-    }
-}
-
-/// `todo` without missions or plan-step checks (`[gates] missions = false`):
-/// string tasks only and a small schema, for models or engines that handle
-/// `anyOf` and nested objects poorly.
-pub struct BasicTodoTool;
-
-#[async_trait]
-impl Tool for BasicTodoTool {
-    fn name(&self) -> &'static str {
-        "todo"
-    }
-
-    fn description(&self) -> &'static str {
-        "Plan and track tasks."
-    }
-
-    fn schema(&self) -> Value {
-        crate::tools::object_schema(
-            json!({
-                "action": {"type": "string", "enum": ["plan", "start", "done", "list"], "description": "plan replaces the list and starts task 1; start/done take task; list shows state."},
-                "tasks": {"type": "array", "items": {"type": "string"}, "description": "plan: ordered task titles."},
-                "task": {"type": "string", "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."},
-                "note": {"type": "string", "description": "done: what was finished and how it was checked."}
-            }),
-            &["action"],
-        )
-    }
-
-    fn pack(&self) -> ToolPack {
-        ToolPack::Core
-    }
-
-    fn read_only(&self) -> bool {
-        false
-    }
-
-    async fn call(&self, ctx: &ToolContext, args: Value) -> ToolResult {
-        match args.get("action").and_then(Value::as_str) {
-            Some("mission" | "check" | "abandon") => ToolResult::err(
-                "invalid_args",
-                "missions are turned off in this setup ([gates] missions = false); actions are plan, start, done, list",
-            ),
-            _ => TodoTool.call(ctx, args).await,
         }
     }
 }
@@ -459,33 +386,14 @@ fn plan(_ctx: &ToolContext, args: &Value) -> ToolResult {
     };
     let mut tasks = Vec::new();
     for (index, value) in values.iter().enumerate() {
-        let (content, check) = match value {
-            Value::String(content) => (content.as_str(), None),
-            Value::Object(object) => {
-                let content = object
-                    .get("content")
-                    .or_else(|| object.get("task"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match Check::from_value(value) {
-                    Ok(check) => (content, check),
-                    Err(error) => {
-                        return ToolResult::err(
-                            "TODO_STATE",
-                            format!("task {}: {error}", index + 1),
-                        );
-                    }
-                }
-            }
-            _ => {
-                return ToolResult::err(
-                    "TODO_STATE",
-                    format!(
-                        "task {} is not a string; pass task text as a string, or {{\"content\":\"...\",\"check\":{{\"command\":\"...\"}}}}",
-                        index + 1
-                    ),
-                );
-            }
+        let Some(content) = value.as_str() else {
+            return ToolResult::err(
+                "TODO_STATE",
+                format!(
+                    "task {} is not a string; pass task text as a string",
+                    index + 1
+                ),
+            );
         };
         let content = content.trim();
         if content.is_empty() {
@@ -500,7 +408,6 @@ fn plan(_ctx: &ToolContext, args: &Value) -> ToolResult {
         tasks.push(Task {
             content: content.to_string(),
             status: TaskStatus::Pending,
-            check,
         });
     }
     if tasks.is_empty() {
@@ -623,28 +530,6 @@ fn done(ctx: &ToolContext, args: &Value) -> ToolResult {
             }
         },
     };
-    if let Some(check) = state.tasks[index].check.clone() {
-        let (passed, next) = match ctx.session.lock() {
-            Ok(session) => mission::evaluate_check(&session, &ctx.cwd, &check),
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
-        };
-        if !passed {
-            return ToolResult::err(
-                "TASK_CHECK",
-                format!(
-                    "task {}. {} stays open: its check ({}) does not pass: {next}. Only a passing check completes it.",
-                    index + 1,
-                    state.tasks[index].content,
-                    check.label()
-                ),
-            );
-        }
-    }
     state.tasks[index].status = TaskStatus::Completed;
     if note.is_some() {
         state.note = note;
@@ -686,104 +571,6 @@ fn list(ctx: &ToolContext) -> ToolResult {
     ToolResult::ok(state.render()).with_details(state_details(&state))
 }
 
-fn poisoned_session() -> ToolResult {
-    ToolResult::err(
-        "session_lock",
-        "session lock is poisoned; restart the harness",
-    )
-}
-
-fn mission_details(data: crate::session::CustomData) -> Value {
-    let mut entry = data.payload;
-    entry.insert("kind".into(), json!(data.kind));
-    json!({"session": [Value::Object(entry)]})
-}
-
-fn set_mission(ctx: &ToolContext, args: &Value) -> ToolResult {
-    let Some(goal) = optional_str(args, "goal")
-        .map(|goal| goal.trim().to_string())
-        .filter(|goal| !goal.is_empty())
-    else {
-        return ToolResult::err(
-            "MISSION",
-            "mission needs \"goal\"; call {\"action\":\"mission\",\"goal\":\"...\",\"criteria\":[{\"text\":\"tests pass\",\"command\":\"cargo test\"}]}",
-        );
-    };
-    let criteria = match mission::parse_criteria(args.get("criteria")) {
-        Ok(criteria) => criteria,
-        Err(error) => return ToolResult::err("MISSION", error),
-    };
-    let replaced = match ctx.session.lock() {
-        Ok(session) => mission::active(&session),
-        Err(_) => return poisoned_session(),
-    };
-    let created = Mission::new(&goal, criteria, !ctx.verify.steps.is_empty());
-    let mut data = crate::session::CustomData::new(mission::MISSION_ENTRY);
-    data.payload = created.payload();
-    let mut content = format!(
-        "mission: {}\ncriteria (only a passing check completes one):\n",
-        created.goal
-    );
-    for criterion in &created.criteria {
-        content.push_str(&format!(
-            "- {} ({})\n",
-            criterion.text,
-            criterion.check.label()
-        ));
-    }
-    if let Some(old) = replaced {
-        content.push_str(&format!("replaces the active mission: {}\n", old.goal));
-    }
-    content.push_str("The turn does not settle until every check passes; todo action=\"check\" shows where it stands.");
-    ToolResult::ok(content).with_details(mission_details(data))
-}
-
-fn check_mission(ctx: &ToolContext) -> ToolResult {
-    let session = match ctx.session.lock() {
-        Ok(session) => session,
-        Err(_) => return poisoned_session(),
-    };
-    let Some(active) = mission::active(&session) else {
-        return ToolResult::ok("no active mission; set one with todo action=\"mission\"");
-    };
-    let outcomes = mission::evaluate(&session, &ctx.cwd, &active);
-    let passing = outcomes.iter().filter(|outcome| outcome.passed).count();
-    ToolResult::ok(format!(
-        "mission: {}\n{passing}/{} checks pass\n{}",
-        active.goal,
-        outcomes.len(),
-        mission::render(&outcomes)
-    ))
-}
-
-fn abandon_mission(ctx: &ToolContext, args: &Value) -> ToolResult {
-    let Some(reason) = optional_str(args, "note")
-        .map(|note| note.trim().to_string())
-        .filter(|note| !note.is_empty())
-    else {
-        return ToolResult::err(
-            "MISSION",
-            "abandon needs \"note\" with the reason the mission ends unmet; the user reads it",
-        );
-    };
-    let session = match ctx.session.lock() {
-        Ok(session) => session,
-        Err(_) => return poisoned_session(),
-    };
-    let Some(active) = mission::active(&session) else {
-        return ToolResult::err("MISSION", "no active mission to abandon");
-    };
-    let outcomes = mission::evaluate(&session, &ctx.cwd, &active);
-    drop(session);
-    let data = mission::closing_entry(&active, MissionStatus::Abandoned, &outcomes, Some(&reason));
-    ToolResult::ok(format!(
-        "mission abandoned: {}\nreason: {reason}\n{}",
-        active.goal,
-        mission::render(&outcomes)
-    ))
-    .with_details(mission_details(data))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,7 +590,6 @@ mod tests {
             .map(|content| Task {
                 content: content.to_string(),
                 status: TaskStatus::Pending,
-                check: None,
             })
             .collect();
         // "2" is the second task, not a substring hit on "Fix bug 2".
@@ -877,26 +663,6 @@ mod tests {
                 }))
                 .expect("append");
         }
-    }
-
-    #[tokio::test]
-    async fn the_basic_todo_has_no_missions_and_a_string_schema() {
-        let (_dir, ctx) = test_ctx();
-        let schema = BasicTodoTool.schema();
-        assert_eq!(schema["properties"]["tasks"]["items"]["type"], "string");
-        assert!(schema["properties"].get("criteria").is_none());
-        let refused = BasicTodoTool
-            .call(&ctx, json!({"action": "mission", "goal": "x"}))
-            .await;
-        assert!(
-            refused.content.contains("missions = false"),
-            "{}",
-            refused.content
-        );
-        let planned = BasicTodoTool
-            .call(&ctx, json!({"action": "plan", "tasks": ["a"]}))
-            .await;
-        assert!(!planned.is_error, "{}", planned.content);
     }
 
     #[tokio::test]

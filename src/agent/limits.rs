@@ -141,8 +141,6 @@ pub struct RunProgress {
     pub settle_continuations: u32,
     pub verify_attempts: u32,
     pub review_nudged: bool,
-    /// Times the mission gate sent this turn back.
-    pub mission_retries: u32,
     pub context_retry_used: bool,
     pub last_stop: Option<StopReason>,
     /// Harness nudges spent on broken output this turn.
@@ -189,7 +187,6 @@ impl RunProgress {
             settle_continuations: 0,
             verify_attempts: 0,
             review_nudged: false,
-            mission_retries: 0,
             todo_notice_sent: false,
             bash_native_notes: 0,
             context_retry_used: false,

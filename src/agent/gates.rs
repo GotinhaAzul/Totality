@@ -360,44 +360,6 @@ pub fn settle(facts: &TurnFacts, progress: &mut RunProgress, tools: GateTools) -
     SettleDecision::Done
 }
 
-/// What the mission gate decides at settle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MissionDecision {
-    /// No active mission.
-    None,
-    /// Every check passes: close the mission as complete.
-    Complete(Vec<crate::tools::mission::Outcome>),
-    /// A check fails: the turn continues with this message, which names the
-    /// next action for each failing criterion.
-    Unmet {
-        message: String,
-        outcomes: Vec<crate::tools::mission::Outcome>,
-    },
-}
-
-/// Recheck the active mission before a turn settles. The model cannot mark
-/// a criterion met; this reads only checks.
-pub fn mission_gate(session: &Session, cwd: &std::path::Path) -> MissionDecision {
-    let Some(active) = crate::tools::mission::active(session) else {
-        return MissionDecision::None;
-    };
-    let outcomes = crate::tools::mission::evaluate(session, cwd, &active);
-    if outcomes.iter().all(|outcome| outcome.passed) {
-        return MissionDecision::Complete(outcomes);
-    }
-    let failing: Vec<String> = outcomes
-        .iter()
-        .filter(|outcome| !outcome.passed)
-        .map(|outcome| format!("- {}: {}", outcome.criterion, outcome.next))
-        .collect();
-    let message = format!(
-        "[totality] mission gate: \"{}\" is not done. These checks fail:\n{}\nDo the next action for each, then finish. If the mission cannot be met, call todo action=\"abandon\" with a note saying why.",
-        active.goal,
-        failing.join("\n")
-    );
-    MissionDecision::Unmet { message, outcomes }
-}
-
 /// Whether a mutation of `target` makes this run's third distinct changed
 /// file with no plan. Re-editing a file the run already changed never counts:
 /// the gate counts logical files, not edits.

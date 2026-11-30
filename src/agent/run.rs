@@ -1421,56 +1421,6 @@ async fn run_loop(
                             tracing::warn!(%error, "cannot record the settled plan");
                         }
                     }
-                    // Mission gate: an active mission settles only when
-                    // every one of its checks passes.
-                    let decision = if core.config.gates.missions {
-                        let session = core.session.lock().expect("session lock");
-                        gates::mission_gate(&session, &core.paths.cwd)
-                    } else {
-                        gates::MissionDecision::None
-                    };
-                    match decision {
-                        gates::MissionDecision::None => {}
-                        gates::MissionDecision::Complete(outcomes) => {
-                            let mut session = core.session.lock().expect("session lock");
-                            if let Some(active) = crate::tools::mission::active(&session) {
-                                let goal = active.goal.clone();
-                                let entry = crate::tools::mission::closing_entry(
-                                    &active,
-                                    crate::tools::mission::MissionStatus::Complete,
-                                    &outcomes,
-                                    None,
-                                );
-                                if let Err(error) = session.append(EntryKind::Custom(entry)) {
-                                    tracing::warn!(%error, "cannot record the completed mission");
-                                }
-                                let _ = tx.send(AgentEvent::Notice(format!(
-                                    "[totality] mission complete: {goal} ({} checks pass)",
-                                    outcomes.len()
-                                )));
-                            }
-                        }
-                        gates::MissionDecision::Unmet { message, .. } => {
-                            // Its own allowance: a mission that cannot be met
-                            // never eats the verify and review retries.
-                            if progress.mission_retries < core.config.gates.mission_retries {
-                                progress.mission_retries += 1;
-                                if let Err(err) = append_user(&core.session, &message) {
-                                    return TurnOutcome::error("session_write", err.to_string());
-                                }
-                                let _ = tx.send(AgentEvent::Notice(message));
-                                continue;
-                            }
-                            count_gate_error(core, "mission_unmet");
-                            append_error(&core.session, "mission_unmet", &message, true);
-                            let _ = tx.send(AgentEvent::Error {
-                                code: "mission_unmet".into(),
-                                message,
-                                recoverable: true,
-                            });
-                            return TurnOutcome::ok(TurnStatus::Blocked);
-                        }
-                    }
                     if gate_tools.verify
                         && verify_configured
                         && facts.unverified_mutations
