@@ -2124,7 +2124,6 @@ first_token_timeout_secs = 120
 theme = "default"               # /theme <name> writes it
 color_mode = "auto"
 show_reasoning = false          # Ctrl+T writes it
-show_token_counts = true
 
 [session]
 dir = ""                        # default data dir
@@ -2223,7 +2222,16 @@ src/
     probe.rs              optional capability probes
   agent/
     mod.rs                AgentHandle, events
-    run.rs                turn state machine
+    run/
+      mod.rs              run_turn seam; run_loop orchestrates the phases (Step, step!)
+      turn.rs             TurnState: prepare, request, settle, steering, stall phases
+      stream.rs           streaming, retries, output recovery, cache watch
+      truncation.rs       usage and truncation verdicts
+      batch.rs            one tool batch: route, repair, authorize, execute
+      results.rs          result caps, session entries, progress accounting
+      review.rs           hunk review of buffered mutations
+      settle.rs           settle checks: verify, review, auto-settle
+      support.rs          shared appends, errors, prompt assembly, compaction
     prompt.rs             system prompt construction
     agents_md.rs          hierarchical AGENTS.md chain, caps, manifest
     repair.rs             tool argument repair

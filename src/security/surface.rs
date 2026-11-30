@@ -174,6 +174,23 @@ impl SurfaceMap {
         self.resolve_key(host).is_some() || self.assets.len() < MAX_ASSETS
     }
 
+    /// Record that `evidence_id` reached `host` and hand back its asset. Hosts
+    /// the scope excludes, and hosts that would overflow the inventory, are
+    /// refused.
+    fn touch(&mut self, host: &str, scope: &Scope, evidence_id: &str) -> Option<&mut Asset> {
+        let in_scope = !scope.is_empty() && scope.allows(host);
+        if !scope.is_empty() && !in_scope {
+            return None;
+        }
+        if !self.can_add(host) {
+            return None;
+        }
+        let asset = self.asset_mut(host, in_scope);
+        asset.in_scope |= in_scope;
+        asset.evidence.insert(evidence_id.to_string());
+        Some(asset)
+    }
+
     fn asset_mut(&mut self, host: &str, in_scope: bool) -> &mut Asset {
         let host = normalize_host(host);
         let key = self.resolve_key(&host).unwrap_or_else(|| host.clone());
@@ -359,17 +376,8 @@ impl SurfaceMap {
     }
 
     fn merge_url(&mut self, parsed: ParsedUrl, scope: &Scope, evidence_id: &str) -> Option<usize> {
-        if !scope.is_empty() && !scope.allows(&parsed.host) {
-            return None;
-        }
-        let in_scope = !scope.is_empty() && scope.allows(&parsed.host);
-        if !self.can_add(&parsed.host) {
-            return None;
-        }
         let mut count = 0usize;
-        let asset = self.asset_mut(&parsed.host, in_scope);
-        asset.in_scope |= in_scope;
-        asset.evidence.insert(evidence_id.to_string());
+        let asset = self.touch(&parsed.host, scope, evidence_id)?;
         if asset.urls.insert(parsed.clean_url.clone()) {
             count += 1;
         }
@@ -415,16 +423,7 @@ impl SurfaceMap {
         scope: &Scope,
         evidence_id: &str,
     ) -> Option<usize> {
-        if !scope.is_empty() && !scope.allows(host) {
-            return None;
-        }
-        let in_scope = !scope.is_empty() && scope.allows(host);
-        if !self.can_add(host) {
-            return None;
-        }
-        let asset = self.asset_mut(host, in_scope);
-        asset.in_scope |= in_scope;
-        asset.evidence.insert(evidence_id.to_string());
+        let asset = self.touch(host, scope, evidence_id)?;
         let mut count = 0usize;
         for header in headers {
             if insert_ci(&mut asset.technologies, header.clone()) {
@@ -442,16 +441,7 @@ impl SurfaceMap {
         scope: &Scope,
         evidence_id: &str,
     ) -> Option<usize> {
-        if !scope.is_empty() && !scope.allows(host) {
-            return None;
-        }
-        let in_scope = !scope.is_empty() && scope.allows(host);
-        if !self.can_add(host) {
-            return None;
-        }
-        let asset = self.asset_mut(host, in_scope);
-        asset.in_scope |= in_scope;
-        asset.evidence.insert(evidence_id.to_string());
+        let asset = self.touch(host, scope, evidence_id)?;
         let mut count = 0usize;
         for technology in technologies {
             if insert_ci(&mut asset.technologies, technology.clone()) {
@@ -469,16 +459,7 @@ impl SurfaceMap {
         scope: &Scope,
         evidence_id: &str,
     ) -> Option<usize> {
-        if !scope.is_empty() && !scope.allows(host) {
-            return None;
-        }
-        let in_scope = !scope.is_empty() && scope.allows(host);
-        if !self.can_add(host) {
-            return None;
-        }
-        let asset = self.asset_mut(host, in_scope);
-        asset.in_scope |= in_scope;
-        asset.evidence.insert(evidence_id.to_string());
+        let asset = self.touch(host, scope, evidence_id)?;
         Some(usize::from(insert_ci(
             &mut asset.identities,
             identity.to_string(),
@@ -492,16 +473,7 @@ impl SurfaceMap {
         scope: &Scope,
         evidence_id: &str,
     ) -> Option<usize> {
-        if !scope.is_empty() && !scope.allows(host) {
-            return None;
-        }
-        let in_scope = !scope.is_empty() && scope.allows(host);
-        if !self.can_add(host) {
-            return None;
-        }
-        let asset = self.asset_mut(host, in_scope);
-        asset.in_scope |= in_scope;
-        asset.evidence.insert(evidence_id.to_string());
+        let asset = self.touch(host, scope, evidence_id)?;
         Some(usize::from(
             asset.credentials.insert(credential.to_string()),
         ))

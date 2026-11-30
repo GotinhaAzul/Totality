@@ -418,87 +418,60 @@ fn apply_proposal(
     let new_slices = diff.new_slices();
     let mut out = String::new();
     for op in diff.ops() {
-        match *op {
-            DiffOp::Equal { old_index, len, .. } => {
-                for line in &old_slices[old_index..old_index + len] {
+        let Some((old_index, old_len, new_index, new_len)) = op_ranges(*op) else {
+            let DiffOp::Equal { old_index, len, .. } = *op else {
+                unreachable!("only an equal op has no changed range");
+            };
+            for line in &old_slices[old_index..old_index + len] {
+                out.push_str(line);
+            }
+            continue;
+        };
+        let choice = choices.next().expect("one decision per changed op");
+        match choice {
+            HunkChoice::Accept => {
+                *accepted += 1;
+                for line in &new_slices[new_index..new_index + new_len] {
                     out.push_str(line);
                 }
             }
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => {
-                let choice = choices.next().expect("one decision per changed op");
-                match choice {
-                    HunkChoice::Accept => {
-                        *accepted += 1;
-                    }
-                    HunkChoice::Reject => {
-                        rejected.push((old_index + 1, old_index + old_len));
-                        for line in &old_slices[old_index..old_index + old_len] {
-                            out.push_str(line);
-                        }
-                    }
-                    HunkChoice::Edit(text) => {
-                        *accepted += 1;
-                        for line in text_lines(text) {
-                            out.push_str(&line);
-                        }
-                    }
+            HunkChoice::Reject => {
+                rejected.push((old_index + 1, old_index + old_len));
+                for line in &old_slices[old_index..old_index + old_len] {
+                    out.push_str(line);
                 }
             }
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => {
-                let choice = choices.next().expect("one decision per changed op");
-                match choice {
-                    HunkChoice::Accept => {
-                        *accepted += 1;
-                        for line in &new_slices[new_index..new_index + new_len] {
-                            out.push_str(line);
-                        }
-                    }
-                    HunkChoice::Reject => rejected.push((old_index + 1, old_index)),
-                    HunkChoice::Edit(text) => {
-                        *accepted += 1;
-                        for line in text_lines(text) {
-                            out.push_str(&line);
-                        }
-                    }
-                }
-            }
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                let choice = choices.next().expect("one decision per changed op");
-                match choice {
-                    HunkChoice::Accept => {
-                        *accepted += 1;
-                        for line in &new_slices[new_index..new_index + new_len] {
-                            out.push_str(line);
-                        }
-                    }
-                    HunkChoice::Reject => {
-                        rejected.push((old_index + 1, old_index + old_len));
-                        for line in &old_slices[old_index..old_index + old_len] {
-                            out.push_str(line);
-                        }
-                    }
-                    HunkChoice::Edit(text) => {
-                        *accepted += 1;
-                        for line in text_lines(text) {
-                            out.push_str(&line);
-                        }
-                    }
+            HunkChoice::Edit(text) => {
+                *accepted += 1;
+                for line in text_lines(text) {
+                    out.push_str(&line);
                 }
             }
         }
     }
     Some(out)
+}
+
+/// The old and new line ranges a changed diff op covers. An insert is a
+/// replace of zero old lines and a delete a replace of zero new lines.
+fn op_ranges(op: DiffOp) -> Option<(usize, usize, usize, usize)> {
+    match op {
+        DiffOp::Equal { .. } => None,
+        DiffOp::Delete {
+            old_index, old_len, ..
+        } => Some((old_index, old_len, 0, 0)),
+        DiffOp::Insert {
+            old_index,
+            new_index,
+            new_len,
+        } => Some((old_index, 0, new_index, new_len)),
+        DiffOp::Replace {
+            old_index,
+            old_len,
+            new_index,
+            new_len,
+        } => Some((old_index, old_len, new_index, new_len)),
+    }
 }
 
 /// Split `\n`-terminated text into lines that keep their endings, so a
@@ -531,22 +504,8 @@ fn split_hunks(write: &PendingWrite, display: &str) -> (usize, Vec<HunkView>) {
     let diff = TextDiff::from_lines(before, &write.after);
     let new_slices = diff.new_slices();
     for op in diff.ops() {
-        let (old_index, old_len, new_index, new_len) = match *op {
-            DiffOp::Equal { .. } => continue,
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => (old_index, old_len, 0, 0),
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => (old_index, 0, new_index, new_len),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => (old_index, old_len, new_index, new_len),
+        let Some((old_index, old_len, new_index, new_len)) = op_ranges(*op) else {
+            continue;
         };
         let new_lines: Vec<String> = new_slices[new_index..new_index + new_len]
             .iter()

@@ -231,7 +231,8 @@ fn read_action_via_bash(action: &str, args: &Value) -> ToolResult {
 }
 
 fn read_only_mode(ctx: &ToolContext) -> bool {
-    ctx.sandbox
+    ctx.services
+        .sandbox
         .as_ref()
         .is_some_and(|sandbox| sandbox.mode() == SandboxMode::ReadOnly)
 }
@@ -1901,20 +1902,26 @@ pub fn remotes(cwd: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Initialize a git repository at `dir` with a usable test identity.
+#[cfg(test)]
+pub(crate) fn init_repo(dir: &Path) {
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(git(dir, &args).ok);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
     fn repo(dir: &Path) {
-        for args in [
-            vec!["init", "-q", "-b", "main"],
-            vec!["config", "user.email", "test@example.invalid"],
-            vec!["config", "user.name", "Test"],
-            vec!["config", "commit.gpgsign", "false"],
-        ] {
-            assert!(git(dir, &args).ok);
-        }
+        init_repo(dir);
     }
 
     fn commit_all(dir: &Path, subject: &str) {
@@ -2430,7 +2437,7 @@ mod tests {
         else {
             return; // no sandbox backend on this machine
         };
-        ctx.sandbox = Some(std::sync::Arc::new(sandbox));
+        ctx.services.sandbox = Some(std::sync::Arc::new(sandbox));
         let config = GitConfig::default();
         let staged = call(&ctx, &config, json!({"action":"stage","paths":["x"]}));
         assert!(

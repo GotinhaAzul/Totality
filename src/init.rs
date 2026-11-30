@@ -1033,7 +1033,7 @@ async fn ask_model(
     gathered: &Gathered,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let format = reply_format(core.engine, "init_proposal", &reply_schema());
+    let format = reply_format(core.model.engine, "init_proposal", &reply_schema());
     ask_no_tools(core, messages(gathered), format, cancel).await
 }
 
@@ -1050,35 +1050,42 @@ pub(crate) async fn ask_no_tools(
     {
         return Err("cancelled".into());
     }
-    let thinking_off = core.model_profile.request_extra_body_thinking_off();
+    let thinking_off = core.model.model_profile.request_extra_body_thinking_off();
     let max_tokens = if thinking_off.is_some() { 4096 } else { 8192 };
     let extra_body = thinking_off
-        .or_else(|| core.model_profile.request_extra_body(false).ok().flatten())
         .or_else(|| {
-            core.model_profile
+            core.model
+                .model_profile
+                .request_extra_body(false)
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
+            core.model
+                .model_profile
                 .extra_body
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok())
         });
     let request = ChatRequest {
-        model: core.provider.model().to_string(),
+        model: core.model.provider.model().to_string(),
         messages,
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: None,
         samplers: crate::provider::SamplerSettings::resolve(
             &core.config.model,
-            &core.model_profile,
+            &core.model.model_profile,
         ),
-        engine: core.engine,
+        engine: core.model.engine,
         response_schema,
         max_tokens,
-        stop: core.model_profile.stop.clone(),
+        stop: core.model.model_profile.stop.clone(),
         extra_body,
         include_usage: false,
-        reasoning_field: core.model_profile.reasoning_field.clone(),
+        reasoning_field: core.model.model_profile.reasoning_field.clone(),
     };
-    ask(core.provider.as_ref(), request, cancel).await
+    ask(core.model.provider.as_ref(), request, cancel).await
 }
 
 /// Verify steps that name a task-runner target or package script the

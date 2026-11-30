@@ -1,6 +1,10 @@
 //! Keyboard, mouse, and paste handling, including modal pickers.
 
 use super::*;
+use crate::ui::settings_view::SettingsModal;
+
+/// A modal key handler's decision: `None` parks the modal for the next key.
+type ModalKey = Option<ModalFlow>;
 
 impl App {
     pub(super) async fn handle_event(&mut self, event: Event) {
@@ -24,7 +28,7 @@ impl App {
     /// hunk is open for editing, where the text itself is what is edited).
     pub(super) fn handle_paste(&mut self, text: &str) {
         let text = crate::sanitize::paste(text);
-        if self.hunk_edit.is_some() {
+        if self.overlay.hunk_edit.is_some() {
             self.input.insert_text(&text);
             return;
         }
@@ -97,7 +101,7 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.modal.is_some() {
+        if self.overlay.modal.is_some() {
             return;
         }
         match mouse.kind {
@@ -111,36 +115,12 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-            if self.turn_active {
-                if self.cancelling {
-                    self.quit = true;
-                } else {
-                    self.cancel_turn();
-                }
-            } else if !self.input.is_empty() {
-                // The shell reflex: clear the line, not the program. The
-                // draft stays one Up away.
-                let draft = self.input.expanded_text();
-                self.input.stash_in_history(&draft);
-                self.input.set_text("");
-                self.quit_armed = None;
-                self.set_notice("draft cleared · Up recalls it", Role::Muted);
-            } else if self
-                .quit_armed
-                .is_some_and(|at| at.elapsed() <= QUIT_CONFIRM_WINDOW)
-            {
-                self.quit = true;
-            } else {
-                self.quit_armed = Some(Instant::now());
-                self.set_notice("press Ctrl+C again to exit", Role::Warning);
-            }
+        // Turn control comes before everything: Ctrl+C must always reach it.
+        if self.handle_interrupt_key(&key) {
             return;
         }
+        // Any other key disarms a pending Ctrl+C and clears its prompt.
         self.quit_armed = None;
         if self
             .notice
@@ -149,67 +129,130 @@ impl App {
         {
             self.notice = None;
         }
-        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            if self.input.is_empty() && !self.turn_active {
-                self.quit = true;
-            }
+
+        // Then quitting, modals, and the editing keys, each in this order.
+        if self.handle_quit_key(&key) {
             return;
         }
-
-        if ctrl && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L')) {
-            self.repaint = true;
-            return;
-        }
-
         if self.handle_mode_confirm(&key).await {
             return;
         }
-
         if self.handle_permission_key(&key) {
             return;
         }
-
-        if self.modal.is_some() {
+        // A modal owns every key while it is open.
+        if self.overlay.modal.is_some() {
             self.handle_modal_key(key).await;
             return;
         }
+        if self.overlay.hunk_edit.is_some() {
+            self.handle_hunk_edit_key(key);
+            return;
+        }
+        if self.handle_history_key(&key) {
+            return;
+        }
+        if self.handle_toggle_key(&key) {
+            return;
+        }
+        if self.handle_scroll_key(&key) {
+            return;
+        }
+        if self.handle_insert_key(&key) {
+            return;
+        }
+        self.handle_edit_key(key).await;
+    }
 
-        // The review modal is parked while a hunk is open in the prompt
-        // editor: typing edits the hunk, Enter saves, Esc reverts.
-        if let Some(mut edit) = self.hunk_edit.take() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.input.set_text("");
-                    self.modal = Some(ModalData::HunkReview(edit.modal));
-                }
-                KeyCode::Enter if !shift => {
-                    let text = self.input.text();
-                    self.input.set_text("");
-                    if let Some(hunk) = edit.modal.hunks.get_mut(edit.hunk) {
-                        hunk.text = text.clone();
-                    }
-                    edit.modal
-                        .set_choice(edit.hunk, crate::tools::hunk::HunkChoice::Edit(text));
-                    self.modal = Some(ModalData::HunkReview(edit.modal));
-                }
-                _ => {
-                    self.input.handle_key(key);
-                    self.hunk_edit = Some(edit);
-                }
+    /// Ctrl+C: cancel a turn, else clear the draft, else quit on a second press.
+    fn handle_interrupt_key(&mut self, key: &KeyEvent) -> bool {
+        if !ctrl_char(key, 'c') {
+            return false;
+        }
+        if self.turn.turn_active {
+            if self.turn.cancelling {
+                self.quit = true;
+            } else {
+                self.cancel_turn();
             }
-            return;
+        } else if !self.input.is_empty() {
+            // The shell reflex: clear the line, not the program. The
+            // draft stays one Up away.
+            let draft = self.input.expanded_text();
+            self.input.stash_in_history(&draft);
+            self.input.set_text("");
+            self.quit_armed = None;
+            self.set_notice("draft cleared · Up recalls it", Role::Muted);
+        } else if self
+            .quit_armed
+            .is_some_and(|at| at.elapsed() <= QUIT_CONFIRM_WINDOW)
+        {
+            self.quit = true;
+        } else {
+            self.quit_armed = Some(Instant::now());
+            self.set_notice("press Ctrl+C again to exit", Role::Warning);
         }
+        true
+    }
 
-        if ctrl && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')) {
+    /// Ctrl+D quits on an empty prompt between turns; Ctrl+L redraws.
+    fn handle_quit_key(&mut self, key: &KeyEvent) -> bool {
+        if ctrl_char(key, 'd') {
+            if self.input.is_empty() && !self.turn.turn_active {
+                self.quit = true;
+            }
+            true
+        } else if ctrl_char(key, 'l') {
+            self.repaint = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// While a hunk is open in the prompt editor, keys edit it: Enter saves, Esc reverts.
+    fn handle_hunk_edit_key(&mut self, key: KeyEvent) {
+        let Some(mut edit) = self.overlay.hunk_edit.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.input.set_text("");
+                self.overlay.modal = Some(ModalData::HunkReview(edit.modal));
+            }
+            KeyCode::Enter if !shift(&key) => {
+                let text = self.input.text();
+                self.input.set_text("");
+                if let Some(hunk) = edit.modal.hunks.get_mut(edit.hunk) {
+                    hunk.text = text.clone();
+                }
+                edit.modal
+                    .set_choice(edit.hunk, crate::tools::hunk::HunkChoice::Edit(text));
+                self.overlay.modal = Some(ModalData::HunkReview(edit.modal));
+            }
+            _ => {
+                self.input.handle_key(key);
+                self.overlay.hunk_edit = Some(edit);
+            }
+        }
+    }
+
+    /// Ctrl+R history search and Ctrl+G external editor.
+    fn handle_history_key(&mut self, key: &KeyEvent) -> bool {
+        if ctrl_char(key, 'r') {
             self.open_history_search();
-            return;
+            return true;
         }
-        if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
+        if ctrl_char(key, 'g') {
             self.edit_prompt_externally();
-            return;
+            return true;
         }
+        false
+    }
 
-        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+    /// View toggles: Ctrl+T reasoning, Ctrl+O tool output, Alt+P plan.
+    fn handle_toggle_key(&mut self, key: &KeyEvent) -> bool {
+        if ctrl_char(key, 't') {
             let show = !self.config.ui.show_reasoning;
             self.config.ui.show_reasoning = show;
             self.transcript.set_show_reasoning(show);
@@ -224,10 +267,9 @@ impl App {
                     self.set_notice(format!("{state}; not saved: {error}"), Role::Warning)
                 }
             }
-            return;
+            return true;
         }
-
-        if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
+        if ctrl_char(key, 'o') {
             let expand = !self.transcript.expand_tools();
             self.transcript.set_expand_tools(expand);
             self.set_notice(
@@ -238,9 +280,9 @@ impl App {
                 },
                 Role::Muted,
             );
-            return;
+            return true;
         }
-        if alt && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+        if alt_char(key, 'p') {
             self.show_plan = !self.show_plan;
             self.set_notice(
                 if self.show_plan {
@@ -250,17 +292,21 @@ impl App {
                 },
                 Role::Muted,
             );
-            return;
+            return true;
         }
+        false
+    }
 
+    /// Esc and scrolling: Esc cancels a turn, a pending job, or a half-typed command.
+    fn handle_scroll_key(&mut self, key: &KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc => {
-                if self.turn_active {
+                if self.turn.turn_active {
                     self.cancel_turn();
-                } else if let Some(job) = self.init_job.take() {
+                } else if let Some(job) = self.jobs.init_job.take() {
                     job.cancel();
                     self.set_notice("init draft cancelled; nothing was written", Role::Muted);
-                } else if let Some(job) = self.bonk_job.take() {
+                } else if let Some(job) = self.jobs.bonk_job.take() {
                     job.cancel();
                     self.set_notice("bonk distill cancelled; nothing was written", Role::Muted);
                 } else if self.input.text().trim_start().starts_with('/')
@@ -274,451 +320,402 @@ impl App {
                 } else if self.input.popup_open() {
                     self.input.reset_completion();
                 }
-                return;
             }
-            KeyCode::PageUp => {
-                self.transcript.scroll_up(self.transcript.page());
-                return;
-            }
-            KeyCode::PageDown => {
-                self.transcript.scroll_down(self.transcript.page());
-                return;
-            }
-            KeyCode::Up if shift => {
-                self.transcript.scroll_up(1);
-                return;
-            }
-            KeyCode::Down if shift => {
-                self.transcript.scroll_down(1);
-                return;
-            }
+            KeyCode::PageUp => self.transcript.scroll_up(self.transcript.page()),
+            KeyCode::PageDown => self.transcript.scroll_down(self.transcript.page()),
+            KeyCode::Up if shift(key) => self.transcript.scroll_up(1),
+            KeyCode::Down if shift(key) => self.transcript.scroll_down(1),
             // Home/End edit the prompt when it has text; Ctrl always scrolls.
-            KeyCode::Home if ctrl || self.input.is_empty() => {
-                self.transcript.scroll_home();
-                return;
-            }
-            KeyCode::End if ctrl || self.input.is_empty() => {
-                self.transcript.scroll_end();
-                return;
-            }
-            _ => {}
+            KeyCode::Home if ctrl(key) || self.input.is_empty() => self.transcript.scroll_home(),
+            KeyCode::End if ctrl(key) || self.input.is_empty() => self.transcript.scroll_end(),
+            _ => return false,
         }
+        true
+    }
 
-        if ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
+    /// Ctrl+J inserts a newline; Alt+E expands a collapsed paste.
+    fn handle_insert_key(&mut self, key: &KeyEvent) -> bool {
+        if ctrl_char(key, 'j') {
             self.input.insert_newline();
-            return;
-        }
-        if alt && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+            true
+        } else if alt_char(key, 'e') {
             if !self.input.expand_pastes() {
                 self.set_notice("no collapsed paste to expand", Role::Muted);
             }
-            return;
+            true
+        } else {
+            false
         }
+    }
 
+    /// The editing keys proper: Enter submits, Up/Down walk completions and
+    /// history, Tab completes, everything else edits the prompt.
+    async fn handle_edit_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
-                if shift || alt {
+                if shift(&key) || alt(&key) {
                     self.input.insert_newline();
-                    return;
-                }
-                // A partial command or argument runs as its highlighted
-                // completion: `/the dr` + Enter runs `/theme dracula`.
-                if let Some(completion) = self.current_completion()
-                    && completion.kind != complete::Kind::Path
-                    && !completion.token.is_empty()
-                    && self.input.cursor_at_end()
-                    && !completion
-                        .candidates
-                        .iter()
-                        .any(|candidate| candidate.value == completion.token)
-                {
-                    let index = self
-                        .input
-                        .completion_index
-                        .min(completion.candidates.len() - 1);
-                    let value = completion.candidates[index].value.clone();
-                    self.input.replace_before_cursor(completion.start, &value);
-                }
-                // Never send a chip marker whose text is no longer attached.
-                // Recover the text and make the user press Enter again.
-                if self.input.has_broken_paste() {
-                    let recovered = self.input.repair_pastes();
-                    self.set_notice(
-                        if recovered {
-                            "the edited paste was expanded; press Enter again to send"
-                        } else {
-                            "a paste chip was edited beyond recovery; clear the prompt and paste again"
-                        },
-                        Role::Warning,
-                    );
-                    return;
-                }
-                // While a switch loads, prose stays in the prompt (commands
-                // still run) so nothing typed ahead is lost.
-                let text = self.input.text();
-                let command = text.trim_start().starts_with('/');
-                let waiting = self.switching.is_some() && !command;
-                // `/permissions approve`, `/help`, and the like run mid-turn; anything
-                // else waits so a prompt is never sent into a running turn.
-                let busy_ok = command && !text.contains('\n') && runs_during_turn(&text);
-                // Prose sent mid-turn is queued for the turn's next step.
-                let queues = self.turn_active && !command && !waiting;
-                let idle = (!self.turn_active && !waiting) || busy_ok || queues;
-                match self.input.submit(idle) {
-                    Some(text) => {
-                        let trimmed = text.trim().to_string();
-                        if trimmed.starts_with('/') {
-                            self.run_command(&trimmed).await;
-                        } else if self.turn_active && !trimmed.is_empty() {
-                            self.queue_message(text);
-                        } else if !trimmed.is_empty() {
-                            self.start_turn(text);
-                        }
-                    }
-                    None if waiting => {
-                        let label = self
-                            .switching
-                            .as_ref()
-                            .map(Switch::label)
-                            .unwrap_or_default();
-                        self.set_notice(
-                            format!("{label} press Enter again when it finishes"),
-                            Role::Warning,
-                        );
-                    }
-                    None if !idle => {
-                        self.set_notice(
-                            "that command waits for the turn; prose is queued for the model (/permissions approve and /help work now)",
-                            Role::Warning,
-                        );
-                    }
-                    None => {}
-                }
-                return;
-            }
-            KeyCode::Up | KeyCode::Down => {
-                if let Some(completion) = self.current_completion() {
-                    let delta = if matches!(key.code, KeyCode::Up) {
-                        -1
-                    } else {
-                        1
-                    };
-                    self.input
-                        .cycle_completion(delta, completion.candidates.len());
-                    return;
-                }
-                let up = matches!(key.code, KeyCode::Up);
-                if up && self.turn_active && self.input.is_empty() && self.unqueue_message() {
-                    return;
-                }
-                let walks = if up {
-                    self.input.walks_history_up()
                 } else {
-                    self.input.walks_history_down()
-                };
-                if walks {
-                    let moved = if up {
-                        self.input.history_prev()
-                    } else {
-                        self.input.history_next()
-                    };
-                    if moved {
-                        return;
-                    }
+                    self.submit_prompt().await;
                 }
-                self.input.handle_key(key);
-                return;
             }
+            KeyCode::Up | KeyCode::Down => self.handle_completion_or_history(key),
             KeyCode::Tab => {
                 // A tab character never belongs in a slash command.
                 if !self.tab_complete() && !self.input.text().trim_start().starts_with('/') {
                     self.input.handle_key(key);
                 }
-                return;
             }
             KeyCode::BackTab => {
                 if let Some(completion) = self.current_completion() {
                     self.input.cycle_completion(-1, completion.candidates.len());
                 }
+            }
+            _ => {
+                self.input.handle_key(key);
+            }
+        }
+    }
+
+    /// Up/Down: the completion popup, then unqueuing, then history, then lines.
+    fn handle_completion_or_history(&mut self, key: KeyEvent) {
+        if let Some(completion) = self.current_completion() {
+            let delta = if matches!(key.code, KeyCode::Up) {
+                -1
+            } else {
+                1
+            };
+            self.input
+                .cycle_completion(delta, completion.candidates.len());
+            return;
+        }
+        let up = matches!(key.code, KeyCode::Up);
+        if up && self.turn.turn_active && self.input.is_empty() && self.unqueue_message() {
+            return;
+        }
+        let walks = if up {
+            self.input.walks_history_up()
+        } else {
+            self.input.walks_history_down()
+        };
+        if walks {
+            let moved = if up {
+                self.input.history_prev()
+            } else {
+                self.input.history_next()
+            };
+            if moved {
                 return;
             }
-            _ => {}
         }
-
         self.input.handle_key(key);
     }
 
+    /// Enter with no modifiers: complete a partial command, then run or send.
+    async fn submit_prompt(&mut self) {
+        // A partial command or argument runs as its highlighted
+        // completion: `/the dr` + Enter runs `/theme dracula`.
+        if let Some(completion) = self.current_completion()
+            && completion.kind != complete::Kind::Path
+            && !completion.token.is_empty()
+            && self.input.cursor_at_end()
+            && !completion
+                .candidates
+                .iter()
+                .any(|candidate| candidate.value == completion.token)
+        {
+            let index = self
+                .input
+                .completion_index
+                .min(completion.candidates.len() - 1);
+            let value = completion.candidates[index].value.clone();
+            self.input.replace_before_cursor(completion.start, &value);
+        }
+        // Never send a chip marker whose text is no longer attached.
+        // Recover the text and make the user press Enter again.
+        if self.input.has_broken_paste() {
+            let recovered = self.input.repair_pastes();
+            self.set_notice(
+                if recovered {
+                    "the edited paste was expanded; press Enter again to send"
+                } else {
+                    "a paste chip was edited beyond recovery; clear the prompt and paste again"
+                },
+                Role::Warning,
+            );
+            return;
+        }
+        // While a switch loads, prose stays in the prompt (commands
+        // still run) so nothing typed ahead is lost.
+        let text = self.input.text();
+        let command = text.trim_start().starts_with('/');
+        let waiting = self.jobs.switching.is_some() && !command;
+        // `/permissions approve`, `/help`, and the like run mid-turn; anything
+        // else waits so a prompt is never sent into a running turn.
+        let busy_ok = command && !text.contains('\n') && runs_during_turn(&text);
+        // Prose sent mid-turn is queued for the turn's next step.
+        let queues = self.turn.turn_active && !command && !waiting;
+        let idle = (!self.turn.turn_active && !waiting) || busy_ok || queues;
+        match self.input.submit(idle) {
+            Some(text) => {
+                let trimmed = text.trim().to_string();
+                if trimmed.starts_with('/') {
+                    self.run_command(&trimmed).await;
+                } else if self.turn.turn_active && !trimmed.is_empty() {
+                    self.queue_message(text);
+                } else if !trimmed.is_empty() {
+                    self.start_turn(text);
+                }
+            }
+            None if waiting => {
+                let label = self
+                    .jobs
+                    .switching
+                    .as_ref()
+                    .map(Switch::label)
+                    .unwrap_or_default();
+                self.set_notice(
+                    format!("{label} press Enter again when it finishes"),
+                    Role::Warning,
+                );
+            }
+            None if !idle => {
+                self.set_notice(
+                    "that command waits for the turn; prose is queued for the model (/permissions approve and /help work now)",
+                    Role::Warning,
+                );
+            }
+            None => {}
+        }
+    }
+
     pub(super) async fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(mut modal) = self.modal.take() else {
+        let Some(mut modal) = self.overlay.modal.take() else {
             return;
         };
-        let mut close = false;
-        // Row id, and `Some(force)` to rewind files as well as the conversation.
-        let mut tree_go: Option<(String, Option<bool>)> = None;
-        let mut init_apply: Option<InitReview> = None;
-        let mut switch: Option<PathBuf> = None;
-        let mut picked: Option<PickAction> = None;
-        let mut preview_theme: Option<String> = None;
-        let mut review_submit: Option<(u64, crate::tools::hunk::HunkDecision)> = None;
-        let mut review_edit: Option<(u64, usize)> = None;
 
         // The screen is not drawn at this size; do not let keys act on it.
         if let ModalData::Settings(view) = &modal
             && view.too_small.get()
         {
-            if key.code == KeyCode::Esc {
-                return;
+            if key.code != KeyCode::Esc {
+                self.overlay.modal = Some(modal);
             }
-            self.modal = Some(modal);
             return;
         }
 
-        match &mut modal {
-            ModalData::Tree(view) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => close = true,
-                KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
-                KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
-                KeyCode::PageUp => view.page(-1, 15),
-                KeyCode::PageDown => view.page(1, 15),
-                KeyCode::Home | KeyCode::Char('g') => view.home(),
-                KeyCode::End | KeyCode::Char('G') => view.end(),
-                KeyCode::Char('[') => view.jump_user(-1),
-                KeyCode::Char(']') => view.jump_user(1),
-                KeyCode::Char('.') => view.select_active(),
-                KeyCode::Enter => tree_go = view.selected_row().map(|row| (row.id.clone(), None)),
-                KeyCode::Char('r') => {
-                    tree_go = view.selected_row().map(|row| (row.id.clone(), Some(false)));
+        let flow = match &mut modal {
+            ModalData::Tree(view) => self.handle_tree_key(view, &key),
+            ModalData::Settings(view) => self.handle_settings_key(view, &key).await,
+            ModalData::Init(view) => self.handle_init_key(view, &key),
+            ModalData::Sessions(view) => self.handle_sessions_key(view, &key).await,
+            ModalData::Tools(view) => self.handle_tools_key(view, &key),
+            ModalData::HunkReview(view) => self.handle_review_key(view, &key),
+            ModalData::Picker(view) => self.handle_picker_key(view, &key).await,
+        };
+
+        match flow {
+            Some(ModalFlow::Close) => {
+                if matches!(modal, ModalData::Init(_)) {
+                    self.set_notice("init cancelled; nothing was written", Role::Muted);
                 }
-                KeyCode::Char('R') => {
-                    tree_go = view.selected_row().map(|row| (row.id.clone(), Some(true)));
-                }
-                _ => {}
-            },
-            ModalData::Settings(view) => {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Esc => {
-                        if view.filter.is_empty() {
-                            close = true;
-                        } else {
-                            view.filter.clear();
-                            view.selected = 0;
-                        }
-                    }
-                    KeyCode::Up => view.move_by(-1),
-                    KeyCode::Down => view.move_by(1),
-                    KeyCode::Char('p' | 'k') if ctrl => view.move_by(-1),
-                    KeyCode::Char('n' | 'j') if ctrl => view.move_by(1),
-                    KeyCode::PageUp => view.move_by(-10),
-                    KeyCode::PageDown => view.move_by(10),
-                    KeyCode::Home => view.move_by(isize::MIN / 2),
-                    KeyCode::End => view.move_by(isize::MAX / 2),
-                    KeyCode::Left => view.switch_tab(-1),
-                    KeyCode::Right => view.switch_tab(1),
-                    KeyCode::Tab => view.jump_section(1),
-                    KeyCode::BackTab => view.jump_section(-1),
-                    KeyCode::Backspace => view.pop_filter(),
-                    KeyCode::Enter => {
-                        picked = view.selected_row().map(|row| row.action.clone());
-                        self.settings_return = matches!(
-                            &picked,
-                            Some(PickAction::Run(command)) if command.starts_with("/settings ")
-                        );
-                    }
-                    KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        view.push_filter(ch);
-                    }
-                    _ => {}
-                }
+                self.overlay.modal = None;
+                self.restore_previewed_theme();
             }
-            ModalData::Init(view) => match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
-                KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
-                KeyCode::Char(' ') => view.set(None),
-                KeyCode::Char('a') | KeyCode::Char('y') => view.set(Some(true)),
-                KeyCode::Char('r') | KeyCode::Char('n') => view.set(Some(false)),
-                KeyCode::Enter => init_apply = Some(view.clone()),
-                _ => {}
-            },
-            ModalData::Sessions(view) => match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    view.selected = view.selected.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    view.selected = (view.selected + 1).min(view.items.len().saturating_sub(1));
-                }
-                KeyCode::PageUp => {
-                    view.selected = view.selected.saturating_sub(15);
-                }
-                KeyCode::PageDown => {
-                    view.selected = (view.selected + 15).min(view.items.len().saturating_sub(1));
-                }
-                KeyCode::Enter => {
-                    if let Some(item) = view.items.get(view.selected) {
-                        switch = Some(item.path.clone());
-                    }
-                }
-                _ => {}
-            },
-            ModalData::Tools(view) => match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    view.selected = view.selected.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    view.selected = (view.selected + 1).min(view.items.len().saturating_sub(1));
-                }
-                KeyCode::PageUp => {
-                    view.selected = view.selected.saturating_sub(15);
-                }
-                KeyCode::PageDown => {
-                    view.selected = (view.selected + 15).min(view.items.len().saturating_sub(1));
-                }
-                _ => {}
-            },
-            // Letters feed the filter, so navigation is arrows, Tab, and
-            // PgUp/PgDn; Ctrl+P/N and Ctrl+K/J also move.
-            ModalData::HunkReview(view) => match key.code {
-                // Esc rejects the whole batch: the tree is untouched and the
-                // model gets the rejection instead of a silent turn cancel.
-                KeyCode::Esc => {
-                    view.reject_all();
-                    review_submit = Some((view.id, view.decision()));
-                }
-                KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
-                KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
-                KeyCode::PageUp => view.move_by(-15),
-                KeyCode::PageDown => view.move_by(15),
-                KeyCode::Char('a') => view.set_selected(crate::tools::hunk::HunkChoice::Accept),
-                KeyCode::Char('r') => view.set_selected(crate::tools::hunk::HunkChoice::Reject),
-                KeyCode::Char('A') => view.accept_all(),
-                KeyCode::Char('R') => view.reject_all(),
-                KeyCode::Char('e') => review_edit = Some((view.id, view.selected)),
-                KeyCode::Enter => review_submit = Some((view.id, view.decision())),
-                _ => {}
-            },
-            ModalData::Picker(view) => {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Esc => {
-                        // Esc clears a filter first, then closes.
-                        if view.filter.is_empty() {
-                            close = true;
-                        } else {
-                            view.filter.clear();
-                            view.selected = 0;
-                            view.scroll = 0;
-                        }
-                    }
-                    KeyCode::Up | KeyCode::BackTab => view.move_by(-1),
-                    KeyCode::Down | KeyCode::Tab => view.move_by(1),
-                    KeyCode::Char('p' | 'k') if ctrl => view.move_by(-1),
-                    KeyCode::Char('n' | 'j') if ctrl => view.move_by(1),
-                    KeyCode::PageUp => view.move_by(-15),
-                    KeyCode::PageDown => view.move_by(15),
-                    KeyCode::Home => view.move_by(isize::MIN / 2),
-                    KeyCode::End => view.move_by(isize::MAX / 2),
-                    KeyCode::Backspace => view.pop_filter(),
-                    KeyCode::Enter => {
-                        picked = view.selected_item().map(|item| item.action.clone());
-                        self.settings_return = view.command.starts_with("settings")
-                            && matches!(picked, Some(PickAction::Run(_)));
-                    }
-                    KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        view.push_filter(ch);
-                    }
-                    _ => {}
-                }
-                // The theme picker previews the highlighted theme live.
-                if view.command == "theme" && !close && picked.is_none() {
-                    preview_theme = view
-                        .selected_item()
-                        .filter(|item| item.label != "save")
-                        .map(|item| item.label.clone());
-                }
+            Some(ModalFlow::Consumed) => {}
+            None => {
+                modal.ensure_visible(15);
+                self.overlay.modal = Some(modal);
             }
         }
+    }
 
-        if let Some((id, decision)) = review_submit {
-            self.reviewer.submit(id, decision);
-            self.modal = None;
-            self.set_notice("hunk review submitted", Role::Success);
-            return;
+    /// Tree: movement, then jumping to the highlighted row (or rewinding it).
+    fn handle_tree_key(&mut self, view: &mut TreeView, key: &KeyEvent) -> ModalKey {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return Some(ModalFlow::Close),
+            KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
+            KeyCode::PageUp => view.page(-1, 15),
+            KeyCode::PageDown => view.page(1, 15),
+            KeyCode::Home | KeyCode::Char('g') => view.home(),
+            KeyCode::End | KeyCode::Char('G') => view.end(),
+            KeyCode::Char('[') => view.jump_user(-1),
+            KeyCode::Char(']') => view.jump_user(1),
+            KeyCode::Char('.') => view.select_active(),
+            KeyCode::Enter => return self.tree_go_row(view, None),
+            KeyCode::Char('r') => return self.tree_go_row(view, Some(false)),
+            KeyCode::Char('R') => return self.tree_go_row(view, Some(true)),
+            _ => {}
         }
+        None
+    }
 
-        if let Some((id, index)) = review_edit
-            && let ModalData::HunkReview(view) = &modal
-            && view.id == id
+    fn tree_go_row(&mut self, view: &TreeView, rewind: Option<bool>) -> ModalKey {
+        let row = view.selected_row()?;
+        self.tree_go(&row.id, rewind).then_some(ModalFlow::Close)
+    }
+
+    async fn handle_settings_key(&mut self, view: &mut SettingsModal, key: &KeyEvent) -> ModalKey {
+        match key.code {
+            KeyCode::Left => view.switch_tab(-1),
+            KeyCode::Right => view.switch_tab(1),
+            KeyCode::Tab => view.jump_section(1),
+            KeyCode::BackTab => view.jump_section(-1),
+            KeyCode::Enter => {
+                let picked = view.selected_row().map(|row| row.action.clone());
+                self.overlay.settings_return = matches!(
+                    &picked,
+                    Some(PickAction::Run(command)) if command.starts_with("/settings ")
+                );
+                if let Some(action) = picked {
+                    self.apply_pick(action).await;
+                    return Some(ModalFlow::Consumed);
+                }
+            }
+            _ => {
+                let count = view.visible().len();
+                return filter_nav(&mut view.filter, &mut view.selected, None, count, 10, key);
+            }
+        }
+        None
+    }
+
+    fn handle_init_key(&mut self, view: &mut InitReview, key: &KeyEvent) -> ModalKey {
+        match key.code {
+            KeyCode::Esc => return Some(ModalFlow::Close),
+            KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
+            KeyCode::Char(' ') => view.set(None),
+            KeyCode::Char('a') | KeyCode::Char('y') => view.set(Some(true)),
+            KeyCode::Char('r') | KeyCode::Char('n') => view.set(Some(false)),
+            KeyCode::Enter => {
+                let review = view.clone();
+                self.apply_init(&review);
+                return Some(ModalFlow::Consumed);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    async fn handle_sessions_key(&mut self, view: &mut SessionsModal, key: &KeyEvent) -> ModalKey {
+        if key.code == KeyCode::Esc {
+            return Some(ModalFlow::Close);
+        }
+        move_list_selection(&mut view.selected, view.items.len(), key);
+        if key.code == KeyCode::Enter
+            && let Some(item) = view.items.get(view.selected)
         {
-            let text = view
-                .hunks
-                .get(index)
-                .map(|hunk| hunk.text.clone())
-                .unwrap_or_default();
-            let mut view = view.clone();
-            if let Some(hunk) = view.hunks.get_mut(index) {
-                hunk.text = text.clone();
-            }
-            self.input.set_text(&text);
-            self.hunk_edit = Some(HunkEdit {
-                modal: view,
-                hunk: index,
-            });
-            self.modal = None;
-            return;
-        }
-
-        if let Some(review) = init_apply {
-            self.modal = None;
-            self.apply_init(&review);
-            return;
-        }
-
-        if let Some((row, rewind)) = tree_go
-            && self.tree_go(&row, rewind)
-        {
-            close = true;
-        }
-
-        if let Some(path) = switch {
-            self.modal = None;
+            let path = item.path.clone();
             self.switch_session(path).await;
-            return;
+            return Some(ModalFlow::Consumed);
         }
+        None
+    }
 
-        if let Some(action) = picked {
-            self.modal = None;
-            match action {
-                PickAction::Run(command) => {
-                    // A confirmed theme keeps the preview's base for `save`.
-                    self.theme_before_preview = None;
-                    self.run_command(&command).await;
+    fn handle_tools_key(&mut self, view: &mut ToolsModal, key: &KeyEvent) -> ModalKey {
+        if key.code == KeyCode::Esc {
+            return Some(ModalFlow::Close);
+        }
+        move_list_selection(&mut view.selected, view.items.len(), key);
+        None
+    }
+
+    fn handle_review_key(&mut self, view: &mut HunkReviewModal, key: &KeyEvent) -> ModalKey {
+        match key.code {
+            // Esc rejects the whole batch: the tree is untouched and the
+            // model gets the rejection instead of a silent turn cancel.
+            KeyCode::Esc => {
+                view.reject_all();
+                return Some(self.submit_review(view));
+            }
+            KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
+            KeyCode::PageUp => view.move_by(-15),
+            KeyCode::PageDown => view.move_by(15),
+            KeyCode::Char('a') => view.set_selected(crate::tools::hunk::HunkChoice::Accept),
+            KeyCode::Char('r') => view.set_selected(crate::tools::hunk::HunkChoice::Reject),
+            KeyCode::Char('A') => view.accept_all(),
+            KeyCode::Char('R') => view.reject_all(),
+            KeyCode::Char('e') => {
+                let index = view.selected;
+                let text = view.hunks.get(index).map(|hunk| hunk.text.clone());
+                let text = text.unwrap_or_default();
+                let mut edit = view.clone();
+                if let Some(hunk) = edit.hunks.get_mut(index) {
+                    hunk.text = text.clone();
                 }
-                PickAction::Fill(text) => {
-                    self.restore_previewed_theme();
-                    self.input.fill_history_entry(&text);
+                self.input.set_text(&text);
+                self.overlay.hunk_edit = Some(HunkEdit {
+                    modal: edit,
+                    hunk: index,
+                });
+                return Some(ModalFlow::Consumed);
+            }
+            KeyCode::Enter => return Some(self.submit_review(view)),
+            _ => {}
+        }
+        None
+    }
+
+    fn submit_review(&mut self, view: &HunkReviewModal) -> ModalFlow {
+        self.reviewer.submit(view.id, view.decision());
+        self.set_notice("hunk review submitted", Role::Success);
+        ModalFlow::Consumed
+    }
+
+    async fn handle_picker_key(&mut self, view: &mut PickerModal, key: &KeyEvent) -> ModalKey {
+        let mut flow = None;
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => view.move_by(-1),
+            KeyCode::Down | KeyCode::Tab => view.move_by(1),
+            KeyCode::Enter => {
+                let picked = view.selected_item().map(|item| item.action.clone());
+                self.overlay.settings_return = view.command.starts_with("settings")
+                    && matches!(picked, Some(PickAction::Run(_)));
+                if let Some(action) = picked {
+                    self.apply_pick(action).await;
+                    flow = Some(ModalFlow::Consumed);
                 }
             }
-            return;
+            _ => {
+                let count = view.filtered().len();
+                let PickerModal {
+                    filter,
+                    selected,
+                    scroll,
+                    ..
+                } = view;
+                flow = filter_nav(filter, selected, Some(scroll), count, 15, key);
+            }
         }
-
-        if let Some(name) = preview_theme
+        // The theme picker previews the highlighted theme live.
+        if flow.is_none()
+            && view.command == "theme"
+            && let Some(name) = view
+                .selected_item()
+                .filter(|item| item.label != "save")
+                .map(|item| item.label.clone())
             && name != self.theme.name
         {
             self.apply_theme_named(&name);
         }
+        flow
+    }
 
-        if close {
-            if matches!(modal, ModalData::Init(_)) {
-                self.set_notice("init cancelled; nothing was written", Role::Muted);
+    /// Run a chosen picker or settings row.
+    async fn apply_pick(&mut self, action: PickAction) {
+        match action {
+            PickAction::Run(command) => {
+                // A confirmed theme keeps the preview's base for `save`.
+                self.overlay.theme_before_preview = None;
+                self.run_command(&command).await;
             }
-            self.modal = None;
-            self.restore_previewed_theme();
-        } else {
-            modal.ensure_visible(15);
-            self.modal = Some(modal);
+            PickAction::Fill(text) => {
+                self.restore_previewed_theme();
+                self.input.fill_history_entry(&text);
+            }
         }
     }
 }

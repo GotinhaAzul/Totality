@@ -650,27 +650,19 @@ fn join_limited_str(items: &[String], limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{AssistantData, CustomData, SessionData, ToolResultData, UserData};
+    use crate::session::{AssistantData, CustomData, ToolResultData, UserData};
     use serde_json::json;
 
     fn session(dir: &std::path::Path) -> Session {
-        let mut paths = crate::paths::Paths::discover(dir).unwrap();
-        paths.data_dir = dir.join("data");
-        Session::create(
-            &paths,
-            SessionData {
-                cwd: dir.display().to_string(),
-                endpoint: "http://127.0.0.1:8080".into(),
-                model: "m".into(),
-                profile: "full".into(),
-                app: "test".into(),
-                redact: true,
-                context: None,
-                permissions: None,
-            },
-            true,
-        )
-        .unwrap()
+        crate::context::test_session(dir, "http://127.0.0.1:8080")
+    }
+
+    fn fs_change(session: &mut Session, path: &str) {
+        session
+            .append(EntryKind::Custom(
+                CustomData::new("fs-change").with("path", path),
+            ))
+            .unwrap();
     }
 
     fn read_call(session: &mut Session, id: &str, path: &str) {
@@ -753,12 +745,7 @@ mod tests {
     fn summary_contains_spec_sections() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "Fix the parser bug and rerun tests".into(),
-            }))
-            .unwrap();
+        user(&mut session, "Fix the parser bug and rerun tests");
         session
             .append(EntryKind::Assistant(AssistantData {
                 content: None,
@@ -779,11 +766,7 @@ mod tests {
                 artifact: None,
             }))
             .unwrap();
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
+        fs_change(&mut session, "src/parser.rs");
         let summary = build_summary(
             &session,
             None,
@@ -797,7 +780,7 @@ mod tests {
         assert!(summary.tokens_before > 0);
     }
 
-    fn user(session: &mut Session, text: &str) -> String {
+    fn user(session: &mut Session, text: impl Into<String>) -> String {
         session
             .append(EntryKind::User(UserData {
                 attachments: Vec::new(),
@@ -969,12 +952,7 @@ mod tests {
     fn budget_trims_actions_first() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "x ".repeat(500),
-            }))
-            .unwrap();
+        user(&mut session, "x ".repeat(500));
         let summary = build_summary(
             &session,
             None,
@@ -1016,17 +994,8 @@ mod tests {
                     .with("open", "keep the objective and open tasks".repeat(4)),
             ))
             .unwrap();
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "x ".repeat(4000),
-            }))
-            .unwrap();
+        fs_change(&mut session, "src/parser.rs");
+        user(&mut session, "x ".repeat(4000));
 
         let findings = FindingSummary {
             open: 3,
@@ -1055,17 +1024,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
-        session
-            .append(EntryKind::User(UserData {
-                attachments: Vec::new(),
-                content: "Fix the parser bug and rerun tests".into(),
-            }))
-            .unwrap();
-        session
-            .append(EntryKind::Custom(
-                CustomData::new("fs-change").with("path", "src/parser.rs"),
-            ))
-            .unwrap();
+        user(&mut session, "Fix the parser bug and rerun tests");
+        fs_change(&mut session, "src/parser.rs");
         let fixed = build_summary(&session, None, COMPACTION_BUDGET_CHARS);
         let windowed = build_summary(&session, None, limits);
         assert_eq!(fixed.summary, windowed.summary);

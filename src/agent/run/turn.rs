@@ -1,0 +1,731 @@
+//! The turn loop's threaded state and its phases: prompt assembly,
+//! compaction, the request, execution of tool batches, and steering.
+
+use serde_json::json;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use crate::context::compact::FindingSummary;
+use crate::context::{self, StaticPrompt, TokenBudget, ToolSpecCost};
+use crate::provider::{ChatMessage, ChatRequest};
+use crate::session::ToolCall;
+use crate::tools::ToolResult;
+
+use super::batch::{BatchOutcome, execute_batch};
+use super::support::{
+    CacheWatch, append_custom, append_error, append_tool_result, append_user, append_user_with,
+    assemble_context, compact_session, end_budget_context, end_context_truncated,
+    exact_prompt_tokens, finish_with_summary, leading_system, record_prompt_prefix, report_error,
+    report_renewal, request_pivot, static_prompt_failure, thinking_policy_error,
+};
+use super::{
+    AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
+    hook_env, hook_notices,
+};
+use crate::agent::calls::CallLedger;
+use crate::agent::gates::{self, LoopGuard};
+use crate::agent::limits::{BudgetCheck, RunProgress, StopReason};
+
+/// One turn's threaded state: the budget and prompt resolved before the loop,
+/// the progress ledgers, and the flags each phase reads and writes.
+pub(super) struct TurnState<'a> {
+    pub(super) core: &'a std::sync::Arc<Core>,
+    pub(super) tx: &'a UnboundedSender<AgentEvent>,
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) turn_start: Option<String>,
+    pub(super) budget: TokenBudget,
+    pub(super) static_prompt: StaticPrompt,
+    pub(super) tool_specs_cost: ToolSpecCost,
+    pub(super) tokenize: bool,
+    pub(super) progress: RunProgress,
+    pub(super) loop_guard: LoopGuard,
+    pub(super) verify_configured: bool,
+    pub(super) gate_tools: gates::GateTools,
+    pub(super) read_available: bool,
+    /// The next assembly must compact, even under the threshold: a provider
+    /// rejected the prompt or the exact count did not fit.
+    pub(super) pending_compaction: bool,
+    pub(super) cache_watch: CacheWatch,
+    pub(super) call_ledger: CallLedger,
+    pub(super) compacted_since_model_call: bool,
+    pub(super) invalid_tool_calls: u32,
+    pub(super) one_call_reminded: bool,
+    /// One request with the profile's thinking control merged in, after a
+    /// length stop showed reasoning is eating the output budget. It is turned
+    /// back off as soon as that request is sent.
+    pub(super) force_thinking_off: bool,
+    /// Probe the served window once per turn while it is still a guess.
+    pub(super) window_probe_pending: bool,
+    /// The prompt prefix of the request in flight, for the cache watch.
+    pub(super) request_prefix: Option<context::PromptPrefix>,
+}
+
+impl<'a> TurnState<'a> {
+    pub(super) fn begin(
+        core: &'a std::sync::Arc<Core>,
+        tx: &'a UnboundedSender<AgentEvent>,
+        cancel: &'a CancellationToken,
+        turn_start: Option<String>,
+        turn: TurnContext,
+    ) -> Result<Self, TurnOutcome> {
+        let TurnContext {
+            mut budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            notice: _,
+            window_guessed,
+        } = turn;
+        let detected = core
+            .window
+            .detected_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if detected > 0 && detected != budget.context_window {
+            budget = budget.resized_to(detected, core.model.budget.max_output_tokens);
+        }
+        // Probe the served window once per turn while it is still a guess.
+        let window_probe_pending = !core.window.window_source.is_reliable() && detected == 0;
+        let known_window = core
+            .window
+            .server_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if known_window > 0 && known_window < budget.context_window {
+            budget = budget.shrunk_to(known_window);
+        }
+        if let Some((code, message)) =
+            static_prompt_failure(&static_prompt, &budget, window_guessed)
+        {
+            report_error(core, tx, &code, &message, false);
+            return Err(TurnOutcome::budget(&code, message));
+        }
+        record_prompt_prefix(core);
+        Ok(Self {
+            core,
+            tx,
+            cancel,
+            turn_start,
+            budget,
+            static_prompt,
+            tool_specs_cost,
+            tokenize,
+            progress: RunProgress::new(core.limits.clone()),
+            loop_guard: LoopGuard::new(),
+            verify_configured: !core.config.verify.steps.is_empty(),
+            gate_tools: gates::GateTools::from_names(
+                core.surface.tools.iter().map(|tool| tool.name()),
+            ),
+            read_available: core.surface.tools.iter().any(|tool| tool.name() == "read"),
+            pending_compaction: false,
+            cache_watch: CacheWatch::default(),
+            call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
+            compacted_since_model_call: false,
+            invalid_tool_calls: 0,
+            one_call_reminded: false,
+            force_thinking_off: false,
+            window_probe_pending,
+            request_prefix: None,
+        })
+    }
+
+    /// Cancellation, the model-call budget checkpoint, and the stall check.
+    pub(super) async fn check_guards(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.cancel.is_cancelled() {
+            append_error(
+                &core.session,
+                StopReason::Cancelled.code(),
+                StopReason::Cancelled.message(),
+                true,
+            );
+            let _ = tx.send(AgentEvent::Guard {
+                code: "cancelled".into(),
+                message: StopReason::Cancelled.message().into(),
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+        }
+        match self.progress.model_checkpoint() {
+            BudgetCheck::Ok => {}
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(core.as_ref(), tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, reason) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+                }
+            }
+            BudgetCheck::Exhausted(reason) => {
+                let message = self.progress.checkpoint_message(reason);
+                finish_with_summary(
+                    core.as_ref(),
+                    tx,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
+                    "the budget checkpoint found no progress",
+                )
+                .await;
+                report_error(core, tx, reason.code(), &message, true);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
+            }
+        }
+        self.stall_step().await
+    }
+
+    /// Pivot or end the turn when the run stopped making progress. The same
+    /// check runs before a model call and after a tool batch.
+    pub(super) async fn stall_step(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        if self.progress.stalled() && self.progress.try_pivot() {
+            if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, StopReason::Stalled)
+            {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+        } else if self.progress.stalled() {
+            let message = self.progress.stall_message();
+            finish_with_summary(
+                core.as_ref(),
+                tx,
+                self.cancel,
+                &self.budget,
+                self.tool_specs_cost,
+                "the run stopped making progress",
+            )
+            .await;
+            append_error(&core.session, StopReason::Stalled.code(), &message, true);
+            let _ = tx.send(AgentEvent::Guard {
+                code: "stalled".into(),
+                message,
+            });
+            return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
+        }
+        Step::Next(())
+    }
+
+    /// Assemble the context and compact deterministically at 80% of the usable
+    /// prompt (or after a provider context error).
+    pub(super) async fn assemble_prompt(&mut self) -> Step<crate::context::AssembledContext> {
+        let _ = self.tx.send(AgentEvent::State(AgentState::AssembleContext));
+        let findings = self.core.findings_summary();
+        let mut assembled = assemble_context(
+            self.core.as_ref(),
+            &self.budget,
+            findings.as_ref(),
+            self.tool_specs_cost,
+        );
+
+        let force_compact = self.pending_compaction;
+        self.pending_compaction = false;
+        if !force_compact
+            && !self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            return Step::Next(assembled);
+        }
+        match self
+            .compact_prompt(&mut assembled, findings.as_ref(), force_compact)
+            .await
+        {
+            Step::Next(()) => Step::Next(assembled),
+            Step::Restart => Step::Restart,
+            Step::Done(outcome) => Step::Done(outcome),
+        }
+    }
+
+    /// Compact the assembled prompt in place: the `pre_compact` hook, the
+    /// summary entry, and the two convergence gates. Returns the prompt in
+    /// `assembled` when it may still be sent.
+    pub(super) async fn compact_prompt(
+        &mut self,
+        assembled: &mut crate::context::AssembledContext,
+        findings: Option<&FindingSummary>,
+        force_compact: bool,
+    ) -> Step {
+        let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
+        // A provider rejection or an exact over-count means the estimate was
+        // wrong: keep no tail there, only on a routine compaction.
+        let reason = if force_compact {
+            "context_error"
+        } else {
+            "auto"
+        };
+        // Lifecycle hook: pre_compact may add context or veto the compaction.
+        // It cannot change the budget.
+        let compact_hooks =
+            crate::hooks::pre_compact(&hook_env(self.core), reason, assembled.estimated_tokens)
+                .await;
+        hook_notices(self.tx, &compact_hooks);
+        if let Some(block) = compact_hooks.blocked {
+            let message = format!(
+                "hook {:?} blocked compaction: {}. The prompt was not compacted.",
+                block.hook, block.reason
+            );
+            report_error(self.core.as_ref(), self.tx, "hook_block", &message, true);
+            return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        let system_before_compaction = leading_system(assembled).to_string();
+        let mut result = compact_session(
+            &self.core.session,
+            findings,
+            reason,
+            &self.budget,
+            !force_compact,
+        );
+        if let Ok(compacted) = &result {
+            // A tail-less compaction starts the context path at the new
+            // compaction entry. Re-record the hook's context after it so the
+            // promise that hook context reaches the model still holds.
+            if !compacted.kept_tail {
+                crate::hooks::record_contexts(
+                    &hook_env(self.core),
+                    crate::config::HookEvent::PreCompact,
+                    &compact_hooks,
+                );
+            }
+            *assembled = assemble_context(
+                self.core.as_ref(),
+                &self.budget,
+                findings,
+                self.tool_specs_cost,
+            );
+            // The kept exchange is optional; drop it before declaring that
+            // compaction cannot converge.
+            if compacted.kept_tail
+                && self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+            {
+                result = compact_session(&self.core.session, findings, reason, &self.budget, false);
+                if result.is_ok() {
+                    crate::hooks::record_contexts(
+                        &hook_env(self.core),
+                        crate::config::HookEvent::PreCompact,
+                        &compact_hooks,
+                    );
+                    *assembled = assemble_context(
+                        self.core.as_ref(),
+                        &self.budget,
+                        findings,
+                        self.tool_specs_cost,
+                    );
+                }
+            }
+        }
+        match result {
+            Ok(compacted) => {
+                self.compacted_since_model_call = true;
+                let system_after_compaction = leading_system(assembled);
+                let reuse = context::common_prefix_chars(
+                    &system_before_compaction,
+                    system_after_compaction,
+                );
+                let reprefill = system_after_compaction
+                    .chars()
+                    .count()
+                    .saturating_sub(reuse);
+                append_custom(
+                    &self.core.session,
+                    "cache-boundary",
+                    json!({
+                        "reason": reason,
+                        "reuse_prefix_chars": reuse,
+                        "reprefill_chars": reprefill,
+                        "chars_before": system_before_compaction.chars().count(),
+                        "chars_after": system_after_compaction.chars().count(),
+                    }),
+                );
+                let _ = self.tx.send(AgentEvent::Compacted {
+                    summary: compacted.summary,
+                    tokens_before: compacted.tokens_before,
+                });
+                // The exact count is the hard gate; check it before declaring
+                // the compaction unable to converge.
+                if self.tokenize
+                    && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), assembled).await
+                    && exact > self.budget.usable_prompt()
+                {
+                    return Step::Done(end_context_truncated(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        exact,
+                    ));
+                }
+                // A compaction that still leaves the fixed prompt and the
+                // trimmed summary over the threshold cannot converge by
+                // rewriting the same bytes. Running out of room again later,
+                // after new work, is allowed to compact again.
+                if self
+                    .budget
+                    .exceeds_compaction_threshold(assembled.estimated_tokens)
+                {
+                    return Step::Done(end_budget_context(
+                        self.core.as_ref(),
+                        self.tx,
+                        &self.budget,
+                        assembled,
+                        self.static_prompt,
+                    ));
+                }
+            }
+            Err(err) => {
+                let message = format!("compaction failed: {err}");
+                report_error(self.core.as_ref(), self.tx, "compaction", &message, true);
+            }
+        }
+        Step::Next(())
+    }
+
+    /// Every call must have exactly one result before history is replayed, and
+    /// the exact tokenizer count is the hard pre-send gate.
+    pub(super) async fn check_prompt_fits(
+        &mut self,
+        assembled: &crate::context::AssembledContext,
+    ) -> Step {
+        let core = self.core;
+        // A missing or duplicate pair would silently attach another call's
+        // output; fail the turn before the request is sent instead.
+        let pairs = context::validate_tool_pairs(&core.session.lock().expect("session lock"));
+        if let Err(err) = pairs {
+            let code = err.code().to_string();
+            let message = err.message;
+            report_error(core.as_ref(), self.tx, &code, &message, false);
+            return Step::Done(TurnOutcome::error(&code, message));
+        }
+        // The estimate is only a calibration guard; this is the hard gate that
+        // keeps a fitting request from being cut.
+        if self.tokenize
+            && self
+                .budget
+                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        {
+            let exact = exact_prompt_tokens(core.as_ref(), assembled).await;
+            if let Some(exact) = exact
+                && exact > self.budget.usable_prompt()
+            {
+                if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
+                    self.progress.presend_compaction_used = true;
+                    self.pending_compaction = true;
+                    let _ = self.tx.send(AgentEvent::Notice(format!(
+                        "the exact tokenizer count is {exact} tokens, but only {} fit the {} token window; compacting before sending.",
+                        self.budget.usable_prompt(),
+                        self.budget.context_window
+                    )));
+                    return Step::Restart;
+                }
+                return Step::Done(end_context_truncated(
+                    core.as_ref(),
+                    self.tx,
+                    &self.budget,
+                    exact,
+                ));
+            }
+        }
+        Step::Next(())
+    }
+
+    /// Build the request: vision-stripped messages, thinking control, and the
+    /// sampler settings. Records the prefix the cache watch compares.
+    pub(super) fn build_request(
+        &mut self,
+        assembled: &crate::context::AssembledContext,
+    ) -> Step<ChatRequest> {
+        let core = self.core;
+        // Pixels go only to a model with vision input on an allowed endpoint;
+        // anything else sees a placeholder (for example after a switch to a
+        // text-only model mid-session).
+        let mut messages = assembled.messages.clone();
+        if !core.services.vision.native {
+            ChatMessage::strip_images(&mut messages, "the current model has no vision input");
+        } else if let Some(reason) = &core.services.vision.blocked {
+            ChatMessage::strip_images(&mut messages, reason);
+        }
+        self.request_prefix = Some(context::prompt_prefix(
+            leading_system(assembled),
+            &core.surface.tool_specs_json,
+        ));
+        let extra_body = if self.force_thinking_off {
+            match core.model.model_profile.request_extra_body_thinking_off() {
+                Some(body) => Some(body),
+                None => match core
+                    .model
+                    .model_profile
+                    .request_extra_body(!core.surface.tool_specs.is_empty())
+                {
+                    Ok(body) => body,
+                    Err(message) => {
+                        return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
+                    }
+                },
+            }
+        } else {
+            match core
+                .model
+                .model_profile
+                .request_extra_body(!core.surface.tool_specs.is_empty())
+            {
+                Ok(body) => body,
+                Err(message) => {
+                    return Step::Done(thinking_policy_error(core.as_ref(), self.tx, message));
+                }
+            }
+        };
+        let request = ChatRequest {
+            model: core.model.provider.model().to_string(),
+            messages,
+            tools: core.surface.tool_specs.clone(),
+            tool_choice: core
+                .model
+                .model_profile
+                .tool_choice
+                .clone()
+                .or(Some("auto".into())),
+            parallel_tool_calls: core.model.model_profile.parallel_tool_calls,
+            samplers: crate::provider::SamplerSettings::resolve(
+                &core.config.model,
+                &core.model.model_profile,
+            ),
+            engine: core.model.engine,
+            response_schema: core.model.structured.clone(),
+            // The budget's reservation, capped to the window: asking for more
+            // than the window holds makes some servers reject the request.
+            max_tokens: self.budget.max_output_tokens,
+            stop: core.model.model_profile.stop.clone(),
+            extra_body,
+            include_usage: true,
+            reasoning_field: core.model.model_profile.reasoning_field.clone(),
+        };
+        self.progress.model_call_started();
+        let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));
+        let _ = self.tx.send(AgentEvent::Context {
+            used: assembled.estimated_tokens,
+            window: self.budget.context_window,
+        });
+        Step::Next(request)
+    }
+
+    /// The turn facts since its opening message.
+    pub(super) fn turn_facts(&self) -> gates::TurnFacts {
+        gates::analyze_turn_since(
+            &self.core.session.lock().expect("session lock"),
+            self.verify_configured,
+            self.turn_start.as_deref(),
+        )
+    }
+
+    /// The tool-call budget checkpoint. The batch is more of the approach that
+    /// stopped working, so an exhausted checkpoint skips it.
+    pub(super) async fn tool_checkpoint(&mut self, calls: &[ToolCall]) -> Step {
+        match self.progress.tool_checkpoint(calls.len() as u32) {
+            BudgetCheck::Ok => {}
+            BudgetCheck::Renewed(reason) => {
+                report_renewal(self.core.as_ref(), self.tx, &self.progress, reason)
+            }
+            BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
+                for call in calls {
+                    append_tool_result(
+                        &self.core.session,
+                        call,
+                        &ToolResult::err(
+                            "budget_tools",
+                            "a no-progress checkpoint asked for a different approach; this call did not run",
+                        ),
+                        None,
+                        Some(crate::provenance::tool_tag(&call.name)),
+                    );
+                }
+                if let Err(err) = request_pivot(self.core.as_ref(), self.tx, &self.progress, reason)
+                {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+                }
+                return Step::Restart;
+            }
+            BudgetCheck::Exhausted(reason) => {
+                for call in calls {
+                    append_tool_result(
+                        &self.core.session,
+                        call,
+                        &ToolResult::err(
+                            "budget_tools",
+                            "the turn stopped at a no-progress checkpoint; this call did not run",
+                        ),
+                        None,
+                        Some(crate::provenance::tool_tag(&call.name)),
+                    );
+                }
+                let message = self.progress.checkpoint_message(reason);
+                finish_with_summary(
+                    self.core.as_ref(),
+                    self.tx,
+                    self.cancel,
+                    &self.budget,
+                    self.tool_specs_cost,
+                    "the tool-call checkpoint found no progress",
+                )
+                .await;
+                report_error(self.core.as_ref(), self.tx, reason.code(), &message, true);
+                return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
+            }
+        }
+        Step::Next(())
+    }
+
+    pub(super) async fn execute_tools(&mut self, calls: &[ToolCall]) -> BatchOutcome {
+        let _ = self.tx.send(AgentEvent::State(AgentState::ToolBatch));
+        let batch = execute_batch(
+            self.core,
+            self.tx,
+            self.cancel,
+            &mut self.progress,
+            &mut self.loop_guard,
+            calls,
+            self.gate_tools,
+            self.read_available,
+            self.turn_start.as_deref(),
+            context::ResultCaps::for_usable_prompt(self.budget.usable_prompt()).with_overrides(
+                self.core.config.budgets.result_cap_chars,
+                self.core.config.budgets.batch_cap_chars,
+            ),
+        )
+        .await;
+        let _ = self.tx.send(AgentEvent::State(AgentState::PostTool));
+        batch
+    }
+
+    /// Count calls the one-call rule rejected; nudge once, then stop.
+    pub(super) fn note_invalid_calls(&mut self, batch: &BatchOutcome) -> Step {
+        self.invalid_tool_calls += batch.invalid_calls;
+        if self.invalid_tool_calls >= 3 {
+            let message = "three tool calls were rejected by the one_call rule in this turn; stopping instead of looping. Start a new turn and send exactly one tool call per message.";
+            report_error(
+                self.core.as_ref(),
+                self.tx,
+                "tool_call_invalid",
+                message,
+                true,
+            );
+            return Step::Done(TurnOutcome::error("tool_call_invalid", message));
+        }
+        if self.invalid_tool_calls >= 2 && !self.one_call_reminded {
+            self.one_call_reminded = true;
+            let reminder = "[totality] one_call: one JSON object, one tool per assistant message. Extra calls were rejected and did not run; send a single tool call now.";
+            if let Err(err) = append_user(&self.core.session, reminder) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            let _ = self.tx.send(AgentEvent::RecordedNotice(reminder.into()));
+        }
+        Step::Next(())
+    }
+
+    /// Finish a batch: cancellation, an explicit end-of-turn, or a thread
+    /// split that compacts before the new branch.
+    pub(super) async fn finish_batch(&mut self, batch: &BatchOutcome) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        // A cancel can arrive while the tool runs without setting
+        // `batch.cancelled` (the batch only checks at call boundaries). Stop
+        // before taking steering, so a queued message is not consumed by a
+        // turn that is already ending; the TUI restores it to the prompt.
+        if batch.cancelled || self.cancel.is_cancelled() {
+            append_error(
+                &core.session,
+                "cancelled",
+                "turn cancelled during a tool batch",
+                true,
+            );
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+        }
+        if !batch.end_turn {
+            return Step::Next(());
+        }
+        if let Some(request) = &batch.thread_split {
+            let mut compacted = false;
+            let findings = core.findings_summary();
+            // A split exists to start fresh: keep no tail.
+            match compact_session(
+                &core.session,
+                findings.as_ref(),
+                "thread_split",
+                &self.budget,
+                false,
+            ) {
+                Ok(compacted_entry) => {
+                    compacted = true;
+                    let _ = tx.send(AgentEvent::Compacted {
+                        summary: compacted_entry.summary,
+                        tokens_before: compacted_entry.tokens_before,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "thread compaction failed: {err}"
+                    )));
+                }
+            }
+            if let Some(kickoff) = &request.kickoff {
+                let _ = append_user(&core.session, kickoff);
+            }
+            let _ = tx.send(AgentEvent::Notice(if compacted {
+                "thread split: context compacted; the old branch remains in /tree".into()
+            } else {
+                "thread split: context compaction failed; the old branch remains in /tree".into()
+            }));
+        }
+        Step::Done(TurnOutcome::ok(TurnStatus::Done))
+    }
+
+    /// Messages the user sent while the batch ran steer the next request.
+    /// They are real user messages: resolve `@path` attachments and run the
+    /// `user_prompt` hook just like the turn's opening message.
+    pub(super) async fn apply_steering(&mut self) -> Step {
+        let core = self.core;
+        let tx = self.tx;
+        let steered = core.take_steering();
+        if steered.is_empty() {
+            return Step::Next(());
+        }
+        let attachment_budget = self.budget.chars_for(self.budget.usable_prompt() / 4);
+        let mut pending = steered.into_iter();
+        while let Some(text) = pending.next() {
+            let mentions = crate::agent::mentions::resolve_with(
+                &core.tool_context(),
+                &text,
+                attachment_budget,
+                core.config.prompt.attach_named_files,
+            )
+            .await;
+            if !mentions.attachments.is_empty() {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "attached {}",
+                    attachment_names(&mentions.attachments).join(", ")
+                )));
+            }
+            for skipped in &mentions.skipped {
+                let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
+            }
+            if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
+            hook_notices(tx, &prompt_hooks);
+            if let Some(block) = prompt_hooks.blocked {
+                let message = format!(
+                    "hook {:?} blocked this steer: {}. The model was not called.",
+                    block.hook, block.reason
+                );
+                report_error(core.as_ref(), tx, "hook_block", &message, false);
+                // Put it and anything behind it back for the prompt.
+                core.steer(text);
+                for rest in pending {
+                    core.steer(rest);
+                }
+                return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+            }
+            let _ = tx.send(AgentEvent::Steered(text));
+        }
+        self.progress.user_steered();
+        Step::Next(())
+    }
+}

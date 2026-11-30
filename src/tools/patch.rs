@@ -28,7 +28,7 @@ impl Tool for PatchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Exact-anchor edit by default; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations."
+        "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead."
     }
 
     fn schema(&self) -> Value {
@@ -73,26 +73,14 @@ impl Tool for PatchTool {
         let raw = args
             .get("path")
             .and_then(|value| value.as_str())
-            .map(|raw| gate_path(raw, ctx.edit_mode).to_string());
-        let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
-        let snapshot = match &resolved {
-            Some(path) => ctx.lsp.snapshot_before_edit(ctx, path).await,
-            None => crate::tools::lsp::EditSnapshot::default(),
-        };
-        let result = match run(ctx, &args) {
-            Ok(result) => result,
-            Err(err) => return err,
-        };
-        match resolved {
-            Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
-            None => result,
-        }
+            .map(|raw| gate_path(raw, ctx.policy.edit_mode).to_string());
+        crate::tools::run_edit(ctx, &args, raw, run).await
     }
 }
 
 fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
     let raw = required_str(args, "path")?;
-    if ctx.edit_mode == EditMode::Hash
+    if ctx.policy.edit_mode == EditMode::Hash
         && (args.get("ops").is_some() || split_snapshot(&raw).is_some())
     {
         return run_hash(ctx, args, &raw);
@@ -169,14 +157,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
         .map_err(|err| ToolResult::err("PATCH_FAILED", format!("cannot write {display}: {err}")))?;
     record_own_write(ctx, &path);
 
-    let how = located
-        .how
-        .map(|how| format!("; {how}"))
-        .unwrap_or_default()
-        + &formatted
-            .by
-            .map(|by| format!("; formatted by {by}"))
-            .unwrap_or_default();
+    let how = crate::tools::edit_notes(located.how, formatted.by);
     let text = format!(
         "patched {display} (occurrence {occurrence} of {total}, +{added} -{removed}{how})\n{diff}"
     );
@@ -722,16 +703,8 @@ fn apply_hash_ops(before: &str, lines: &[FileLine], ops: &[HashOp]) -> (String, 
 mod tests {
     use super::*;
     use crate::tools::read::ReadTool;
-    use crate::tools::write::test_context;
+    use crate::tools::write::{prepared, test_context};
     use serde_json::json;
-
-    async fn prepared(dir: &tempfile::TempDir, body: &str) -> ToolContext {
-        std::fs::write(dir.path().join("a.txt"), body).unwrap();
-        let ctx = test_context(dir.path());
-        let read = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
-        assert!(!read.is_error, "{}", read.content);
-        ctx
-    }
 
     #[tokio::test]
     async fn replaces_requested_occurrence() {
@@ -822,7 +795,7 @@ mod tests {
     async fn hash_ready(dir: &tempfile::TempDir, body: &str) -> (ToolContext, String) {
         std::fs::write(dir.path().join("a.txt"), body).unwrap();
         let mut ctx = test_context(dir.path());
-        ctx.edit_mode = crate::config::EditMode::Hash;
+        ctx.policy.edit_mode = crate::config::EditMode::Hash;
         let read = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
         assert!(!read.is_error, "{}", read.content);
         (ctx, read.content)
@@ -898,7 +871,7 @@ mod tests {
         );
 
         let mut ctx = ctx;
-        ctx.edit_mode = crate::config::EditMode::Hash;
+        ctx.policy.edit_mode = crate::config::EditMode::Hash;
         let hashed = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
         assert!(!hashed.is_error, "{}", hashed.content);
         let (snapshot, hashes) = annotations(&hashed.content);
@@ -1230,7 +1203,7 @@ mod tests {
 
         let text_mode = {
             let mut text = test_context(dir.path());
-            text.edit_mode = crate::config::EditMode::Text;
+            text.policy.edit_mode = crate::config::EditMode::Text;
             let _ = ReadTool.call(&text, json!({"path": "a.txt"})).await;
             PatchTool
                 .call(
@@ -1290,7 +1263,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("a.txt"), &body).unwrap();
             let mut text = test_context(dir.path());
-            text.edit_mode = crate::config::EditMode::Text;
+            text.policy.edit_mode = crate::config::EditMode::Text;
             let read = ReadTool.call(&text, json!({"path": "a.txt"})).await;
             assert!(!read.is_error, "{}", read.content);
             // A weak model adds indentation the file does not have; the exact

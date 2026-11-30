@@ -167,11 +167,37 @@ pub fn takes_args(command: &str) -> bool {
     )
 }
 
+/// One slash command: the name dispatch matches, the summary completion and
+/// `/help` show, and its argument syntax (empty for a bare `/name`).
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub summary: &'static str,
+    usage: &'static str,
+}
+
+impl SlashCommand {
+    pub const fn new(name: &'static str, summary: &'static str, usage: &'static str) -> Self {
+        Self {
+            name,
+            summary,
+            usage,
+        }
+    }
+
+    /// What `/help <name>` prints as the usage line.
+    pub fn usage(&self) -> String {
+        match self.usage {
+            "" => format!("/{}", self.name),
+            usage => usage.to_string(),
+        }
+    }
+}
+
 /// Completion for the prompt `before` the cursor. `paths` enables
 /// filesystem completion; the TUI passes it only after an explicit Tab.
 pub fn complete(
     before: &str,
-    commands: &[(&str, &str)],
+    commands: &[SlashCommand],
     sources: &Sources,
     paths: bool,
 ) -> Option<Completion> {
@@ -379,12 +405,12 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     next.is_none()
 }
 
-fn complete_command(token: &str, start: usize, commands: &[(&str, &str)]) -> Option<Completion> {
+fn complete_command(token: &str, start: usize, commands: &[SlashCommand]) -> Option<Completion> {
     let prefix = token.strip_prefix('/')?;
     let candidates = filter(
         commands
             .iter()
-            .map(|(name, description)| Candidate::new(format!("/{name}"), *description)),
+            .map(|command| Candidate::new(format!("/{}", command.name), command.summary)),
         prefix,
         |candidate| &candidate.value[1..],
     );
@@ -402,7 +428,7 @@ fn complete_argument(
     token: &str,
     start: usize,
     sources: &Sources,
-    commands: &[(&str, &str)],
+    commands: &[SlashCommand],
 ) -> Option<Completion> {
     let plain = |names: &[String], description: &str| -> Vec<Candidate> {
         names
@@ -419,7 +445,7 @@ fn complete_argument(
     let choices: Vec<Candidate> = match (command, args) {
         ("help", []) => commands
             .iter()
-            .map(|(name, description)| Candidate::new(*name, *description))
+            .map(|command| Candidate::new(command.name, command.summary))
             .collect(),
         ("login", []) => login_endpoints(&sources.endpoint),
         // Models are only known for the configured endpoint.
@@ -681,14 +707,14 @@ fn resolve_dir(dir_part: &str, sources: &Sources, mention: bool) -> Option<PathB
 mod tests {
     use super::*;
 
-    const COMMANDS: &[(&str, &str)] = &[
-        ("help", "list commands"),
-        ("theme", "change the theme"),
-        ("tree", "browse the session tree and jump to any step"),
-        ("trust", "show trust state"),
-        ("sec", "security"),
-        ("export", "export"),
-        ("permissions", "permission levels"),
+    const COMMANDS: &[SlashCommand] = &[
+        SlashCommand::new("help", "list commands", ""),
+        SlashCommand::new("theme", "change the theme", ""),
+        SlashCommand::new("tree", "browse the session tree and jump to any step", ""),
+        SlashCommand::new("trust", "show trust state", ""),
+        SlashCommand::new("sec", "security", ""),
+        SlashCommand::new("export", "export", ""),
+        SlashCommand::new("permissions", "permission levels", ""),
     ];
 
     fn sources(cwd: &Path) -> Sources {

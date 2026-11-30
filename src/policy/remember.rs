@@ -11,7 +11,7 @@
 //! the one the user approved, so it is always asked.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,39 +67,22 @@ struct Store {
 }
 
 fn store_path(paths: &Paths) -> PathBuf {
-    paths.data_dir.join(STORE_FILE)
-}
-
-fn project_key(cwd: &Path) -> String {
-    cwd.canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf())
-        .display()
-        .to_string()
+    crate::json_store::path_in_data_dir(paths, STORE_FILE)
 }
 
 fn load(paths: &Paths) -> Store {
-    std::fs::read(store_path(paths))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::json_store::load_or_default(&store_path(paths))
 }
 
 fn save(paths: &Paths, store: &Store) -> std::io::Result<()> {
-    let path = store_path(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(&store_path(paths), store)
 }
 
 /// How many times the user approved `key` in this project before.
 pub fn approvals(paths: &Paths, key: &str) -> u32 {
     load(paths)
         .projects
-        .get(&project_key(&paths.cwd))
+        .get(&crate::json_store::project_key(&paths.cwd))
         .and_then(|keys| keys.get(key))
         .copied()
         .unwrap_or(0)
@@ -110,7 +93,7 @@ pub fn record_approval(paths: &Paths, key: &str) {
     let mut store = load(paths);
     let count = store
         .projects
-        .entry(project_key(&paths.cwd))
+        .entry(crate::json_store::project_key(&paths.cwd))
         .or_default()
         .entry(key.to_string())
         .or_default();
@@ -153,6 +136,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::policy::{CallFacts, PermissionMode, Policy};
+    use std::path::Path;
 
     fn paths(dir: &Path) -> Paths {
         let mut paths = Paths::discover(dir).unwrap();

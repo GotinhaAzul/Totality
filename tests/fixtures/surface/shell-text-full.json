@@ -1,0 +1,31 @@
+{
+  "specs": [
+    {
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Shell command run with bash -lc",
+            "type": "string"
+          },
+          "cwd": {
+            "description": "Working directory, relative to the session cwd",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds (default 120). Use bg for servers and watchers.",
+            "maximum": 600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

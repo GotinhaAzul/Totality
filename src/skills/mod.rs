@@ -968,6 +968,19 @@ pub fn bundled() -> SkillIndex {
     SkillIndex::bundled()
 }
 
+/// The bundled coding pack, in index order.
+#[cfg(test)]
+pub(crate) const CODING_PACK: &[&str] = &[
+    "test-repair",
+    "code-review",
+    "refactor",
+    "dependency-upgrade",
+    "perf-profile",
+    "incident-triage",
+    "release-notes",
+    "issue-to-pr",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1022,24 @@ mod tests {
                 "---\nname: synthetic\ndescription: synthetic\n---\n\nBODY\n",
             ),
             reference_store: ReferenceStore::None,
+        }
+    }
+
+    /// An index of `count` skills, each with a description at the cap.
+    fn capped_index(count: usize) -> SkillIndex {
+        let description = long_description();
+        let skills = (0..count)
+            .map(|index| {
+                synthetic_skill(
+                    &format!("skill-{index:02}"),
+                    &description,
+                    SkillOrigin::GlobalNative,
+                )
+            })
+            .collect();
+        SkillIndex {
+            skills,
+            shadows: Vec::new(),
         }
     }
 
@@ -1150,17 +1181,6 @@ mod tests {
         );
     }
 
-    const CODING_PACK: &[&str] = &[
-        "test-repair",
-        "code-review",
-        "refactor",
-        "dependency-upgrade",
-        "perf-profile",
-        "incident-triage",
-        "release-notes",
-        "issue-to-pr",
-    ];
-
     #[test]
     fn coding_pack_is_bundled_and_complete() {
         let index = bundled();
@@ -1224,20 +1244,7 @@ mod tests {
         // budget is INDEX_TOTAL_CAP; the trailing names line lives inside that
         // same budget and is itself at most INDEX_NAMES_CAP characters, so the
         // whole text never exceeds INDEX_TOTAL_CAP.
-        let description = long_description();
-        let skills: Vec<Skill> = (0..60)
-            .map(|index| {
-                synthetic_skill(
-                    &format!("skill-{index:02}"),
-                    &description,
-                    SkillOrigin::GlobalNative,
-                )
-            })
-            .collect();
-        let index = SkillIndex {
-            skills,
-            shadows: Vec::new(),
-        };
+        let index = capped_index(60);
         let text = index.index_text();
         let total = text.chars().count();
         assert!(
@@ -1276,20 +1283,7 @@ mod tests {
 
     #[test]
     fn a_skill_past_the_cap_stays_loadable_by_name() {
-        let description = long_description();
-        let skills: Vec<Skill> = (0..60)
-            .map(|index| {
-                synthetic_skill(
-                    &format!("skill-{index:02}"),
-                    &description,
-                    SkillOrigin::GlobalNative,
-                )
-            })
-            .collect();
-        let index = SkillIndex {
-            skills,
-            shadows: Vec::new(),
-        };
+        let index = capped_index(60);
         let text = index.index_text();
         let past = index.get("skill-59").expect("past the cap");
         // The prompt carries the name, and the full description never does.

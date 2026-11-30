@@ -101,7 +101,6 @@ stream_idle_timeout_secs = 120
 theme = "default"               # default | catppuccin-mocha | gruvbox-dark | light | high-contrast
 color_mode = "auto"             # auto | truecolor | 256 | 16
 show_reasoning = false          # Ctrl+T toggles and rewrites this key
-show_token_counts = true
 mouse = true                    # wheel scrolls the conversation; Shift+drag selects text
 bell = true                     # ring once when something new needs you
 suggestions = true              # after a turn, suggest a setting that fixes what went wrong (once each)
@@ -564,16 +563,12 @@ bookkeeping (`todo`, `thread`, `finding`) always run.
 
 | Mode | File edits (`write`, `edit`, `patch`, `undo`) | Commands, network, MCP/external tools |
 |---|---|---|
-| `normal` (default; alias `ask`) | ask | ask |
+| `normal` (default) | ask | ask |
 | `accept-edits` | run | ask |
 | `plan` | refused (`plan_mode`) | refused unless read-only |
-| `deny-all` (alias `dont-ask`) | denied | denied |
+| `deny-all` | denied | denied |
 | `skip-ask` | run | run |
 | `yolo` | run | run |
-
-`ask` and `dont-ask` are the old spellings of `normal` and `deny-all`; they
-still load from a config file and still work on `--mode`, but new files should
-use the new names.
 
 In the TUI, `/permissions` opens a picker over the five levels (`normal`,
 `accept-edits`, `deny-all`, `skip-ask`, `yolo`) with the current one marked,

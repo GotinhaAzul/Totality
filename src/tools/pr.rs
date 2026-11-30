@@ -831,14 +831,7 @@ mod tests {
     use crate::tools::bash::test_context;
 
     fn repo(dir: &Path) {
-        for args in [
-            vec!["init", "-q", "-b", "main"],
-            vec!["config", "user.email", "test@example.invalid"],
-            vec!["config", "user.name", "Test"],
-            vec!["config", "commit.gpgsign", "false"],
-        ] {
-            assert!(git::git(dir, &args).ok);
-        }
+        crate::tools::git::init_repo(dir);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         assert!(git::git(dir, &["add", "-A"]).ok);
         assert!(git::git(dir, &["commit", "-q", "-m", "Initial"]).ok);

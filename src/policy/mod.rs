@@ -30,8 +30,7 @@ use sha2::{Digest, Sha256};
 /// How calls that no rule matches are decided.
 ///
 /// The names are the ones users see: `normal`, `accept-edits`, `plan`,
-/// `deny-all`, `skip-ask`, and `yolo`. Older spellings (`ask`, `dont-ask`) still parse so
-/// existing config files keep working.
+/// `deny-all`, `skip-ask`, and `yolo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PermissionMode {
     /// Read-only calls run; edits, commands, and network calls ask.
@@ -104,14 +103,13 @@ impl PermissionMode {
         }
     }
 
-    /// Parse a name or an older alias. `dont-ask` and `ask` are deprecated
-    /// spellings of `deny-all` and `normal`.
+    /// Parse a user-facing name, case-insensitively.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "normal" | "ask" | "default" => Some(PermissionMode::Ask),
+            "normal" | "default" => Some(PermissionMode::Ask),
             "accept-edits" | "acceptedits" => Some(PermissionMode::AcceptEdits),
             "plan" => Some(PermissionMode::Plan),
-            "deny-all" | "denyall" | "dont-ask" | "dontask" => Some(PermissionMode::DenyAll),
+            "deny-all" | "denyall" => Some(PermissionMode::DenyAll),
             "skip-ask" | "skipask" => Some(PermissionMode::SkipAsk),
             "yolo" => Some(PermissionMode::Yolo),
             _ => None,
@@ -1111,27 +1109,26 @@ mod tests {
     }
 
     #[test]
-    fn mode_names_parse_with_deprecated_aliases() {
+    fn mode_names_parse_case_insensitively() {
         for (raw, mode) in [
             ("normal", PermissionMode::Ask),
-            ("ask", PermissionMode::Ask),
             ("default", PermissionMode::Ask),
             ("accept-edits", PermissionMode::AcceptEdits),
             ("acceptedits", PermissionMode::AcceptEdits),
             ("plan", PermissionMode::Plan),
             ("deny-all", PermissionMode::DenyAll),
             ("denyall", PermissionMode::DenyAll),
-            ("dont-ask", PermissionMode::DenyAll),
-            ("dontask", PermissionMode::DenyAll),
             ("YOLO", PermissionMode::Yolo),
         ] {
             assert_eq!(PermissionMode::parse(raw), Some(mode), "{raw}");
         }
-        assert_eq!(PermissionMode::parse("bypass"), None);
+        for retired in ["bypass", "ask", "dont-ask", "dontask"] {
+            assert_eq!(PermissionMode::parse(retired), None, "{retired}");
+        }
     }
 
     #[test]
-    fn config_names_are_canonical_and_old_names_still_load() {
+    fn config_names_round_trip() {
         for mode in [
             PermissionMode::Ask,
             PermissionMode::AcceptEdits,
@@ -1148,10 +1145,6 @@ mod tests {
             let back: PermissionsConfig = toml::from_str(&text).unwrap();
             assert_eq!(back.mode, mode, "{text}");
         }
-        let old: PermissionsConfig = toml::from_str("mode = \"dont-ask\"").unwrap();
-        assert_eq!(old.mode, PermissionMode::DenyAll);
-        let bare: PermissionsConfig = toml::from_str("mode = \"ask\"").unwrap();
-        assert_eq!(bare.mode, PermissionMode::Ask);
     }
 
     #[test]

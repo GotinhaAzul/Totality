@@ -3,17 +3,14 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
-use totality::config::VerifyConfig;
 use totality::paths::Paths;
-use totality::security::SecurityState;
 use totality::session::rewind;
 use totality::session::{AssistantData, EntryKind, Session, SessionData, UserData};
 use totality::tools::edit::EditTool;
 use totality::tools::read::ReadTool;
 use totality::tools::undo::fs_change_entry;
 use totality::tools::write::WriteTool;
-use totality::tools::{BgRegistry, ReadTracker, SessionHandle, Tool, ToolContext};
+use totality::tools::{SessionHandle, Tool, ToolContext};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -47,28 +44,9 @@ impl Fixture {
         let session = Session::create(&paths, header, true).expect("in-memory session");
         let artifacts = session.artifacts.clone();
         let session: SessionHandle = Arc::new(Mutex::new(session));
-        let ctx = ToolContext {
-            cwd: cwd.clone(),
-            path_jail: true,
-            session: session.clone(),
-            artifacts,
-            cancel: CancellationToken::new(),
-            trust: false,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::default())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
-            paths,
-            lsp: Arc::new(totality::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-            edit_mode: totality::config::EditMode::Text,
-        };
+        let mut ctx = ToolContext::for_dir(cwd.clone(), session.clone());
+        ctx.artifacts = artifacts;
+        ctx.paths = paths;
         Fixture {
             _dir: dir,
             dir: cwd,

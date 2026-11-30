@@ -361,56 +361,11 @@ impl IocsTool {
 mod tests {
     use super::*;
     use std::path::Path as FsPath;
-    use std::sync::{Arc, Mutex};
 
-    use crate::config::VerifyConfig;
-    use crate::paths::Paths;
-    use crate::security::SecurityState;
-    use crate::session::{Session, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker};
     use serde_json::json;
-    use tokio_util::sync::CancellationToken;
 
     fn context(dir: &FsPath) -> ToolContext {
-        let mut paths = Paths::discover(dir).unwrap();
-        paths.data_dir = dir.join("data");
-        paths.config_dir = dir.join("config");
-        paths.ensure_dirs().unwrap();
-        let header = SessionData {
-            cwd: paths.cwd.display().to_string(),
-            endpoint: "test".into(),
-            model: "test".into(),
-            profile: "test".into(),
-            app: "test".into(),
-            redact: true,
-            context: None,
-            permissions: None,
-        };
-        let session = Session::create(&paths, header, true).unwrap();
-        let artifacts = session.artifacts.clone();
-        let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
-        ToolContext {
-            cwd: paths.cwd.clone(),
-            path_jail: false,
-            session: Arc::new(Mutex::new(session)),
-            artifacts,
-            cancel: CancellationToken::new(),
-            trust: false,
-            verify: VerifyConfig::default(),
-            profile: "test".into(),
-            edit_mode: Default::default(),
-            packs: Vec::new(),
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(security)),
-            paths,
-            lsp: Arc::new(crate::tools::lsp::LspService::new()),
-            sandbox: None,
-            vision: Default::default(),
-            caps: Default::default(),
-            format_on_edit: false,
-            unrestricted: false,
-        }
+        crate::tools::security_test_context(dir)
     }
 
     const SAMPLE: &str = "\

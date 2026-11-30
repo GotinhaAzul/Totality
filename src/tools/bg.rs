@@ -280,19 +280,14 @@ impl BgTool {
             Err(err) => return err,
         };
 
-        let gate = match ctx.security.lock() {
-            Ok(security) => security.gate(&command),
-            Err(_) => {
-                return ToolResult::err(
-                    "internal",
-                    "security state lock is poisoned; restart the session",
-                );
-            }
+        let gate = match crate::tools::security_gate(ctx, &command) {
+            Ok(gate) => gate,
+            Err(err) => return err,
         };
         if let Err(message) = gate {
             return ToolResult::err("SEC_SCOPE", message);
         }
-        if !ctx.unrestricted
+        if !ctx.policy.unrestricted
             && let Some(message) = crate::tools::git::destructive_git(&command)
         {
             return ToolResult::err("GIT_DESTRUCTIVE", message);
@@ -303,7 +298,7 @@ impl BgTool {
         let taken: std::collections::HashSet<String> =
             session_jobs(ctx).into_iter().map(|job| job.id).collect();
         let (id, log_path) = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -339,7 +334,7 @@ impl BgTool {
             Err(err) => return log_error(err),
         };
 
-        let mut cmd = match shell_command(&command, &ctx.cwd, ctx.sandbox.as_deref()) {
+        let mut cmd = match shell_command(&command, &ctx.cwd, ctx.services.sandbox.as_deref()) {
             Ok(cmd) => cmd,
             Err(message) => return sandbox_error(&message),
         };
@@ -347,7 +342,7 @@ impl BgTool {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
-                let hint = if ctx.sandbox.is_some() {
+                let hint = if ctx.services.sandbox.is_some() {
                     "the sandbox backend failed to start the command; fix the backend or rerun with --no-sandbox"
                 } else {
                     "check that bash is installed"
@@ -374,7 +369,7 @@ impl BgTool {
 
         let started = Instant::now();
         let exits = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -422,7 +417,7 @@ impl BgTool {
     fn status(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
         let wanted = optional_str(args, "id");
         let recorded = session_jobs(ctx);
-        let mut registry = match ctx.bg.lock() {
+        let mut registry = match ctx.services.bg.lock() {
             Ok(registry) => registry,
             Err(_) => return poisoned(),
         };
@@ -496,7 +491,7 @@ impl BgTool {
 
         let recorded = session_jobs(ctx);
         let (log_path, running, exit_code, exits) = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -569,7 +564,7 @@ impl BgTool {
 
         let recorded = session_jobs(ctx);
         let (removed, mut exits) = {
-            let mut registry = match ctx.bg.lock() {
+            let mut registry = match ctx.services.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
@@ -1039,7 +1034,7 @@ mod tests {
 
         // A restart: same session, new registry. The old process is gone
         // from supervision; kill it the way a dying harness would.
-        let old = std::mem::take(&mut *ctx.bg.lock().unwrap());
+        let old = std::mem::take(&mut *ctx.services.bg.lock().unwrap());
         let mut old = old;
         for process in old.processes.values_mut() {
             kill_group(process.pid, Signal::SIGKILL);
@@ -1081,7 +1076,7 @@ mod tests {
             let jobs = persisted_jobs(&session);
             assert_eq!(jobs.len(), 2);
             assert!(jobs[0].exit.is_some(), "bg-1 is recorded as ended");
-            let registry = ctx.bg.lock().unwrap();
+            let registry = ctx.services.bg.lock().unwrap();
             assert!(orphaned_jobs(&session, &registry).is_empty());
         }
         let _ = BgTool

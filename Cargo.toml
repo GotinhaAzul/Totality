@@ -28,7 +28,6 @@ ratatui = "0.30"
 crossterm = "0.29"
 ratatui-textarea = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
-textwrap = "0.16"
 unicode-width = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"

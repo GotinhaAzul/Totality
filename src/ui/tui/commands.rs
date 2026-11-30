@@ -10,7 +10,7 @@ impl App {
             Some(position) => (&body[..position], body[position..].trim()),
             None => (body, ""),
         };
-        if self.turn_active && !runs_during_turn(text) {
+        if self.turn.turn_active && !runs_during_turn(text) {
             self.set_notice(
                 "cancel the running turn first (Esc) before using this command",
                 Role::Warning,
@@ -18,7 +18,7 @@ impl App {
             return;
         }
 
-        if self.switching.is_some() && matches!(name, "model" | "login" | "profile") {
+        if self.jobs.switching.is_some() && matches!(name, "model" | "login" | "profile") {
             self.set_notice(
                 "a switch is still loading; try again when it finishes",
                 Role::Warning,
@@ -77,18 +77,19 @@ impl App {
     pub(super) fn command_help(&mut self, topic: &str) {
         let topic = topic.trim().trim_start_matches('/');
         if topic.is_empty() {
-            self.transcript.push_note("help", HELP, false);
+            self.transcript.push_note("help", help_text(), false);
             return;
         }
-        match COMMANDS.iter().find(|(name, _)| *name == topic) {
-            Some((name, description)) => {
-                let usage = match command_usage(name) {
-                    "" => format!("/{name}"),
-                    usage => usage.to_string(),
-                };
+        match find_command(topic) {
+            Some(command) => {
                 self.transcript.push_note(
                     "help",
-                    format!("/{name} — {description}\nusage: {usage}"),
+                    format!(
+                        "/{} — {}\nusage: {}",
+                        command.name,
+                        command.summary,
+                        command.usage()
+                    ),
                     false,
                 );
             }
@@ -104,7 +105,7 @@ impl App {
         }
         let mut modal = ModalData::Picker(picker);
         modal.ensure_visible(15);
-        self.modal = Some(modal);
+        self.overlay.modal = Some(modal);
     }
 
     pub(super) fn unknown_command(&mut self, name: &str) {
@@ -114,7 +115,7 @@ impl App {
         }
         let available: Vec<String> = COMMANDS
             .iter()
-            .map(|(command, _)| format!("/{command}"))
+            .map(|command| format!("/{}", command.name))
             .collect();
         self.transcript.push_note(
             "unknown command",
@@ -164,18 +165,18 @@ impl App {
             return;
         };
         let current = if core.logged_in() {
-            core.provider.model().to_string()
+            core.model.provider.model().to_string()
         } else {
             String::new()
         };
         let endpoint = core.config.model.endpoint.clone();
         // A warm list (probed at startup or by the last picker) opens the
         // picker at once; a refresh lands in the open picker.
-        if !self.completion_sources.models.is_empty() {
+        if !self.completion.completion_sources.models.is_empty() {
             let picker = PickerModal::new(
                 "model",
                 "Models",
-                model_items(&self.completion_sources.models),
+                model_items(&self.completion.completion_sources.models),
                 current,
             )
             .with_subtitle(endpoint);
@@ -185,8 +186,8 @@ impl App {
         }
         match probe_endpoint_models(&core.config.model).await {
             Ok(models) if !models.is_empty() => {
-                self.completion_sources.models = models.clone();
-                self.completion_cache.replace(None);
+                self.completion.completion_sources.models = models.clone();
+                self.completion.completion_cache.replace(None);
                 let picker = PickerModal::new("model", "Models", model_items(&models), current)
                     .with_subtitle(endpoint);
                 self.open_picker(picker, "the endpoint reports no models");
@@ -232,7 +233,7 @@ impl App {
     pub(super) async fn switch_model_with(&mut self, name: &str, preset: Option<&str>) {
         if self
             .core()
-            .is_some_and(|core| core.logged_in() && core.provider.model() == name)
+            .is_some_and(|core| core.logged_in() && core.model.provider.model() == name)
             && preset.is_none()
         {
             self.set_notice(format!("model: {name} (unchanged)"), Role::Muted);
@@ -286,7 +287,7 @@ impl App {
 
         let models = match probe_endpoint_models(&candidate.model).await {
             Ok(models) => {
-                self.completion_sources.models = models.clone();
+                self.completion.completion_sources.models = models.clone();
                 models
             }
             Err(error) => {
@@ -525,7 +526,12 @@ impl App {
                 )
             }
             _ => {
-                self.set_notice(command_usage("plan"), Role::Error);
+                self.set_notice(
+                    find_command("plan")
+                        .map(SlashCommand::usage)
+                        .unwrap_or_default(),
+                    Role::Error,
+                );
                 return;
             }
         };
@@ -653,7 +659,7 @@ impl App {
             .core()
             .is_some_and(|core| core.permissions.mode() == mode);
         if mode.explicit_only() && !already {
-            self.pending_mode_confirm = Some(mode);
+            self.overlay.pending_mode_confirm = Some(mode);
             self.set_notice(
                 if mode.unrestricted() {
                     "yolo removes every restriction (approvals, deny rules, provenance, destructive git guard): press y to confirm, any other key cancels"
@@ -739,15 +745,15 @@ impl App {
             runtime.core = core.clone();
         }
         self.config = core.config.clone();
-        self.header.model = core.provider.model().to_string();
+        self.header.model = core.model.provider.model().to_string();
         self.header.logged_in = core.logged_in();
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
         self.header.trust = self.config.trust || self.options.trust;
-        self.window = core.effective_window().0;
-        self.header.window = self.window;
-        self.used_tokens = estimate_used(&core);
-        self.header.used = self.used_tokens;
+        self.telemetry.window = core.effective_window().0;
+        self.header.window = self.telemetry.window;
+        self.telemetry.used_tokens = estimate_used(&core);
+        self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
     }
 
@@ -767,7 +773,7 @@ impl App {
 
     /// Undo a `/theme` picker's live preview when it closes without a pick.
     pub(super) fn restore_previewed_theme(&mut self) {
-        if let Some(name) = self.theme_before_preview.take()
+        if let Some(name) = self.overlay.theme_before_preview.take()
             && name != self.theme.name
         {
             self.apply_theme_named(&name);
@@ -792,7 +798,7 @@ impl App {
                         .into_iter()
                         .map(|name| PickItem::run("theme", name, "")),
                 );
-                self.theme_before_preview = Some(current.clone());
+                self.overlay.theme_before_preview = Some(current.clone());
                 let picker = PickerModal::new("theme", "Themes · live preview", items, current);
                 self.open_picker(picker, "no themes found");
             }
@@ -847,7 +853,7 @@ impl App {
             self.set_notice("the session tree is empty", Role::Muted);
             return;
         }
-        self.modal = Some(ModalData::Tree(view));
+        self.overlay.modal = Some(ModalData::Tree(view));
     }
 
     /// `/rewind` with no argument opens a picker of the user messages on the
@@ -868,7 +874,7 @@ impl App {
             let picker = PickerModal::new("rewind", "Rewind to before…", items, "").with_subtitle(
                 "restores files and the conversation; the old branch stays in /tree",
             );
-            self.modal = Some(ModalData::Picker(picker));
+            self.overlay.modal = Some(ModalData::Picker(picker));
             return;
         }
         let mut turns = 1usize;
@@ -1020,7 +1026,7 @@ impl App {
         let Some(core) = self.core().cloned() else {
             return;
         };
-        if self.init_job.is_some() {
+        if self.jobs.init_job.is_some() {
             self.set_notice(
                 "an init draft is already running (Esc cancels it)",
                 Role::Warning,
@@ -1028,15 +1034,15 @@ impl App {
             return;
         }
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.init_job = Some(cancel.clone());
+        self.jobs.init_job = Some(cancel.clone());
         self.set_notice(
             format!(
                 "init: {} is drafting AGENTS.md and verify steps (no tools; nothing runs) · Esc cancels",
-                core.provider.model()
+                core.model.provider.model()
             ),
             Role::Muted,
         );
-        let tx = self.bg_tx.clone();
+        let tx = self.jobs.bg_tx.clone();
         tokio::spawn(async move {
             let proposal = crate::init::draft(&core, cancel.clone()).await;
             if !cancel.is_cancelled() {
@@ -1048,7 +1054,7 @@ impl App {
     /// The draft landed: show every file in full (or as a diff) in the
     /// transcript, then the accept/reject modal.
     pub(super) fn show_init_proposal(&mut self, proposal: crate::init::Proposal) {
-        if self.init_job.take().is_none() {
+        if self.jobs.init_job.take().is_none() {
             return;
         }
         self.transcript
@@ -1057,14 +1063,14 @@ impl App {
             self.set_notice("init: nothing to change", Role::Muted);
             return;
         }
-        if self.modal.is_some() || self.turn_active {
+        if self.overlay.modal.is_some() || self.turn.turn_active {
             self.set_notice(
                 "init: the proposal is in the transcript; run /init again to review it",
                 Role::Warning,
             );
             return;
         }
-        self.modal = Some(ModalData::Init(InitReview::new(proposal)));
+        self.overlay.modal = Some(ModalData::Init(InitReview::new(proposal)));
         self.set_notice(
             "init: review the files above, then Enter writes the accepted ones",
             Role::Muted,
@@ -1140,7 +1146,7 @@ impl App {
                     .push_note("bonk rules", text, !rules.errors.is_empty());
             }
             "distill" => {
-                if self.bonk_job.is_some() {
+                if self.jobs.bonk_job.is_some() {
                     self.set_notice(
                         "a distill is already running (Esc cancels it)",
                         Role::Warning,
@@ -1156,15 +1162,15 @@ impl App {
                     return;
                 }
                 let cancel = tokio_util::sync::CancellationToken::new();
-                self.bonk_job = Some(cancel.clone());
+                self.jobs.bonk_job = Some(cancel.clone());
                 self.set_notice(
                     format!(
                         "bonk: {} is turning {pending} bonk(s) into rules (fresh context, no tools) · Esc cancels",
-                        core.provider.model()
+                        core.model.provider.model()
                     ),
                     Role::Muted,
                 );
-                let tx = self.bg_tx.clone();
+                let tx = self.jobs.bg_tx.clone();
                 tokio::spawn(async move {
                     let result = crate::bonk::distill::draft(&core, cancel.clone()).await;
                     if !cancel.is_cancelled() {
@@ -1173,7 +1179,7 @@ impl App {
                 });
             }
             "apply" => {
-                let Some(proposal) = self.bonk_proposal.take() else {
+                let Some(proposal) = self.jobs.bonk_proposal.take() else {
                     self.set_notice(
                         "nothing to apply; /bonk distill drafts rules first",
                         Role::Muted,
@@ -1192,7 +1198,7 @@ impl App {
                 }
             }
             "discard" => {
-                if self.bonk_proposal.take().is_some() {
+                if self.jobs.bonk_proposal.take().is_some() {
                     self.set_notice(
                         "bonk: proposal discarded; the bonks stay pending",
                         Role::Muted,
@@ -1242,7 +1248,7 @@ impl App {
         &mut self,
         result: std::result::Result<crate::bonk::distill::Proposal, String>,
     ) {
-        if self.bonk_job.take().is_none() {
+        if self.jobs.bonk_job.take().is_none() {
             return;
         }
         match result {
@@ -1256,7 +1262,7 @@ impl App {
                     self.set_notice("bonk: nothing to apply", Role::Muted);
                     return;
                 }
-                self.bonk_proposal = Some(proposal);
+                self.jobs.bonk_proposal = Some(proposal);
                 self.set_notice(
                     "bonk: review the rules above, then /bonk apply writes them (/bonk discard drops them)",
                     Role::Muted,
@@ -1338,7 +1344,7 @@ impl App {
         }
         let argument = argument.trim();
         if argument.is_empty() {
-            self.modal = Some(ModalData::Sessions(SessionsModal {
+            self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
                 items,
                 selected: 0,
                 scroll: 0,
@@ -1376,7 +1382,7 @@ impl App {
             self.set_notice("no sessions for this project", Role::Muted);
             return;
         }
-        self.modal = Some(ModalData::Sessions(SessionsModal {
+        self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
             items,
             selected: 0,
             scroll: 0,
@@ -1393,7 +1399,7 @@ impl App {
                 Ok(session) => session,
                 Err(poison) => poison.into_inner(),
             };
-            let budget = context::compact::summary_budget(&runtime.core.budget);
+            let budget = context::compact::summary_budget(&runtime.core.model.budget);
             let summary = context::build_summary(&session, findings.as_ref(), budget);
             let result = session
                 .append(EntryKind::Compaction(CompactionData {
@@ -1423,6 +1429,7 @@ impl App {
         };
         let items: Vec<ToolItem> = runtime
             .core
+            .surface
             .tools
             .iter()
             .map(|tool| ToolItem {
@@ -1434,7 +1441,7 @@ impl App {
             self.set_notice("no tools are active in this profile", Role::Warning);
             return;
         }
-        self.modal = Some(ModalData::Tools(ToolsModal {
+        self.overlay.modal = Some(ModalData::Tools(ToolsModal {
             items,
             selected: 0,
             scroll: 0,
@@ -1497,12 +1504,17 @@ impl App {
             return;
         };
         let skills = SkillIndex::load(&runtime.core.paths, self.config.trust);
-        let advertised = skills.advertised_for(&crate::tools::active_packs(&runtime.core.tools));
+        let advertised =
+            skills.advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools));
         if name.is_empty() {
-            let items = skill_choices(&runtime.core.paths, self.config.trust, &runtime.core.tools)
-                .into_iter()
-                .map(|(name, description)| PickItem::run("skill", name, description))
-                .collect();
+            let items = skill_choices(
+                &runtime.core.paths,
+                self.config.trust,
+                &runtime.core.surface.tools,
+            )
+            .into_iter()
+            .map(|(name, description)| PickItem::run("skill", name, description))
+            .collect();
             let picker = PickerModal::new("skill", "Skills · appends instructions", items, "");
             self.open_picker(picker, "no skills are available in this profile");
             return;
@@ -1729,7 +1741,7 @@ impl App {
             return;
         };
         let paths = runtime.core.paths.clone();
-        let security = runtime.core.security.clone();
+        let security = runtime.core.services.security.clone();
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.is_empty() {
             let fill = |label: &str, description: &str, text: &str| PickItem {
@@ -2063,16 +2075,16 @@ impl App {
         }
         self.config = core.config.clone();
         self.options.trust = true;
-        self.options.skills =
-            SkillIndex::load(&paths, true).advertised_for(&crate::tools::active_packs(&core.tools));
+        self.options.skills = SkillIndex::load(&paths, true)
+            .advertised_for(&crate::tools::active_packs(&core.surface.tools));
         self.header.trust = true;
         // A trusted project may bring its own .harness/verify.toml.
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
-        self.window = core.effective_window().0;
-        self.header.window = self.window;
-        self.used_tokens = estimate_used(&core);
-        self.header.used = self.used_tokens;
+        self.telemetry.window = core.effective_window().0;
+        self.header.window = self.telemetry.window;
+        self.telemetry.used_tokens = estimate_used(&core);
+        self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
         Ok(())
     }
@@ -2131,7 +2143,7 @@ impl App {
                     .map(|entry| entry.seq)
                     .unwrap_or(0),
             };
-            self.floor_seq = floor;
+            self.turn.floor_seq = floor;
         }
         self.transcript.clear_view();
         self.set_notice("transcript cleared", Role::Muted);
@@ -2181,7 +2193,7 @@ impl App {
     /// Replace the runtime with one on `target`, or on a fresh session when
     /// `target` is `None`. On failure the previous session is reopened.
     pub(super) async fn open_session(&mut self, target: Option<PathBuf>) {
-        if self.turn_active {
+        if self.turn.turn_active {
             self.set_notice(
                 "cancel the running turn before switching sessions",
                 Role::Warning,
@@ -2194,7 +2206,7 @@ impl App {
         let config = self.config.clone();
         let paths = runtime.core.paths.clone();
         let path_jail = runtime.core.path_jail;
-        let engagement = match runtime.core.security.lock() {
+        let engagement = match runtime.core.services.security.lock() {
             Ok(security) => Some(security.engagement_name.clone()),
             Err(poison) => Some(poison.into_inner().engagement_name.clone()),
         };
@@ -2273,7 +2285,7 @@ impl App {
             .as_ref()
             .map(|runtime| runtime.core.config.clone())
             .unwrap_or_else(|| self.config.clone());
-        self.floor_seq = 0;
+        self.turn.floor_seq = 0;
         self.transcript = Transcript::new(self.config.ui.show_reasoning);
         self.update_from_core();
         self.refresh_session_blocks();

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::AgentEvent;
 use crate::events::{CANCELLED, event_json, event_name};
 use crate::host::{Host, HostedSession, declared_root, start_turn};
+use crate::policy::PermissionMode;
 
 pub type Body = BoxBody<Bytes, Infallible>;
 
@@ -39,58 +40,6 @@ const MAX_BODY: usize = 1 << 20;
 const EVENT_BUFFER: usize = 4096;
 const BROADCAST_CAPACITY: usize = 1024;
 const KEEPALIVE: Duration = Duration::from_secs(15);
-
-/// How an HTTP session answers calls that would need a person's approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionMode {
-    /// Read-only built-in tools run; everything else is denied because an
-    /// HTTP turn cannot ask.
-    Ask,
-    /// Like `normal`, plus file edits (`write`, `edit`, `patch`, `undo`).
-    AcceptEdits,
-    /// Deny anything that would ask; never prompt.
-    DenyAll,
-    /// Every call runs without approval; deny rules and the harness guards
-    /// still apply. Requires `--allow-skip-ask` or `--allow-yolo`.
-    SkipAsk,
-    /// No restrictions. Requires `--allow-yolo`.
-    Yolo,
-}
-
-impl PermissionMode {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "normal" | "ask" | "default" => Some(Self::Ask),
-            "accept-edits" | "acceptedits" => Some(Self::AcceptEdits),
-            "deny-all" | "denyall" | "dont-ask" | "dontask" => Some(Self::DenyAll),
-            "skip-ask" | "skipask" => Some(Self::SkipAsk),
-            "yolo" => Some(Self::Yolo),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "normal",
-            Self::AcceptEdits => "accept-edits",
-            Self::DenyAll => "deny-all",
-            Self::SkipAsk => "skip-ask",
-            Self::Yolo => "yolo",
-        }
-    }
-
-    /// The policy engine's mode. The HTTP name and the config name are the
-    /// same five modes; `plan` stays a CLI/TUI flow.
-    pub fn policy(self) -> crate::policy::PermissionMode {
-        match self {
-            Self::Ask => crate::policy::PermissionMode::Ask,
-            Self::AcceptEdits => crate::policy::PermissionMode::AcceptEdits,
-            Self::DenyAll => crate::policy::PermissionMode::DenyAll,
-            Self::SkipAsk => crate::policy::PermissionMode::SkipAsk,
-            Self::Yolo => crate::policy::PermissionMode::Yolo,
-        }
-    }
-}
 
 /// One SSE frame.
 struct Frame {
@@ -491,9 +440,10 @@ async fn create_session(state: &Arc<State>, body: Value) -> Response<Body> {
     };
     let mode = match body.get("permission_mode") {
         None | Some(Value::Null) => PermissionMode::Ask,
+        // `plan` is a CLI/TUI flow: an HTTP turn cannot approve a plan.
         Some(Value::String(raw)) => match PermissionMode::parse(raw) {
-            Some(mode) => mode,
-            None => {
+            Some(mode) if mode != PermissionMode::Plan => mode,
+            _ => {
                 return bad_request(format!(
                     "unknown permission_mode {raw:?}; use normal, accept-edits, deny-all, skip-ask, or yolo"
                 ));
@@ -562,7 +512,7 @@ async fn create_session(state: &Arc<State>, body: Value) -> Response<Body> {
 
     let opened = match state
         .host
-        .open_in_mode(&root, resume, None, Some(mode.policy()))
+        .open_in_mode(&root, resume, None, Some(mode))
         .await
     {
         Ok(opened) => opened,
@@ -779,19 +729,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_modes_select_the_same_policy_modes() {
-        use crate::policy::PermissionMode as PolicyMode;
-        assert_eq!(PermissionMode::Ask.policy(), PolicyMode::Ask);
-        assert_eq!(
-            PermissionMode::AcceptEdits.policy(),
-            PolicyMode::AcceptEdits
-        );
-        assert_eq!(PermissionMode::DenyAll.policy(), PolicyMode::DenyAll);
-        assert_eq!(PermissionMode::SkipAsk.policy(), PolicyMode::SkipAsk);
-        assert_eq!(PermissionMode::Yolo.policy(), PolicyMode::Yolo);
-    }
-
-    #[test]
     fn config_allow_and_deny_rules_apply_to_http_sessions() {
         use crate::policy::{
             CallFacts, Decision, PermissionMode as PolicyMode, Permissions, Policy, RuleAction,
@@ -834,7 +771,7 @@ mod tests {
     #[test]
     fn modes_parse_with_engine_names() {
         for (raw, mode) in [
-            ("ask", PermissionMode::Ask),
+            ("normal", PermissionMode::Ask),
             ("accept-edits", PermissionMode::AcceptEdits),
             ("deny-all", PermissionMode::DenyAll),
             ("skip-ask", PermissionMode::SkipAsk),

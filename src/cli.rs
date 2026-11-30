@@ -1,7 +1,7 @@
 //! CLI parsing, logging, headless mode, and TUI launch.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
@@ -14,6 +14,7 @@ use crate::app::{RuntimeOptions, create_runtime};
 use crate::config::{ColorMode, Config};
 use crate::paths::Paths;
 use crate::session::Session;
+use crate::skills::{eval, lint, manager};
 use crate::ui::{self, UiOptions};
 
 #[derive(Debug, Parser)]
@@ -149,8 +150,7 @@ pub struct Cli {
     pub no_sandbox: bool,
 
     /// Permission mode for unmatched calls: normal, accept-edits, plan, or
-    /// deny-all. `ask` and `dont-ask` are accepted as deprecated aliases.
-    /// Overrides `[permissions] mode`; rules still apply.
+    /// deny-all. Overrides `[permissions] mode`; rules still apply.
     #[arg(long, global = true, value_name = "MODE", conflicts_with_all = ["yolo", "skip_ask", "plan"])]
     pub mode: Option<String>,
 
@@ -485,8 +485,57 @@ pub async fn run(cli: Cli) -> Result<i32> {
 
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let mut paths = Paths::discover(&cwd)?;
-
     let trust = cli.trust || crate::paths::env_var("TRUST").is_ok();
+    let no_color = cli.no_color || std::env::var_os("NO_COLOR").is_some();
+    let config = load_config(&cli, &mut paths, trust, no_color)?;
+    init_logging(&paths, cli.debug);
+
+    let (config, paths) = match dispatch(&cli, trust, config, paths).await? {
+        Dispatch::Done(code) => return Ok(code),
+        Dispatch::Continue { config, paths } => (*config, paths),
+    };
+
+    let options = RuntimeOptions {
+        path_jail: cli.path_jail,
+        engagement: cli.engagement.clone(),
+        no_session: config.session.no_session,
+        no_redact: !config.session.redact,
+        resume: resolve_resume(&cli, &paths)?,
+        continue_last: cli.continue_last,
+        approver: None,
+    };
+    let runtime = create_runtime(config.clone(), paths.clone(), options).await?;
+
+    if cli.print.is_some() && !runtime.core.logged_in() {
+        bail!(
+            "no model is selected. Start the inference server and run `/login` in the TUI, or pass --model (or set TOT_MODEL)."
+        );
+    }
+
+    clean_artifacts(&config, &paths, &runtime);
+    notice_verify_steps(&cli, &config, &paths, &runtime);
+
+    // Every core rebuild shares this manager, so one shutdown stops every
+    // MCP server this process started.
+    let mcp = runtime.core.mcp.clone();
+    let outcome = match cli.print.clone() {
+        Some(prompt) => run_headless(runtime, prompt, cli.json).await,
+        None => {
+            let ui_options = UiOptions {
+                no_color: no_color || config.ui.color_mode == ColorMode::Ansi16,
+                trust,
+                skills: crate::skills::SkillIndex::load(&paths, trust)
+                    .advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools)),
+            };
+            ui::run(runtime, ui_options).await.map(|()| 0)
+        }
+    };
+    mcp.shutdown().await;
+    outcome
+}
+
+/// Discover config and profiles, then apply the CLI's overrides.
+fn load_config(cli: &Cli, paths: &mut Paths, trust: bool, no_color: bool) -> Result<Config> {
     let project_config = if trust {
         Some(paths.project_dir().join("config.toml"))
     } else {
@@ -501,7 +550,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
     }
     // Steps the user accepted for this project (`tot verify accept`,
     // `/verify accept`), else the detected ones for this session.
-    crate::verify_setup::fill_unconfigured(&mut config, &paths);
+    crate::verify_setup::fill_unconfigured(&mut config, paths);
 
     let project_profiles = paths.project_dir().join("profiles");
     config.load_profile_dirs(
@@ -512,26 +561,32 @@ pub async fn run(cli: Cli) -> Result<i32> {
         paths.sessions_dir_override = Some(config.session.dir.clone());
     }
 
-    if let Some(endpoint) = cli.endpoint {
-        config.model.endpoint = endpoint;
+    apply_cli_overrides(cli, &mut config, trust, no_color)?;
+    Ok(config)
+}
+
+/// Fold the global CLI flags into the loaded config. Flags always win.
+fn apply_cli_overrides(cli: &Cli, config: &mut Config, trust: bool, no_color: bool) -> Result<()> {
+    if let Some(endpoint) = &cli.endpoint {
+        config.model.endpoint = endpoint.clone();
     }
-    if let Some(model) = cli.model {
-        config.model.model = model;
+    if let Some(model) = &cli.model {
+        config.model.model = model.clone();
     }
-    if let Some(api_key) = cli.api_key {
-        config.model.api_key = api_key;
+    if let Some(api_key) = &cli.api_key {
+        config.model.api_key = api_key.clone();
     }
-    if let Some(profile) = cli.profile {
-        config.profile_name = profile;
+    if let Some(profile) = &cli.profile {
+        config.profile_name = profile.clone();
     }
-    if let Some(profile) = cli.model_profile {
-        config.model_profile_override = Some(profile);
+    if let Some(profile) = &cli.model_profile {
+        config.model_profile_override = Some(profile.clone());
     }
-    if let Some(schema) = cli.json_schema {
+    if let Some(schema) = &cli.json_schema {
         config.model.response_schema = schema.display().to_string();
     }
-    if let Some(theme) = cli.theme {
-        config.ui.theme = theme;
+    if let Some(theme) = &cli.theme {
+        config.ui.theme = theme.clone();
     }
     if let Some(profile) = &cli.sandbox {
         config.sandbox = crate::config::SandboxMode::parse(profile).ok_or_else(|| {
@@ -599,18 +654,49 @@ pub async fn run(cli: Cli) -> Result<i32> {
     if cli.clean_artifacts {
         config.session.clean_artifacts = true;
     }
-    let no_color = cli.no_color || std::env::var_os("NO_COLOR").is_some();
     if no_color {
         config.ui.color_mode = ColorMode::Ansi16;
     }
-    if cli.debug {
-        init_logging(&paths, true);
-    } else {
-        init_logging(&paths, false);
-    }
+    Ok(())
+}
 
+/// The session to resume: an explicit id or path, or the latest session.
+fn resolve_resume(cli: &Cli, paths: &Paths) -> Result<Option<PathBuf>> {
+    match &cli.resume {
+        Some(id_or_path) => {
+            let direct = PathBuf::from(id_or_path);
+            if crate::session::is_session_file(&direct) && direct.is_file() {
+                Ok(Some(direct))
+            } else {
+                let candidate = paths
+                    .project_sessions_dir()
+                    .join(format!("{id_or_path}.jsonl"));
+                if crate::session::is_session_file(&candidate) && candidate.is_file() {
+                    Ok(Some(candidate))
+                } else {
+                    bail!(
+                        "no session {id_or_path:?} in {}; run `tot --continue` for the latest session",
+                        paths.project_sessions_dir().display()
+                    );
+                }
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// What `run` should do after a subcommand was dispatched.
+enum Dispatch {
+    /// The subcommand produced the process exit code.
+    Done(i32),
+    /// No subcommand matched; continue with an agent session.
+    Continue { config: Box<Config>, paths: Paths },
+}
+
+/// Handle every subcommand that returns before an agent session starts.
+async fn dispatch(cli: &Cli, trust: bool, config: Config, paths: Paths) -> Result<Dispatch> {
     if let Some(Command::Skill { action }) = &cli.command {
-        return run_skill_command(&paths, trust, action);
+        return Ok(Dispatch::Done(run_skill_command(&paths, trust, action)?));
     }
 
     if matches!(&cli.command, Some(Command::Acp)) {
@@ -626,7 +712,9 @@ pub async fn run(cli: Cli) -> Result<i32> {
             no_session: config.session.no_session,
             no_redact: !config.session.redact,
         };
-        return crate::acp::run(config, paths, options).await;
+        return Ok(Dispatch::Done(
+            crate::acp::run(config, paths, options).await?,
+        ));
     }
     if let Some(Command::Serve {
         bind,
@@ -651,10 +739,12 @@ pub async fn run(cli: Cli) -> Result<i32> {
             no_session: config.session.no_session,
             no_redact: !config.session.redact,
         };
-        return crate::serve::run(config, paths, options).await;
+        return Ok(Dispatch::Done(
+            crate::serve::run(config, paths, options).await?,
+        ));
     }
     if let Some(Command::Context { json, .. }) = &cli.command {
-        return run_context(&config, &paths, *json);
+        return Ok(Dispatch::Done(run_context(&config, &paths, *json)?));
     }
     if let Some(Command::Verify { action, init }) = &cli.command {
         if *init {
@@ -663,103 +753,74 @@ pub async fn run(cli: Cli) -> Result<i32> {
             );
         }
         let accept = *init || matches!(action, Some(VerifyCommand::Accept));
-        return run_verify(&config, &paths, accept);
+        return Ok(Dispatch::Done(run_verify(&config, &paths, accept)?));
     }
     if let Some(Command::Changes { action }) = &cli.command {
-        return run_changes(&paths, action);
+        return Ok(Dispatch::Done(run_changes(&paths, action)?));
     }
     if let Some(Command::Bonk { action }) = &cli.command {
         if let BonkCommand::Distill { apply } = action {
-            let options = RuntimeOptions {
-                path_jail: cli.path_jail,
-                engagement: None,
-                no_session: true,
-                no_redact: false,
-                resume: None,
-                continue_last: false,
-                approver: None,
-            };
-            return run_bonk_distill(config, paths, options, *apply).await;
+            let options = one_shot_options(cli);
+            return Ok(Dispatch::Done(
+                run_bonk_distill(config, paths, options, *apply).await?,
+            ));
         }
-        return run_bonk(&config, &paths, action);
+        return Ok(Dispatch::Done(run_bonk(&config, &paths, action)?));
     }
     if let Some(Command::Init { apply, only }) = &cli.command {
-        let options = RuntimeOptions {
-            path_jail: cli.path_jail,
-            engagement: None,
-            no_session: true,
-            no_redact: false,
-            resume: None,
-            continue_last: false,
-            approver: None,
-        };
-        return run_init(config, paths, options, *apply, only).await;
+        let options = one_shot_options(cli);
+        return Ok(Dispatch::Done(
+            run_init(config, paths, options, *apply, only).await?,
+        ));
     }
     if let Some(Command::Doctor { json, fix }) = &cli.command {
-        return run_doctor(&config, &paths, *json, *fix).await;
+        return Ok(Dispatch::Done(
+            run_doctor(&config, &paths, *json, *fix).await?,
+        ));
     }
     if let Some(Command::Mcp { action }) = &cli.command {
-        return run_mcp(&config, &paths, action).await;
+        return Ok(Dispatch::Done(run_mcp(&config, &paths, action).await?));
     }
     if let Some(Command::Workflow { action }) = &cli.command {
-        return run_workflow_command(
-            &config,
-            &paths,
-            action,
-            cli.path_jail,
-            cli.engagement.clone(),
-        )
-        .await;
+        return Ok(Dispatch::Done(
+            run_workflow_command(
+                &config,
+                &paths,
+                action,
+                cli.path_jail,
+                cli.engagement.clone(),
+            )
+            .await?,
+        ));
     }
     if let Some(spec) = &cli.rewind {
-        return run_rewind(&paths, spec, cli.force);
+        return Ok(Dispatch::Done(run_rewind(&paths, spec, cli.force)?));
     }
-
     if let Some(Command::Hooks { action }) = &cli.command {
-        return run_hooks(&config, &paths, action).await;
+        return Ok(Dispatch::Done(run_hooks(&config, &paths, action).await?));
     }
 
-    let resume = match (&cli.resume, cli.continue_last) {
-        (Some(id_or_path), _) => {
-            let direct = PathBuf::from(id_or_path);
-            if crate::session::is_session_file(&direct) && direct.is_file() {
-                Some(direct)
-            } else {
-                let candidate = paths
-                    .project_sessions_dir()
-                    .join(format!("{id_or_path}.jsonl"));
-                if crate::session::is_session_file(&candidate) && candidate.is_file() {
-                    Some(candidate)
-                } else {
-                    bail!(
-                        "no session {id_or_path:?} in {}; run `tot --continue` for the latest session",
-                        paths.project_sessions_dir().display()
-                    );
-                }
-            }
-        }
-        (None, true) => None,
-        (None, false) => None,
-    };
+    Ok(Dispatch::Continue {
+        config: Box::new(config),
+        paths,
+    })
+}
 
-    let options = RuntimeOptions {
+/// Runtime options for one-shot commands that start no session.
+fn one_shot_options(cli: &Cli) -> RuntimeOptions {
+    RuntimeOptions {
         path_jail: cli.path_jail,
-        engagement: cli.engagement.clone(),
-        no_session: config.session.no_session,
-        no_redact: !config.session.redact,
-        resume,
-        continue_last: cli.continue_last,
+        engagement: None,
+        no_session: true,
+        no_redact: false,
+        resume: None,
+        continue_last: false,
         approver: None,
-    };
-
-    let runtime = create_runtime(config.clone(), paths.clone(), options).await?;
-
-    if cli.print.is_some() && !runtime.core.logged_in() {
-        bail!(
-            "no model is selected. Start the inference server and run `/login` in the TUI, or pass --model (or set TOT_MODEL)."
-        );
     }
+}
 
+/// Remove or age out artifact directories according to the session config.
+fn clean_artifacts(config: &Config, paths: &Paths, runtime: &crate::app::Runtime) {
     if config.session.clean_artifacts {
         if let Err(err) = runtime.core.artifacts.clean_all() {
             tracing::warn!(%err, "cannot clean artifacts");
@@ -774,9 +835,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
             config.session.artifact_retention_days,
         );
     }
+}
 
-    // Detected steps: say which, and how to keep or turn them off. Headless
-    // says it every run; the TUI once per project.
+/// Detected steps: say which, and how to keep or turn them off. Headless
+/// says it every run; the TUI once per project.
+fn notice_verify_steps(cli: &Cli, config: &Config, paths: &Paths, runtime: &crate::app::Runtime) {
     if config.verify.is_detected() {
         if cli.print.is_some() {
             eprintln!(
@@ -786,7 +849,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                     "Save them with `tot verify accept`."
                 )
             );
-        } else if crate::verify_setup::take_offer(&paths)
+        } else if crate::verify_setup::take_offer(paths)
             && let Ok(mut session) = runtime.core.session.lock()
         {
             session.warnings.push(crate::verify_setup::detected_notice(
@@ -805,7 +868,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 )
             );
         } else if !detected.steps.is_empty()
-            && crate::verify_setup::take_offer(&paths)
+            && crate::verify_setup::take_offer(paths)
             && let Ok(mut session) = runtime.core.session.lock()
         {
             session
@@ -816,26 +879,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 ));
         }
     }
-
-    // Every core rebuild shares this manager, so one shutdown stops every
-    // MCP server this process started.
-    let mcp = runtime.core.mcp.clone();
-    let outcome = match cli.print.clone() {
-        Some(prompt) => run_headless(runtime, prompt, cli.json).await,
-        None => {
-            let ui_options = UiOptions {
-                no_color: no_color || config.ui.color_mode == ColorMode::Ansi16,
-                trust,
-                skills: crate::skills::SkillIndex::load(&paths, trust)
-                    .advertised_for(&crate::tools::active_packs(&runtime.core.tools)),
-            };
-            ui::run(runtime, ui_options).await.map(|()| 0)
-        }
-    };
-    mcp.shutdown().await;
-    outcome
 }
-
 /// `tot verify [accept]`: show the verify steps, or detect and save them.
 fn run_verify(config: &Config, paths: &Paths, init: bool) -> Result<i32> {
     if config.verify.is_detected() && !init {
@@ -910,7 +954,7 @@ async fn run_init(
     eprintln!(
         "init: reading {} and asking {} for a draft (no tools; nothing runs)…",
         cwd.display(),
-        runtime.core.provider.model()
+        runtime.core.model.provider.model()
     );
     let proposal = crate::init::draft(&runtime.core, CancellationToken::new()).await;
     print!("{}", crate::init::report(&proposal));
@@ -1125,7 +1169,7 @@ async fn run_bonk_distill(
     let runtime = crate::app::create_runtime(config, paths, options).await?;
     eprintln!(
         "distill: asking {} to turn {pending} bonk(s) into rules (fresh context, no tools)…",
-        runtime.core.provider.model()
+        runtime.core.model.provider.model()
     );
     let proposal = match crate::bonk::distill::draft(&runtime.core, CancellationToken::new()).await
     {
@@ -1331,18 +1375,18 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
             crate::init::stale_steps(&paths.cwd, &steps)
         },
     });
-    if let Ok(selection) = crate::tools::ToolRegistry::builtin().select_for(
+    if let Ok(tools) = crate::tools::ToolRegistry::builtin().select_for(
         config.profile(),
         config.model_profile().1.edit_mode,
         &[],
     ) {
-        let has_git = selection.tools.iter().any(|tool| tool.name() == "git");
+        let has_git = tools.iter().any(|tool| tool.name() == "git");
         manifest.history_rewrite = Some(crate::doctor::history_rewrite_state(
             &config.permissions,
             &paths.cwd,
             has_git,
         ));
-        let (full_chars, short_chars) = crate::tools::schema_sizes(&selection.tools);
+        let (full_chars, short_chars) = crate::tools::schema_sizes(&tools);
         manifest.tool_schemas = Some(crate::doctor::SchemaSizes {
             full_chars,
             short_chars,
@@ -1518,297 +1562,305 @@ async fn run_mcp(config: &Config, paths: &Paths, action: &McpCommand) -> Result<
 
 /// `tot skill`: the package manager, linter, and trigger eval.
 fn run_skill_command(paths: &Paths, trust: bool, action: &SkillCommand) -> Result<i32> {
-    use crate::skills::{eval, lint, manager};
-
     match action {
-        SkillCommand::Add { source, force } => {
-            let report = manager::add(paths, source, *force).map_err(anyhow::Error::msg)?;
-            for warning in &report.warnings {
-                eprintln!("warning: {warning}");
-            }
-            println!(
-                "{} skill `{}` at {} ({} file{}, digest {})",
-                match report.action {
-                    manager::Action::Installed => "installed",
-                    manager::Action::Updated => "updated",
-                    manager::Action::UpToDate => "unchanged",
-                    manager::Action::FrozenVerified => "verified",
-                },
-                report.name,
-                report.path.display(),
-                report.files.len(),
-                if report.files.len() == 1 { "" } else { "s" },
-                &report.digest[..12.min(report.digest.len())]
-            );
-            if let Some(commit) = &report.resolved_commit {
-                println!("commit: {commit}");
-            }
-            if let Some(trash) = &report.trash {
-                println!("previous copy moved to: {}", trash.display());
-            }
-            println!("lockfile: {}", paths.skills_lock_file().display());
-            if let Some(change) = &report.change {
-                println!("change: {change} (`tot changes rollback {change}` undoes it)");
-            }
-            Ok(0)
-        }
+        SkillCommand::Add { source, force } => skill_add(paths, source, *force),
         SkillCommand::Update {
             name,
             force,
             frozen,
-        } => {
-            let outcome = manager::update(paths, name.as_deref(), *force, *frozen)
-                .map_err(anyhow::Error::msg)?;
-            if outcome.frozen {
-                let lock = manager::LockFile::load(&paths.skills_lock_file())
-                    .map_err(anyhow::Error::msg)?;
-                println!(
-                    "skills.lock agrees with {} installed skill{}",
-                    lock.skills.len(),
-                    if lock.skills.len() == 1 { "" } else { "s" }
-                );
-                return Ok(0);
-            }
-            for report in &outcome.reports {
-                for warning in &report.warnings {
-                    eprintln!("warning: {warning}");
-                }
-                println!(
-                    "{} `{}` ({})",
-                    match report.action {
-                        manager::Action::Installed => "installed",
-                        manager::Action::Updated => "updated",
-                        manager::Action::UpToDate => "up to date",
-                        manager::Action::FrozenVerified => "verified",
-                    },
-                    report.name,
-                    if let Some(commit) = &report.resolved_commit {
-                        commit[..12.min(commit.len())].to_string()
-                    } else {
-                        report.source.clone()
-                    }
-                );
-                if let Some(trash) = &report.trash {
-                    println!("  previous copy moved to: {}", trash.display());
-                }
-                if let Some(change) = &report.change {
-                    println!("  change: {change}");
-                }
-            }
-            Ok(0)
-        }
-        SkillCommand::Remove { name } => {
-            let report = manager::remove(paths, name).map_err(anyhow::Error::msg)?;
-            println!("removed skill `{}`", report.name);
-            if let Some(trash) = &report.trash {
-                println!("moved to: {}", trash.display());
-            }
-            if report.lock_removed {
-                println!("lockfile: entry removed");
-            }
-            if let Some(change) = &report.change {
-                println!("change: {change} (`tot changes rollback {change}` restores it)");
-            }
-            Ok(0)
-        }
-        SkillCommand::List { json, frozen } => {
-            let rows = manager::list(paths).map_err(anyhow::Error::msg)?;
-            let mut drift = Vec::new();
-            if *frozen {
-                let lock = manager::LockFile::load(&paths.skills_lock_file())
-                    .map_err(anyhow::Error::msg)?;
-                drift = manager::verify_lock(paths, &lock, None);
-            }
-            if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "lockfile": paths.skills_lock_file().display().to_string(),
-                        "frozen": frozen,
-                        "drift": drift.iter().map(|drift| json!({
-                            "skill": drift.name,
-                            "file": drift.file,
-                            "reason": drift.reason,
-                        })).collect::<Vec<_>>(),
-                        "skills": rows.iter().map(|row| json!({
-                            "name": row.name,
-                            "source": row.source,
-                            "source_kind": row.source_kind,
-                            "ref": row.requested_ref,
-                            "requested_ref": row.requested_ref,
-                            "pinned_ref": row.resolved_commit,
-                            "resolved_commit": row.resolved_commit,
-                            "digest": row.digest,
-                            "installed_at": row.installed_at,
-                            "path": row.path.display().to_string(),
-                            "installed": row.installed,
-                            "modified": row.modified,
-                            "files": row.files,
-                        })).collect::<Vec<_>>(),
-                    }))?
-                );
-            } else if rows.is_empty() {
-                println!(
-                    "no skills installed; `tot skill add <dir|git-url#ref>` installs one into {}",
-                    paths.skills_dir().display()
-                );
-            } else {
-                for row in &rows {
-                    let mut line = row.name.to_string();
-                    if let Some(source) = &row.source {
-                        line.push_str(&format!(" · {source}"));
-                    } else {
-                        line.push_str(" · installed by hand");
-                    }
-                    if let Some(reference) = &row.requested_ref {
-                        line.push_str(&format!(" · ref {reference}"));
-                    }
-                    if let Some(commit) = &row.resolved_commit {
-                        line.push_str(&format!(" · {}", &commit[..12.min(commit.len())]));
-                    }
-                    if let Some(digest) = &row.digest {
-                        line.push_str(&format!(" · sha256 {}", &digest[..12.min(digest.len())]));
-                    }
-                    if row.modified {
-                        line.push_str(" · MODIFIED");
-                    }
-                    if !row.installed {
-                        line.push_str(" · MISSING");
-                    }
-                    println!("{line}");
-                }
-            }
-            if !drift.is_empty() {
-                eprintln!("{}", manager::format_drift(&drift));
-                return Ok(1);
-            }
-            Ok(0)
-        }
+        } => skill_update(paths, name.as_deref(), *force, *frozen),
+        SkillCommand::Remove { name } => skill_remove(paths, name),
+        SkillCommand::List { json, frozen } => skill_list(paths, *json, *frozen),
         SkillCommand::Lint { name, all, json } => {
-            let target = match name {
-                Some(name) => lint::Target::Name(name.clone()),
-                None if *all => lint::Target::All,
-                None => lint::Target::Installed,
-            };
-            let report = lint::run(paths, trust, &target).map_err(anyhow::Error::msg)?;
-            if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "clean": report.is_clean(),
-                        "errors": report.errors(),
-                        "warnings": report.warnings(),
-                        "skills": report.skills.iter().map(|skill| json!({
-                            "name": skill.name,
-                            "path": skill.path.as_ref().map(|path| path.display().to_string()),
-                            "origin": skill.origin.label(),
-                            "errors": skill.errors(),
-                            "warnings": skill.warnings(),
-                            "diagnostics": skill.diagnostics.iter().map(|diagnostic| diagnostic.to_json()).collect::<Vec<_>>(),
-                        })).collect::<Vec<_>>(),
-                        "duplicates": report.duplicates.iter().map(|diagnostic| diagnostic.to_json()).collect::<Vec<_>>(),
-                    }))?
-                );
-            } else {
-                for skill in &report.skills {
-                    if skill.diagnostics.is_empty() {
-                        println!("{} ({}): clean", skill.name, skill.origin.label());
-                        continue;
-                    }
-                    println!(
-                        "{} ({}): {} error{}, {} warning{}",
-                        skill.name,
-                        skill.origin.label(),
-                        skill.errors(),
-                        if skill.errors() == 1 { "" } else { "s" },
-                        skill.warnings(),
-                        if skill.warnings() == 1 { "" } else { "s" },
-                    );
-                    for diagnostic in &skill.diagnostics {
-                        println!(
-                            "  {} [{}] {}: {}",
-                            diagnostic.severity,
-                            diagnostic.field,
-                            diagnostic.code,
-                            diagnostic.message
-                        );
-                    }
-                }
-                if !report.duplicates.is_empty() {
-                    println!("\nduplicate names:");
-                    for diagnostic in &report.duplicates {
-                        println!(
-                            "  {} [{}] {}: {}",
-                            diagnostic.severity,
-                            diagnostic.field,
-                            diagnostic.code,
-                            diagnostic.message
-                        );
-                    }
-                }
-                println!(
-                    "\n{} skill{}, {} error{}, {} warning{}",
-                    report.skills.len(),
-                    if report.skills.len() == 1 { "" } else { "s" },
-                    report.errors(),
-                    if report.errors() == 1 { "" } else { "s" },
-                    report.warnings(),
-                    if report.warnings() == 1 { "" } else { "s" },
-                );
-            }
-            Ok(if report.is_clean() { 0 } else { 1 })
+            skill_lint(paths, trust, name.as_deref(), *all, *json)
         }
-        SkillCommand::Eval { fixtures, json } => {
-            let report = eval::run(paths, trust, fixtures).map_err(anyhow::Error::msg)?;
-            if *json {
-                println!("{}", serde_json::to_string_pretty(&report.to_json())?);
-            } else {
-                println!(
-                    "skill eval ({} provider): {} fixture{}, {} failure{}",
-                    report.provider,
-                    report.fixtures.len(),
-                    if report.fixtures.len() == 1 { "" } else { "s" },
-                    report.failures,
-                    if report.failures == 1 { "" } else { "s" },
-                );
-                for fixture in &report.fixtures {
-                    println!(
-                        "  {} {}: {}",
-                        if fixture.passed { "PASS" } else { "FAIL" },
-                        fixture.name,
-                        fixture.failure.as_deref().unwrap_or("expected outcome")
-                    );
-                }
-                for metrics in &report.skills {
-                    println!(
-                        "  {}: precision {}, recall {} (tp {} fp {} fn {} tn {})",
-                        metrics.skill,
-                        metrics
-                            .precision
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "n/a".into()),
-                        metrics
-                            .recall
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "n/a".into()),
-                        metrics.true_positives,
-                        metrics.false_positives,
-                        metrics.false_negatives,
-                        metrics.true_negatives,
-                    );
-                }
-                println!(
-                    "average loaded tokens: {:.0}; total loaded tokens: {}; false-load cost: {}",
-                    report.average_loaded_tokens,
-                    report.total_loaded_tokens,
-                    report.false_load_cost
-                );
-            }
-            Ok(if report.passed { 0 } else { 1 })
-        }
+        SkillCommand::Eval { fixtures, json } => skill_eval(paths, trust, fixtures, *json),
     }
 }
 
+fn skill_add(paths: &Paths, source: &str, force: bool) -> Result<i32> {
+    let report = manager::add(paths, source, force).map_err(anyhow::Error::msg)?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!(
+        "{} skill `{}` at {} ({} file{}, digest {})",
+        match report.action {
+            manager::Action::Installed => "installed",
+            manager::Action::Updated => "updated",
+            manager::Action::UpToDate => "unchanged",
+            manager::Action::FrozenVerified => "verified",
+        },
+        report.name,
+        report.path.display(),
+        report.files.len(),
+        if report.files.len() == 1 { "" } else { "s" },
+        &report.digest[..12.min(report.digest.len())]
+    );
+    if let Some(commit) = &report.resolved_commit {
+        println!("commit: {commit}");
+    }
+    if let Some(trash) = &report.trash {
+        println!("previous copy moved to: {}", trash.display());
+    }
+    println!("lockfile: {}", paths.skills_lock_file().display());
+    if let Some(change) = &report.change {
+        println!("change: {change} (`tot changes rollback {change}` undoes it)");
+    }
+    Ok(0)
+}
+
+fn skill_update(paths: &Paths, name: Option<&str>, force: bool, frozen: bool) -> Result<i32> {
+    let outcome = manager::update(paths, name, force, frozen).map_err(anyhow::Error::msg)?;
+    if outcome.frozen {
+        let lock =
+            manager::LockFile::load(&paths.skills_lock_file()).map_err(anyhow::Error::msg)?;
+        println!(
+            "skills.lock agrees with {} installed skill{}",
+            lock.skills.len(),
+            if lock.skills.len() == 1 { "" } else { "s" }
+        );
+        return Ok(0);
+    }
+    for report in &outcome.reports {
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
+        println!(
+            "{} `{}` ({})",
+            match report.action {
+                manager::Action::Installed => "installed",
+                manager::Action::Updated => "updated",
+                manager::Action::UpToDate => "up to date",
+                manager::Action::FrozenVerified => "verified",
+            },
+            report.name,
+            if let Some(commit) = &report.resolved_commit {
+                commit[..12.min(commit.len())].to_string()
+            } else {
+                report.source.clone()
+            }
+        );
+        if let Some(trash) = &report.trash {
+            println!("  previous copy moved to: {}", trash.display());
+        }
+        if let Some(change) = &report.change {
+            println!("  change: {change}");
+        }
+    }
+    Ok(0)
+}
+
+fn skill_remove(paths: &Paths, name: &str) -> Result<i32> {
+    let report = manager::remove(paths, name).map_err(anyhow::Error::msg)?;
+    println!("removed skill `{}`", report.name);
+    if let Some(trash) = &report.trash {
+        println!("moved to: {}", trash.display());
+    }
+    if report.lock_removed {
+        println!("lockfile: entry removed");
+    }
+    if let Some(change) = &report.change {
+        println!("change: {change} (`tot changes rollback {change}` restores it)");
+    }
+    Ok(0)
+}
+
+fn skill_list(paths: &Paths, as_json: bool, frozen: bool) -> Result<i32> {
+    let rows = manager::list(paths).map_err(anyhow::Error::msg)?;
+    let mut drift = Vec::new();
+    if frozen {
+        let lock =
+            manager::LockFile::load(&paths.skills_lock_file()).map_err(anyhow::Error::msg)?;
+        drift = manager::verify_lock(paths, &lock, None);
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "lockfile": paths.skills_lock_file().display().to_string(),
+                "frozen": frozen,
+                "drift": drift.iter().map(|drift| json!({
+                    "skill": drift.name,
+                    "file": drift.file,
+                    "reason": drift.reason,
+                })).collect::<Vec<_>>(),
+                "skills": rows.iter().map(|row| json!({
+                    "name": row.name,
+                    "source": row.source,
+                    "source_kind": row.source_kind,
+                    "ref": row.requested_ref,
+                    "requested_ref": row.requested_ref,
+                    "pinned_ref": row.resolved_commit,
+                    "resolved_commit": row.resolved_commit,
+                    "digest": row.digest,
+                    "installed_at": row.installed_at,
+                    "path": row.path.display().to_string(),
+                    "installed": row.installed,
+                    "modified": row.modified,
+                    "files": row.files,
+                })).collect::<Vec<_>>(),
+            }))?
+        );
+    } else if rows.is_empty() {
+        println!(
+            "no skills installed; `tot skill add <dir|git-url#ref>` installs one into {}",
+            paths.skills_dir().display()
+        );
+    } else {
+        for row in &rows {
+            let mut line = row.name.to_string();
+            if let Some(source) = &row.source {
+                line.push_str(&format!(" · {source}"));
+            } else {
+                line.push_str(" · installed by hand");
+            }
+            if let Some(reference) = &row.requested_ref {
+                line.push_str(&format!(" · ref {reference}"));
+            }
+            if let Some(commit) = &row.resolved_commit {
+                line.push_str(&format!(" · {}", &commit[..12.min(commit.len())]));
+            }
+            if let Some(digest) = &row.digest {
+                line.push_str(&format!(" · sha256 {}", &digest[..12.min(digest.len())]));
+            }
+            if row.modified {
+                line.push_str(" · MODIFIED");
+            }
+            if !row.installed {
+                line.push_str(" · MISSING");
+            }
+            println!("{line}");
+        }
+    }
+    if !drift.is_empty() {
+        eprintln!("{}", manager::format_drift(&drift));
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn skill_lint(
+    paths: &Paths,
+    trust: bool,
+    name: Option<&str>,
+    all: bool,
+    as_json: bool,
+) -> Result<i32> {
+    let target = match name {
+        Some(name) => lint::Target::Name(name.to_string()),
+        None if all => lint::Target::All,
+        None => lint::Target::Installed,
+    };
+    let report = lint::run(paths, trust, &target).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "clean": report.is_clean(),
+                "errors": report.errors(),
+                "warnings": report.warnings(),
+                "skills": report.skills.iter().map(|skill| json!({
+                    "name": skill.name,
+                    "path": skill.path.as_ref().map(|path| path.display().to_string()),
+                    "origin": skill.origin.label(),
+                    "errors": skill.errors(),
+                    "warnings": skill.warnings(),
+                    "diagnostics": skill.diagnostics.iter().map(|diagnostic| diagnostic.to_json()).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "duplicates": report.duplicates.iter().map(|diagnostic| diagnostic.to_json()).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        for skill in &report.skills {
+            if skill.diagnostics.is_empty() {
+                println!("{} ({}): clean", skill.name, skill.origin.label());
+                continue;
+            }
+            println!(
+                "{} ({}): {} error{}, {} warning{}",
+                skill.name,
+                skill.origin.label(),
+                skill.errors(),
+                if skill.errors() == 1 { "" } else { "s" },
+                skill.warnings(),
+                if skill.warnings() == 1 { "" } else { "s" },
+            );
+            for diagnostic in &skill.diagnostics {
+                println!(
+                    "  {} [{}] {}: {}",
+                    diagnostic.severity, diagnostic.field, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+        if !report.duplicates.is_empty() {
+            println!("\nduplicate names:");
+            for diagnostic in &report.duplicates {
+                println!(
+                    "  {} [{}] {}: {}",
+                    diagnostic.severity, diagnostic.field, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+        println!(
+            "\n{} skill{}, {} error{}, {} warning{}",
+            report.skills.len(),
+            if report.skills.len() == 1 { "" } else { "s" },
+            report.errors(),
+            if report.errors() == 1 { "" } else { "s" },
+            report.warnings(),
+            if report.warnings() == 1 { "" } else { "s" },
+        );
+    }
+    Ok(if report.is_clean() { 0 } else { 1 })
+}
+
+fn skill_eval(paths: &Paths, trust: bool, fixtures: &Path, as_json: bool) -> Result<i32> {
+    let report = eval::run(paths, trust, fixtures).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+    } else {
+        println!(
+            "skill eval ({} provider): {} fixture{}, {} failure{}",
+            report.provider,
+            report.fixtures.len(),
+            if report.fixtures.len() == 1 { "" } else { "s" },
+            report.failures,
+            if report.failures == 1 { "" } else { "s" },
+        );
+        for fixture in &report.fixtures {
+            println!(
+                "  {} {}: {}",
+                if fixture.passed { "PASS" } else { "FAIL" },
+                fixture.name,
+                fixture.failure.as_deref().unwrap_or("expected outcome")
+            );
+        }
+        for metrics in &report.skills {
+            println!(
+                "  {}: precision {}, recall {} (tp {} fp {} fn {} tn {})",
+                metrics.skill,
+                metrics
+                    .precision
+                    .map(|value| format!("{value:.2}"))
+                    .unwrap_or_else(|| "n/a".into()),
+                metrics
+                    .recall
+                    .map(|value| format!("{value:.2}"))
+                    .unwrap_or_else(|| "n/a".into()),
+                metrics.true_positives,
+                metrics.false_positives,
+                metrics.false_negatives,
+                metrics.true_negatives,
+            );
+        }
+        println!(
+            "average loaded tokens: {:.0}; total loaded tokens: {}; false-load cost: {}",
+            report.average_loaded_tokens, report.total_loaded_tokens, report.false_load_cost
+        );
+    }
+    Ok(if report.passed { 0 } else { 1 })
+}
 /// `tot hooks`: list or exercise configured lifecycle hooks without a turn.
 async fn run_hooks(config: &Config, paths: &Paths, action: &HooksCommand) -> Result<i32> {
     match action {
@@ -2578,7 +2630,7 @@ mod tests {
 
     #[test]
     fn run_rewind_restores_files_and_reports_the_target() {
-        use crate::session::{CustomData, EntryKind, SessionData, UserData};
+        use crate::session::{CustomData, EntryKind, UserData};
 
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
@@ -2588,21 +2640,7 @@ mod tests {
         paths.data_dir = dir.path().join("data");
         paths.sessions_dir_override = Some(dir.path().join("sessions"));
         paths.ensure_dirs().unwrap();
-        let mut session = Session::create(
-            &paths,
-            SessionData {
-                cwd: cwd.display().to_string(),
-                endpoint: "test".into(),
-                model: "test".into(),
-                profile: "test".into(),
-                app: "test".into(),
-                redact: true,
-                context: None,
-                permissions: None,
-            },
-            false,
-        )
-        .unwrap();
+        let mut session = Session::create(&paths, crate::tools::test_header(&cwd), false).unwrap();
         session
             .append(EntryKind::User(UserData {
                 attachments: Vec::new(),

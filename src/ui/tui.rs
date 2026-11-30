@@ -36,7 +36,7 @@ use crate::skills::SkillIndex;
 use crate::tools::hunk::HunkReviewer as _;
 use crate::tools::todo::{PlanStatus, plan_snapshot};
 use crate::ui::UiOptions;
-use crate::ui::complete::{self, Completion};
+use crate::ui::complete::{self, Completion, SlashCommand};
 use crate::ui::input::InputState;
 use crate::ui::render::{self, ActivityData, Transcript};
 use crate::ui::theme::{Role, Theme};
@@ -64,63 +64,121 @@ mod tests;
 use support::*;
 use terminal::*;
 
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("help", "list commands and key bindings"),
-    ("quit", "exit Totality"),
-    ("model", "pick a model from the endpoint or gateway"),
-    ("login", "configure the endpoint, model, and API key"),
-    ("profile", "pick the tool profile"),
-    ("theme", "pick a theme (live preview) or save it"),
-    (
+/// Every slash command: its `/help` summary and usage, and the completion list.
+/// Dispatch lives in `commands.rs`; `runs_during_turn` says what may run mid-turn.
+pub const COMMANDS: &[SlashCommand] = &[
+    SlashCommand::new("help", "list commands and key bindings", "/help [command]"),
+    SlashCommand::new("quit", "exit Totality", ""),
+    SlashCommand::new(
+        "model",
+        "pick a model from the endpoint or gateway",
+        "/model [name] [model-profile]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "login",
+        "configure the endpoint, model, and API key",
+        "/login [endpoint] [model] [api-key|-]   (no arguments: show status)",
+    ),
+    SlashCommand::new(
+        "profile",
+        "pick the tool profile",
+        "/profile [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "theme",
+        "pick a theme (live preview) or save it",
+        "/theme [name|save]   (no name: pick with live preview)",
+    ),
+    SlashCommand::new(
         "settings",
         "see and change every setting, and where config lives",
+        "/settings [where | <key> [value|-]]   (no argument: pick; - restores the default)",
     ),
-    ("tree", "browse the session tree and jump to any step"),
-    (
+    SlashCommand::new(
+        "tree",
+        "browse the session tree and jump to any step",
+        "/tree   (Enter go here · r rewind files too · R force · [ ] messages · . current)",
+    ),
+    SlashCommand::new(
         "bonk",
         "record what the agent did wrong; distill complaints into enforced rules",
+        "/bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)",
     ),
-    (
+    SlashCommand::new(
         "rewind",
         "pick a message to rewind files and the conversation to",
+        "/rewind [turns] [force]   (no argument: pick the message to go back before)",
     ),
-    ("fork", "checkout the latest assistant step"),
-    (
+    SlashCommand::new("fork", "checkout the latest assistant step", ""),
+    SlashCommand::new(
         "init",
         "draft AGENTS.md and verify steps for this workspace, then review",
+        "",
     ),
-    ("new", "start a fresh session"),
-    ("resume", "resume a previous session"),
-    ("sessions", "list and switch sessions"),
-    ("compact", "append a deterministic compaction"),
-    ("commit", "review, edit, or approve the staged commit"),
-    ("pr", "review or approve a pending pull request action"),
-    ("plan", "plan mode: investigate and propose, change nothing"),
-    (
+    SlashCommand::new("new", "start a fresh session", ""),
+    SlashCommand::new(
+        "resume",
+        "resume a previous session",
+        "/resume [id|last]   (no id: pick from a list)",
+    ),
+    SlashCommand::new("sessions", "list and switch sessions", ""),
+    SlashCommand::new("compact", "append a deterministic compaction", ""),
+    SlashCommand::new(
+        "commit",
+        "review, edit, or approve the staged commit",
+        "/commit [confirm|cancel|edit <message>]   (no argument: show or draft)",
+    ),
+    SlashCommand::new(
+        "pr",
+        "review or approve a pending pull request action",
+        "/pr [confirm|cancel]   (no argument: show the pending action)",
+    ),
+    SlashCommand::new(
+        "plan",
+        "plan mode: investigate and propose, change nothing",
+        "/plan [approve|exit]   (no argument: enter plan mode, or show the plan)",
+    ),
+    SlashCommand::new(
         "permissions",
         "choose what runs without asking, or approve after a provenance warning",
+        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)",
     ),
-    ("tools", "show the active tools"),
-    ("mcp", "show MCP server status"),
-    ("skill", "pick a skill and append its instructions"),
-    ("workflow", "pick a workflow to start on a new branch"),
-    ("sec", "engagement summary, scope, or report"),
-    ("trust", "show the trust state"),
-    (
+    SlashCommand::new("tools", "show the active tools", ""),
+    SlashCommand::new("mcp", "show MCP server status", ""),
+    SlashCommand::new(
+        "skill",
+        "pick a skill and append its instructions",
+        "/skill [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "workflow",
+        "pick a workflow to start on a new branch",
+        "/workflow [name]   (no name: pick from a list)",
+    ),
+    SlashCommand::new(
+        "sec",
+        "engagement summary, scope, or report",
+        "/sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)",
+    ),
+    SlashCommand::new("trust", "show the trust state", "/trust [confirm]"),
+    SlashCommand::new(
         "verify",
         "show the verify steps, or accept the detected ones",
+        "/verify [accept]   (accept: save the detected steps for this project)",
     ),
-    ("export", "write the branch as Markdown"),
-    ("clear", "clear the transcript view"),
-    (
+    SlashCommand::new("export", "write the branch as Markdown", "/export [path]"),
+    SlashCommand::new("clear", "clear the transcript view", ""),
+    SlashCommand::new(
         "copy",
         "copy the last answer (or `code`: its last code block) to the clipboard",
+        "/copy [code]   (OSC 52; under tmux, set-clipboard must be on)",
     ),
-    (
+    SlashCommand::new(
         "scrollback",
         "write the transcript to the terminal's own scrollback",
+        "",
     ),
-    ("debug", "toggle the debug panel"),
+    SlashCommand::new("debug", "toggle the debug panel", ""),
 ];
 
 /// Whether a slash command line may run while a turn is in flight. These
@@ -143,53 +201,8 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     }
 }
 
-/// Argument syntax per command, for `/help <command>`.
-fn command_usage(name: &str) -> &'static str {
-    match name {
-        "help" => "/help [command]",
-        "model" => "/model [name] [model-profile]   (no name: pick from a list)",
-        "login" => "/login [endpoint] [model] [api-key|-]   (no arguments: show status)",
-        "profile" => "/profile [name]   (no name: pick from a list)",
-        "theme" => "/theme [name|save]   (no name: pick with live preview)",
-        "settings" => {
-            "/settings [where | <key> [value|-]]   (no argument: pick; - restores the default)"
-        }
-        "resume" => "/resume [id|last]   (no id: pick from a list)",
-        "rewind" => "/rewind [turns] [force]   (no argument: pick the message to go back before)",
-        "tree" => {
-            "/tree   (Enter go here · r rewind files too · R force · [ ] messages · . current)"
-        }
-        "skill" => "/skill [name]   (no name: pick from a list)",
-        "workflow" => "/workflow [name]   (no name: pick from a list)",
-        "sec" => {
-            "/sec [summary|report|scope add|remove <target>|scope clear]   (no argument: pick)"
-        }
-        "trust" => "/trust [confirm]",
-        "bonk" => {
-            "/bonk <complaint> | list | all | rules | distill | apply | discard   (<complaint>: record it with the last calls as evidence; distill: fresh-context model drafts rules; apply: write them)"
-        }
-        "verify" => "/verify [accept]   (accept: save the detected steps for this project)",
-        "commit" => "/commit [confirm|cancel|edit <message>]   (no argument: show or draft)",
-        "pr" => "/pr [confirm|cancel]   (no argument: show the pending action)",
-        "plan" => "/plan [approve|exit]   (no argument: enter plan mode, or show the plan)",
-        "permissions" => {
-            "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)"
-        }
-        "export" => "/export [path]",
-        "copy" => "/copy [code]   (OSC 52; under tmux, set-clipboard must be on)",
-        _ => "",
-    }
-}
-
-const HELP: &str = "\
-Commands: /help [command] /quit /login [endpoint] [model] [api-key] /model [name]
-[model-profile] /profile [name] /theme [name|save] /settings [key [value]] /tree /rewind [turns] [force] /fork /new
-/resume [id|last] /sessions /compact /tools /mcp
-/commit [confirm|cancel|edit <message>] /pr [confirm|cancel] /plan [approve|exit]
-/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget]
-/skill [name] /workflow [name] /sec [...] /trust [confirm] /export [path]
-/bonk <complaint>|list|rules|distill|apply|discard
-/clear /debug /copy [code] /scrollback
+/// Key bindings, shown by `/help` after the generated command list.
+const HELP_KEYS: &str = "\
 A command that chooses from a list opens a picker when run without an
 argument: type to filter, arrows to move, Enter to pick.
 
@@ -207,6 +220,33 @@ Ctrl+C cancel a turn, clear the prompt, or (twice on an empty prompt) quit
 Hold Shift while dragging to select text ([ui] mouse = false disables
 mouse capture), /copy copies the last answer, and /scrollback writes the
 transcript to the terminal's own scrollback.";
+
+/// The command named `name`, if any.
+fn find_command(name: &str) -> Option<&'static SlashCommand> {
+    COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// `/help` with no topic: every command, wrapped, then the key bindings.
+fn help_text() -> String {
+    let mut text = String::from("Commands (/help <command> shows its usage):\n");
+    let mut line = String::new();
+    for command in COMMANDS {
+        if !line.is_empty() && line.len() + command.name.len() + 2 > 78 {
+            text.push_str(&line);
+            text.push('\n');
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push('/');
+        line.push_str(command.name);
+    }
+    text.push_str(&line);
+    text.push_str("\n\n");
+    text.push_str(HELP_KEYS);
+    text
+}
 
 /// Shortest gap between two frames while output streams (~60 fps). Input
 /// events draw immediately.
@@ -335,6 +375,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     // Warm the model list so `/model <Tab>` and the picker are instant.
     app.spawn_models_refresh();
     let mut bg_rx = app
+        .jobs
         .bg_rx
         .take()
         .context("background channel already taken")?;
@@ -361,7 +402,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
         let frame_due =
             needs_draw.then(|| tokio::time::Instant::from_std(last_draw + FRAME_INTERVAL));
 
-        let mut agent_rx = app.agent_rx.take();
+        let mut agent_rx = app.turn.agent_rx.take();
         tokio::select! {
             // Keys first: typing must never wait behind a burst of tokens.
             biased;
@@ -394,7 +435,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 }
                 // Coalesce the deltas that arrived meanwhile into one frame.
                 let mut drained = 0;
-                while app.turn_active && drained < 4096 {
+                while app.turn.turn_active && drained < 4096 {
                     let Some(rx) = agent_rx.as_mut() else { break };
                     match rx.try_recv() {
                         Ok(event) => app.handle_agent_event(event),
@@ -402,7 +443,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                     }
                     drained += 1;
                 }
-                if !app.turn_active {
+                if !app.turn.turn_active {
                     agent_rx = None;
                 }
                 needs_draw = true;
@@ -447,8 +488,8 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
             }
         }
 
-        if app.agent_rx.is_none() {
-            app.agent_rx = agent_rx;
+        if app.turn.agent_rx.is_none() {
+            app.turn.agent_rx = agent_rx;
         }
     }
 
@@ -467,6 +508,81 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     Ok(())
 }
 
+/// The running agent turn: its channel, task, cancellation, and live status.
+struct TurnState {
+    /// The running turn reports here; the event loop takes the receiver.
+    agent_rx: Option<UnboundedReceiver<AgentEvent>>,
+    agent_task: Option<JoinHandle<TurnOutcome>>,
+    turn_cancel: tokio_util::sync::CancellationToken,
+    turn_active: bool,
+    turn_state: Option<AgentState>,
+    cancelling: bool,
+    turn_started: Option<Instant>,
+    stream_phase: StreamPhase,
+    running_tools: Vec<RunningTool>,
+    /// A turn finished since the last prompt was sent.
+    turn_done: bool,
+    floor_seq: u64,
+}
+
+/// Token, usage, and context-window meters for the header and activity line.
+struct Telemetry {
+    token_events: VecDeque<(Instant, u64)>,
+    tok_s: f32,
+    /// The last model call's usage, with server and harness timings.
+    last_usage: Option<crate::provider::Usage>,
+    used_tokens: u32,
+    completion_tokens: u32,
+    window: u32,
+}
+
+/// Slash-command and `@`-file completion state, and the newest file scan.
+struct CompletionState {
+    /// What slash-command arguments can complete to.
+    completion_sources: complete::Sources,
+    /// The last completion, keyed by the text before the cursor and whether
+    /// the popup was opened, so frames do not recompute (or re-list
+    /// directories) while nothing changed.
+    completion_cache: RefCell<Option<(String, bool, Option<Completion>)>>,
+    /// The prompt text whose live `@` popup Esc dismissed.
+    completion_dismissed: RefCell<Option<String>>,
+    /// The newest project file scan, so stale scans do not overwrite it.
+    files_scan: u64,
+}
+
+/// Background work in flight: its channel, switches, and cancellable drafts.
+struct Jobs {
+    /// Background work reports here; the event loop takes the receiver.
+    bg_tx: UnboundedSender<BgEvent>,
+    bg_rx: Option<UnboundedReceiver<BgEvent>>,
+    /// A model or profile switch in flight.
+    switching: Option<Switch>,
+    /// An `/init` draft in flight; Esc cancels it.
+    init_job: Option<tokio_util::sync::CancellationToken>,
+    /// A `/bonk distill` draft in flight; Esc cancels it.
+    bonk_job: Option<tokio_util::sync::CancellationToken>,
+    /// The last distill proposal, waiting for `/bonk apply`.
+    bonk_proposal: Option<crate::bonk::distill::Proposal>,
+}
+
+/// Modal screens, the question a turn waits on, and where a picker returns.
+struct Overlay {
+    modal: Option<ModalData>,
+    /// A permission question from the running turn, waiting for an answer.
+    pending_ask: Option<permission::PendingAsk>,
+    /// Selection and timing for the open question.
+    ask_ui: permission::AskUi,
+    /// A level waiting for the one-key confirmation (`skip-ask`, `yolo`).
+    pending_mode_confirm: Option<crate::policy::PermissionMode>,
+    /// Hunk review: the hunk currently open in the prompt editor.
+    hunk_edit: Option<HunkEdit>,
+    /// The theme to restore when a `/theme` picker previewing others is
+    /// dismissed.
+    theme_before_preview: Option<String>,
+    /// A `/settings` picker ran the next command, so a change returns to it.
+    settings_return: bool,
+}
+
 struct App {
     runtime: Option<Runtime>,
     options: UiOptions,
@@ -479,79 +595,31 @@ struct App {
     header: HeaderData,
     transcript: Transcript,
     input: InputState,
-    modal: Option<ModalData>,
-    agent_rx: Option<UnboundedReceiver<AgentEvent>>,
-    agent_task: Option<JoinHandle<TurnOutcome>>,
-    turn_cancel: tokio_util::sync::CancellationToken,
-    turn_active: bool,
-    turn_state: Option<AgentState>,
-    cancelling: bool,
+    turn: TurnState,
+    telemetry: Telemetry,
+    completion: CompletionState,
+    jobs: Jobs,
+    overlay: Overlay,
     quit: bool,
     fatal: Option<String>,
     notice: Option<(String, Role, Instant)>,
     /// How many session warnings the transcript already shows.
     warnings_seen: usize,
-    token_events: VecDeque<(Instant, u64)>,
-    tok_s: f32,
-    /// The last model call's usage, with server and harness timings.
-    last_usage: Option<crate::provider::Usage>,
-    used_tokens: u32,
-    completion_tokens: u32,
-    window: u32,
     debug: bool,
-    floor_seq: u64,
     spinner: usize,
     last_width: usize,
-    turn_started: Option<Instant>,
-    stream_phase: StreamPhase,
-    running_tools: Vec<RunningTool>,
     /// The agent's `todo` plan on the active branch.
     plan: Vec<(String, PlanStatus)>,
     show_plan: bool,
-    /// What slash-command arguments can complete to.
-    completion_sources: complete::Sources,
-    /// The last completion, keyed by the text before the cursor and whether
-    /// the popup was opened, so frames do not recompute (or re-list
-    /// directories) while nothing changed.
-    completion_cache: RefCell<Option<(String, bool, Option<Completion>)>>,
-    /// The prompt text whose live `@` popup Esc dismissed.
-    completion_dismissed: RefCell<Option<String>>,
-    /// The newest project file scan, so stale scans do not overwrite it.
-    files_scan: u64,
-    /// Background work reports here; the event loop takes the receiver.
-    bg_tx: UnboundedSender<BgEvent>,
-    bg_rx: Option<UnboundedReceiver<BgEvent>>,
-    /// A model or profile switch in flight.
-    switching: Option<Switch>,
-    /// An `/init` draft in flight; Esc cancels it.
-    init_job: Option<tokio_util::sync::CancellationToken>,
-    /// A `/bonk distill` draft in flight; Esc cancels it.
-    bonk_job: Option<tokio_util::sync::CancellationToken>,
-    /// The last distill proposal, waiting for `/bonk apply`.
-    bonk_proposal: Option<crate::bonk::distill::Proposal>,
-    /// The theme to restore when a `/theme` picker previewing others is
-    /// dismissed.
-    theme_before_preview: Option<String>,
-    /// A `/settings` picker ran the next command, so a change returns to it.
-    settings_return: bool,
     /// Hunk review: the frontend seam the agent loop calls before a reviewed
-    /// batch writes, and the hunk currently open in the prompt editor.
+    /// batch writes.
     reviewer: Arc<review::TuiReviewer>,
-    hunk_edit: Option<HunkEdit>,
     /// Clear the screen and repaint every cell on the next frame.
     repaint: bool,
-    /// A permission question from the running turn, waiting for an answer.
-    pending_ask: Option<permission::PendingAsk>,
-    /// Selection and timing for the open question.
-    ask_ui: permission::AskUi,
-    /// A level waiting for the one-key confirmation (`skip-ask`, `yolo`).
-    pending_mode_confirm: Option<crate::policy::PermissionMode>,
     /// The attention the bell last rang for.
     attention_rung: Option<String>,
     /// The terminal title last written, so it is only sent on change.
     title: String,
-    /// A turn finished since the last prompt was sent.
-    turn_done: bool,
     /// When Ctrl+C on an empty prompt asked for a second press to quit.
     quit_armed: Option<Instant>,
     /// The last frame as drawn, for tests that check the screen.
@@ -587,7 +655,7 @@ impl App {
             cwd: paths.cwd.display().to_string(),
             git: GitStatus::none(),
             profile: config.profile_name().to_string(),
-            model: runtime.core.provider.model().to_string(),
+            model: runtime.core.model.provider.model().to_string(),
             tool_mode: runtime.core.tool_mode_label().unwrap_or_default(),
             logged_in: runtime.core.logged_in(),
             used,
@@ -612,53 +680,63 @@ impl App {
             header,
             transcript: Transcript::new(false),
             input: InputState::new(),
-            modal: None,
-            agent_rx: None,
-            agent_task: None,
-            turn_cancel: tokio_util::sync::CancellationToken::new(),
-            turn_active: false,
-            turn_state: None,
-            cancelling: false,
+            turn: TurnState {
+                agent_rx: None,
+                agent_task: None,
+                turn_cancel: tokio_util::sync::CancellationToken::new(),
+                turn_active: false,
+                turn_state: None,
+                cancelling: false,
+                turn_started: None,
+                stream_phase: StreamPhase::Waiting,
+                running_tools: Vec::new(),
+                turn_done: false,
+                floor_seq: 0,
+            },
+            telemetry: Telemetry {
+                token_events: VecDeque::new(),
+                tok_s: 0.0,
+                last_usage: None,
+                used_tokens: used,
+                completion_tokens: 0,
+                window,
+            },
+            completion: CompletionState {
+                completion_sources: complete::Sources::default(),
+                completion_cache: RefCell::new(None),
+                completion_dismissed: RefCell::new(None),
+                files_scan: 0,
+            },
+            jobs: Jobs {
+                bg_tx,
+                bg_rx: Some(bg_rx),
+                switching: None,
+                init_job: None,
+                bonk_job: None,
+                bonk_proposal: None,
+            },
+            overlay: Overlay {
+                modal: None,
+                pending_ask: None,
+                ask_ui: permission::AskUi::default(),
+                pending_mode_confirm: None,
+                hunk_edit: None,
+                theme_before_preview: None,
+                settings_return: false,
+            },
             quit: false,
             fatal: None,
             notice: None,
             warnings_seen,
-            token_events: VecDeque::new(),
-            tok_s: 0.0,
-            last_usage: None,
-            used_tokens: used,
-            completion_tokens: 0,
-            window,
             debug: false,
-            floor_seq: 0,
             spinner: 0,
             last_width: 0,
-            turn_started: None,
-            stream_phase: StreamPhase::Waiting,
-            running_tools: Vec::new(),
             plan: Vec::new(),
             show_plan: true,
-            completion_sources: complete::Sources::default(),
-            completion_cache: RefCell::new(None),
-            completion_dismissed: RefCell::new(None),
-            files_scan: 0,
-            bg_tx,
-            bg_rx: Some(bg_rx),
-            switching: None,
-            init_job: None,
-            bonk_job: None,
-            bonk_proposal: None,
-            theme_before_preview: None,
-            settings_return: false,
             reviewer,
-            hunk_edit: None,
             repaint: false,
-            pending_ask: None,
-            ask_ui: permission::AskUi::default(),
-            pending_mode_confirm: None,
             attention_rung: None,
             title: String::new(),
-            turn_done: false,
             quit_armed: None,
             #[cfg(test)]
             last_frame: None,
@@ -718,7 +796,7 @@ impl App {
         };
         let paths = runtime.core.paths.clone();
         let trust = self.config.trust || self.options.trust;
-        let sources = &mut self.completion_sources;
+        let sources = &mut self.completion.completion_sources;
         sources.cwd = paths.cwd.clone();
         sources.home = dirs::home_dir();
         sources.themes = available_theme_names(&paths);
@@ -728,7 +806,7 @@ impl App {
             .iter()
             .map(|(name, data)| (name.clone(), data.description.clone().unwrap_or_default()))
             .collect();
-        sources.skills = skill_choices(&paths, trust, &runtime.core.tools);
+        sources.skills = skill_choices(&paths, trust, &runtime.core.surface.tools);
         sources.workflows = available_workflows(&paths, trust)
             .into_iter()
             .map(|name| {
@@ -743,7 +821,7 @@ impl App {
                 .map(|item| (item.id, item.preview))
                 .collect();
         }
-        self.completion_cache.replace(None);
+        self.completion.completion_cache.replace(None);
     }
 
     /// Index the project's files off the event loop for live `@` mentions.
@@ -752,9 +830,9 @@ impl App {
         let Some(root) = self.core().map(|core| core.paths.cwd.clone()) else {
             return;
         };
-        self.files_scan += 1;
-        let scan = self.files_scan;
-        let tx = self.bg_tx.clone();
+        self.completion.files_scan += 1;
+        let scan = self.completion.files_scan;
+        let tx = self.jobs.bg_tx.clone();
         tokio::spawn(async move {
             let walk_root = root.clone();
             let files = tokio::task::spawn_blocking(move || complete::index_files(&walk_root))
@@ -771,7 +849,7 @@ impl App {
             return;
         };
         let config = core.config.model.clone();
-        let tx = self.bg_tx.clone();
+        let tx = self.jobs.bg_tx.clone();
         tokio::spawn(async move {
             let result = probe_endpoint_models(&config)
                 .await
@@ -787,11 +865,12 @@ impl App {
         match event {
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
-                if scan != self.files_scan || current.as_deref() != Some(root.as_path()) {
+                if scan != self.completion.files_scan || current.as_deref() != Some(root.as_path())
+                {
                     return;
                 }
-                self.completion_sources.files = Arc::new(files);
-                self.completion_cache.replace(None);
+                self.completion.completion_sources.files = Arc::new(files);
+                self.completion.completion_cache.replace(None);
             }
             BgEvent::Models { endpoint, result } => {
                 let current = self
@@ -804,9 +883,9 @@ impl App {
                 if endpoint != current {
                     return;
                 }
-                self.completion_sources.models = models.clone();
-                self.completion_cache.replace(None);
-                if let Some(ModalData::Picker(view)) = &mut self.modal
+                self.completion.completion_sources.models = models.clone();
+                self.completion.completion_cache.replace(None);
+                if let Some(ModalData::Picker(view)) = &mut self.overlay.modal
                     && view.command == "model"
                 {
                     view.replace_items(model_items(&models));
@@ -816,7 +895,7 @@ impl App {
             BgEvent::Init(proposal) => self.show_init_proposal(proposal),
             BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
             BgEvent::Rebuilt { switch, result } => {
-                self.switching = None;
+                self.jobs.switching = None;
                 let core = match result {
                     Ok(core) => core,
                     Err(error) => {
@@ -866,9 +945,9 @@ impl App {
         let Some(old) = self.core().cloned() else {
             return;
         };
-        let tx = self.bg_tx.clone();
+        let tx = self.jobs.bg_tx.clone();
         self.set_notice(switch.label(), Role::Muted);
-        self.switching = Some(switch.clone());
+        self.jobs.switching = Some(switch.clone());
         tokio::spawn(async move {
             let result = app::rebuild_core(&old, config)
                 .await
@@ -881,8 +960,8 @@ impl App {
     /// the event loop).
     #[cfg(test)]
     async fn settle(&mut self) {
-        while self.switching.is_some() {
-            let Some(rx) = self.bg_rx.as_mut() else {
+        while self.jobs.switching.is_some() {
+            let Some(rx) = self.jobs.bg_rx.as_mut() else {
                 break;
             };
             let Some(event) = rx.recv().await else {
@@ -896,26 +975,33 @@ impl App {
     /// nothing useful to show.
     fn current_completion(&self) -> Option<Completion> {
         let before = self.input.before_cursor();
-        if self.completion_dismissed.borrow().as_deref() == Some(before.as_str()) {
+        if self.completion.completion_dismissed.borrow().as_deref() == Some(before.as_str()) {
             return None;
         }
         let popup = self.input.popup_open();
-        if let Some((text, open, cached)) = self.completion_cache.borrow().as_ref()
+        if let Some((text, open, cached)) = self.completion.completion_cache.borrow().as_ref()
             && *text == before
             && *open == popup
         {
             return cached.clone();
         }
-        let completion = complete::complete(&before, COMMANDS, &self.completion_sources, popup)
-            .filter(|completion| !completion.is_settled());
-        self.completion_cache
+        let completion = complete::complete(
+            &before,
+            COMMANDS,
+            &self.completion.completion_sources,
+            popup,
+        )
+        .filter(|completion| !completion.is_settled());
+        self.completion
+            .completion_cache
             .replace(Some((before, popup, completion.clone())));
         completion
     }
 
     /// Esc hides the live `@` popup until the prompt text changes.
     fn dismiss_completion(&mut self) {
-        self.completion_dismissed
+        self.completion
+            .completion_dismissed
             .replace(Some(self.input.before_cursor()));
         self.input.reset_completion();
     }
@@ -943,7 +1029,7 @@ impl App {
             // separating space.
             let before = self.input.before_cursor();
             if let Some(settled) =
-                complete::complete(&before, COMMANDS, &self.completion_sources, true)
+                complete::complete(&before, COMMANDS, &self.completion.completion_sources, true)
                 && settled.is_settled()
             {
                 self.accept_candidate(&settled, 0);
@@ -1017,13 +1103,13 @@ impl App {
             };
             let _ = session.fsync();
             self.plan = plan_snapshot(&session);
-            render::blocks_from_session_after(&session, self.floor_seq)
+            render::blocks_from_session_after(&session, self.turn.floor_seq)
         };
         self.transcript.set_session(blocks);
-        self.used_tokens = estimate_used(&runtime.core);
-        self.header.used = self.used_tokens;
-        self.header.window = self.window;
-        self.header.completion = self.completion_tokens;
+        self.telemetry.used_tokens = estimate_used(&runtime.core);
+        self.header.used = self.telemetry.used_tokens;
+        self.header.window = self.telemetry.window;
+        self.header.completion = self.telemetry.completion_tokens;
         self.sync_banner();
     }
 
@@ -1079,19 +1165,19 @@ impl App {
         };
         let config = runtime.core.config.clone();
         self.config = config;
-        self.header.model = runtime.core.provider.model().to_string();
+        self.header.model = runtime.core.model.provider.model().to_string();
         self.header.logged_in = runtime.core.logged_in();
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = runtime.core.tool_mode_label().unwrap_or_default();
         self.header.trust = self.config.trust || self.options.trust;
-        self.window = runtime.core.effective_window().0;
-        self.header.window = self.window;
+        self.telemetry.window = runtime.core.effective_window().0;
+        self.header.window = self.telemetry.window;
         self.header.cwd = runtime.core.paths.cwd.display().to_string();
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }
-        self.used_tokens = estimate_used(&runtime.core);
-        self.header.used = self.used_tokens;
+        self.telemetry.used_tokens = estimate_used(&runtime.core);
+        self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
         self.install_asker();
     }
@@ -1147,9 +1233,9 @@ impl App {
         let attention = self.attention();
         let state = if attention.is_some() {
             "? "
-        } else if self.turn_active {
+        } else if self.turn.turn_active {
             "◐ "
-        } else if self.turn_done {
+        } else if self.turn.turn_done {
             "✓ "
         } else {
             ""
@@ -1187,21 +1273,22 @@ impl App {
         };
         let activity = self.activity();
         let plan = self.visible_plan();
-        let busy = self.turn_active;
+        let busy = self.turn.turn_active;
         let blocked = self.attention().is_some_and(|attention| attention.blocking);
-        self.input.set_placeholder(if self.hunk_edit.is_some() {
-            "editing hunk · Enter saves · Esc cancels"
-        } else if self.pending_ask.is_some() {
-            "↑↓ Enter answer · or type a message to deny and tell the model"
-        } else if blocked {
-            "keys answer the question above · the agent waits for you"
-        } else if busy {
-            "Enter queues a message · Esc interrupts"
-        } else if self.switching.is_some() {
-            "type ahead · Enter sends when ready"
-        } else {
-            "ask anything · / for commands"
-        });
+        self.input
+            .set_placeholder(if self.overlay.hunk_edit.is_some() {
+                "editing hunk · Enter saves · Esc cancels"
+            } else if self.overlay.pending_ask.is_some() {
+                "↑↓ Enter answer · or type a message to deny and tell the model"
+            } else if blocked {
+                "keys answer the question above · the agent waits for you"
+            } else if busy {
+                "Enter queues a message · Esc interrupts"
+            } else if self.jobs.switching.is_some() {
+                "type ahead · Enter sends when ready"
+            } else {
+                "ask anything · / for commands"
+            });
         let text_width = size.width.saturating_sub(render::PROMPT_WIDTH + 1) as usize;
         let footer = self.footer();
         let rects = render::split_with(
@@ -1242,7 +1329,7 @@ impl App {
             .completion_index
             .min(completions.len().saturating_sub(1));
         let header = self.header.clone();
-        let modal = self.modal.as_ref();
+        let modal = self.overlay.modal.as_ref();
         let transcript = &self.transcript;
         let input = &self.input.textarea;
 
@@ -1326,8 +1413,8 @@ impl App {
             });
         }
         let spinner = SPINNER[self.spinner % SPINNER.len()];
-        if !self.turn_active {
-            return self.switching.as_ref().map(|switch| ActivityData {
+        if !self.turn.turn_active {
+            return self.jobs.switching.as_ref().map(|switch| ActivityData {
                 spinner,
                 label: switch.label(),
                 detail: String::new(),
@@ -1337,17 +1424,18 @@ impl App {
             });
         }
         let elapsed = self
+            .turn
             .turn_started
             .map(|at| at.elapsed().as_secs())
             .unwrap_or(0);
         let mut meta = vec![render::elapsed_label(elapsed)];
-        if self.completion_tokens > 0 {
+        if self.telemetry.completion_tokens > 0 {
             meta.push(format!(
                 "↓ {} tokens",
-                crate::ui::widgets::format_tokens(self.completion_tokens)
+                crate::ui::widgets::format_tokens(self.telemetry.completion_tokens)
             ));
         }
-        if self.cancelling {
+        if self.turn.cancelling {
             meta.push("ctrl+c to force quit".into());
             return Some(ActivityData {
                 spinner,
@@ -1359,7 +1447,7 @@ impl App {
             });
         }
         meta.push("esc to interrupt".into());
-        let (label, detail) = match (self.turn_state, self.running_tools.as_slice()) {
+        let (label, detail) = match (self.turn.turn_state, self.turn.running_tools.as_slice()) {
             (_, [tool]) => (
                 format!("Running {}", tool.name),
                 format!(
@@ -1369,17 +1457,18 @@ impl App {
                 ),
             ),
             (_, [_, ..]) => (
-                format!("Running {} tools", self.running_tools.len()),
+                format!("Running {} tools", self.turn.running_tools.len()),
                 format!(
                     "· {}",
-                    self.running_tools
+                    self.turn
+                        .running_tools
                         .iter()
                         .map(|tool| tool.name.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
             ),
-            (Some(AgentState::StreamModel), []) => match self.stream_phase {
+            (Some(AgentState::StreamModel), []) => match self.turn.stream_phase {
                 StreamPhase::Waiting => ("Waiting for the model…".into(), String::new()),
                 StreamPhase::Thinking => ("Thinking…".into(), String::new()),
                 StreamPhase::Writing => ("Writing…".into(), String::new()),
@@ -1391,12 +1480,13 @@ impl App {
             _ => ("Preparing context…".into(), String::new()),
         };
         // The model's phases glow like the sun; the harness's like the moon.
-        let role =
-            if self.running_tools.is_empty() && self.turn_state == Some(AgentState::StreamModel) {
-                Role::Sun
-            } else {
-                Role::Moon
-            };
+        let role = if self.turn.running_tools.is_empty()
+            && self.turn.turn_state == Some(AgentState::StreamModel)
+        {
+            Role::Sun
+        } else {
+            Role::Moon
+        };
         Some(ActivityData {
             spinner,
             label,
@@ -1413,7 +1503,7 @@ impl App {
             .plan
             .iter()
             .any(|(_, status)| *status != PlanStatus::Completed);
-        if self.show_plan && (open || self.turn_active) {
+        if self.show_plan && (open || self.turn.turn_active) {
             self.plan.clone()
         } else {
             Vec::new()
@@ -1458,20 +1548,25 @@ impl App {
         vec![
             format!(
                 "debug · turn={} state={} spinner={}",
-                if self.turn_active { "active" } else { "idle" },
-                state_label(self.turn_state),
+                if self.turn.turn_active {
+                    "active"
+                } else {
+                    "idle"
+                },
+                state_label(self.turn.turn_state),
                 self.spinner,
             ),
             format!(
                 "tokens {}/{} · {:.2} chars/token · completion {}",
-                self.used_tokens,
-                self.window,
-                runtime.core.budget.chars_per_token,
-                self.completion_tokens,
+                self.telemetry.used_tokens,
+                self.telemetry.window,
+                runtime.core.model.budget.chars_per_token,
+                self.telemetry.completion_tokens,
             ),
             format!(
                 "last call · {}",
-                self.last_usage
+                self.telemetry
+                    .last_usage
                     .as_ref()
                     .map(|usage| usage.perf_line())
                     .filter(|line| !line.is_empty())
@@ -1480,7 +1575,7 @@ impl App {
             format!(
                 "provider {} · model {} · window {} ({})",
                 self.config.model.endpoint,
-                runtime.core.provider.model(),
+                runtime.core.model.provider.model(),
                 runtime.core.effective_window().0,
                 runtime.core.effective_window().1.label(),
             ),
@@ -1494,7 +1589,7 @@ impl App {
             format!(
                 "git {} · tools {}",
                 self.header.git.label(),
-                runtime.core.tools.len(),
+                runtime.core.surface.tools.len(),
             ),
         ]
     }
@@ -1502,7 +1597,7 @@ impl App {
     /// Advance timers. Returns whether anything visible changed, so an idle
     /// TUI does not redraw ten times a second.
     fn on_tick(&mut self) -> bool {
-        let animating = self.turn_active || self.switching.is_some();
+        let animating = self.turn.turn_active || self.jobs.switching.is_some();
         if animating {
             self.spinner = (self.spinner + 1) % SPINNER.len();
         }
@@ -1529,37 +1624,47 @@ impl App {
                 changed = true;
             }
         }
-        let before = (self.tok_s, self.header.completion);
+        let before = (self.telemetry.tok_s, self.header.completion);
         let now = Instant::now();
-        while let Some((at, _)) = self.token_events.front() {
+        while let Some((at, _)) = self.telemetry.token_events.front() {
             if now.duration_since(*at) > Duration::from_secs(3) {
-                self.token_events.pop_front();
+                self.telemetry.token_events.pop_front();
             } else {
                 break;
             }
         }
-        let total: u64 = self.token_events.iter().map(|(_, tokens)| *tokens).sum();
+        let total: u64 = self
+            .telemetry
+            .token_events
+            .iter()
+            .map(|(_, tokens)| *tokens)
+            .sum();
         // Live estimate while tokens flow; afterwards the last measured rate
         // instead of decaying to zero.
-        self.tok_s = if total > 0 {
+        self.telemetry.tok_s = if total > 0 {
             total as f32 / 3.0
         } else {
-            self.last_usage
+            self.telemetry
+                .last_usage
                 .as_ref()
                 .and_then(|usage| usage.tokens_per_sec)
                 .unwrap_or(0.0)
         };
-        self.header.tok_s = self.tok_s;
-        self.header.completion = self.completion_tokens;
-        changed || before != (self.tok_s, self.header.completion) || self.transcript.is_dirty()
+        self.header.tok_s = self.telemetry.tok_s;
+        self.header.completion = self.telemetry.completion_tokens;
+        changed
+            || before != (self.telemetry.tok_s, self.header.completion)
+            || self.transcript.is_dirty()
     }
 
     fn record_tokens(&mut self, tokens: u64) {
-        self.token_events.push_back((Instant::now(), tokens));
+        self.telemetry
+            .token_events
+            .push_back((Instant::now(), tokens));
     }
 
     fn start_turn(&mut self, text: String) {
-        if self.turn_active {
+        if self.turn.turn_active {
             self.set_notice(
                 "a turn is running; press Esc to cancel first",
                 Role::Warning,
@@ -1569,7 +1674,7 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        if let Some(switch) = &self.switching {
+        if let Some(switch) = &self.jobs.switching {
             let label = switch.label();
             self.set_notice(
                 format!("{label} send again when it finishes"),
@@ -1587,24 +1692,24 @@ impl App {
         }
         let core = runtime.core.clone();
         self.transcript.begin_turn(&text);
-        self.turn_active = true;
-        self.turn_done = false;
-        self.cancelling = false;
-        self.turn_state = Some(AgentState::AssembleContext);
-        self.turn_started = Some(Instant::now());
-        self.stream_phase = StreamPhase::Waiting;
-        self.running_tools.clear();
-        self.completion_tokens = 0;
+        self.turn.turn_active = true;
+        self.turn.turn_done = false;
+        self.turn.cancelling = false;
+        self.turn.turn_state = Some(AgentState::AssembleContext);
+        self.turn.turn_started = Some(Instant::now());
+        self.turn.stream_phase = StreamPhase::Waiting;
+        self.turn.running_tools.clear();
+        self.telemetry.completion_tokens = 0;
         self.header.reasoning = 0;
-        self.tok_s = 0.0;
-        self.token_events.clear();
+        self.telemetry.tok_s = 0.0;
+        self.telemetry.token_events.clear();
         self.notice = None;
         let (tx, rx) = mpsc::unbounded_channel();
         self.reviewer.attach(tx.clone());
-        self.agent_rx = Some(rx);
+        self.turn.agent_rx = Some(rx);
         let token = core.cancel.child_token();
-        self.turn_cancel = token.clone();
-        self.agent_task = Some(crate::agent::spawn_turn(core, text, tx, token));
+        self.turn.turn_cancel = token.clone();
+        self.turn.agent_task = Some(crate::agent::spawn_turn(core, text, tx, token));
     }
 
     /// Mirror the core's undelivered messages in the transcript.
@@ -1642,28 +1747,28 @@ impl App {
     }
 
     fn cancel_turn(&mut self) {
-        if !self.turn_active {
+        if !self.turn.turn_active {
             return;
         }
-        self.cancelling = true;
-        self.turn_cancel.cancel();
+        self.turn.cancelling = true;
+        self.turn.turn_cancel.cancel();
     }
 
     fn finish_turn(&mut self, outcome: Option<TurnOutcome>) {
         // An unanswered question dies with its turn.
-        if let Some(pending) = self.pending_ask.take() {
+        if let Some(pending) = self.overlay.pending_ask.take() {
             let _ = pending.reply.send(crate::policy::AskAnswer::Deny);
         }
-        self.turn_active = false;
-        self.turn_done = true;
-        self.cancelling = false;
-        self.turn_state = None;
-        self.turn_started = None;
-        self.running_tools.clear();
+        self.turn.turn_active = false;
+        self.turn.turn_done = true;
+        self.turn.cancelling = false;
+        self.turn.turn_state = None;
+        self.turn.turn_started = None;
+        self.turn.running_tools.clear();
         self.reviewer.detach();
-        self.hunk_edit = None;
-        self.agent_rx = None;
-        self.agent_task = None;
+        self.overlay.hunk_edit = None;
+        self.turn.agent_rx = None;
+        self.turn.agent_task = None;
         self.transcript.finish_turn();
         // Messages queued after the last step: a finished turn sends them as
         // the next prompt; a cancelled or failed one puts them back in the
@@ -1759,13 +1864,13 @@ impl App {
                 self.header.model = model;
                 self.header.profile = profile;
                 self.header.tool_mode = tool_mode;
-                self.turn_state = Some(AgentState::AssembleContext);
+                self.turn.turn_state = Some(AgentState::AssembleContext);
             }
             AgentEvent::State(state) => {
-                if state == AgentState::StreamModel && self.turn_state != Some(state) {
-                    self.stream_phase = StreamPhase::Waiting;
+                if state == AgentState::StreamModel && self.turn.turn_state != Some(state) {
+                    self.turn.stream_phase = StreamPhase::Waiting;
                 }
-                self.turn_state = Some(state);
+                self.turn.turn_state = Some(state);
             }
             AgentEvent::Discard { chars } => self.transcript.discard_text(chars),
             AgentEvent::ToolProgress { call_id, tail } => {
@@ -1778,15 +1883,18 @@ impl App {
             AgentEvent::TextDelta(text) => {
                 let tokens = (text.chars().count() as u64).div_ceil(4).max(1);
                 self.record_tokens(tokens);
-                self.completion_tokens = self.completion_tokens.saturating_add(tokens as u32);
-                self.stream_phase = StreamPhase::Writing;
+                self.telemetry.completion_tokens = self
+                    .telemetry
+                    .completion_tokens
+                    .saturating_add(tokens as u32);
+                self.turn.stream_phase = StreamPhase::Writing;
                 self.transcript.text_delta(&text);
             }
             AgentEvent::ReasoningDelta(text) => {
                 let tokens = (text.chars().count() as u64).div_ceil(4).max(1);
                 self.record_tokens(tokens);
-                if self.stream_phase == StreamPhase::Waiting {
-                    self.stream_phase = StreamPhase::Thinking;
+                if self.turn.stream_phase == StreamPhase::Waiting {
+                    self.turn.stream_phase = StreamPhase::Thinking;
                 }
                 self.transcript.reasoning_delta(&text);
             }
@@ -1795,9 +1903,9 @@ impl App {
                 name,
                 summary,
             } => {
-                self.turn_state = Some(AgentState::ToolBatch);
+                self.turn.turn_state = Some(AgentState::ToolBatch);
                 self.transcript.tool_started(&call_id, &name, &summary);
-                self.running_tools.push(RunningTool {
+                self.turn.running_tools.push(RunningTool {
                     call_id,
                     name,
                     summary,
@@ -1820,32 +1928,34 @@ impl App {
                     &preview,
                     artifact,
                 );
-                self.running_tools.retain(|tool| tool.call_id != call_id);
+                self.turn
+                    .running_tools
+                    .retain(|tool| tool.call_id != call_id);
                 if name == "todo" {
                     self.refresh_plan();
                 }
             }
             AgentEvent::Usage(usage) => {
                 if usage.prompt_tokens > 0 {
-                    self.used_tokens = usage.prompt_tokens;
+                    self.telemetry.used_tokens = usage.prompt_tokens;
                     self.header.used = usage.prompt_tokens;
                     self.header.cache = usage
                         .cached_tokens
                         .map(|cached| (cached.min(usage.prompt_tokens), usage.prompt_tokens));
                 }
-                self.completion_tokens = usage.completion_tokens;
+                self.telemetry.completion_tokens = usage.completion_tokens;
                 self.header.completion = usage.completion_tokens;
                 self.header.reasoning = usage.reasoning_tokens.unwrap_or(0);
-                self.last_usage = Some(usage);
+                self.telemetry.last_usage = Some(usage);
             }
             AgentEvent::Context { used, window } => {
-                self.used_tokens = used;
-                self.window = window;
+                self.telemetry.used_tokens = used;
+                self.telemetry.window = window;
                 self.header.used = used;
                 self.header.window = window;
             }
             AgentEvent::WindowDetected { window, source } => {
-                self.window = window;
+                self.telemetry.window = window;
                 self.header.window = window;
                 self.header.window_guess = false;
                 self.sync_banner();
@@ -1881,8 +1991,8 @@ impl App {
                 self.set_notice(message, Role::Muted);
             }
             AgentEvent::HunkReview { id, hunks } => {
-                self.hunk_edit = None;
-                self.modal = Some(ModalData::HunkReview(HunkReviewModal::new(id, hunks)));
+                self.overlay.hunk_edit = None;
+                self.overlay.modal = Some(ModalData::HunkReview(HunkReviewModal::new(id, hunks)));
                 self.set_notice(
                     "review the proposed hunks · a accept · r reject · e edit · Enter apply",
                     Role::Accent,
@@ -1930,12 +2040,12 @@ impl App {
     }
 
     async fn shutdown(&mut self, _terminal: &mut Tty) {
-        if self.turn_active {
-            self.turn_cancel.cancel();
+        if self.turn.turn_active {
+            self.turn.turn_cancel.cancel();
             if let Some(core) = self.core() {
                 core.cancel.cancel();
             }
-            if let Some(mut handle) = self.agent_task.take()
+            if let Some(mut handle) = self.turn.agent_task.take()
                 && tokio::time::timeout(Duration::from_secs(2), &mut handle)
                     .await
                     .is_err()
@@ -1944,7 +2054,7 @@ impl App {
             }
         }
         if let Some(runtime) = &self.runtime {
-            let bg = runtime.core.bg.clone();
+            let bg = runtime.core.services.bg.clone();
             let mut registry = {
                 let mut guard = match bg.lock() {
                     Ok(registry) => registry,

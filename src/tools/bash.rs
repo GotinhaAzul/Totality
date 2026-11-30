@@ -133,19 +133,14 @@ impl BashTool {
         };
 
         // Scope gate first: nothing is spawned for an out-of-scope command.
-        let gate = match ctx.security.lock() {
-            Ok(security) => security.gate(&command),
-            Err(_) => {
-                return ToolResult::err(
-                    "internal",
-                    "security state lock is poisoned; restart the session",
-                );
-            }
+        let gate = match crate::tools::security_gate(ctx, &command) {
+            Ok(gate) => gate,
+            Err(err) => return err,
         };
         if let Err(message) = gate {
             return ToolResult::err("SEC_SCOPE", message);
         }
-        if !ctx.unrestricted
+        if !ctx.policy.unrestricted
             && let Some(message) = crate::tools::git::destructive_git(&command)
         {
             return ToolResult::err("GIT_DESTRUCTIVE", message);
@@ -169,7 +164,7 @@ impl BashTool {
             return cancelled_result();
         }
 
-        let mut cmd = match shell_command(&command, &cwd, ctx.sandbox.as_deref()) {
+        let mut cmd = match shell_command(&command, &cwd, ctx.services.sandbox.as_deref()) {
             Ok(cmd) => cmd,
             Err(message) => return sandbox_error(&message),
         };
@@ -177,7 +172,7 @@ impl BashTool {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
-                let hint = if ctx.sandbox.is_some() {
+                let hint = if ctx.services.sandbox.is_some() {
                     "the sandbox backend failed to start the command; fix the backend or rerun with --no-sandbox"
                 } else {
                     "check that bash is installed and the directory exists"
@@ -608,15 +603,11 @@ fn render_preview(stdout: &[u8], stderr: &[u8]) -> (String, bool) {
 
 #[cfg(test)]
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    use tokio_util::sync::CancellationToken;
-
-    use crate::config::VerifyConfig;
     use crate::paths::Paths;
-    use crate::security::SecurityState;
     use crate::session::{APP_VERSION, ArtifactStore, Session, SessionData};
-    use crate::tools::{BgRegistry, ReadTracker, SessionHandle};
+    use crate::tools::SessionHandle;
 
     let mut paths = Paths::discover(dir).expect("discover paths");
     paths.data_dir = dir.join("data");
@@ -640,26 +631,11 @@ pub(crate) fn test_context(dir: &Path) -> ToolContext {
         Arc::new(ArtifactStore::new("test", Some(dir.join("artifacts"))).expect("artifacts"));
     let handle: SessionHandle = Arc::new(Mutex::new(session));
     ToolContext {
-        cwd: dir.to_path_buf(),
         path_jail: false,
-        session: handle,
         artifacts,
-        cancel: CancellationToken::new(),
-        trust: false,
-        verify: VerifyConfig::default(),
-        profile: "full".into(),
-        edit_mode: Default::default(),
-        packs: vec!["core".into(), "coding".into(), "security".into()],
-        reads: Arc::new(Mutex::new(ReadTracker::default())),
-        bg: Arc::new(Mutex::new(BgRegistry::new())),
-        security: Arc::new(Mutex::new(SecurityState::empty())),
         paths,
-        lsp: Arc::new(crate::tools::lsp::LspService::new()),
-        sandbox: None,
-        vision: Default::default(),
-        caps: Default::default(),
-        format_on_edit: false,
-        unrestricted: false,
+        packs: vec!["core".into(), "coding".into(), "security".into()],
+        ..ToolContext::for_dir(dir.to_path_buf(), handle)
     }
 }
 
@@ -681,7 +657,7 @@ mod tests {
             Err(_) => return, // no backend on this host; fail-closed is unit-tested
         };
         let mut ctx = test_context(dir.path());
-        ctx.sandbox = Some(Arc::new(sandbox));
+        ctx.services.sandbox = Some(Arc::new(sandbox));
 
         let ssh = BashTool
             .call(&ctx, json!({"command": "cat ~/.ssh/id_ed25519"}))
@@ -734,7 +710,7 @@ mod tests {
             Err(_) => return,
         };
         let mut ctx = test_context(dir.path());
-        ctx.sandbox = Some(Arc::new(sandbox));
+        ctx.services.sandbox = Some(Arc::new(sandbox));
 
         let denied = BashTool
             .call(&ctx, json!({"command": "echo no > inside.txt"}))
@@ -764,7 +740,7 @@ mod tests {
             refused.content
         );
 
-        ctx.unrestricted = true;
+        ctx.policy.unrestricted = true;
         let ran = BashTool.call(&ctx, command).await;
         assert!(!ran.content.contains("GIT_DESTRUCTIVE"), "{}", ran.content);
         assert!(ran.content.contains("ran"), "{}", ran.content);

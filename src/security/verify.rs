@@ -852,17 +852,7 @@ async fn execute_shell(
         &opts.run_dir,
         error.as_deref(),
     );
-    let summary = assertion
-        .as_ref()
-        .map(|assertion| {
-            format!(
-                "{}: {} ({})",
-                step.id,
-                if assertion.passed { "pass" } else { "fail" },
-                assertion.kind
-            )
-        })
-        .unwrap_or_else(|| format!("{}: no assertion", step.id));
+    let summary = summarize(step, assertion.as_ref());
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
@@ -901,6 +891,43 @@ fn shell_failure(
     error: String,
     opts: &ReplayOptions,
 ) -> StepExecution {
+    failed_execution(
+        step,
+        vec!["bash".into(), "-c".into(), command.into()],
+        command.into(),
+        format!("$ {command}\nerror: {error}\n"),
+        started,
+        error,
+        opts,
+    )
+}
+
+/// The one-line verdict printed for a step's record.
+fn summarize(step: &PocStep, assertion: Option<&VerifyAssertion>) -> String {
+    assertion.map_or_else(
+        || format!("{}: no assertion", step.id),
+        |assertion| {
+            format!(
+                "{}: {} ({})",
+                step.id,
+                if assertion.passed { "pass" } else { "fail" },
+                assertion.kind
+            )
+        },
+    )
+}
+
+/// A step that never produced output: the command is recorded, the assertion
+/// runs against the error, and the summary names the failure.
+fn failed_execution(
+    step: &PocStep,
+    argv: Vec<String>,
+    command: String,
+    output: String,
+    started: DateTime<Utc>,
+    error: String,
+    opts: &ReplayOptions,
+) -> StepExecution {
     let finished = Utc::now();
     let duration_ms = (finished - started).num_milliseconds().max(0) as u64;
     let assertion = assertion_for(
@@ -915,7 +942,7 @@ fn shell_failure(
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
-            argv: vec!["bash".into(), "-c".into(), command.into()],
+            argv,
             exit_code: None,
             stdout_excerpt: String::new(),
             stderr_excerpt: String::new(),
@@ -926,7 +953,7 @@ fn shell_failure(
         }),
         record: Some(StepRecord {
             step_id: step.id.clone(),
-            command: command.into(),
+            command,
             target: opts.target.clone(),
             started,
             finished,
@@ -935,7 +962,7 @@ fn shell_failure(
             timed_out: false,
             cancelled: false,
             is_error: true,
-            output: format!("$ {command}\nerror: {error}\n"),
+            output,
             summary: format!("{}: error", step.id),
         }),
         assertion,
@@ -1134,17 +1161,7 @@ async fn execute_http(
         &opts.run_dir,
         error.as_deref(),
     );
-    let summary = assertion
-        .as_ref()
-        .map(|assertion| {
-            format!(
-                "{}: {} ({})",
-                step.id,
-                if assertion.passed { "pass" } else { "fail" },
-                assertion.kind
-            )
-        })
-        .unwrap_or_else(|| format!("{}: no assertion", step.id));
+    let summary = summarize(step, assertion.as_ref());
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
@@ -1184,46 +1201,15 @@ fn http_failure(
     error: String,
     opts: &ReplayOptions,
 ) -> StepExecution {
-    let finished = Utc::now();
-    let duration_ms = (finished - started).num_milliseconds().max(0) as u64;
-    let assertion = assertion_for(
+    failed_execution(
         step,
-        None,
-        None,
-        None,
-        "",
-        &opts.run_dir,
-        Some(error.as_str()),
-    );
-    StepExecution {
-        command: Some(VerifyCommand {
-            step_id: step.id.clone(),
-            argv: vec![method.into(), url.into()],
-            exit_code: None,
-            stdout_excerpt: String::new(),
-            stderr_excerpt: String::new(),
-            duration_ms,
-            timed_out: false,
-            cancelled: false,
-            error: Some(error.clone()),
-        }),
-        record: Some(StepRecord {
-            step_id: step.id.clone(),
-            command: format!("{method} {url}"),
-            target: opts.target.clone(),
-            started,
-            finished,
-            duration_ms,
-            exit_code: None,
-            timed_out: false,
-            cancelled: false,
-            is_error: true,
-            output: format!("> {method} {url}\nerror: {error}\n"),
-            summary: format!("{}: error", step.id),
-        }),
-        assertion,
-        error: Some(error),
-    }
+        vec![method.into(), url.into()],
+        format!("{method} {url}"),
+        format!("> {method} {url}\nerror: {error}\n"),
+        started,
+        error,
+        opts,
+    )
 }
 
 fn append_stream(output: &mut String, label: &str, text: &str) {
@@ -1409,14 +1395,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn step(id: &str, expect: Option<PocExpect>) -> PocStep {
+    fn step(id: &str, expect: Option<PocExpect>, cwd: Option<&str>) -> PocStep {
         PocStep {
             id: id.into(),
             kind: PocStepKind::Exploit,
             summary: String::new(),
             action: PocAction::Shell {
                 cmd: "true".into(),
-                cwd: None,
+                cwd: cwd.map(str::to_string),
             },
             expect,
         }
@@ -1426,9 +1412,9 @@ mod tests {
     fn confidence_floor() {
         assert_eq!(compute_confidence(None, &[]), None);
         assert_eq!(compute_confidence(Some(0.3), &[]), Some(0.3));
-        let bare = vec![step("a", None)];
+        let bare = vec![step("a", None, None)];
         assert_eq!(compute_confidence(Some(0.2), &bare), Some(0.6));
-        let asserted = vec![step("a", Some(PocExpect::ExitZero))];
+        let asserted = vec![step("a", Some(PocExpect::ExitZero), None)];
         assert_eq!(compute_confidence(Some(0.2), &asserted), Some(0.8));
         assert_eq!(compute_confidence(Some(0.95), &asserted), Some(0.95));
         assert_eq!(compute_confidence(None, &asserted), Some(0.8));
@@ -1467,49 +1453,30 @@ mod tests {
 
     #[test]
     fn validation_rejects_unsafe_shapes() {
-        let no_expect = vec![step("a", None)];
+        let no_expect = vec![step("a", None, None)];
         assert!(
             validate_steps(&no_expect)
                 .unwrap_err()
                 .contains("no expect")
         );
 
-        let absolute = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: Some("/tmp".into()),
-            },
-            expect: Some(PocExpect::ExitZero),
-        }];
+        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some("/tmp"))];
         assert!(validate_steps(&absolute).unwrap_err().contains("absolute"));
 
-        let escape = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: None,
-            },
-            expect: Some(PocExpect::FileExists {
+        let escape = vec![step(
+            "a",
+            Some(PocExpect::FileExists {
                 path: "../secret".into(),
             }),
-        }];
+            None,
+        )];
         assert!(validate_steps(&escape).unwrap_err().contains("escapes"));
 
-        let mismatch = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: None,
-            },
-            expect: Some(PocExpect::HttpStatus { status: vec![200] }),
-        }];
+        let mismatch = vec![step(
+            "a",
+            Some(PocExpect::HttpStatus { status: vec![200] }),
+            None,
+        )];
         assert!(
             validate_steps(&mismatch)
                 .unwrap_err()
@@ -1537,7 +1504,7 @@ mod tests {
             target: "local".into(),
         };
         let ok = vec![
-            step("write", Some(PocExpect::ExitZero)),
+            step("write", Some(PocExpect::ExitZero), None),
             PocStep {
                 id: "probe".into(),
                 kind: PocStepKind::Verify,

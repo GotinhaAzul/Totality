@@ -112,11 +112,9 @@ impl DetectTool {
         }
 
         let session_id = ctx.session.lock().ok().map(|session| session.id.clone());
-        let mut state = match ctx.security.lock() {
+        let mut state = match crate::tools::lock_security(ctx) {
             Ok(state) => state,
-            Err(_) => {
-                return ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot");
-            }
+            Err(err) => return err,
         };
         let engagement = match state.ensure_engagement(&ctx.paths) {
             Ok(engagement) => engagement,
@@ -349,7 +347,7 @@ mod tests {
         assert!(result.content.contains("1 hit"), "{}", result.content);
         assert!(result.content.contains("evil-curl"), "{}", result.content);
 
-        let mut state = ctx.security.lock().unwrap();
+        let mut state = ctx.services.security.lock().unwrap();
         let engagement = state.ensure_engagement(&ctx.paths).unwrap();
         assert_eq!(engagement.evidence.list().len(), 1);
         assert_eq!(engagement.findings.len(), 1);
