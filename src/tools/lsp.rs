@@ -1607,6 +1607,23 @@ impl LspClient {
         }
     }
 
+    /// Read one message within `remaining`; `None` means the read timed out.
+    /// A closed or broken pipe marks the server dead.
+    async fn read_before(&mut self, remaining: Duration) -> Result<Option<Value>, RpcFailure> {
+        match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
+            Ok(Ok(Some(message))) => Ok(Some(message)),
+            Ok(Ok(None)) => {
+                self.dead = true;
+                Err(RpcFailure::Closed)
+            }
+            Ok(Err(error)) => {
+                self.dead = true;
+                Err(RpcFailure::Error(format!("read failed: {error}")))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Read and dispatch messages until a JSON-RPC response arrives. Server
     /// notifications are stored (diagnostics) or ignored; server requests get
     /// minimal replies.
@@ -1616,19 +1633,9 @@ impl LspClient {
             if remaining.is_zero() {
                 return Err(RpcFailure::Timeout);
             }
-            let message =
-                match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
-                    Ok(Ok(Some(message))) => message,
-                    Ok(Ok(None)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Closed);
-                    }
-                    Ok(Err(error)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Error(format!("read failed: {error}")));
-                    }
-                    Err(_) => return Err(RpcFailure::Timeout),
-                };
+            let Some(message) = self.read_before(remaining).await? else {
+                return Err(RpcFailure::Timeout);
+            };
 
             if let Some(method) = message.get("method").and_then(Value::as_str) {
                 if method == "textDocument/publishDiagnostics" {
@@ -1692,19 +1699,9 @@ impl LspClient {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            let message =
-                match tokio::time::timeout(remaining, read_message(&mut self.stdout)).await {
-                    Ok(Ok(Some(message))) => message,
-                    Ok(Ok(None)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Closed);
-                    }
-                    Ok(Err(error)) => {
-                        self.dead = true;
-                        return Err(RpcFailure::Error(format!("read failed: {error}")));
-                    }
-                    Err(_) => return Ok(false),
-                };
+            let Some(message) = self.read_before(remaining).await? else {
+                return Ok(false);
+            };
 
             if let Some(method) = message.get("method").and_then(Value::as_str) {
                 if method == "textDocument/publishDiagnostics" {
