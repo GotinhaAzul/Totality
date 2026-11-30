@@ -357,6 +357,16 @@ pub(crate) async fn run_edit(
     }
 }
 
+/// The next walked entry that is a file, skipping walk errors and
+/// directories.
+pub(crate) fn file_entry(
+    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+) -> Option<ignore::DirEntry> {
+    let entry = entry.ok()?;
+    entry.file_type().filter(|kind| kind.is_file())?;
+    Some(entry)
+}
+
 /// The parenthetical notes an edit reports: how the anchor was located and
 /// which formatter touched the file.
 pub(crate) fn edit_notes(located: Option<&str>, formatted_by: Option<&str>) -> String {

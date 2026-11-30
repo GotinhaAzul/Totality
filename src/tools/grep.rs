@@ -218,17 +218,9 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     truncated = true;
                     break;
                 }
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_) => continue,
-                };
-                let is_file = entry
-                    .file_type()
-                    .map(|file_type| file_type.is_file())
-                    .unwrap_or(false);
-                if !is_file {
+                let Some(entry) = crate::tools::file_entry(entry) else {
                     continue;
-                }
+                };
                 let path = entry.path();
                 if let Some(matcher) = &matcher {
                     let rel_root = path.strip_prefix(&root).unwrap_or(path);
