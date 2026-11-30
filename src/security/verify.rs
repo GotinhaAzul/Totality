@@ -1395,14 +1395,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn step(id: &str, expect: Option<PocExpect>) -> PocStep {
+    fn step(id: &str, expect: Option<PocExpect>, cwd: Option<&str>) -> PocStep {
         PocStep {
             id: id.into(),
             kind: PocStepKind::Exploit,
             summary: String::new(),
             action: PocAction::Shell {
                 cmd: "true".into(),
-                cwd: None,
+                cwd: cwd.map(str::to_string),
             },
             expect,
         }
@@ -1412,9 +1412,9 @@ mod tests {
     fn confidence_floor() {
         assert_eq!(compute_confidence(None, &[]), None);
         assert_eq!(compute_confidence(Some(0.3), &[]), Some(0.3));
-        let bare = vec![step("a", None)];
+        let bare = vec![step("a", None, None)];
         assert_eq!(compute_confidence(Some(0.2), &bare), Some(0.6));
-        let asserted = vec![step("a", Some(PocExpect::ExitZero))];
+        let asserted = vec![step("a", Some(PocExpect::ExitZero), None)];
         assert_eq!(compute_confidence(Some(0.2), &asserted), Some(0.8));
         assert_eq!(compute_confidence(Some(0.95), &asserted), Some(0.95));
         assert_eq!(compute_confidence(None, &asserted), Some(0.8));
@@ -1453,49 +1453,30 @@ mod tests {
 
     #[test]
     fn validation_rejects_unsafe_shapes() {
-        let no_expect = vec![step("a", None)];
+        let no_expect = vec![step("a", None, None)];
         assert!(
             validate_steps(&no_expect)
                 .unwrap_err()
                 .contains("no expect")
         );
 
-        let absolute = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: Some("/tmp".into()),
-            },
-            expect: Some(PocExpect::ExitZero),
-        }];
+        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some("/tmp"))];
         assert!(validate_steps(&absolute).unwrap_err().contains("absolute"));
 
-        let escape = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: None,
-            },
-            expect: Some(PocExpect::FileExists {
+        let escape = vec![step(
+            "a",
+            Some(PocExpect::FileExists {
                 path: "../secret".into(),
             }),
-        }];
+            None,
+        )];
         assert!(validate_steps(&escape).unwrap_err().contains("escapes"));
 
-        let mismatch = vec![PocStep {
-            id: "a".into(),
-            kind: PocStepKind::Exploit,
-            summary: String::new(),
-            action: PocAction::Shell {
-                cmd: "true".into(),
-                cwd: None,
-            },
-            expect: Some(PocExpect::HttpStatus { status: vec![200] }),
-        }];
+        let mismatch = vec![step(
+            "a",
+            Some(PocExpect::HttpStatus { status: vec![200] }),
+            None,
+        )];
         assert!(
             validate_steps(&mismatch)
                 .unwrap_err()
@@ -1523,7 +1504,7 @@ mod tests {
             target: "local".into(),
         };
         let ok = vec![
-            step("write", Some(PocExpect::ExitZero)),
+            step("write", Some(PocExpect::ExitZero), None),
             PocStep {
                 id: "probe".into(),
                 kind: PocStepKind::Verify,
