@@ -55,20 +55,7 @@ fn draw_scene(width: u16, height: u16, header: HeaderData, theme: Theme) -> Term
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| {
-            let scene = render::Scene {
-                header: header.clone(),
-                transcript: &transcript,
-                input: &input,
-                debug_lines: Vec::new(),
-                footer: footer.clone(),
-                completions: Vec::new(),
-                completion_index: 0,
-                completion_title: "",
-                modal: None,
-                activity: None,
-                plan: Vec::new(),
-                busy: false,
-            };
+            let scene = render::Scene::bare(header.clone(), &transcript, &input, footer.clone());
             render::draw(frame, &scene, &theme);
         })
         .unwrap();
