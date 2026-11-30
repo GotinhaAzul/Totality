@@ -37,6 +37,20 @@ use crate::tools::{ToolContext, ToolResult};
 /// alone: they are reported, and they keep the old objects reachable.
 const SCOPE: &[&str] = &["refs/heads", "refs/tags"];
 
+/// `git log` arguments for the newest branch or tag commit touching `paths`.
+fn log_args(paths: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "log".to_string(),
+        "--format=%H".into(),
+        "-n".into(),
+        "1".into(),
+    ];
+    args.extend(SCOPE.iter().map(|scope| format!("--glob={scope}/*")));
+    args.push("--".into());
+    args.extend(paths.iter().map(|path| literal(path)));
+    args
+}
+
 /// Field and record separators. `git log` spells them `%x1f`/`%x1e`;
 /// `for-each-ref` spells them `%1f`/`%1e`.
 const FIELD: &str = "%x1f";
@@ -261,15 +275,7 @@ fn preflight(cwd: &Path, paths: &[String]) -> Result<(), ToolResult> {
             ),
         ));
     }
-    let mut args = vec![
-        "log".to_string(),
-        "--format=%H".into(),
-        "-n".into(),
-        "1".into(),
-    ];
-    args.extend(SCOPE.iter().map(|scope| format!("--glob={scope}/*")));
-    args.push("--".into());
-    args.extend(paths.iter().map(|path| literal(path)));
+    let args = log_args(paths);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let found = git(cwd, &args);
     if found.ok && found.stdout.trim().is_empty() {
@@ -642,15 +648,7 @@ fn verify(cwd: &Path, before: &BTreeMap<String, RefState>, paths: &[String]) -> 
             ));
         }
     }
-    let mut args = vec![
-        "log".to_string(),
-        "--format=%H".into(),
-        "-n".into(),
-        "1".into(),
-    ];
-    args.extend(SCOPE.iter().map(|scope| format!("--glob={scope}/*")));
-    args.push("--".into());
-    args.extend(paths.iter().map(|path| literal(path)));
+    let args = log_args(paths);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let left = git(cwd, &args);
     if !left.ok {
