@@ -852,17 +852,7 @@ async fn execute_shell(
         &opts.run_dir,
         error.as_deref(),
     );
-    let summary = assertion
-        .as_ref()
-        .map(|assertion| {
-            format!(
-                "{}: {} ({})",
-                step.id,
-                if assertion.passed { "pass" } else { "fail" },
-                assertion.kind
-            )
-        })
-        .unwrap_or_else(|| format!("{}: no assertion", step.id));
+    let summary = summarize(step, assertion.as_ref());
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
@@ -901,6 +891,43 @@ fn shell_failure(
     error: String,
     opts: &ReplayOptions,
 ) -> StepExecution {
+    failed_execution(
+        step,
+        vec!["bash".into(), "-c".into(), command.into()],
+        command.into(),
+        format!("$ {command}\nerror: {error}\n"),
+        started,
+        error,
+        opts,
+    )
+}
+
+/// The one-line verdict printed for a step's record.
+fn summarize(step: &PocStep, assertion: Option<&VerifyAssertion>) -> String {
+    assertion.map_or_else(
+        || format!("{}: no assertion", step.id),
+        |assertion| {
+            format!(
+                "{}: {} ({})",
+                step.id,
+                if assertion.passed { "pass" } else { "fail" },
+                assertion.kind
+            )
+        },
+    )
+}
+
+/// A step that never produced output: the command is recorded, the assertion
+/// runs against the error, and the summary names the failure.
+fn failed_execution(
+    step: &PocStep,
+    argv: Vec<String>,
+    command: String,
+    output: String,
+    started: DateTime<Utc>,
+    error: String,
+    opts: &ReplayOptions,
+) -> StepExecution {
     let finished = Utc::now();
     let duration_ms = (finished - started).num_milliseconds().max(0) as u64;
     let assertion = assertion_for(
@@ -915,7 +942,7 @@ fn shell_failure(
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
-            argv: vec!["bash".into(), "-c".into(), command.into()],
+            argv,
             exit_code: None,
             stdout_excerpt: String::new(),
             stderr_excerpt: String::new(),
@@ -926,7 +953,7 @@ fn shell_failure(
         }),
         record: Some(StepRecord {
             step_id: step.id.clone(),
-            command: command.into(),
+            command,
             target: opts.target.clone(),
             started,
             finished,
@@ -935,7 +962,7 @@ fn shell_failure(
             timed_out: false,
             cancelled: false,
             is_error: true,
-            output: format!("$ {command}\nerror: {error}\n"),
+            output,
             summary: format!("{}: error", step.id),
         }),
         assertion,
@@ -1134,17 +1161,7 @@ async fn execute_http(
         &opts.run_dir,
         error.as_deref(),
     );
-    let summary = assertion
-        .as_ref()
-        .map(|assertion| {
-            format!(
-                "{}: {} ({})",
-                step.id,
-                if assertion.passed { "pass" } else { "fail" },
-                assertion.kind
-            )
-        })
-        .unwrap_or_else(|| format!("{}: no assertion", step.id));
+    let summary = summarize(step, assertion.as_ref());
     StepExecution {
         command: Some(VerifyCommand {
             step_id: step.id.clone(),
@@ -1184,46 +1201,15 @@ fn http_failure(
     error: String,
     opts: &ReplayOptions,
 ) -> StepExecution {
-    let finished = Utc::now();
-    let duration_ms = (finished - started).num_milliseconds().max(0) as u64;
-    let assertion = assertion_for(
+    failed_execution(
         step,
-        None,
-        None,
-        None,
-        "",
-        &opts.run_dir,
-        Some(error.as_str()),
-    );
-    StepExecution {
-        command: Some(VerifyCommand {
-            step_id: step.id.clone(),
-            argv: vec![method.into(), url.into()],
-            exit_code: None,
-            stdout_excerpt: String::new(),
-            stderr_excerpt: String::new(),
-            duration_ms,
-            timed_out: false,
-            cancelled: false,
-            error: Some(error.clone()),
-        }),
-        record: Some(StepRecord {
-            step_id: step.id.clone(),
-            command: format!("{method} {url}"),
-            target: opts.target.clone(),
-            started,
-            finished,
-            duration_ms,
-            exit_code: None,
-            timed_out: false,
-            cancelled: false,
-            is_error: true,
-            output: format!("> {method} {url}\nerror: {error}\n"),
-            summary: format!("{}: error", step.id),
-        }),
-        assertion,
-        error: Some(error),
-    }
+        vec![method.into(), url.into()],
+        format!("{method} {url}"),
+        format!("> {method} {url}\nerror: {error}\n"),
+        started,
+        error,
+        opts,
+    )
 }
 
 fn append_stream(output: &mut String, label: &str, text: &str) {
