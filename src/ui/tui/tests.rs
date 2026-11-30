@@ -290,7 +290,7 @@ async fn switching_models_reprobes_the_context_window() {
     assert!(app.jobs.switching.is_none());
     assert_eq!(app.header.model, "big");
     assert_eq!(app.header.window, 131072);
-    assert_eq!(app.core().unwrap().budget.context_window, 131072);
+    assert_eq!(app.core().unwrap().model.budget.context_window, 131072);
 
     // An explicit value is clamped to what the server allocated.
     let mut pinned = app.config.clone();
@@ -298,7 +298,7 @@ async fn switching_models_reprobes_the_context_window() {
     pinned.model.model = "small".into();
     app.rebuild_core_with(pinned).await.unwrap();
     assert_eq!(app.header.window, 8192);
-    assert_eq!(app.core().unwrap().budget.context_window, 8192);
+    assert_eq!(app.core().unwrap().model.budget.context_window, 8192);
 }
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -1169,7 +1169,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     app.settle().await;
     assert_eq!(app.header.model, "beta");
     assert_eq!(
-        app.core().expect("core").model_profile.min_p,
+        app.core().expect("core").model.model_profile.min_p,
         Some(0.05),
         "qwen-coding is applied to the switched session"
     );
@@ -1192,6 +1192,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
 fn tool_names(app: &App) -> Vec<&'static str> {
     app.core()
         .unwrap()
+        .surface
         .tools
         .iter()
         .map(|tool| tool.name())

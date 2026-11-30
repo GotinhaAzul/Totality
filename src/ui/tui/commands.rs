@@ -165,7 +165,7 @@ impl App {
             return;
         };
         let current = if core.logged_in() {
-            core.provider.model().to_string()
+            core.model.provider.model().to_string()
         } else {
             String::new()
         };
@@ -233,7 +233,7 @@ impl App {
     pub(super) async fn switch_model_with(&mut self, name: &str, preset: Option<&str>) {
         if self
             .core()
-            .is_some_and(|core| core.logged_in() && core.provider.model() == name)
+            .is_some_and(|core| core.logged_in() && core.model.provider.model() == name)
             && preset.is_none()
         {
             self.set_notice(format!("model: {name} (unchanged)"), Role::Muted);
@@ -745,7 +745,7 @@ impl App {
             runtime.core = core.clone();
         }
         self.config = core.config.clone();
-        self.header.model = core.provider.model().to_string();
+        self.header.model = core.model.provider.model().to_string();
         self.header.logged_in = core.logged_in();
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
@@ -1038,7 +1038,7 @@ impl App {
         self.set_notice(
             format!(
                 "init: {} is drafting AGENTS.md and verify steps (no tools; nothing runs) · Esc cancels",
-                core.provider.model()
+                core.model.provider.model()
             ),
             Role::Muted,
         );
@@ -1166,7 +1166,7 @@ impl App {
                 self.set_notice(
                     format!(
                         "bonk: {} is turning {pending} bonk(s) into rules (fresh context, no tools) · Esc cancels",
-                        core.provider.model()
+                        core.model.provider.model()
                     ),
                     Role::Muted,
                 );
@@ -1399,7 +1399,7 @@ impl App {
                 Ok(session) => session,
                 Err(poison) => poison.into_inner(),
             };
-            let budget = context::compact::summary_budget(&runtime.core.budget);
+            let budget = context::compact::summary_budget(&runtime.core.model.budget);
             let summary = context::build_summary(&session, findings.as_ref(), budget);
             let result = session
                 .append(EntryKind::Compaction(CompactionData {
@@ -1428,6 +1428,7 @@ impl App {
         };
         let items: Vec<ToolItem> = runtime
             .core
+            .surface
             .tools
             .iter()
             .map(|tool| ToolItem {
@@ -1502,12 +1503,17 @@ impl App {
             return;
         };
         let skills = SkillIndex::load(&runtime.core.paths, self.config.trust);
-        let advertised = skills.advertised_for(&crate::tools::active_packs(&runtime.core.tools));
+        let advertised =
+            skills.advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools));
         if name.is_empty() {
-            let items = skill_choices(&runtime.core.paths, self.config.trust, &runtime.core.tools)
-                .into_iter()
-                .map(|(name, description)| PickItem::run("skill", name, description))
-                .collect();
+            let items = skill_choices(
+                &runtime.core.paths,
+                self.config.trust,
+                &runtime.core.surface.tools,
+            )
+            .into_iter()
+            .map(|(name, description)| PickItem::run("skill", name, description))
+            .collect();
             let picker = PickerModal::new("skill", "Skills · appends instructions", items, "");
             self.open_picker(picker, "no skills are available in this profile");
             return;
@@ -1734,7 +1740,7 @@ impl App {
             return;
         };
         let paths = runtime.core.paths.clone();
-        let security = runtime.core.security.clone();
+        let security = runtime.core.services.security.clone();
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.is_empty() {
             let fill = |label: &str, description: &str, text: &str| PickItem {
@@ -2068,8 +2074,8 @@ impl App {
         }
         self.config = core.config.clone();
         self.options.trust = true;
-        self.options.skills =
-            SkillIndex::load(&paths, true).advertised_for(&crate::tools::active_packs(&core.tools));
+        self.options.skills = SkillIndex::load(&paths, true)
+            .advertised_for(&crate::tools::active_packs(&core.surface.tools));
         self.header.trust = true;
         // A trusted project may bring its own .harness/verify.toml.
         self.header.profile = self.config.profile_name().to_string();
@@ -2199,7 +2205,7 @@ impl App {
         let config = self.config.clone();
         let paths = runtime.core.paths.clone();
         let path_jail = runtime.core.path_jail;
-        let engagement = match runtime.core.security.lock() {
+        let engagement = match runtime.core.services.security.lock() {
             Ok(security) => Some(security.engagement_name.clone()),
             Err(poison) => Some(poison.into_inner().engagement_name.clone()),
         };

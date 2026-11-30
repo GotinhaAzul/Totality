@@ -298,7 +298,12 @@ async fn run_settle_check(
     name: &str,
     caps: context::ResultCaps,
 ) -> Option<SettleCheck> {
-    let tool = core.tools.iter().find(|tool| tool.name() == name)?.clone();
+    let tool = core
+        .surface
+        .tools
+        .iter()
+        .find(|tool| tool.name() == name)?
+        .clone();
     let args = json!({});
     let call = ToolCall {
         id: format!("harness_{name}"),

@@ -163,7 +163,7 @@ async fn run_turn_inner(
     }
 
     let _ = tx.send(AgentEvent::TurnStarted {
-        model: core.provider.model().to_string(),
+        model: core.model.provider.model().to_string(),
         profile: core.config.profile_name().to_string(),
         tool_mode: core.tool_mode_label().unwrap_or_default(),
     });
@@ -192,9 +192,9 @@ async fn run_turn_inner(
     }
     if let Some(notice) = &turn.notice {
         let _ = tx.send(AgentEvent::Notice(notice.clone()));
-    } else if let Some(notice) = &core.window_notice {
+    } else if let Some(notice) = &core.window.window_notice {
         let tx = tx.clone();
-        core.window_notice_sent.call_once(|| {
+        core.window.window_notice_sent.call_once(|| {
             let _ = tx.send(AgentEvent::Notice(notice.clone()));
         });
     }
@@ -265,7 +265,7 @@ pub(crate) fn hook_env(core: &Core) -> crate::hooks::HookEnv<'_> {
             .lock()
             .map(|session| session.id.clone())
             .unwrap_or_default(),
-        model: core.provider.model().to_string(),
+        model: core.model.provider.model().to_string(),
         profile: core.config.profile_name().to_string(),
     };
     crate::hooks::HookEnv {
@@ -301,12 +301,13 @@ fn configured_window(core: &Core) -> Option<u32> {
 /// was deferred or the window is still a guess, probe now, after the server is
 /// up, and re-measure the static prompt with the calibrated tokenizer ratio.
 async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext {
-    let mut budget = core.budget.clone();
+    let mut budget = core.model.budget.clone();
     let (effective, source) = core.effective_window();
     if effective > 0 && effective != budget.context_window {
-        budget = budget.resized_to(effective, core.budget.max_output_tokens);
+        budget = budget.resized_to(effective, core.model.budget.max_output_tokens);
     }
     let known_window = core
+        .window
         .server_window
         .load(std::sync::atomic::Ordering::Relaxed);
     if known_window > 0 && known_window < budget.context_window {
@@ -314,15 +315,15 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     }
     let refresh = startup_pending || !source.is_reliable();
     let mut window_guessed = !source.is_reliable();
-    let mut static_prompt = core.static_prompt;
-    let mut tool_specs_cost = core.tool_specs_cost;
-    let mut tokenize = core.tokenize;
+    let mut static_prompt = core.model.static_prompt;
+    let mut tool_specs_cost = core.surface.tool_specs_cost;
+    let mut tokenize = core.model.tokenize;
     let mut notice = None;
     if refresh {
         let configured = configured_window(core);
         let truth = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            crate::provider::probe::probe_context_truth(core.provider.as_ref()),
+            crate::provider::probe::probe_context_truth(core.model.provider.as_ref()),
         )
         .await
         .ok()
@@ -333,17 +334,17 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
                 .map(|configured| configured.min(truth.effective))
                 .unwrap_or(truth.effective);
             if window > 0 {
-                budget = budget.resized_to(window, core.budget.max_output_tokens);
+                budget = budget.resized_to(window, core.model.budget.max_output_tokens);
                 window_guessed = false;
                 core.remember_window(window);
-                if core.window_notice.is_none() {
+                if core.window.window_notice.is_none() {
                     notice = crate::app::window_notice(Some(&truth), configured);
                 }
             }
         }
         let sampled = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            crate::provider::probe::token_count(core.provider.as_ref(), &core.system_prompt),
+            crate::provider::probe::token_count(core.model.provider.as_ref(), &core.system_prompt),
         )
         .await
         .ok()
@@ -358,10 +359,10 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
             }
             // A deferred startup may have learned `/tokenize` after the core
             // was built; measure the fixed tool cost once here.
-            if !core.tool_specs_json.is_empty() {
+            if !core.surface.tool_specs_json.is_empty() {
                 tool_specs_cost = crate::app::measure_tool_specs(
-                    core.provider.as_ref(),
-                    &core.tool_specs_json,
+                    core.model.provider.as_ref(),
+                    &core.surface.tool_specs_json,
                     tool_specs_cost,
                 )
                 .await;
@@ -568,6 +569,14 @@ mod tests {
         let tool_specs_cost = ToolSpecCost::from_json(&tool_specs_json, &budget);
         let static_prompt =
             crate::app::measure_static_prompt(&budget, &system_prompt, tool_specs_cost, Some(""));
+        let services = crate::tools::Services {
+            lsp: registry.lsp(),
+            bg: Arc::new(Mutex::new(BgRegistry::new())),
+            sandbox: None,
+            vision: Default::default(),
+            reads: Arc::new(Mutex::new(ReadTracker::default())),
+            security: Arc::new(Mutex::new(SecurityState::default())),
+        };
         Core {
             approver: None,
             reviewer: Default::default(),
@@ -578,44 +587,46 @@ mod tests {
             steering: Default::default(),
             config,
             paths: paths.clone(),
-            provider: Arc::new(ProbeProvider {
-                endpoint,
-                client: reqwest::Client::new(),
-            }),
-            registry,
-            tools,
-            tool_specs,
-            tool_specs_json,
-            tool_specs_cost,
+            surface: crate::agent::ToolSurface {
+                registry,
+                tools,
+                tool_specs,
+                tool_specs_json,
+                tool_specs_cost,
+            },
             session,
             artifacts,
-            reads: Arc::new(Mutex::new(ReadTracker::default())),
-            bg: Arc::new(Mutex::new(BgRegistry::new())),
-            security: Arc::new(Mutex::new(SecurityState::default())),
+            services,
             provenance: Default::default(),
-            sandbox: None,
-            budget,
-            static_prompt,
-            tokenize: false,
+            model: crate::agent::Model {
+                provider: Arc::new(ProbeProvider {
+                    endpoint,
+                    client: reqwest::Client::new(),
+                }),
+                model_profile: ModelProfile::default(),
+                engine: crate::provider::Engine::Generic,
+                structured: None,
+                tool_probe: None,
+                tokenize: false,
+                budget,
+                static_prompt,
+            },
             limits: RunLimits::from(&BudgetConfig::default()),
             system_prompt,
             repo_brief: String::new(),
-            model_profile: ModelProfile::default(),
-            vision: Default::default(),
-            tool_probe: None,
-            engine: crate::provider::Engine::Generic,
-            structured: None,
             cancel: CancellationToken::new(),
             tool_timeout: std::time::Duration::from_secs(10),
             path_jail: false,
-            server_window: Default::default(),
-            usage_check: Default::default(),
-            window_source: WindowSource::Default,
-            window_truth: None,
-            window_notice: None,
-            window_notice_sent: std::sync::Once::new(),
-            detected_window: Default::default(),
-            window_cache: Default::default(),
+            window: crate::agent::ContextWindow {
+                server_window: Default::default(),
+                usage_check: Default::default(),
+                window_source: WindowSource::Default,
+                window_truth: None,
+                window_notice: None,
+                window_notice_sent: std::sync::Once::new(),
+                detected_window: Default::default(),
+                window_cache: Default::default(),
+            },
             mcp: Default::default(),
             startup: None,
         }
@@ -626,9 +637,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = probe_server().await;
         let core = probe_core(dir.path(), endpoint);
-        assert_eq!(core.budget.context_window, 32_768);
-        assert!(!core.tokenize);
-        assert_eq!(core.budget.chars_per_token, DEFAULT_CHARS_PER_TOKEN);
+        assert_eq!(core.model.budget.context_window, 32_768);
+        assert!(!core.model.tokenize);
+        assert_eq!(core.model.budget.chars_per_token, DEFAULT_CHARS_PER_TOKEN);
 
         let turn = prepare_turn_context(&core, true).await;
         assert_eq!(turn.budget.context_window, 4096);
@@ -642,7 +653,8 @@ mod tests {
             "tokenizer calibration did not run"
         );
         assert_eq!(
-            core.detected_window
+            core.window
+                .detected_window
                 .load(std::sync::atomic::Ordering::Relaxed),
             4096
         );
@@ -656,6 +668,6 @@ mod tests {
                 Some(core.repo_brief.as_str())
             )
         );
-        assert_ne!(turn.static_prompt, core.static_prompt);
+        assert_ne!(turn.static_prompt, core.model.static_prompt);
     }
 }

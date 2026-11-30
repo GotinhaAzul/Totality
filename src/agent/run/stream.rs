@@ -141,7 +141,8 @@ impl super::turn::TurnState<'_> {
                     && window < self.budget.context_window
                 {
                     core.remember_window(window);
-                    core.server_window
+                    core.window
+                        .server_window
                         .store(window, std::sync::atomic::Ordering::Relaxed);
                     self.budget = self.budget.shrunk_to(window);
                     self.window_probe_pending = false;
@@ -247,13 +248,14 @@ impl super::turn::TurnState<'_> {
             self.window_probe_pending = false;
             if let Some(window) = detect_served_window(core.as_ref()).await {
                 let known = core
+                    .window
                     .server_window
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let window = if known > 0 { window.min(known) } else { window };
                 core.remember_window(window);
                 self.budget = self
                     .budget
-                    .resized_to(window, core.budget.max_output_tokens);
+                    .resized_to(window, core.model.budget.max_output_tokens);
                 let _ = self.tx.send(AgentEvent::WindowDetected {
                     window,
                     source: "llama.cpp after the first reply".into(),
@@ -281,7 +283,7 @@ impl super::turn::TurnState<'_> {
                     } else {
                         exact_prompt_tokens(core.as_ref(), assembled).await
                     };
-                    let mut check = core.usage_check.lock().expect("usage check lock");
+                    let mut check = core.window.usage_check.lock().expect("usage check lock");
                     let verdict = judge_truncation(
                         signal,
                         assistant.usage.as_ref(),
@@ -302,7 +304,7 @@ impl super::turn::TurnState<'_> {
                         TruncationVerdict::UsageUnreliable(message) => {
                             // `tot doctor` reports what the session observed.
                             let key = crate::provider::probe::tool_probe_key(
-                                core.provider.as_ref(),
+                                core.model.provider.as_ref(),
                                 None,
                             );
                             if let Err(error) = crate::doctor::store_usage_mismatch(
@@ -328,7 +330,7 @@ impl super::turn::TurnState<'_> {
                     }
                 }
                 None => {
-                    if let Ok(mut check) = core.usage_check.lock() {
+                    if let Ok(mut check) = core.window.usage_check.lock() {
                         check.shortfall_streak = 0;
                     }
                     None
@@ -340,7 +342,8 @@ impl super::turn::TurnState<'_> {
         if let Some(limit) = signal.limit
             && limit < self.budget.context_window
         {
-            core.server_window
+            core.window
+                .server_window
                 .store(limit, std::sync::atomic::Ordering::Relaxed);
             core.remember_window(limit);
             self.budget = self.budget.shrunk_to(limit);
@@ -461,8 +464,12 @@ impl super::turn::TurnState<'_> {
             && recovery.length_stop
             && !self.progress.thinking_retry_used
             && !self.force_thinking_off
-            && !core.model_profile.thinking_off(!core.tool_specs.is_empty())
+            && !core
+                .model
+                .model_profile
+                .thinking_off(!core.surface.tool_specs.is_empty())
             && core
+                .model
                 .model_profile
                 .request_extra_body_thinking_off()
                 .is_some()
@@ -559,7 +566,7 @@ impl super::turn::TurnState<'_> {
 async fn detect_served_window(core: &Core) -> Option<u32> {
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        crate::provider::probe::served_window(core.provider.as_ref()),
+        crate::provider::probe::served_window(core.model.provider.as_ref()),
     )
     .await
     .ok()
@@ -900,15 +907,16 @@ pub(super) async fn stream_assistant(
     }
     let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
     let child = cancel.child_token();
-    let provider = core.provider.clone();
+    let provider = core.model.provider.clone();
     let task = tokio::spawn(async move {
         provider.chat_stream(request, etx, child).await;
     });
     let mut accum = StreamAccum::new();
-    accum.strip_reasoning = core.model_profile.strip_reasoning();
+    accum.strip_reasoning = core.model.model_profile.strip_reasoning();
     let mut failure: Option<ProviderError> = None;
     // An endpoint whose usage report proved wrong teaches nothing.
     let calibrate = !core
+        .window
         .usage_check
         .lock()
         .map(|check| check.unreliable)
@@ -1142,10 +1150,10 @@ fn recover_output(
         .as_ref()
         .is_some_and(|calls| !calls.is_empty());
     if !has_native
-        && core.model_profile.tool_mode != crate::config::ToolMode::Native
+        && core.model.model_profile.tool_mode != crate::config::ToolMode::Native
         && let Some(content) = assistant.content.as_deref()
     {
-        let active: Vec<&str> = core.tools.iter().map(|tool| tool.name()).collect();
+        let active: Vec<&str> = core.surface.tools.iter().map(|tool| tool.name()).collect();
         if let Some(found) = crate::agent::output::extract_text_calls(content, &active) {
             let calls: Vec<ToolCall> = found
                 .calls
@@ -1175,7 +1183,7 @@ fn recover_output(
         .tool_calls
         .as_ref()
         .is_some_and(|calls| !calls.is_empty());
-    if let Some(schema) = &core.structured
+    if let Some(schema) = &core.model.structured
         && !has_native
     {
         let content = assistant.content.as_deref().unwrap_or("");

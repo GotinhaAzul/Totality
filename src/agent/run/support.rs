@@ -201,7 +201,8 @@ pub(super) fn preview(text: &str, max: usize) -> String {
 /// loop guard's per-action table for a tool whose actions mix reads and writes
 /// (`bg logs` against `bg start`, `git status` against `git commit`).
 pub(super) fn reads_only(core: &Core, name: &str, arguments: &str) -> bool {
-    core.tools
+    core.surface
+        .tools
         .iter()
         .find(|tool| tool.name() == name)
         .is_some_and(|tool| tool.read_only())
@@ -227,7 +228,7 @@ pub(super) fn inside_workspace(cwd: &std::path::Path, target: &std::path::Path) 
 /// bytes every request starts with; the volatile session facts sit at the tail
 /// of the system block, and compaction reports its own cache boundary.
 pub(super) fn record_prompt_prefix(core: &Core) -> context::PromptPrefix {
-    let prefix = context::prompt_prefix(&core.system_prompt, &core.tool_specs_json);
+    let prefix = context::prompt_prefix(&core.system_prompt, &core.surface.tool_specs_json);
     let unchanged = core
         .session
         .lock()
@@ -255,7 +256,7 @@ pub(super) fn record_prompt_prefix(core: &Core) -> context::PromptPrefix {
                 "hash": prefix.hash,
                 "chars": prefix.chars,
                 "stable_chars": stable_chars,
-                "tools_chars": core.tool_specs_json.chars().count(),
+                "tools_chars": core.surface.tool_specs_json.chars().count(),
             }),
         );
         tracing::info!(hash = %prefix.hash, "prompt prefix");
@@ -347,7 +348,7 @@ pub(super) async fn exact_prompt_tokens(
     core: &Core,
     assembled: &crate::context::AssembledContext,
 ) -> Option<u32> {
-    let text = tokenize_text(&assembled.messages, &core.tool_specs_json);
+    let text = tokenize_text(&assembled.messages, &core.surface.tool_specs_json);
     // `/tokenize` only sees text; images are added at their estimate.
     let images: usize = assembled
         .messages
@@ -361,7 +362,7 @@ pub(super) async fn exact_prompt_tokens(
         .sum();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        crate::provider::probe::token_count(core.provider.as_ref(), &text),
+        crate::provider::probe::token_count(core.model.provider.as_ref(), &text),
     )
     .await
     .ok()
@@ -532,6 +533,7 @@ pub(super) fn record_evidence(
     let started = finished - ChronoDuration::milliseconds(duration_ms as i64);
 
     let mut state = core
+        .services
         .security
         .lock()
         .map_err(|_| "security state is poisoned; restart tot".to_string())?;
@@ -686,7 +688,7 @@ pub(super) async fn finish_with_summary(
     let assembled = assemble_context(core, budget, findings.as_ref(), tool_specs_cost);
     // Keep the profile's extra_body even when it has no thinking control: a
     // template flag or sampler there may be required by the engine.
-    let thinking_off = core.model_profile.request_extra_body_thinking_off();
+    let thinking_off = core.model.model_profile.request_extra_body_thinking_off();
     // Without a way to turn thinking off, a thinking model reasons before it
     // answers; 1536 tokens can go entirely to reasoning and leave no summary.
     let summary_tokens = if thinking_off.is_some() {
@@ -695,30 +697,37 @@ pub(super) async fn finish_with_summary(
         SUMMARY_TOKENS_THINKING
     };
     let extra_body = thinking_off
-        .or_else(|| core.model_profile.request_extra_body(false).ok().flatten())
         .or_else(|| {
-            core.model_profile
+            core.model
+                .model_profile
+                .request_extra_body(false)
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
+            core.model
+                .model_profile
                 .extra_body
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok())
         });
     let request = ChatRequest {
-        model: core.provider.model().to_string(),
+        model: core.model.provider.model().to_string(),
         messages: assembled.messages,
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: None,
         samplers: crate::provider::SamplerSettings::resolve(
             &core.config.model,
-            &core.model_profile,
+            &core.model.model_profile,
         ),
-        engine: core.engine,
+        engine: core.model.engine,
         response_schema: None,
         max_tokens: budget.max_output_tokens.min(summary_tokens),
-        stop: core.model_profile.stop.clone(),
+        stop: core.model.model_profile.stop.clone(),
         extra_body,
         include_usage: true,
-        reasoning_field: core.model_profile.reasoning_field.clone(),
+        reasoning_field: core.model.model_profile.reasoning_field.clone(),
     };
     // A clone: the summary's usage must not recalibrate the turn budget.
     let mut summary_budget = budget.clone();
@@ -818,7 +827,7 @@ pub(super) fn end_budget_context(
     let static_prompt = if static_prompt.total == 0 {
         StaticPrompt::new(
             budget.estimate_text(&core.system_prompt),
-            core.tool_specs_cost.tokens,
+            core.surface.tool_specs_cost.tokens,
             budget.estimate_text(&core.repo_brief),
         )
     } else {

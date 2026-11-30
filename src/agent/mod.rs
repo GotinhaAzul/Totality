@@ -23,19 +23,14 @@ use crate::context::budget::TokenBudget;
 use crate::context::compact::FindingSummary;
 use crate::paths::Paths;
 use crate::provider::{Provider, ToolSpec, Usage};
-use crate::security::SecurityState;
-use crate::tools::{BgRegistry, ReadTracker, SessionHandle, Tool, ToolContext, ToolRegistry};
+use crate::tools::{SessionHandle, Tool, ToolContext, ToolRegistry};
 
 pub use gates::{SettleDecision, SettleKind, TurnFacts, analyze_turn, settle};
 pub use limits::{RunLimits, RunProgress, StopReason};
 pub use run::{TurnOutcome, TurnStatus, run_turn};
 
-/// Everything a turn needs. Built between turns so `/model`, `/profile`, and
-/// theme changes take effect without restarting the process.
-pub struct Core {
-    pub config: Config,
-    pub paths: Paths,
-    pub provider: Arc<dyn Provider>,
+/// The selected tools and their cached serialized specs.
+pub struct ToolSurface {
     pub registry: ToolRegistry,
     pub tools: Vec<Arc<dyn Tool>>,
     pub tool_specs: Vec<ToolSpec>,
@@ -44,42 +39,10 @@ pub struct Core {
     pub tool_specs_json: String,
     /// Fixed token cost of `tool_specs` (exact when `/tokenize` answered).
     pub tool_specs_cost: crate::context::ToolSpecCost,
-    pub session: SessionHandle,
-    pub artifacts: Arc<crate::session::ArtifactStore>,
-    pub reads: Arc<Mutex<ReadTracker>>,
-    pub bg: Arc<Mutex<BgRegistry>>,
-    pub security: Arc<Mutex<SecurityState>>,
-    /// Instruction-provenance warnings waiting for approval. Shared across
-    /// core rebuilds so `/model` does not clear a gate.
-    pub provenance: Arc<Mutex<crate::provenance::ProvenanceState>>,
-    /// OS sandbox for `bash` and `bg`, shared with every tool context.
-    pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
-    pub budget: TokenBudget,
-    /// Static prompt cost measured at build time: system prompt, tool
-    /// schemas, and repository brief. Checked before every turn.
-    pub static_prompt: crate::context::StaticPrompt,
-    /// Whether the engine answered `/tokenize`, so the rendered prompt can be
-    /// measured exactly before sending.
-    pub tokenize: bool,
-    pub limits: RunLimits,
-    pub system_prompt: String,
-    /// Repository brief included in `system_prompt`, kept separately so the
-    /// static prompt can be re-measured after tokenizer calibration.
-    pub repo_brief: String,
-    pub model_profile: ModelProfile,
-    /// How images reach this model (native, described, or refused).
-    pub vision: Arc<crate::media::VisionSettings>,
-    /// Last forced-tool conformance result for this model/build. `None` when
-    /// the probe could not run (server down or a deferred start).
-    pub tool_probe: Option<crate::provider::probe::ToolProbe>,
-    /// Engine fingerprint used for sampler and structured-output wire names.
-    pub engine: crate::provider::Engine,
-    /// Optional response schema, lowered for `engine` and used to validate the
-    /// final answer. `None` when the user did not request structured output.
-    pub structured: Option<crate::provider::StructuredRequest>,
-    pub cancel: CancellationToken,
-    pub tool_timeout: Duration,
-    pub path_jail: bool,
+}
+
+/// The context window in force and what the server reported about it.
+pub struct ContextWindow {
     /// Prompt limit observed from a server that silently truncates (0 when
     /// none was seen). Shared across turns; reset when the core is rebuilt.
     pub server_window: Arc<std::sync::atomic::AtomicU32>,
@@ -101,6 +64,53 @@ pub struct Core {
     /// Windows learned per `endpoint|model`, shared across core rebuilds so
     /// switching models back and forth keeps what was detected.
     pub window_cache: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+}
+
+/// The model selected for this core and the state that shapes its requests.
+pub struct Model {
+    pub provider: Arc<dyn Provider>,
+    pub model_profile: ModelProfile,
+    /// Engine fingerprint used for sampler and structured-output wire names.
+    pub engine: crate::provider::Engine,
+    /// Optional response schema, lowered for `engine` and used to validate the
+    /// final answer. `None` when the user did not request structured output.
+    pub structured: Option<crate::provider::StructuredRequest>,
+    /// Last forced-tool conformance result for this model/build. `None` when
+    /// the probe could not run (server down or a deferred start).
+    pub tool_probe: Option<crate::provider::probe::ToolProbe>,
+    /// Whether the engine answered `/tokenize`, so the rendered prompt can be
+    /// measured exactly before sending.
+    pub tokenize: bool,
+    pub budget: TokenBudget,
+    /// Static prompt cost measured at build time: system prompt, tool
+    /// schemas, and repository brief. Checked before every turn.
+    pub static_prompt: crate::context::StaticPrompt,
+}
+
+/// Everything a turn needs. Built between turns so `/model`, `/profile`, and
+/// theme changes take effect without restarting the process.
+pub struct Core {
+    pub config: Config,
+    pub paths: Paths,
+    pub surface: ToolSurface,
+    pub session: SessionHandle,
+    pub artifacts: Arc<crate::session::ArtifactStore>,
+    /// The handles tool calls share: reads, background jobs, security
+    /// findings, the OS sandbox, and vision settings.
+    pub services: crate::tools::Services,
+    /// Instruction-provenance warnings waiting for approval. Shared across
+    /// core rebuilds so `/model` does not clear a gate.
+    pub provenance: Arc<Mutex<crate::provenance::ProvenanceState>>,
+    pub model: Model,
+    pub limits: RunLimits,
+    pub system_prompt: String,
+    /// Repository brief included in `system_prompt`, kept separately so the
+    /// static prompt can be re-measured after tokenizer calibration.
+    pub repo_brief: String,
+    pub cancel: CancellationToken,
+    pub tool_timeout: Duration,
+    pub path_jail: bool,
+    pub window: ContextWindow,
     /// Endpoint bring-up (`model.start_command`) still running in the
     /// background. Turns wait for it so the first request does not race the
     /// server. `None` when nothing was started or it finished before launch.
@@ -210,6 +220,43 @@ impl WindowSource {
     }
 }
 
+impl ContextWindow {
+    /// The window in force and where it came from, including a window
+    /// detected from the server after this core was built. `configured` is
+    /// `budget.context_window`.
+    pub fn effective(&self, configured: u32) -> (u32, WindowSource) {
+        let detected = self
+            .detected_window
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if detected > 0 {
+            (
+                detected,
+                WindowSource::Probed(crate::provider::probe::WindowProbe::Served),
+            )
+        } else {
+            (configured, self.window_source)
+        }
+    }
+
+    /// Key for [`ContextWindow::window_cache`].
+    pub fn window_key(endpoint: &str, model: &str) -> String {
+        format!(
+            "{}|{}",
+            crate::provider::endpoint_urls(endpoint).api,
+            model.trim()
+        )
+    }
+
+    /// Record a window learned from the server under `key`.
+    pub fn remember(&self, window: u32, key: String) {
+        self.detected_window
+            .store(window, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut cache) = self.window_cache.lock() {
+            cache.insert(key, window);
+        }
+    }
+}
+
 impl Core {
     /// Queue a message for the running turn (see [`Core::steering`]).
     pub fn steer(&self, text: String) {
@@ -241,16 +288,16 @@ impl Core {
 
     /// A model is selected. The harness can start without one; `/login` sets it.
     pub fn logged_in(&self) -> bool {
-        !self.provider.model().trim().is_empty()
+        !self.model.provider.model().trim().is_empty()
     }
 
     /// Effective tool mode for the header: the conformance probe wins over
     /// the configured profile; `auto` without a probe is not advertised.
     pub fn tool_mode_label(&self) -> Option<String> {
-        if let Some(probe) = &self.tool_probe {
+        if let Some(probe) = &self.model.tool_probe {
             return Some(format!("tools:{}", probe.mode));
         }
-        match self.model_profile.tool_mode {
+        match self.model.model_profile.tool_mode {
             crate::config::ToolMode::Native => Some("tools:native".into()),
             crate::config::ToolMode::Repair => Some("tools:repair".into()),
             crate::config::ToolMode::Auto => None,
@@ -260,38 +307,15 @@ impl Core {
     /// The window in force and where it came from, including a window
     /// detected from the server after this core was built.
     pub fn effective_window(&self) -> (u32, WindowSource) {
-        let detected = self
-            .detected_window
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if detected > 0 {
-            (
-                detected,
-                WindowSource::Probed(crate::provider::probe::WindowProbe::Served),
-            )
-        } else {
-            (self.budget.context_window, self.window_source)
-        }
-    }
-
-    /// Key for [`Core::window_cache`].
-    pub fn window_key(endpoint: &str, model: &str) -> String {
-        format!(
-            "{}|{}",
-            crate::provider::endpoint_urls(endpoint).api,
-            model.trim()
-        )
+        self.window.effective(self.model.budget.context_window)
     }
 
     /// Record a window learned from the server for the current model.
     pub fn remember_window(&self, window: u32) {
-        self.detected_window
-            .store(window, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut cache) = self.window_cache.lock() {
-            cache.insert(
-                Self::window_key(&self.config.model.endpoint, self.provider.model()),
-                window,
-            );
-        }
+        self.window.remember(
+            window,
+            ContextWindow::window_key(&self.config.model.endpoint, self.model.provider.model()),
+        );
     }
 
     pub fn tool_context(&self) -> ToolContext {
@@ -325,24 +349,17 @@ impl Core {
             session: self.session.clone(),
             artifacts: self.artifacts.clone(),
             cancel,
-            caps: crate::context::ResultCaps::for_usable_prompt(self.budget.usable_prompt())
+            caps: crate::context::ResultCaps::for_usable_prompt(self.model.budget.usable_prompt())
                 .with_overrides(
                     self.config.budgets.result_cap_chars,
                     self.config.budgets.batch_cap_chars,
                 ),
-            packs: crate::tools::active_packs(&self.tools),
-            services: crate::tools::Services {
-                lsp: self.registry.lsp(),
-                bg: self.bg.clone(),
-                sandbox: self.sandbox.clone(),
-                vision: self.vision.clone(),
-                reads: self.reads.clone(),
-                security: self.security.clone(),
-            },
+            packs: crate::tools::active_packs(&self.surface.tools),
+            services: self.services.clone(),
             policy: crate::tools::ToolPolicy {
                 trust: self.config.trust,
                 verify: self.config.verify.clone(),
-                edit_mode: self.model_profile.edit_mode,
+                edit_mode: self.model.model_profile.edit_mode,
                 format_on_edit: self.config.format.on_edit,
                 unrestricted: self.permissions.mode().unrestricted(),
             },
@@ -350,7 +367,7 @@ impl Core {
     }
 
     pub fn findings_summary(&self) -> Option<FindingSummary> {
-        let security = self.security.lock().ok()?;
+        let security = self.services.security.lock().ok()?;
         let engagement = security.engagement.as_ref()?;
         let (open, high, other) = engagement.counts();
         Some(FindingSummary { open, high, other })

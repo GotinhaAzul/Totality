@@ -655,7 +655,7 @@ impl App {
             cwd: paths.cwd.display().to_string(),
             git: GitStatus::none(),
             profile: config.profile_name().to_string(),
-            model: runtime.core.provider.model().to_string(),
+            model: runtime.core.model.provider.model().to_string(),
             tool_mode: runtime.core.tool_mode_label().unwrap_or_default(),
             logged_in: runtime.core.logged_in(),
             used,
@@ -806,7 +806,7 @@ impl App {
             .iter()
             .map(|(name, data)| (name.clone(), data.description.clone().unwrap_or_default()))
             .collect();
-        sources.skills = skill_choices(&paths, trust, &runtime.core.tools);
+        sources.skills = skill_choices(&paths, trust, &runtime.core.surface.tools);
         sources.workflows = available_workflows(&paths, trust)
             .into_iter()
             .map(|name| {
@@ -1165,7 +1165,7 @@ impl App {
         };
         let config = runtime.core.config.clone();
         self.config = config;
-        self.header.model = runtime.core.provider.model().to_string();
+        self.header.model = runtime.core.model.provider.model().to_string();
         self.header.logged_in = runtime.core.logged_in();
         self.header.profile = self.config.profile_name().to_string();
         self.header.tool_mode = runtime.core.tool_mode_label().unwrap_or_default();
@@ -1560,7 +1560,7 @@ impl App {
                 "tokens {}/{} · {:.2} chars/token · completion {}",
                 self.telemetry.used_tokens,
                 self.telemetry.window,
-                runtime.core.budget.chars_per_token,
+                runtime.core.model.budget.chars_per_token,
                 self.telemetry.completion_tokens,
             ),
             format!(
@@ -1575,7 +1575,7 @@ impl App {
             format!(
                 "provider {} · model {} · window {} ({})",
                 self.config.model.endpoint,
-                runtime.core.provider.model(),
+                runtime.core.model.provider.model(),
                 runtime.core.effective_window().0,
                 runtime.core.effective_window().1.label(),
             ),
@@ -1589,7 +1589,7 @@ impl App {
             format!(
                 "git {} · tools {}",
                 self.header.git.label(),
-                runtime.core.tools.len(),
+                runtime.core.surface.tools.len(),
             ),
         ]
     }
@@ -2054,7 +2054,7 @@ impl App {
             }
         }
         if let Some(runtime) = &self.runtime {
-            let bg = runtime.core.bg.clone();
+            let bg = runtime.core.services.bg.clone();
             let mut registry = {
                 let mut guard = match bg.lock() {
                     Ok(registry) => registry,

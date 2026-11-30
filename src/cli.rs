@@ -498,7 +498,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 no_color: no_color || config.ui.color_mode == ColorMode::Ansi16,
                 trust,
                 skills: crate::skills::SkillIndex::load(&paths, trust)
-                    .advertised_for(&crate::tools::active_packs(&runtime.core.tools)),
+                    .advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools)),
             };
             ui::run(runtime, ui_options).await.map(|()| 0)
         }
@@ -924,7 +924,7 @@ async fn run_init(
     eprintln!(
         "init: reading {} and asking {} for a draft (no tools; nothing runs)…",
         cwd.display(),
-        runtime.core.provider.model()
+        runtime.core.model.provider.model()
     );
     let proposal = crate::init::draft(&runtime.core, CancellationToken::new()).await;
     print!("{}", crate::init::report(&proposal));
@@ -1092,7 +1092,7 @@ async fn run_bonk_distill(
     let runtime = crate::app::create_runtime(config, paths, options).await?;
     eprintln!(
         "distill: asking {} to turn {pending} bonk(s) into rules (fresh context, no tools)…",
-        runtime.core.provider.model()
+        runtime.core.model.provider.model()
     );
     let proposal = match crate::bonk::distill::draft(&runtime.core, CancellationToken::new()).await
     {

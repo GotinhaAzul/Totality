@@ -77,14 +77,16 @@ impl<'a> TurnState<'a> {
             window_guessed,
         } = turn;
         let detected = core
+            .window
             .detected_window
             .load(std::sync::atomic::Ordering::Relaxed);
         if detected > 0 && detected != budget.context_window {
-            budget = budget.resized_to(detected, core.budget.max_output_tokens);
+            budget = budget.resized_to(detected, core.model.budget.max_output_tokens);
         }
         // Probe the served window once per turn while it is still a guess.
-        let window_probe_pending = !core.window_source.is_reliable() && detected == 0;
+        let window_probe_pending = !core.window.window_source.is_reliable() && detected == 0;
         let known_window = core
+            .window
             .server_window
             .load(std::sync::atomic::Ordering::Relaxed);
         if known_window > 0 && known_window < budget.context_window {
@@ -109,8 +111,10 @@ impl<'a> TurnState<'a> {
             progress: RunProgress::new(core.limits.clone()),
             loop_guard: LoopGuard::new(),
             verify_configured: !core.config.verify.steps.is_empty(),
-            gate_tools: gates::GateTools::from_names(core.tools.iter().map(|tool| tool.name())),
-            read_available: core.tools.iter().any(|tool| tool.name() == "read"),
+            gate_tools: gates::GateTools::from_names(
+                core.surface.tools.iter().map(|tool| tool.name()),
+            ),
+            read_available: core.surface.tools.iter().any(|tool| tool.name() == "read"),
             pending_compaction: false,
             cache_watch: CacheWatch::default(),
             call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
@@ -433,21 +437,22 @@ impl<'a> TurnState<'a> {
         // anything else sees a placeholder (for example after a switch to a
         // text-only model mid-session).
         let mut messages = assembled.messages.clone();
-        if !core.vision.native {
+        if !core.services.vision.native {
             ChatMessage::strip_images(&mut messages, "the current model has no vision input");
-        } else if let Some(reason) = &core.vision.blocked {
+        } else if let Some(reason) = &core.services.vision.blocked {
             ChatMessage::strip_images(&mut messages, reason);
         }
         self.request_prefix = Some(context::prompt_prefix(
             leading_system(assembled),
-            &core.tool_specs_json,
+            &core.surface.tool_specs_json,
         ));
         let extra_body = if self.force_thinking_off {
-            match core.model_profile.request_extra_body_thinking_off() {
+            match core.model.model_profile.request_extra_body_thinking_off() {
                 Some(body) => Some(body),
                 None => match core
+                    .model
                     .model_profile
-                    .request_extra_body(!core.tool_specs.is_empty())
+                    .request_extra_body(!core.surface.tool_specs.is_empty())
                 {
                     Ok(body) => body,
                     Err(message) => {
@@ -457,8 +462,9 @@ impl<'a> TurnState<'a> {
             }
         } else {
             match core
+                .model
                 .model_profile
-                .request_extra_body(!core.tool_specs.is_empty())
+                .request_extra_body(!core.surface.tool_specs.is_empty())
             {
                 Ok(body) => body,
                 Err(message) => {
@@ -467,28 +473,29 @@ impl<'a> TurnState<'a> {
             }
         };
         let request = ChatRequest {
-            model: core.provider.model().to_string(),
+            model: core.model.provider.model().to_string(),
             messages,
-            tools: core.tool_specs.clone(),
+            tools: core.surface.tool_specs.clone(),
             tool_choice: core
+                .model
                 .model_profile
                 .tool_choice
                 .clone()
                 .or(Some("auto".into())),
-            parallel_tool_calls: core.model_profile.parallel_tool_calls,
+            parallel_tool_calls: core.model.model_profile.parallel_tool_calls,
             samplers: crate::provider::SamplerSettings::resolve(
                 &core.config.model,
-                &core.model_profile,
+                &core.model.model_profile,
             ),
-            engine: core.engine,
-            response_schema: core.structured.clone(),
+            engine: core.model.engine,
+            response_schema: core.model.structured.clone(),
             // The budget's reservation, capped to the window: asking for more
             // than the window holds makes some servers reject the request.
             max_tokens: self.budget.max_output_tokens,
-            stop: core.model_profile.stop.clone(),
+            stop: core.model.model_profile.stop.clone(),
             extra_body,
             include_usage: true,
-            reasoning_field: core.model_profile.reasoning_field.clone(),
+            reasoning_field: core.model.model_profile.reasoning_field.clone(),
         };
         self.progress.model_call_started();
         let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));

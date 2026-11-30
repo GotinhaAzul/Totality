@@ -85,7 +85,7 @@ pub fn log_decision(
 /// filename (a deny rule on `.env` must match `.env#<snapshot>`).
 pub fn target_path<'a>(core: &Core, tool: &str, raw: &'a str) -> &'a str {
     if tool == "patch" {
-        crate::tools::patch::gate_path(raw, core.model_profile.edit_mode)
+        crate::tools::patch::gate_path(raw, core.model.model_profile.edit_mode)
     } else {
         raw
     }

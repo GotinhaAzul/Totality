@@ -243,7 +243,7 @@ pub(super) async fn execute_batch(
     // resized since the core was built.
     let mut ctx = core.tool_context_with(cancel.clone());
     ctx.caps = caps;
-    let active: Vec<&str> = core.tools.iter().map(|tool| tool.name()).collect();
+    let active: Vec<&str> = core.surface.tools.iter().map(|tool| tool.name()).collect();
     let mut batch = Batch::new(
         core,
         tx,
@@ -317,7 +317,7 @@ impl<'a> Batch<'a> {
         calls: &[ToolCall],
     ) -> BatchOutcome {
         for (position, original) in calls.iter().enumerate() {
-            if self.env.core.model_profile.one_call && position > 0 {
+            if self.env.core.model.model_profile.one_call && position > 0 {
                 self.reject_one_call(calls, original);
                 continue;
             }
@@ -427,6 +427,7 @@ impl<'a> Batch<'a> {
                         let repaired = self
                             .env
                             .core
+                            .surface
                             .tools
                             .iter()
                             .find(|tool| tool.name() == name)
@@ -514,6 +515,7 @@ impl<'a> Batch<'a> {
         let tool = self
             .env
             .core
+            .surface
             .tools
             .iter()
             .find(|tool| tool.name() == call.name)
@@ -550,7 +552,7 @@ impl<'a> Batch<'a> {
 
     fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
         if self.env.core.permissions.mode() == crate::policy::PermissionMode::Plan
-            && self.env.core.registry.get(&run.call.name).is_some()
+            && self.env.core.surface.registry.get(&run.call.name).is_some()
         {
             // Plan mode removed this tool; name the reason, not a typo.
             run.result = ToolResult::err(
@@ -692,6 +694,7 @@ impl<'a> Batch<'a> {
             && !self
                 .env
                 .core
+                .services
                 .reads
                 .lock()
                 .expect("read tracker")
@@ -810,6 +813,7 @@ impl<'a> Batch<'a> {
         let gate = self
             .env
             .core
+            .services
             .security
             .lock()
             .expect("security state")

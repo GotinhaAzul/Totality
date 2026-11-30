@@ -69,7 +69,7 @@ pub fn origin_for(core: &Core, tool: &str) -> Origin {
     if tool == "fetch" {
         return Origin::External;
     }
-    if core.registry.get(tool).is_none() {
+    if core.surface.registry.get(tool).is_none() {
         return Origin::External;
     }
     Origin::Tool(tool.to_string())

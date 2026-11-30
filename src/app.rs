@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::agents_md::AgentsMd;
-use crate::agent::{Core, RunLimits, WindowSource, prompt};
+use crate::agent::{ContextWindow, Core, Model, RunLimits, ToolSurface, WindowSource, prompt};
 use crate::config::{Config, ModelProfile};
 use crate::context::{OutputReservation, StaticPrompt, TokenBudget, ToolSpecCost};
 use crate::external;
@@ -653,44 +653,54 @@ async fn assemble_fresh_runtime(
     };
     let vision = Arc::new(VisionSettings::resolve(&config, profile.vision, detected));
     let window_notice = window_notice(resolved.truth.as_ref(), resolved.configured);
+    let services = crate::tools::Services {
+        lsp: registry.lsp(),
+        bg,
+        sandbox,
+        vision,
+        reads,
+        security,
+    };
     let core = Core {
         config,
         paths,
-        provider,
-        registry,
-        tools,
-        tool_specs,
-        tool_specs_json: planned.tool_specs_json,
-        tool_specs_cost: planned.tool_specs_cost,
+        surface: ToolSurface {
+            registry,
+            tools,
+            tool_specs,
+            tool_specs_json: planned.tool_specs_json,
+            tool_specs_cost: planned.tool_specs_cost,
+        },
         session: session_handle.clone(),
         artifacts,
-        reads,
-        bg,
-        security,
+        services,
         provenance,
-        sandbox: sandbox.clone(),
-        budget: planned.budget,
-        static_prompt: planned.static_prompt,
-        tokenize: planned.tokenize,
+        model: Model {
+            provider,
+            model_profile: profile,
+            engine,
+            structured,
+            tool_probe,
+            tokenize: planned.tokenize,
+            budget: planned.budget,
+            static_prompt: planned.static_prompt,
+        },
         limits,
         system_prompt: planned.system_prompt,
         repo_brief: planned.repo_brief,
-        model_profile: profile,
-        vision,
-        tool_probe,
-        engine,
-        structured,
         cancel: CancellationToken::new(),
         tool_timeout: Duration::from_secs(660),
         path_jail: options.path_jail,
-        server_window: Default::default(),
-        usage_check: Default::default(),
-        window_source: resolved.source,
-        window_truth: resolved.truth,
-        window_notice,
-        window_notice_sent: std::sync::Once::new(),
-        detected_window: Default::default(),
-        window_cache,
+        window: ContextWindow {
+            server_window: Default::default(),
+            usage_check: Default::default(),
+            window_source: resolved.source,
+            window_truth: resolved.truth,
+            window_notice,
+            window_notice_sent: std::sync::Once::new(),
+            detected_window: Default::default(),
+            window_cache,
+        },
         startup,
         mcp,
         approver: options.approver.clone(),
@@ -1055,8 +1065,8 @@ async fn rebuild_surface(
 ) -> Result<RebuiltSurface> {
     // Same target: keep the conformance result unless it never ran. A model
     // switch probes again so the mode tracks the newly loaded server.
-    let tool_probe = if same_target && old.tool_probe.is_some() {
-        old.tool_probe.clone()
+    let tool_probe = if same_target && old.model.tool_probe.is_some() {
+        old.model.tool_probe.clone()
     } else {
         let mut scratch = config.model_profile().1;
         resolve_tool_probe(provider, &old.paths, &mut scratch, &mut Vec::new()).await
@@ -1093,7 +1103,7 @@ async fn rebuild_surface(
         apply_tool_probe(probe, &mut model_profile, &mut tool_specs);
     }
     let engine = if same_target {
-        old.engine
+        old.model.engine
     } else {
         Engine::resolve(provider, &config.model.engine).await
     };
@@ -1125,7 +1135,7 @@ async fn rebuild_surface(
         context_window,
         output,
         // The tokenizer calibration only holds for the same model.
-        chars_per_token: same_target.then_some(old.budget.chars_per_token),
+        chars_per_token: same_target.then_some(old.model.budget.chars_per_token),
     })
     .await;
     Ok(RebuiltSurface {
@@ -1145,7 +1155,7 @@ async fn rebuild_surface(
 /// `/profile`, `/theme`), reusing the open session and run state.
 pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Core>> {
     let model = if config.model.model.trim().is_empty() {
-        old.provider.model().to_string()
+        old.model.provider.model().to_string()
     } else {
         config.model.model.trim().to_string()
     };
@@ -1153,11 +1163,14 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
     let provider: Arc<dyn Provider> = Arc::new(OpenAiCompatProvider::new(&config.model, model)?);
     // Same endpoint and model: keep the detected window and any truncation
     // limit seen from the server instead of probing again.
-    let same_target = old.provider.model() == provider.model()
+    let same_target = old.model.provider.model() == provider.model()
         && old.config.model.endpoint == config.model.endpoint;
-    let resolved = resolve_window_truth(&config, provider.as_ref(), &old.window_cache).await;
+    let resolved = resolve_window_truth(&config, provider.as_ref(), &old.window.window_cache).await;
     let (server_window, detected_window) = if same_target {
-        (old.server_window.clone(), old.detected_window.clone())
+        (
+            old.window.server_window.clone(),
+            old.window.detected_window.clone(),
+        )
     } else {
         Default::default()
     };
@@ -1199,7 +1212,7 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
     let detected = if model_profile.vision.is_some() {
         None
     } else if same_target {
-        Some(old.vision.native)
+        Some(old.services.vision.native)
     } else {
         probe::detect_vision(provider.as_ref()).await
     };
@@ -1209,44 +1222,51 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
         detected,
     ));
     let window_notice = window_notice(resolved.truth.as_ref(), resolved.configured);
+    let services = crate::tools::Services {
+        lsp: registry.lsp(),
+        vision,
+        ..old.services.clone()
+    };
     Ok(Arc::new(Core {
         config,
         paths: old.paths.clone(),
-        provider,
-        registry,
-        tools,
-        tool_specs,
-        tool_specs_json: planned.tool_specs_json,
-        tool_specs_cost: planned.tool_specs_cost,
+        surface: ToolSurface {
+            registry,
+            tools,
+            tool_specs,
+            tool_specs_json: planned.tool_specs_json,
+            tool_specs_cost: planned.tool_specs_cost,
+        },
         session: old.session.clone(),
         artifacts: old.artifacts.clone(),
-        reads: old.reads.clone(),
-        bg: old.bg.clone(),
-        security: old.security.clone(),
+        services,
         provenance: old.provenance.clone(),
-        sandbox: old.sandbox.clone(),
-        budget: planned.budget,
-        static_prompt: planned.static_prompt,
-        tokenize: planned.tokenize,
+        model: Model {
+            provider,
+            model_profile,
+            engine,
+            structured,
+            tool_probe,
+            tokenize: planned.tokenize,
+            budget: planned.budget,
+            static_prompt: planned.static_prompt,
+        },
         limits,
         system_prompt: planned.system_prompt,
         repo_brief: planned.repo_brief,
-        model_profile,
-        vision,
-        tool_probe,
-        engine,
-        structured,
         cancel: old.cancel.clone(),
         tool_timeout: old.tool_timeout,
         path_jail: old.path_jail,
-        server_window,
-        usage_check: Default::default(),
-        window_source: resolved.source,
-        window_truth: resolved.truth,
-        window_notice,
-        window_notice_sent: std::sync::Once::new(),
-        detected_window,
-        window_cache: old.window_cache.clone(),
+        window: ContextWindow {
+            server_window,
+            usage_check: Default::default(),
+            window_source: resolved.source,
+            window_truth: resolved.truth,
+            window_notice,
+            window_notice_sent: std::sync::Once::new(),
+            detected_window,
+            window_cache: old.window.window_cache.clone(),
+        },
         mcp: old.mcp.clone(),
         approver: old.approver.clone(),
         reviewer: std::sync::RwLock::new(old.reviewer()),
@@ -1390,7 +1410,7 @@ async fn resolve_window_truth(
     if provider.model().trim().is_empty() {
         return fallback();
     }
-    let key = Core::window_key(&config.model.endpoint, provider.model());
+    let key = ContextWindow::window_key(&config.model.endpoint, provider.model());
     let mut truth =
         tokio::time::timeout(Duration::from_secs(3), probe::probe_context_truth(provider))
             .await
@@ -1796,7 +1816,7 @@ mod tests {
 
         // Several models behind the gateway: /slots is ambiguous at startup.
         let core = runtime.core.clone();
-        assert_eq!(core.window_source, WindowSource::Default);
+        assert_eq!(core.window.window_source, WindowSource::Default);
         assert!(!core.effective_window().1.is_reliable());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1833,7 +1853,7 @@ mod tests {
         let gemma = rebuild_core(&spark, back).await.unwrap();
         assert_eq!(gemma.effective_window().0, 65_536);
         assert_eq!(
-            gemma.window_source,
+            gemma.window.window_source,
             WindowSource::Probed(probe::WindowProbe::Remembered)
         );
     }
@@ -1873,7 +1893,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let probe = runtime.core.tool_probe.as_ref().expect("probe ran");
+        let probe = runtime.core.model.tool_probe.as_ref().expect("probe ran");
         assert_eq!(
             probe.outcome,
             probe::ToolProbeOutcome::Rejected400,
@@ -1881,20 +1901,26 @@ mod tests {
             probe.outcome
         );
         assert_eq!(
-            runtime.core.model_profile.tool_mode,
+            runtime.core.model.model_profile.tool_mode,
             crate::config::ToolMode::Repair
         );
         assert!(
-            runtime.core.tool_specs.is_empty(),
+            runtime.core.surface.tool_specs.is_empty(),
             "a 400 must stop sending tool definitions"
         );
-        let names: Vec<&str> = runtime.core.tools.iter().map(|tool| tool.name()).collect();
+        let names: Vec<&str> = runtime
+            .core
+            .surface
+            .tools
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
         assert_eq!(
             names,
             vec!["read", "grep", "glob", "edit", "bash", "todo"],
             "nothing pinned: the probe evidence selects the strict surface"
         );
-        assert!(runtime.core.model_profile.one_call);
+        assert!(runtime.core.model.model_profile.one_call);
         assert!(
             runtime
                 .core

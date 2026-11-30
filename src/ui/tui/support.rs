@@ -40,7 +40,7 @@ pub(super) fn login_status(core: &Core) -> String {
         },
         config.model.endpoint,
         if core.logged_in() {
-            core.provider.model()
+            core.model.provider.model()
         } else {
             "(not set)"
         },
@@ -58,7 +58,7 @@ pub(super) fn estimate_used(core: &Arc<Core>) -> u32 {
         Ok(session) => session,
         Err(poison) => poison.into_inner(),
     };
-    context::assemble(&core.system_prompt, &session, None, &core.budget).estimated_tokens
+    context::assemble(&core.system_prompt, &session, None, &core.model.budget).estimated_tokens
 }
 
 pub(super) fn state_label(state: Option<AgentState>) -> &'static str {
