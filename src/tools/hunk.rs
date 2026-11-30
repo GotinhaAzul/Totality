@@ -446,34 +446,23 @@ fn apply_proposal(
                     }
                 }
             }
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => {
-                let choice = choices.next().expect("one decision per changed op");
-                match choice {
-                    HunkChoice::Accept => {
-                        *accepted += 1;
-                        for line in &new_slices[new_index..new_index + new_len] {
-                            out.push_str(line);
-                        }
-                    }
-                    HunkChoice::Reject => rejected.push((old_index + 1, old_index)),
-                    HunkChoice::Edit(text) => {
-                        *accepted += 1;
-                        for line in text_lines(text) {
-                            out.push_str(&line);
-                        }
-                    }
-                }
-            }
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
+            // An insert is a replace of zero old lines, so the two share the
+            // accept and reject bodies.
+            op @ (DiffOp::Insert { .. } | DiffOp::Replace { .. }) => {
+                let (old_index, old_len, new_index, new_len) = match op {
+                    DiffOp::Insert {
+                        old_index,
+                        new_index,
+                        new_len,
+                    } => (old_index, 0, new_index, new_len),
+                    DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => (old_index, old_len, new_index, new_len),
+                    _ => unreachable!("matched insert or replace"),
+                };
                 let choice = choices.next().expect("one decision per changed op");
                 match choice {
                     HunkChoice::Accept => {
