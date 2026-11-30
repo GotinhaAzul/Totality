@@ -43,6 +43,24 @@ impl std::fmt::Debug for SessionStore {
 }
 
 impl SessionStore {
+    /// Take the session's advisory lock, returning where it lives.
+    fn lock(path: &Path) -> Result<(PathBuf, File), StoreError> {
+        let io_err = |source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let lock_path = lock_path_for(path);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io_err)?;
+        acquire(&lock, path, &lock_path)?;
+        Ok((lock_path, lock))
+    }
+
     pub fn create(path: &Path) -> Result<Self, StoreError> {
         use std::os::unix::fs::PermissionsExt;
         let io_err = |source| StoreError::Io {
@@ -53,15 +71,7 @@ impl SessionStore {
             std::fs::create_dir_all(parent).map_err(io_err)?;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let lock_path = lock_path_for(path);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(io_err)?;
-        acquire(&lock, path, &lock_path)?;
+        let (lock_path, lock) = Self::lock(path)?;
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -81,15 +91,7 @@ impl SessionStore {
             path: path.to_path_buf(),
             source,
         };
-        let lock_path = lock_path_for(path);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(io_err)?;
-        acquire(&lock, path, &lock_path)?;
+        let (lock_path, lock) = Self::lock(path)?;
         let file = OpenOptions::new()
             .read(true)
             .append(true)

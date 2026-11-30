@@ -569,18 +569,7 @@ async fn probe_mlx(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut
     match probe::get_json_with_timeout(provider, &format!("{}/models", urls.api), PROBE_TIMEOUT)
         .await
     {
-        Ok(value)
-            if value["data"].as_array().is_some_and(|items| {
-                items.iter().any(|item| {
-                    item["id"]
-                        .as_str()
-                        .is_some_and(|id| id.to_ascii_lowercase().contains("mlx"))
-                        || item["owned_by"]
-                            .as_str()
-                            .is_some_and(|owner| owner.eq_ignore_ascii_case("mlx"))
-                })
-            }) =>
-        {
+        Ok(value) if crate::provider::engine::entries_name_mlx(Some(&value)) => {
             detection.found("mlx /v1/models", "mlx");
             detection.engine_json = Some(value);
         }
@@ -729,13 +718,7 @@ pub fn store_cached(path: &Path, key: &str, manifest: &DoctorManifest) -> std::i
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     cache.insert(key.to_string(), manifest.clone());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cache).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(path, &cache)
 }
 
 /// Context warnings and the clamp fix for a configured window. Pure so the
@@ -906,13 +889,7 @@ pub fn store_usage_mismatch(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     cache.insert(key.to_string(), message.to_string());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cache).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(path, &cache)
 }
 
 /// The recorded mismatch for `key`, if any.

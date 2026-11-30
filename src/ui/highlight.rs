@@ -131,6 +131,7 @@ pub fn highlight_line(line: &str, language: &str, theme: &Theme) -> Vec<Span<'st
 // Language definitions
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct Spec {
     keywords: &'static [&'static str],
     types: &'static [&'static str],
@@ -177,23 +178,19 @@ fn spec_for(language: &str) -> Option<Spec> {
             line_comments: &["//"],
             block_comments: true,
             quotes: &['"', '\''],
-            triple_quotes: false,
             raw_strings: true,
             capital_types: true,
             lifetime_quote: true,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "python" => Spec {
             keywords: PYTHON_KEYWORDS,
             types: PYTHON_TYPES,
             line_comments: &["#"],
-            block_comments: false,
             quotes: &['"', '\''],
             triple_quotes: true,
-            raw_strings: false,
             capital_types: true,
-            lifetime_quote: false,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "javascript" | "typescript" => Spec {
             keywords: JS_KEYWORDS,
@@ -201,47 +198,25 @@ fn spec_for(language: &str) -> Option<Spec> {
             line_comments: &["//"],
             block_comments: true,
             quotes: &['"', '\'', '`'],
-            triple_quotes: false,
-            raw_strings: false,
             capital_types: true,
-            lifetime_quote: false,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "shell" => Spec {
             keywords: SHELL_KEYWORDS,
-            types: &[],
             line_comments: &["#"],
-            block_comments: false,
             quotes: &['"', '\''],
-            triple_quotes: false,
-            raw_strings: false,
-            capital_types: false,
-            lifetime_quote: false,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "json" => Spec {
             keywords: JSON_KEYWORDS,
-            types: &[],
-            line_comments: &[],
-            block_comments: false,
             quotes: &['"'],
-            triple_quotes: false,
-            raw_strings: false,
-            capital_types: false,
-            lifetime_quote: false,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "toml" => Spec {
             keywords: TOML_KEYWORDS,
-            types: &[],
             line_comments: &["#"],
-            block_comments: false,
             quotes: &['"', '\''],
-            triple_quotes: false,
-            raw_strings: false,
-            capital_types: false,
-            lifetime_quote: false,
-            char_literal_quotes: false,
+            ..Spec::default()
         },
         "c" => Spec {
             keywords: C_KEYWORDS,
@@ -249,11 +224,9 @@ fn spec_for(language: &str) -> Option<Spec> {
             line_comments: &["//"],
             block_comments: true,
             quotes: &['"', '\''],
-            triple_quotes: false,
-            raw_strings: false,
             capital_types: true,
-            lifetime_quote: false,
             char_literal_quotes: true,
+            ..Spec::default()
         },
         "go" => Spec {
             keywords: GO_KEYWORDS,
@@ -261,11 +234,9 @@ fn spec_for(language: &str) -> Option<Spec> {
             line_comments: &["//"],
             block_comments: true,
             quotes: &['"', '\'', '`'],
-            triple_quotes: false,
-            raw_strings: false,
             capital_types: true,
-            lifetime_quote: false,
             char_literal_quotes: true,
+            ..Spec::default()
         },
         _ => return None,
     };

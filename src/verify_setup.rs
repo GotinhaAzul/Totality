@@ -11,7 +11,7 @@
 //! `--trust`: the user chose them, the repository did not.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,39 +33,22 @@ struct Store {
 }
 
 fn store_path(paths: &Paths) -> PathBuf {
-    paths.data_dir.join(STORE_FILE)
-}
-
-fn project_key(cwd: &Path) -> String {
-    cwd.canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf())
-        .display()
-        .to_string()
+    crate::json_store::path_in_data_dir(paths, STORE_FILE)
 }
 
 fn load(paths: &Paths) -> Store {
-    std::fs::read(store_path(paths))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::json_store::load_or_default(&store_path(paths))
 }
 
 fn save(paths: &Paths, store: &Store) -> std::io::Result<()> {
-    let path = store_path(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(&store_path(paths), store)
 }
 
 /// Steps the user accepted for this project, if any.
 pub fn accepted_steps(paths: &Paths) -> Option<Vec<VerifyStep>> {
     load(paths)
         .accepted
-        .remove(&project_key(&paths.cwd))
+        .remove(&crate::json_store::project_key(&paths.cwd))
         .filter(|steps| !steps.is_empty())
 }
 
@@ -114,7 +97,7 @@ pub fn accept_detected(paths: &Paths) -> std::io::Result<(DetectedVerify, PathBu
     if !detected.steps.is_empty() {
         let mut store = load(paths);
         store.accepted.insert(
-            project_key(&paths.cwd),
+            crate::json_store::project_key(&paths.cwd),
             detected.steps.iter().map(|step| step.to_config()).collect(),
         );
         save(paths, &store)?;
@@ -126,7 +109,7 @@ pub fn accept_detected(paths: &Paths) -> std::io::Result<(DetectedVerify, PathBu
 /// the offer when it had not.
 pub fn take_offer(paths: &Paths) -> bool {
     let mut store = load(paths);
-    let key = project_key(&paths.cwd);
+    let key = crate::json_store::project_key(&paths.cwd);
     if store.offered.contains(&key) {
         return false;
     }
@@ -163,6 +146,7 @@ pub fn unconfigured_notice(detected: &DetectedVerify, accept: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn paths(dir: &Path) -> Paths {
         let mut paths = Paths::discover(dir).unwrap();

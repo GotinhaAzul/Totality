@@ -297,6 +297,85 @@ impl ToolContext {
 }
 
 /// Lexically normalize `.` and `..` without touching the filesystem.
+/// Lock the security state, or report the prescriptive error.
+pub(crate) fn lock_security(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::security::SecurityState>, ToolResult> {
+    ctx.services
+        .security
+        .lock()
+        .map_err(|_| ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot"))
+}
+
+/// Why the policy gate in the security state refuses `command`, if it does.
+pub(crate) fn security_gate(
+    ctx: &ToolContext,
+    command: &str,
+) -> Result<Result<(), String>, ToolResult> {
+    let security = ctx.services.security.lock().map_err(|_| {
+        ToolResult::err(
+            "internal",
+            "security state lock is poisoned; restart the session",
+        )
+    })?;
+    Ok(security.gate(command))
+}
+
+/// Lock the session, or return the prescriptive error when the lock was
+/// poisoned by a panicking holder.
+pub(crate) fn lock_session(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::session::Session>, ToolResult> {
+    ctx.session.lock().map_err(|_| {
+        ToolResult::err(
+            "session_lock",
+            "session lock is poisoned; restart the harness",
+        )
+    })
+}
+
+/// Run an editing tool's body and attach the LSP diagnostics its before-edit
+/// snapshot asked for.
+pub(crate) async fn run_edit(
+    ctx: &ToolContext,
+    args: &Value,
+    raw: Option<String>,
+    run: fn(&ToolContext, &Value) -> Result<ToolResult, ToolResult>,
+) -> ToolResult {
+    let resolved = raw.as_deref().and_then(|raw| ctx.resolve(raw).ok());
+    let snapshot = match &resolved {
+        Some(path) => ctx.services.lsp.snapshot_before_edit(ctx, path).await,
+        None => crate::tools::lsp::EditSnapshot::default(),
+    };
+    let result = match run(ctx, args) {
+        Ok(result) => result,
+        Err(err) => return err,
+    };
+    match resolved {
+        Some(path) => result.with_diagnostics(ctx, &path, snapshot).await,
+        None => result,
+    }
+}
+
+/// The next walked entry that is a file, skipping walk errors and
+/// directories.
+pub(crate) fn file_entry(
+    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+) -> Option<ignore::DirEntry> {
+    let entry = entry.ok()?;
+    entry.file_type().filter(|kind| kind.is_file())?;
+    Some(entry)
+}
+
+/// The parenthetical notes an edit reports: how the anchor was located and
+/// which formatter touched the file.
+pub(crate) fn edit_notes(located: Option<&str>, formatted_by: Option<&str>) -> String {
+    located.map(|how| format!("; {how}")).unwrap_or_default()
+        + &formatted_by
+            .map(|by| format!("; formatted by {by}"))
+            .unwrap_or_default()
+}
+
 pub fn normalize(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -312,6 +391,81 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The session header the tool test fixtures share.
+#[cfg(test)]
+pub(crate) fn test_header(cwd: &std::path::Path) -> crate::session::SessionData {
+    crate::session::SessionData {
+        cwd: cwd.display().to_string(),
+        endpoint: "test".into(),
+        model: "test".into(),
+        profile: "test".into(),
+        app: "test".into(),
+        redact: true,
+        context: None,
+        permissions: None,
+    }
+}
+
+/// A test fixture context rooted at `cwd` with an in-memory session and a
+/// `Paths` layout under `.config`/`.data`. Callers adjust the policy fields
+/// their fixture customizes.
+#[cfg(test)]
+pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::session::Session;
+
+    let paths = Paths {
+        config_dir: cwd.join(".config"),
+        data_dir: cwd.join(".data"),
+        cwd: cwd.clone(),
+        project_id: "test".into(),
+        sessions_dir_override: None,
+        home_dir: None,
+    };
+    let session = Session::create(&paths, test_header(&cwd), true).expect("session");
+    let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
+    ctx.paths = paths;
+    ctx
+}
+
+/// A test fixture context with a loaded security engagement, used by the
+/// security-facing tool tests.
+#[cfg(test)]
+pub(crate) fn security_test_context(dir: &std::path::Path) -> ToolContext {
+    use std::sync::{Arc, Mutex};
+
+    use crate::security::SecurityState;
+    use crate::session::Session;
+
+    let mut paths = Paths::discover(dir).unwrap();
+    paths.data_dir = dir.join("data");
+    paths.config_dir = dir.join("config");
+    paths.ensure_dirs().unwrap();
+    let session = Session::create(&paths, test_header(&paths.cwd), true).unwrap();
+    let artifacts = session.artifacts.clone();
+    let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
+    let mut ctx = ToolContext::for_dir(paths.cwd.clone(), Arc::new(Mutex::new(session)));
+    ctx.path_jail = false;
+    ctx.artifacts = artifacts;
+    ctx.paths = paths;
+    ctx.services.security = Arc::new(Mutex::new(security));
+    ctx
+}
+
+/// Feed one scanner report for `example.com` into the engagement's surface
+/// inventory.
+#[cfg(test)]
+pub(crate) fn ingest_scan(ctx: &ToolContext, command: &str, report: &str) {
+    use crate::security::scope::Scope;
+
+    let mut state = ctx.services.security.lock().unwrap();
+    let engagement = state.ensure_engagement(&ctx.paths).unwrap();
+    let mut scope = Scope::default();
+    scope.add("example.com").unwrap();
+    engagement.surface.ingest(command, report, &scope, "e1");
 }
 
 /// An inclusive 1-based line span.

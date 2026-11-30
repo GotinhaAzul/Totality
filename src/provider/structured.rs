@@ -661,7 +661,7 @@ fn matches_kind(kind: &str, value: &Value) -> bool {
     }
 }
 
-fn kind_of(value: &Value) -> &'static str {
+pub(crate) fn kind_of(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",

@@ -12,15 +12,7 @@ pub struct AttackPathTool;
 
 impl AttackPathTool {
     fn graph(ctx: &ToolContext) -> Result<(Graph, String), ToolResult> {
-        let mut state = match ctx.services.security.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                return Err(ToolResult::err(
-                    "SECURITY_IO",
-                    "security state is poisoned; restart tot",
-                ));
-            }
-        };
+        let mut state = crate::tools::lock_security(ctx)?;
         let scope = state.scope.clone();
         let engagement_name = state.engagement_name.clone();
         let engagement = match state.ensure_engagement(&ctx.paths) {
@@ -204,24 +196,16 @@ impl Tool for AttackPathTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::scope::Scope;
 
     #[tokio::test]
     async fn summarizes_paths_and_chokes() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::write::test_context(dir.path());
-        {
-            let mut state = ctx.services.security.lock().unwrap();
-            let engagement = state.ensure_engagement(&ctx.paths).unwrap();
-            let mut scope = Scope::default();
-            scope.add("example.com").unwrap();
-            engagement.surface.ingest(
-                "nmap example.com",
-                "Nmap scan report for example.com\n443/tcp open https nginx\n",
-                &scope,
-                "e1",
-            );
-        }
+        crate::tools::ingest_scan(
+            &ctx,
+            "nmap example.com",
+            "Nmap scan report for example.com\n443/tcp open https nginx\n",
+        );
         let summary = AttackPathTool
             .call(&ctx, json!({"action": "summary"}))
             .await;

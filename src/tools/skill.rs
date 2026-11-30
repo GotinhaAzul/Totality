@@ -180,29 +180,15 @@ impl Tool for SkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{SessionData, ToolResultData, UserData};
+    use crate::session::{ToolResultData, UserData};
     use std::sync::{Arc, Mutex};
 
     fn context(dir: &std::path::Path, trust: bool) -> ToolContext {
+        let session = crate::context::test_session(dir, "http://x");
         let mut paths = crate::paths::Paths::discover(dir).unwrap();
         paths.config_dir = dir.join("config");
         paths.data_dir = dir.join("data");
         paths.home_dir = Some(dir.join("home"));
-        let session = Session::create(
-            &paths,
-            SessionData {
-                cwd: dir.display().to_string(),
-                endpoint: "http://x".into(),
-                model: "m".into(),
-                profile: "full".into(),
-                app: "test".into(),
-                redact: true,
-                context: None,
-                permissions: None,
-            },
-            true,
-        )
-        .unwrap();
         let artifacts = session.artifacts.clone();
         let mut ctx = ToolContext::for_dir(dir.to_path_buf(), Arc::new(Mutex::new(session)));
         ctx.path_jail = false;
@@ -310,16 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn three_coding_tasks_load_only_their_skills() {
-        const PACK: &[&str] = &[
-            "test-repair",
-            "code-review",
-            "refactor",
-            "dependency-upgrade",
-            "perf-profile",
-            "incident-triage",
-            "release-notes",
-            "issue-to-pr",
-        ];
+        const PACK: &[&str] = crate::skills::CODING_PACK;
         let dir = tempfile::tempdir().unwrap();
 
         // The coding index carries the whole pack and no security skill.

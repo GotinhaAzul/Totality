@@ -139,35 +139,20 @@ pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOut
 
     let (status, timed_out, cancelled) = match outcome {
         Outcome::Exited(Ok(status)) => (status, false, false),
-        Outcome::Exited(Err(source)) => {
+        other => {
+            let (timed_out, cancelled, wait_error) = match other {
+                Outcome::Exited(Err(source)) => (false, false, Some(source)),
+                Outcome::TimedOut => (true, false, None),
+                Outcome::Cancelled => (false, true, None),
+                Outcome::Exited(Ok(_)) => unreachable!("the success arm is matched above"),
+            };
             terminate(&mut child).await;
-            collect_stdin(stdin_task).await;
-            let _ = collect(stdout_task).await;
-            let _ = collect(stderr_task).await;
-            return Err(RunError::Io {
-                program: call.program,
-                source,
-            });
-        }
-        Outcome::TimedOut => {
-            terminate(&mut child).await;
-            match child.wait().await {
-                Ok(status) => (status, true, false),
-                Err(source) => {
-                    collect_stdin(stdin_task).await;
-                    let _ = collect(stdout_task).await;
-                    let _ = collect(stderr_task).await;
-                    return Err(RunError::Io {
-                        program: call.program,
-                        source,
-                    });
-                }
-            }
-        }
-        Outcome::Cancelled => {
-            terminate(&mut child).await;
-            match child.wait().await {
-                Ok(status) => (status, false, true),
+            let waited = match wait_error {
+                Some(source) => Err(source),
+                None => child.wait().await,
+            };
+            match waited {
+                Ok(status) => (status, timed_out, cancelled),
                 Err(source) => {
                     collect_stdin(stdin_task).await;
                     let _ = collect(stdout_task).await;

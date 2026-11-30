@@ -95,17 +95,9 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
             if ctx.is_cancelled() {
                 return Err(ToolResult::err("cancelled", "glob was cancelled"));
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let is_file = entry
-                .file_type()
-                .map(|file_type| file_type.is_file())
-                .unwrap_or(false);
-            if !is_file {
+            let Some(entry) = crate::tools::file_entry(entry) else {
                 continue;
-            }
+            };
             let path = entry.path();
             let rel_root = path.strip_prefix(&root).unwrap_or(path);
             let rel_cwd = path.strip_prefix(&ctx.cwd).unwrap_or(rel_root);

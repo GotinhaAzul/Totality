@@ -1902,20 +1902,26 @@ pub fn remotes(cwd: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Initialize a git repository at `dir` with a usable test identity.
+#[cfg(test)]
+pub(crate) fn init_repo(dir: &Path) {
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(git(dir, &args).ok);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
     fn repo(dir: &Path) {
-        for args in [
-            vec!["init", "-q", "-b", "main"],
-            vec!["config", "user.email", "test@example.invalid"],
-            vec!["config", "user.name", "Test"],
-            vec!["config", "commit.gpgsign", "false"],
-        ] {
-            assert!(git(dir, &args).ok);
-        }
+        init_repo(dir);
     }
 
     fn commit_all(dir: &Path, subject: &str) {

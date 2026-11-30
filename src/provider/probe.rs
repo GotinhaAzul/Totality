@@ -901,13 +901,7 @@ pub fn store_tool_probe(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     cache.insert(key.to_string(), probe.clone());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(&cache).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    crate::json_store::write_json(path, &cache)
 }
 
 /// Probe what the endpoint supports, with a short timeout per probe.

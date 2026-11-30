@@ -167,61 +167,27 @@ impl Engine {
     /// engine; vLLM and SGLang call it `repetition_penalty`.
     pub fn sampler_key(self, field: super::sampler::SamplerField) -> Option<&'static str> {
         use super::sampler::SamplerField as F;
-        match (self, field) {
-            (
-                Engine::LlamaCpp
-                | Engine::Vllm
-                | Engine::Sglang
-                | Engine::Ollama
-                | Engine::LmStudio
-                | Engine::KoboldCpp
-                | Engine::TabbyApi
-                | Engine::Mlx
-                | Engine::Generic,
-                F::Temperature,
-            ) => Some("temperature"),
-            (
-                Engine::LlamaCpp
-                | Engine::Vllm
-                | Engine::Sglang
-                | Engine::Ollama
-                | Engine::LmStudio
-                | Engine::KoboldCpp
-                | Engine::TabbyApi
-                | Engine::Mlx
-                | Engine::Generic,
-                F::TopP,
-            ) => Some("top_p"),
-            (
-                Engine::LlamaCpp
-                | Engine::Vllm
-                | Engine::Sglang
-                | Engine::LmStudio
-                | Engine::KoboldCpp
-                | Engine::TabbyApi,
-                F::MinP,
-            ) => Some("min_p"),
-            (Engine::Vllm | Engine::Sglang | Engine::TabbyApi, F::RepeatPenalty) => {
+        use Engine::*;
+        match field {
+            F::Temperature => Some("temperature"),
+            F::TopP => Some("top_p"),
+            F::MinP if !matches!(self, Ollama | Mlx | Generic) => Some("min_p"),
+            F::RepeatPenalty if matches!(self, Vllm | Sglang | TabbyApi) => {
                 Some("repetition_penalty")
             }
-            (
-                Engine::LlamaCpp | Engine::Ollama | Engine::LmStudio | Engine::KoboldCpp,
-                F::RepeatPenalty,
-            ) => Some("repeat_penalty"),
-            (Engine::LlamaCpp | Engine::KoboldCpp, F::DryMultiplier) => Some("dry_multiplier"),
-            (Engine::LlamaCpp | Engine::KoboldCpp, F::DryBase) => Some("dry_base"),
-            (Engine::LlamaCpp | Engine::KoboldCpp, F::XtcProbability) => Some("xtc_probability"),
-            (
-                Engine::LlamaCpp
-                | Engine::Vllm
-                | Engine::Sglang
-                | Engine::Ollama
-                | Engine::LmStudio
-                | Engine::KoboldCpp
-                | Engine::TabbyApi
-                | Engine::Mlx,
-                F::Seed,
-            ) => Some("seed"),
+            F::RepeatPenalty if matches!(self, LlamaCpp | Ollama | LmStudio | KoboldCpp) => {
+                Some("repeat_penalty")
+            }
+            F::DryMultiplier | F::DryBase | F::XtcProbability
+                if matches!(self, LlamaCpp | KoboldCpp) =>
+            {
+                Some(match field {
+                    F::DryBase => "dry_base",
+                    F::XtcProbability => "xtc_probability",
+                    _ => "dry_multiplier",
+                })
+            }
+            F::Seed if !matches!(self, Generic) => Some("seed"),
             _ => None,
         }
     }
@@ -278,7 +244,7 @@ impl StructuredOutput {
     }
 }
 
-fn entries_name_mlx(value: Option<&serde_json::Value>) -> bool {
+pub(crate) fn entries_name_mlx(value: Option<&serde_json::Value>) -> bool {
     value
         .and_then(|value| value["data"].as_array())
         .is_some_and(|items| {

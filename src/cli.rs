@@ -2540,7 +2540,7 @@ mod tests {
 
     #[test]
     fn run_rewind_restores_files_and_reports_the_target() {
-        use crate::session::{CustomData, EntryKind, SessionData, UserData};
+        use crate::session::{CustomData, EntryKind, UserData};
 
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
@@ -2550,21 +2550,7 @@ mod tests {
         paths.data_dir = dir.path().join("data");
         paths.sessions_dir_override = Some(dir.path().join("sessions"));
         paths.ensure_dirs().unwrap();
-        let mut session = Session::create(
-            &paths,
-            SessionData {
-                cwd: cwd.display().to_string(),
-                endpoint: "test".into(),
-                model: "test".into(),
-                profile: "test".into(),
-                app: "test".into(),
-                redact: true,
-                context: None,
-                permissions: None,
-            },
-            false,
-        )
-        .unwrap();
+        let mut session = Session::create(&paths, crate::tools::test_header(&cwd), false).unwrap();
         session
             .append(EntryKind::User(UserData {
                 attachments: Vec::new(),

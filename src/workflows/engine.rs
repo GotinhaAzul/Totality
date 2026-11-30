@@ -1721,6 +1721,17 @@ mod tests {
         }
     }
 
+    /// Run `spec` against `fake`, journaling to `path` under `dir`.
+    async fn run(
+        spec: &WorkflowSpec,
+        path: PathBuf,
+        dir: &Path,
+        resume: bool,
+        fake: &mut Fake,
+    ) -> RunReport {
+        execute(spec, options(path, dir, resume), fake, &mut |_| {}).await
+    }
+
     #[tokio::test]
     async fn a_failing_required_step_ends_the_workflow_and_names_it() {
         let (dir, path) = temp_journal();
@@ -1749,13 +1760,7 @@ mod tests {
             )],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_step_failed");
         assert_eq!(failure.step.as_deref(), Some("reproduce"));
@@ -1775,13 +1780,7 @@ mod tests {
             vec![],
         );
         let spec = spec(vec![prompt_step("test", 2, Requirement::None)], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(fake.calls.len(), 3);
         assert_eq!(
@@ -1811,13 +1810,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert_eq!(fake.calls.len(), 3);
         assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
     }
@@ -1833,13 +1826,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
         assert_eq!(fake.approval_calls, vec!["push"]);
         let journal = Journal::load(&path).unwrap();
@@ -1849,13 +1836,7 @@ mod tests {
 
         let (dir, path) = temp_journal();
         let mut fake = Fake::new(vec![], vec![Approval::Denied]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_approval_denied");
         assert_eq!(failure.step.as_deref(), Some("push"));
@@ -1872,13 +1853,7 @@ mod tests {
             vec![prompt_step("work", 0, Requirement::None)],
             vec!["out/report.md".into()],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_artifact_missing");
         assert!(failure.message.contains("out/report.md"));
@@ -1889,24 +1864,12 @@ mod tests {
         std::fs::write(dir.path().join("out/report.md"), "").unwrap();
         let (_, path) = temp_journal();
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_artifact_missing");
 
         std::fs::write(dir.path().join("out/report.md"), "done\n").unwrap();
         let (_, path) = temp_journal();
-        let report = execute(
-            &spec,
-            options(path, dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path, dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
     }
 
@@ -1928,13 +1891,7 @@ mod tests {
             ],
             vec![],
         );
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
         assert_eq!(
             fake.calls
@@ -1945,13 +1902,7 @@ mod tests {
         );
 
         let mut fake = Fake::new(vec![StepReport::succeeded(Facts::default())], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2086,13 +2037,7 @@ mod tests {
         other.save(&path).unwrap();
         let mut fake = Fake::new(vec![], vec![]);
         let spec = spec(vec![prompt_step("one", 0, Requirement::None)], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert_eq!(report.failure.unwrap().code, "workflow_state_mismatch");
         let untouched = Journal::load(&path).unwrap();
         assert_eq!(untouched.workflow, "other");
@@ -2113,13 +2058,7 @@ mod tests {
             vec![],
         );
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2140,13 +2079,7 @@ mod tests {
         let first = approval_step("push");
         let workflow = spec(vec![first.clone()], vec![]);
         let mut fake = Fake::new(vec![], vec![Approval::Accepted]);
-        let report = execute(
-            &workflow,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&workflow, path.clone(), dir.path(), false, &mut fake).await;
         assert!(report.failure.is_none());
 
         // Same id, different question: the gate must be asked again.
@@ -2154,13 +2087,7 @@ mod tests {
         changed.message = Some("Push to production?".into());
         let workflow = spec(vec![changed], vec![]);
         let mut fake = Fake::new(vec![], vec![Approval::Denied]);
-        let report = execute(
-            &workflow,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&workflow, path.clone(), dir.path(), true, &mut fake).await;
         assert_eq!(fake.approval_calls, vec!["push"]);
         assert_eq!(report.failure.unwrap().code, "workflow_approval_denied");
         assert_eq!(Journal::load(&path).unwrap().approvals.len(), 2);
@@ -2179,13 +2106,7 @@ mod tests {
         }
         journal.save(&path).unwrap();
         let mut fake = Fake::new(vec![], vec![]);
-        let report = execute(
-            &spec(vec![step], vec![]),
-            options(path, dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec(vec![step], vec![]), path, dir.path(), true, &mut fake).await;
         assert!(fake.calls.is_empty(), "the budget is already exhausted");
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_step_failed");
@@ -2209,13 +2130,7 @@ mod tests {
         });
         // The first step's artifact check passes; the second prompt attempt
         // removes it before the final check.
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), false),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), false, &mut fake).await;
         let failure = report.failure.unwrap();
         assert_eq!(failure.code, "workflow_artifact_missing");
         assert!(failure.message.contains("out.txt"));
@@ -2230,13 +2145,7 @@ mod tests {
             content: "recreated\n".into(),
             at: 1,
         });
-        let report = execute(
-            &spec,
-            options(path.clone(), dir.path(), true),
-            &mut fake,
-            &mut |_| {},
-        )
-        .await;
+        let report = run(&spec, path.clone(), dir.path(), true, &mut fake).await;
         assert!(report.failure.is_none(), "{:?}", report.failure);
         assert_eq!(
             fake.calls
@@ -2254,11 +2163,12 @@ mod tests {
         let mut gate = approval_step("push");
         gate.artifacts = vec!["out/report.md".into()];
         let mut fake = Fake::new(vec![], vec![Approval::Accepted]);
-        let report = execute(
+        let report = run(
             &spec(vec![gate], vec![]),
-            options(path, dir.path(), false),
+            path,
+            dir.path(),
+            false,
             &mut fake,
-            &mut |_| {},
         )
         .await;
         let failure = report.failure.unwrap();
