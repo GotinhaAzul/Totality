@@ -297,6 +297,19 @@ impl ToolContext {
 }
 
 /// Lexically normalize `.` and `..` without touching the filesystem.
+/// Lock the session, or return the prescriptive error when the lock was
+/// poisoned by a panicking holder.
+pub(crate) fn lock_session(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::session::Session>, ToolResult> {
+    ctx.session.lock().map_err(|_| {
+        ToolResult::err(
+            "session_lock",
+            "session lock is poisoned; restart the harness",
+        )
+    })
+}
+
 /// Run an editing tool's body and attach the LSP diagnostics its before-edit
 /// snapshot asked for.
 pub(crate) async fn run_edit(

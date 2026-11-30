@@ -179,12 +179,7 @@ fn parse_todos(payload: &Map<String, Value>) -> Vec<(String, String)> {
 }
 
 fn snapshot(ctx: &ToolContext) -> Result<Snapshot, ToolResult> {
-    let session = ctx.session.lock().map_err(|_| {
-        ToolResult::err(
-            "session_lock",
-            "session lock is poisoned; restart the harness",
-        )
-    })?;
+    let session = crate::tools::lock_session(ctx)?;
     Ok(snapshot_of(&session))
 }
 

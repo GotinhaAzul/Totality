@@ -449,14 +449,9 @@ fn start(ctx: &ToolContext, args: &Value) -> ToolResult {
         );
     };
     let mut state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
@@ -489,14 +484,9 @@ fn done(ctx: &ToolContext, args: &Value) -> ToolResult {
         .map(|note| note.trim().to_string())
         .filter(|note| !note.is_empty());
     let mut state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
@@ -552,14 +542,9 @@ fn done(ctx: &ToolContext, args: &Value) -> ToolResult {
 
 fn list(ctx: &ToolContext) -> ToolResult {
     let state = {
-        let session = match ctx.session.lock() {
+        let session = match crate::tools::lock_session(ctx) {
             Ok(session) => session,
-            Err(_) => {
-                return ToolResult::err(
-                    "session_lock",
-                    "session lock is poisoned; restart the harness",
-                );
-            }
+            Err(err) => return err,
         };
         read_state(&session)
     };
