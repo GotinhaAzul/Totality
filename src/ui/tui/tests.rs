@@ -59,6 +59,11 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     crate::ui::buffer_text(terminal)
 }
 
+/// The session the running app holds.
+fn session_of(app: &App) -> std::sync::MutexGuard<'_, crate::session::Session> {
+    app.runtime.as_ref().unwrap().session.lock().unwrap()
+}
+
 /// Paths for a throwaway project with a `work` directory.
 fn project_paths(dir: &std::path::Path) -> crate::paths::Paths {
     let cwd = dir.join("work");
@@ -71,6 +76,20 @@ fn project_paths(dir: &std::path::Path) -> crate::paths::Paths {
         sessions_dir_override: None,
         home_dir: None,
     }
+}
+
+/// A runtime for `config` that keeps its session in memory only.
+async fn runtime_no_session(config: Config, paths: crate::paths::Paths) -> app::Runtime {
+    app::create_runtime(
+        config,
+        paths,
+        RuntimeOptions {
+            no_session: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .await
+    .unwrap()
 }
 
 fn ui_options() -> UiOptions {
@@ -228,16 +247,7 @@ async fn switching_models_reprobes_the_context_window() {
     let mut config = Config::builtin();
     config.model.endpoint = base;
     config.model.model = "small".into();
-    let runtime = app::create_runtime(
-        config,
-        paths,
-        RuntimeOptions {
-            no_session: true,
-            ..RuntimeOptions::default()
-        },
-    )
-    .await
-    .unwrap();
+    let runtime = runtime_no_session(config, paths).await;
     let mut app = App::new(runtime, ui_options()).unwrap();
     assert_eq!(app.header.window, 8192);
     // The session header records all four context values.
@@ -484,16 +494,7 @@ async fn test_app() -> (tempfile::TempDir, App) {
     let mut config = Config::builtin();
     config.model.endpoint = model_endpoint(&["m"]).await;
     config.model.model = "m".into();
-    let runtime = app::create_runtime(
-        config,
-        paths,
-        RuntimeOptions {
-            no_session: true,
-            ..RuntimeOptions::default()
-        },
-    )
-    .await
-    .unwrap();
+    let runtime = runtime_no_session(config, paths).await;
     let app = App::new(runtime, ui_options()).unwrap();
     (dir, app)
 }
@@ -824,14 +825,7 @@ async fn rewind_restores_files_moves_the_leaf_and_keeps_the_old_branch() {
         (leaf.id, assistant.id, first.id)
     };
     assert_eq!(
-        app.runtime
-            .as_ref()
-            .unwrap()
-            .session
-            .lock()
-            .unwrap()
-            .active_leaf_id()
-            .as_deref(),
+        session_of(&app).active_leaf_id().as_deref(),
         Some(old_leaf.as_str())
     );
 
@@ -965,29 +959,14 @@ async fn new_and_resume_switch_sessions() {
         .await
         .unwrap();
     let mut app = App::new(runtime, ui_options()).unwrap();
-    let session_path = |app: &App| {
-        app.runtime
-            .as_ref()
-            .unwrap()
-            .session
-            .lock()
-            .unwrap()
-            .path
-            .clone()
-            .unwrap()
-    };
+    let session_path = |app: &App| session_of(app).path.clone().unwrap();
     let first = session_path(&app);
 
     // /new on an untouched session does not litter another file.
     app.command_new().await;
     assert_eq!(session_path(&app), first);
 
-    app.runtime
-        .as_ref()
-        .unwrap()
-        .session
-        .lock()
-        .unwrap()
+    session_of(&app)
         .append(EntryKind::User(UserData {
             attachments: Vec::new(),
             content: "first session message".into(),
@@ -1026,16 +1005,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     let mut config = Config::builtin();
     config.model.endpoint = down;
     config.model.model.clear();
-    let runtime = app::create_runtime(
-        config,
-        paths,
-        RuntimeOptions {
-            no_session: true,
-            ..RuntimeOptions::default()
-        },
-    )
-    .await
-    .unwrap();
+    let runtime = runtime_no_session(config, paths).await;
     let mut app = App::new(runtime, ui_options()).unwrap();
     assert!(!app.header.logged_in);
 
@@ -1612,14 +1582,7 @@ fn seed_navigation_session(app: &App) -> (String, String, String) {
 }
 
 fn leaf(app: &App) -> String {
-    app.runtime
-        .as_ref()
-        .unwrap()
-        .session
-        .lock()
-        .unwrap()
-        .active_leaf_id()
-        .unwrap()
+    session_of(app).active_leaf_id().unwrap()
 }
 
 #[tokio::test]
@@ -1732,12 +1695,7 @@ async fn bare_rewind_opens_a_picker_of_messages() {
     app.handle_modal_key(key(KeyCode::Enter)).await;
     assert!(app.overlay.modal.is_none());
     assert_eq!(
-        app.runtime
-            .as_ref()
-            .unwrap()
-            .session
-            .lock()
-            .unwrap()
+        session_of(&app)
             .branch_entries()
             .iter()
             .rev()
