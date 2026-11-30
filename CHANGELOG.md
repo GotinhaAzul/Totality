@@ -36,7 +36,24 @@ release may change defaults when the change is called out below.
     rule files, skill installs, updates, and removals) with old and new
     hashes, why, and the result. A change is marked stale when its target
     changed underneath it. Rule files are trial-loaded and skills are loaded
-    from their staged copy before they replace what is in force.
+    from their staged copy before they replace what is in force. Blobs are
+    kept for the latest 20 changes per target.
+  - Settings for weaker local models: `[gates] missions = false` (small
+    strings-only `todo` schema, no mission gate), `[gates] mission_retries`
+    (the mission gate's own allowance, default 3), and `[prompt] state_block
+    = "always" | "after_compaction" | "off"`.
+  - Settings suggestions (`[ui] suggestions`, default on): after a turn, the
+    harness reads what went wrong (a mission gate that kept failing,
+    malformed `todo` calls, repeated compactions in a small window) and shows
+    a one-line `[suggestion]` naming the setting that would help, once per
+    session.
+  - Mission command checks match `bash` runs that differ only in whitespace,
+    a leading `cd <working dir> &&`, or a trailing `2>&1`; a check that pipes
+    without `pipefail` is refused. Files a command changes itself no longer
+    invalidate its check, and changes from a later command do.
+  - A workflow step that changes an earlier step's artifact during a run
+    moves that step's saved hash with it, so a resume reruns a step only for
+    changes made outside the workflow.
 
 - `/bonk` and `tot bonk`: turn corrections into rules the harness enforces
   (see [docs/bonk.md](docs/bonk.md)). `/bonk <complaint>` records what the

@@ -104,6 +104,7 @@ show_reasoning = false          # Ctrl+T toggles and rewrites this key
 show_token_counts = true
 mouse = true                    # wheel scrolls the conversation; Shift+drag selects text
 bell = true                     # ring once when something new needs you
+suggestions = true              # after a turn, suggest a setting that fixes what went wrong (once each)
 
 [session]
 dir = ""                        # default data dir's sessions/
@@ -141,6 +142,8 @@ verify_attempts = 2
 auto_settle = true              # the harness runs verify and review when the model settles
 verify_detected = true          # no steps configured: use the ones detected from the manifest
 todo_plan = "derive"            # derive | require | off: the plan gate at the third distinct file
+missions = true                 # todo missions and plan-step checks; false = small strings-only todo schema
+mission_retries = 3             # times the mission gate may send a turn back before it is blocked
 
 [prompt]
 identity = ""                   # replaces the built-in one-line identity
@@ -148,6 +151,7 @@ instructions = ""               # extra instructions appended to the prompt
 file = ""                       # or a Markdown file, relative to the config dir
 agents_md = true                # load the hierarchical AGENTS.md chain
 attach_named_files = true       # attach files a prompt names without @ (up to 3)
+state_block = "always"          # always | after_compaction | off: the [totality] state block at the end of requests
 
 [lsp]
 gate = "warn"                   # off | warn | block (see below)
@@ -835,6 +839,32 @@ passing verify), and a model
 `todo action="plan"` replaces it for good. `require` keeps the older
 behavior: the edit is refused with `TODO_PLAN` until the model writes a plan.
 `off` removes the gate.
+
+`[gates] missions` (default `true`) offers `todo` missions: a goal whose
+criteria only passing checks complete (see [usage](usage.md)). A command check
+matches a `bash` run of the same command, ignoring extra whitespace, a leading
+`cd <working dir> &&`, and a trailing `2>&1`; a check that pipes into another
+command is refused unless it sets `pipefail`, since the pipe's exit code
+would hide a failure. File changes a command makes itself never invalidate
+its own check. The mission gate has its own allowance,
+`[gates] mission_retries` (default 3), apart from the verify and review
+gates; when it runs out the turn ends `blocked` with `mission_unmet`.
+`missions = false` removes the gate and gives `todo` its small
+strings-only schema, which weaker models and grammar-constrained engines
+(`anyOf` support varies) handle better.
+
+`[prompt] state_block` (default `always`) puts a short `[totality] state`
+block (mission, workflow step, jobs, open todos, files changed since verify,
+verify, budget band; at most 1200 characters) at the end of every request.
+`after_compaction` sends it only once the context starts at a compaction
+summary, which saves up to ~300 tokens a request on a small window; `off`
+never sends it.
+
+`[ui] suggestions` (default `true`): after a turn, the harness reads what went
+wrong in it (a mission gate that kept failing, malformed `todo` calls,
+repeated compactions in a small window) and shows a one-line
+`[suggestion]` naming the setting that would help. Each suggestion is shown
+at most once per session and is recorded in the session.
 
 With no configured or accepted steps, `[gates] verify_detected` (default
 `true`) uses the steps detected from the project manifest (`Cargo.toml`,

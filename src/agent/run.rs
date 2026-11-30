@@ -105,7 +105,30 @@ pub async fn run_turn(
     if let Ok(mut counts) = core.gate_errors.lock() {
         counts.clear();
     }
+    let before = core
+        .session
+        .lock()
+        .ok()
+        .and_then(|session| session.active_leaf_id());
     let mut outcome = run_turn_inner(core.clone(), user_text, tx.clone(), cancel).await;
+    // Settings suggestions: read the finished turn, tell the user once.
+    if let Ok(mut session) = core.session.lock() {
+        let suggestions = crate::agent::suggest::for_turn(
+            &session,
+            before.as_deref(),
+            &core.config,
+            core.budget.context_window,
+        );
+        for suggestion in suggestions {
+            let _ = tx.send(AgentEvent::Notice(format!(
+                "[suggestion] {}",
+                suggestion.text
+            )));
+            if let Err(error) = session.append(EntryKind::Custom(suggestion.entry())) {
+                tracing::warn!(%error, "cannot record the suggestion");
+            }
+        }
+    }
     outcome.gate_errors = core
         .gate_errors
         .lock()
@@ -1400,9 +1423,11 @@ async fn run_loop(
                     }
                     // Mission gate: an active mission settles only when
                     // every one of its checks passes.
-                    let decision = {
+                    let decision = if core.config.gates.missions {
                         let session = core.session.lock().expect("session lock");
                         gates::mission_gate(&session, &core.paths.cwd)
+                    } else {
+                        gates::MissionDecision::None
                     };
                     match decision {
                         gates::MissionDecision::None => {}
@@ -1426,8 +1451,10 @@ async fn run_loop(
                             }
                         }
                         gates::MissionDecision::Unmet { message, .. } => {
-                            if progress.can_continue_settle() {
-                                progress.settle_continuations += 1;
+                            // Its own allowance: a mission that cannot be met
+                            // never eats the verify and review retries.
+                            if progress.mission_retries < core.config.gates.mission_retries {
+                                progress.mission_retries += 1;
                                 if let Err(err) = append_user(&core.session, &message) {
                                     return TurnOutcome::error("session_write", err.to_string());
                                 }
@@ -5066,8 +5093,16 @@ fn assemble_context(
     let session = core.session.lock().expect("session lock");
     let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
     account_tools(tool_specs_cost, &mut assembled);
+    let wanted = match core.config.prompt.state_block {
+        crate::config::StateBlockMode::Always => true,
+        crate::config::StateBlockMode::AfterCompaction => session
+            .context_path()
+            .first()
+            .is_some_and(|entry| entry.is_compaction()),
+        crate::config::StateBlockMode::Off => false,
+    };
     // A request that is only the system prompt has no message to carry it.
-    if assembled.messages.len() > 1 {
+    if wanted && assembled.messages.len() > 1 {
         let state = context::state_block_with(
             &session,
             findings,

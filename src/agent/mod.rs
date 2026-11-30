@@ -10,6 +10,7 @@ pub mod output;
 pub mod prompt;
 pub mod repair;
 pub mod run;
+pub mod suggest;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

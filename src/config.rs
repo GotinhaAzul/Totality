@@ -102,6 +102,12 @@ pub struct GatesConfig {
     pub verify_detected: bool,
     /// What happens when a run without a plan edits its third distinct file.
     pub todo_plan: TodoPlanMode,
+    /// Offer `todo` missions and plan-step checks. Off gives `todo` its small
+    /// string-only schema and no mission gate.
+    pub missions: bool,
+    /// Most times the mission gate may send a turn back before it ends the
+    /// turn as blocked. Counted apart from the verify and review gates.
+    pub mission_retries: u32,
 }
 
 impl Default for GatesConfig {
@@ -110,8 +116,23 @@ impl Default for GatesConfig {
             auto_settle: true,
             verify_detected: true,
             todo_plan: TodoPlanMode::default(),
+            missions: true,
+            mission_retries: 3,
         }
     }
+}
+
+/// `[prompt] state_block`: when the `[totality] state` block is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateBlockMode {
+    /// At the end of every request.
+    #[default]
+    Always,
+    /// Only once the context starts at a compaction summary.
+    AfterCompaction,
+    /// Never.
+    Off,
 }
 
 /// `[gates] todo_plan`: the plan gate at the third distinct file.
@@ -934,6 +955,9 @@ pub struct UiConfig {
     /// Ring the terminal bell once when something new waits on the user
     /// (a permission question, a review, a confirmation).
     pub bell: bool,
+    /// After a turn, suggest a settings change when the session shows a
+    /// pattern one would fix (each suggestion at most once per session).
+    pub suggestions: bool,
 }
 
 impl Default for UiConfig {
@@ -945,6 +969,7 @@ impl Default for UiConfig {
             show_token_counts: true,
             mouse: true,
             bell: true,
+            suggestions: true,
         }
     }
 }
@@ -1222,6 +1247,8 @@ pub struct PromptConfig {
     /// Attach files a prompt names without `@` (`src/a.rs:12`, a pasted
     /// stack trace), like `@` mentions; see `agent::mentions`.
     pub attach_named_files: bool,
+    /// When the `[totality] state` block is sent.
+    pub state_block: StateBlockMode,
 }
 
 impl Default for PromptConfig {
@@ -1232,6 +1259,7 @@ impl Default for PromptConfig {
             file: PathBuf::new(),
             agents_md: true,
             attach_named_files: true,
+            state_block: StateBlockMode::default(),
         }
     }
 }

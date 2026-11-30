@@ -404,6 +404,52 @@ impl Tool for TodoTool {
     }
 }
 
+/// `todo` without missions or plan-step checks (`[gates] missions = false`):
+/// string tasks only and a small schema, for models or engines that handle
+/// `anyOf` and nested objects poorly.
+pub struct BasicTodoTool;
+
+#[async_trait]
+impl Tool for BasicTodoTool {
+    fn name(&self) -> &'static str {
+        "todo"
+    }
+
+    fn description(&self) -> &'static str {
+        "Plan and track tasks."
+    }
+
+    fn schema(&self) -> Value {
+        crate::tools::object_schema(
+            json!({
+                "action": {"type": "string", "enum": ["plan", "start", "done", "list"], "description": "plan replaces the list and starts task 1; start/done take task; list shows state."},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "plan: ordered task titles."},
+                "task": {"type": "string", "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."},
+                "note": {"type": "string", "description": "done: what was finished and how it was checked."}
+            }),
+            &["action"],
+        )
+    }
+
+    fn pack(&self) -> ToolPack {
+        ToolPack::Core
+    }
+
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> ToolResult {
+        match args.get("action").and_then(Value::as_str) {
+            Some("mission" | "check" | "abandon") => ToolResult::err(
+                "invalid_args",
+                "missions are turned off in this setup ([gates] missions = false); actions are plan, start, done, list",
+            ),
+            _ => TodoTool.call(ctx, args).await,
+        }
+    }
+}
+
 fn plan(_ctx: &ToolContext, args: &Value) -> ToolResult {
     let Some(values) = args.get("tasks").and_then(|v| v.as_array()) else {
         return ToolResult::err(
@@ -831,6 +877,26 @@ mod tests {
                 }))
                 .expect("append");
         }
+    }
+
+    #[tokio::test]
+    async fn the_basic_todo_has_no_missions_and_a_string_schema() {
+        let (_dir, ctx) = test_ctx();
+        let schema = BasicTodoTool.schema();
+        assert_eq!(schema["properties"]["tasks"]["items"]["type"], "string");
+        assert!(schema["properties"].get("criteria").is_none());
+        let refused = BasicTodoTool
+            .call(&ctx, json!({"action": "mission", "goal": "x"}))
+            .await;
+        assert!(
+            refused.content.contains("missions = false"),
+            "{}",
+            refused.content
+        );
+        let planned = BasicTodoTool
+            .call(&ctx, json!({"action": "plan", "tasks": ["a"]}))
+            .await;
+        assert!(!planned.is_error, "{}", planned.content);
     }
 
     #[tokio::test]

@@ -930,6 +930,7 @@ pub async fn execute(
                         );
                     }
                     let checked = artifact_digests(step, &options.cwd);
+                    refresh_earlier(&mut journal, spec, &step.id, &options.cwd);
                     let record = journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
                     record.attempts = 1;
@@ -1072,6 +1073,7 @@ pub async fn execute(
                         );
                     }
                     let checked = artifact_digests(step, &options.cwd);
+                    refresh_earlier(&mut journal, spec, &step.id, &options.cwd);
                     let record = journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
                     record.checked = checked;
@@ -1380,6 +1382,32 @@ fn artifact_digests(step: &StepSpec, cwd: &Path) -> BTreeMap<String, String> {
         .into_iter()
         .filter_map(|name| artifact_digest(cwd, &name).map(|digest| (name, digest)))
         .collect()
+}
+
+/// A step that completes during a run may legitimately change an earlier
+/// step's artifact (a later step appends to a report). Those changes are the
+/// workflow's own, so the earlier steps' saved hashes move with them; only a
+/// change made outside a run makes a check stale. Only steps before
+/// `current` are refreshed: they were already checked in this run.
+fn refresh_earlier(
+    journal: &mut Journal,
+    spec: &crate::workflows::WorkflowSpec,
+    current: &str,
+    cwd: &Path,
+) {
+    for step in spec.steps.iter().take_while(|step| step.id != current) {
+        let Some(record) = journal.step_mut(&step.id) else {
+            continue;
+        };
+        if record.status != StepState::Completed {
+            continue;
+        }
+        for (name, digest) in record.checked.iter_mut() {
+            if let Some(now) = artifact_digest(cwd, name) {
+                *digest = now;
+            }
+        }
+    }
 }
 
 /// Artifacts whose content no longer matches the hash saved when the step
@@ -2054,6 +2082,65 @@ mod tests {
             journal.step("one").unwrap().checked["out.txt"],
             artifact_digest(dir.path(), "out.txt").unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_later_step_changing_an_earlier_artifact_is_not_stale() {
+        let (dir, path) = temp_journal();
+        let output = dir.path().join("report.md");
+        std::fs::write(&output, "part one\n").unwrap();
+        let mut first = prompt_step("one", 0, Requirement::None);
+        first.artifacts = vec!["report.md".into()];
+        let spec = spec(
+            vec![
+                first,
+                prompt_step("two", 0, Requirement::None),
+                prompt_step("three", 0, Requirement::None),
+            ],
+            vec![],
+        );
+        // Step two appends to step one's report, then step three fails.
+        let mut fake = Fake::new(
+            vec![
+                StepReport::succeeded(Facts::default()),
+                StepReport::succeeded(Facts::default()),
+                StepReport::failed("turn_failed", "boom"),
+            ],
+            vec![],
+        )
+        .with_action(Action::Create {
+            path: output.clone(),
+            content: "part one\npart two\n".into(),
+            at: 2,
+        });
+        let report = execute(
+            &spec,
+            options(path.clone(), dir.path(), false),
+            &mut fake,
+            &mut |_| {},
+        )
+        .await;
+        assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
+
+        let mut fake = Fake::new(vec![], vec![]);
+        let report = execute(
+            &spec,
+            options(path.clone(), dir.path(), true),
+            &mut fake,
+            &mut |_| {},
+        )
+        .await;
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert!(
+            !report
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::StaleCheck { .. })),
+            "{:?}",
+            report.events
+        );
+        assert_eq!(fake.calls.len(), 1);
+        assert_eq!(fake.calls[0].0, "three");
     }
 
     #[test]

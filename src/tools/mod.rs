@@ -627,6 +627,14 @@ impl ToolRegistry {
         registry
     }
 
+    /// Apply `[gates] missions`: without missions, `todo` keeps its small
+    /// string-only schema.
+    pub fn configure_todo(&mut self, gates: &crate::config::GatesConfig) {
+        if !gates.missions {
+            self.register(Arc::new(todo::BasicTodoTool));
+        }
+    }
+
     /// Apply `[git]` approval settings to the `git` and `pr` tools.
     pub fn configure_fetch(&mut self, config: &crate::config::FetchConfig) {
         self.register(Arc::new(fetch::FetchTool::new(config.clone())));

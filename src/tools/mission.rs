@@ -90,6 +90,11 @@ impl Check {
         if command.is_empty() {
             return Err("a command check needs a non-empty command".into());
         }
+        if has_unsafe_pipe(command) {
+            return Err(format!(
+                "{command:?} pipes into another command, so its exit code is the last command's and a failure can pass; drop the pipe or start with `set -o pipefail; `"
+            ));
+        }
         Ok(Check::Command {
             command: command.to_string(),
         })
@@ -112,6 +117,67 @@ impl Check {
             Check::NoChangesSinceVerify => "no file changed since the last verify".into(),
         }
     }
+}
+
+/// A `|` pipe outside quotes, in a command that does not set `pipefail`.
+/// `||` is not a pipe.
+pub fn has_unsafe_pipe(command: &str) -> bool {
+    if command.contains("pipefail") {
+        return false;
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {
+                if c == '\\' {
+                    index += 1;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => index += 1,
+                // `||` is "or"; `|` and `|&` are pipes.
+                '|' if chars.get(index + 1) == Some(&'|') => index += 1,
+                '|' => return true,
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The form two commands are compared in: whitespace collapsed, a leading
+/// `cd <working dir> &&` and a trailing `2>&1` dropped. Neither changes the
+/// exit code; anything else (another directory, extra flags) does.
+pub fn normalize_command(command: &str, cwd: &Path) -> String {
+    let mut text = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    while let Some(rest) = text.strip_prefix("cd ") {
+        let Some((dir, after)) = rest.split_once(" && ") else {
+            break;
+        };
+        let dir = dir.trim_matches(['"', '\'']);
+        // A relative directory is relative to the working directory.
+        let same = dir == "."
+            || Path::new(dir) == cwd
+            || cwd
+                .canonicalize()
+                .ok()
+                .zip(cwd.join(dir).canonicalize().ok())
+                .is_some_and(|(a, b)| a == b);
+        if !same {
+            break;
+        }
+        text = after.trim().to_string();
+    }
+    if let Some(stripped) = text.strip_suffix(" 2>&1") {
+        text = stripped.trim_end().to_string();
+    }
+    text
 }
 
 fn one_line(text: &str) -> String {
@@ -230,9 +296,10 @@ pub struct Outcome {
 
 /// Facts from the active branch that every check reads.
 struct BranchFacts {
-    /// Branch index of the latest file change (bash snapshots excluded:
-    /// they are bookkeeping recorded around the command itself).
-    last_change: Option<usize>,
+    /// Branch index of every file change, with the branch index of the bash
+    /// result it came from when a bash command made it. A command's own
+    /// changes are recorded right after its result and never invalidate it.
+    changes: Vec<(usize, Option<usize>)>,
     /// Branch index and result of the latest project verify.
     last_verify: Option<(usize, bool)>,
     /// Latest result per exact bash command: branch index and exit code.
@@ -240,11 +307,26 @@ struct BranchFacts {
     open_todos: Vec<String>,
 }
 
-fn branch_facts(session: &Session) -> BranchFacts {
+impl BranchFacts {
+    /// Any file changed after branch index `index`, not counting changes
+    /// the command whose result is at `index` made itself.
+    fn changed_after(&self, index: usize) -> bool {
+        self.changes
+            .iter()
+            .any(|(at, owner)| *at > index && *owner != Some(index))
+    }
+
+    fn last_change(&self) -> Option<usize> {
+        self.changes.iter().map(|(at, _)| *at).max()
+    }
+}
+
+fn branch_facts(session: &Session, cwd: &Path) -> BranchFacts {
     let branch = session.branch_entries();
     let mut calls: HashMap<&str, &str> = HashMap::new();
+    let mut last_bash: Option<usize> = None;
     let mut facts = BranchFacts {
-        last_change: None,
+        changes: Vec::new(),
         last_verify: None,
         commands: HashMap::new(),
         open_todos: Vec::new(),
@@ -269,16 +351,17 @@ fn branch_facts(session: &Session) -> BranchFacts {
                         .and_then(Value::as_i64);
                     facts
                         .commands
-                        .insert(command.trim().to_string(), (index, exit));
+                        .insert(normalize_command(command, cwd), (index, exit));
+                    last_bash = Some(index);
                 }
             }
             EntryKind::Custom(custom) => match custom.kind.as_str() {
                 "fs-change" => {
                     let from_bash =
                         custom.payload.get("bash").and_then(Value::as_bool) == Some(true);
-                    if !from_bash {
-                        facts.last_change = Some(index);
-                    }
+                    facts
+                        .changes
+                        .push((index, if from_bash { last_bash } else { None }));
                 }
                 "verify-result" if Session::counts_as_project_verify(&custom.payload) => {
                     let passed =
@@ -300,13 +383,12 @@ fn branch_facts(session: &Session) -> BranchFacts {
 
 /// Evaluate one check against the session and the working directory.
 pub fn evaluate_check(session: &Session, cwd: &Path, check: &Check) -> (bool, String) {
-    evaluate_with(&branch_facts(session), cwd, check)
+    evaluate_with(&branch_facts(session, cwd), cwd, check)
 }
 
 fn evaluate_with(facts: &BranchFacts, cwd: &Path, check: &Check) -> (bool, String) {
-    let after_change = |index: usize| facts.last_change.is_none_or(|change| index > change);
     match check {
-        Check::Command { command } => match facts.commands.get(command.trim()) {
+        Check::Command { command } => match facts.commands.get(&normalize_command(command, cwd)) {
             None => (
                 false,
                 format!("run bash {{\"command\":{command:?}}}; it has not run yet"),
@@ -319,7 +401,7 @@ fn evaluate_with(facts: &BranchFacts, cwd: &Path, check: &Check) -> (bool, Strin
                     exit.map_or("without a code".to_string(), |code| code.to_string())
                 ),
             ),
-            Some((index, _)) if !after_change(*index) => (
+            Some((index, _)) if facts.changed_after(*index) => (
                 false,
                 format!(
                     "files changed after `{}` last passed; run it again",
@@ -357,7 +439,7 @@ fn evaluate_with(facts: &BranchFacts, cwd: &Path, check: &Check) -> (bool, Strin
             ),
             None => (false, "run the verify tool".into()),
         },
-        Check::NoChangesSinceVerify => match (facts.last_change, facts.last_verify) {
+        Check::NoChangesSinceVerify => match (facts.last_change(), facts.last_verify) {
             (None, _) => (true, String::new()),
             (Some(change), Some((verify, _))) if verify > change => (true, String::new()),
             _ => (
@@ -383,7 +465,7 @@ fn evaluate_with(facts: &BranchFacts, cwd: &Path, check: &Check) -> (bool, Strin
 
 /// Evaluate every criterion of `mission`.
 pub fn evaluate(session: &Session, cwd: &Path, mission: &Mission) -> Vec<Outcome> {
-    let facts = branch_facts(session);
+    let facts = branch_facts(session, cwd);
     mission
         .criteria
         .iter()
@@ -537,6 +619,66 @@ mod tests {
                 CustomData::new("fs-change").with("path", "a.rs"),
             ))
             .unwrap();
+    }
+
+    fn bash_change(session: &mut Session) {
+        session
+            .append(EntryKind::Custom(
+                CustomData::new("fs-change")
+                    .with("path", "snap.txt")
+                    .with("bash", true),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn pipes_are_refused_unless_pipefail() {
+        assert!(has_unsafe_pipe("cargo test | tail"));
+        assert!(has_unsafe_pipe("cargo test |& tee log"));
+        assert!(!has_unsafe_pipe("cargo test || true"));
+        assert!(!has_unsafe_pipe("grep 'a|b' file"));
+        assert!(!has_unsafe_pipe("set -o pipefail; cargo test | tail"));
+        let error =
+            parse_criteria(Some(&json!([{"command": "cargo test | tail -5"}]))).unwrap_err();
+        assert!(error.contains("pipefail"), "{error}");
+    }
+
+    #[test]
+    fn equivalent_spellings_of_a_command_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let check = Check::Command {
+            command: "cargo  test".into(),
+        };
+        let mut session = session(cwd);
+        bash(
+            &mut session,
+            "c1",
+            &format!("cd {} && cargo test 2>&1", cwd.display()),
+            0,
+        );
+        assert!(evaluate_check(&session, cwd, &check).0);
+        // Another directory is another command.
+        let mut other = self::session(cwd);
+        bash(&mut other, "c2", "cd sub && cargo test", 0);
+        assert!(!evaluate_check(&other, cwd, &check).0);
+    }
+
+    #[test]
+    fn a_command_is_not_invalidated_by_its_own_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        let check = Check::Command {
+            command: "cargo test".into(),
+        };
+        bash(&mut session, "c1", "cargo test", 0);
+        bash_change(&mut session);
+        assert!(evaluate_check(&session, dir.path(), &check).0);
+        // A later command that changes files does invalidate it.
+        bash(&mut session, "c2", "cargo fmt", 0);
+        bash_change(&mut session);
+        let (passed, next) = evaluate_check(&session, dir.path(), &check);
+        assert!(!passed && next.contains("run it again"), "{next}");
     }
 
     #[test]

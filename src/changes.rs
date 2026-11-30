@@ -19,6 +19,11 @@ use sha2::{Digest, Sha256};
 
 use crate::paths::Paths;
 
+/// Changes per target whose old and new content stay restorable. Older
+/// entries stay in the ledger (list still shows them), but their blobs are
+/// pruned, so `diff` and `rollback` on them report the blob as missing.
+pub const KEEP_PER_TARGET: usize = 20;
+
 /// What a change is to.
 pub const KIND_BONK_RULES: &str = "bonk-rules";
 pub const KIND_SKILL: &str = "skill";
@@ -178,7 +183,44 @@ impl ChangeLog {
             reverts,
         };
         self.append(&change)?;
+        if let Err(error) = self.prune(KEEP_PER_TARGET) {
+            tracing::warn!(%error, "change ledger blobs were not pruned");
+        }
         Ok(Some(change))
+    }
+
+    /// Delete blobs only older changes refer to: for every target, the
+    /// latest `keep` changes stay restorable.
+    pub fn prune(&self, keep: usize) -> Result<usize, String> {
+        let changes = self.load();
+        let mut seen: BTreeMap<&Path, usize> = BTreeMap::new();
+        let mut referenced: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for change in changes.iter().rev() {
+            for target in &change.targets {
+                let count = seen.entry(target.path.as_path()).or_insert(0);
+                if *count < keep {
+                    referenced.extend(target.old_files.values().map(String::as_str));
+                    referenced.extend(target.new_files.values().map(String::as_str));
+                }
+                *count += 1;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(self.dir.join("blobs")) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !referenced.contains(name) {
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| format!("cannot remove blob {name}: {error}"))?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn append(&self, change: &Change) -> Result<(), String> {
@@ -563,6 +605,29 @@ mod tests {
         let back = log.rollback(&first.id, true).unwrap();
         assert!(!rules.exists());
         assert_eq!(back.targets[0].new, None);
+    }
+
+    #[test]
+    fn old_blobs_are_pruned_and_recent_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = ChangeLog::at(dir.path().join("changes"));
+        let rules = dir.path().join("rules.toml");
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let pending = log.begin(&[rules.as_path()]).unwrap();
+            std::fs::write(&rules, format!("v{n}\n")).unwrap();
+            ids.push(
+                log.record(pending, KIND_BONK_RULES, "rule file", "why", "ok")
+                    .unwrap()
+                    .unwrap()
+                    .id,
+            );
+        }
+        let removed = log.prune(2).unwrap();
+        assert_eq!(removed, 1, "v0 is only in the oldest changes");
+        assert!(log.diff(&ids[3]).is_ok());
+        assert!(log.diff(&ids[0]).unwrap_err().contains("missing"));
+        assert_eq!(log.load().len(), 4, "entries stay in the ledger");
     }
 
     #[test]
