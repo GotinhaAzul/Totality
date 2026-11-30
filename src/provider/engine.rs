@@ -244,7 +244,7 @@ impl StructuredOutput {
     }
 }
 
-fn entries_name_mlx(value: Option<&serde_json::Value>) -> bool {
+pub(crate) fn entries_name_mlx(value: Option<&serde_json::Value>) -> bool {
     value
         .and_then(|value| value["data"].as_array())
         .is_some_and(|items| {

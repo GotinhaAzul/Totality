@@ -569,18 +569,7 @@ async fn probe_mlx(provider: &dyn Provider, urls: &EndpointUrls, detection: &mut
     match probe::get_json_with_timeout(provider, &format!("{}/models", urls.api), PROBE_TIMEOUT)
         .await
     {
-        Ok(value)
-            if value["data"].as_array().is_some_and(|items| {
-                items.iter().any(|item| {
-                    item["id"]
-                        .as_str()
-                        .is_some_and(|id| id.to_ascii_lowercase().contains("mlx"))
-                        || item["owned_by"]
-                            .as_str()
-                            .is_some_and(|owner| owner.eq_ignore_ascii_case("mlx"))
-                })
-            }) =>
-        {
+        Ok(value) if crate::provider::engine::entries_name_mlx(Some(&value)) => {
             detection.found("mlx /v1/models", "mlx");
             detection.engine_json = Some(value);
         }

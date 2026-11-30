@@ -590,14 +590,7 @@ fn type_label(expected: &Value) -> String {
 }
 
 fn actual_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
+    crate::provider::structured::kind_of(value)
 }
 
 fn collect_strings(value: &Value, into: &mut Vec<String>) {
