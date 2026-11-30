@@ -393,6 +393,21 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
     out
 }
 
+/// The session header the tool test fixtures share.
+#[cfg(test)]
+pub(crate) fn test_header(cwd: &std::path::Path) -> crate::session::SessionData {
+    crate::session::SessionData {
+        cwd: cwd.display().to_string(),
+        endpoint: "test".into(),
+        model: "test".into(),
+        profile: "test".into(),
+        app: "test".into(),
+        redact: true,
+        context: None,
+        permissions: None,
+    }
+}
+
 /// A test fixture context rooted at `cwd` with an in-memory session and a
 /// `Paths` layout under `.config`/`.data`. Callers adjust the policy fields
 /// their fixture customizes.
@@ -400,7 +415,7 @@ pub fn normalize(path: &std::path::Path) -> PathBuf {
 pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
     use std::sync::{Arc, Mutex};
 
-    use crate::session::{Session, SessionData};
+    use crate::session::Session;
 
     let paths = Paths {
         config_dir: cwd.join(".config"),
@@ -410,17 +425,7 @@ pub(crate) fn test_session_context(cwd: PathBuf) -> ToolContext {
         sessions_dir_override: None,
         home_dir: None,
     };
-    let header = SessionData {
-        cwd: cwd.display().to_string(),
-        endpoint: "test".into(),
-        model: "test".into(),
-        profile: "test".into(),
-        app: "test".into(),
-        redact: true,
-        context: None,
-        permissions: None,
-    };
-    let session = Session::create(&paths, header, true).expect("session");
+    let session = Session::create(&paths, test_header(&cwd), true).expect("session");
     let mut ctx = ToolContext::for_dir(cwd, Arc::new(Mutex::new(session)));
     ctx.paths = paths;
     ctx
@@ -433,23 +438,13 @@ pub(crate) fn security_test_context(dir: &std::path::Path) -> ToolContext {
     use std::sync::{Arc, Mutex};
 
     use crate::security::SecurityState;
-    use crate::session::{Session, SessionData};
+    use crate::session::Session;
 
     let mut paths = Paths::discover(dir).unwrap();
     paths.data_dir = dir.join("data");
     paths.config_dir = dir.join("config");
     paths.ensure_dirs().unwrap();
-    let header = SessionData {
-        cwd: paths.cwd.display().to_string(),
-        endpoint: "test".into(),
-        model: "test".into(),
-        profile: "test".into(),
-        app: "test".into(),
-        redact: true,
-        context: None,
-        permissions: None,
-    };
-    let session = Session::create(&paths, header, true).unwrap();
+    let session = Session::create(&paths, test_header(&paths.cwd), true).unwrap();
     let artifacts = session.artifacts.clone();
     let security = SecurityState::load(&paths, Some("eng".into())).unwrap();
     let mut ctx = ToolContext::for_dir(paths.cwd.clone(), Arc::new(Mutex::new(session)));

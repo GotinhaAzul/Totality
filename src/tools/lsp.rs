@@ -2143,6 +2143,18 @@ done
         ctx
     }
 
+    /// The block gate must refuse the edit, name the regression and restore
+    /// the file.
+    fn assert_rolled_back(result: &ToolResult, file: &std::path::Path, original: &str) {
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.starts_with("[EDIT_REGRESSION]"),
+            "{}",
+            result.content
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    }
+
     async fn read_path(ctx: &ToolContext, path: &str) {
         let read = crate::tools::read::ReadTool
             .call(ctx, json!({"path": path}))
@@ -2248,13 +2260,7 @@ done
                 json!({"path": "app.py", "old": "1", "new": "\"TOT_BAD\""}),
             )
             .await;
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with("[EDIT_REGRESSION]"),
-            "{}",
-            result.content
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_rolled_back(&result, &file, original);
     }
 
     #[tokio::test]
@@ -2287,13 +2293,7 @@ done
                 }),
             )
             .await;
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.starts_with("[EDIT_REGRESSION]"),
-            "{}",
-            result.content
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_rolled_back(&result, &file, original);
     }
 
     #[tokio::test]
