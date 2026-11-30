@@ -233,6 +233,12 @@ pub enum Command {
         #[command(subcommand)]
         action: BonkCommand,
     },
+    /// The history of self-tuning changes (bonk rules, skills): list them,
+    /// show what one did, or undo one.
+    Changes {
+        #[command(subcommand)]
+        action: ChangesCommand,
+    },
     /// Serve the Agent Client Protocol v1 on stdio for editor integrations.
     Acp,
     /// Serve a local HTTP API (sessions, turns, SSE events, cancel) for
@@ -401,6 +407,27 @@ pub enum BonkCommand {
         /// Why, kept with each bonk.
         #[arg(long)]
         note: Option<String>,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum ChangesCommand {
+    /// Every recorded change, newest first. A change is marked stale when
+    /// its target changed underneath it.
+    List {
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what a change did, as a unified diff.
+    Diff { id: String },
+    /// Restore what a change replaced. Refused for a stale change unless
+    /// --force. The rollback is recorded as a change of its own.
+    Rollback {
+        id: String,
+        /// Roll back even though the target changed since.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -728,6 +755,9 @@ async fn dispatch(cli: &Cli, trust: bool, config: Config, paths: Paths) -> Resul
         let accept = *init || matches!(action, Some(VerifyCommand::Accept));
         return Ok(Dispatch::Done(run_verify(&config, &paths, accept)?));
     }
+    if let Some(Command::Changes { action }) = &cli.command {
+        return Ok(Dispatch::Done(run_changes(&paths, action)?));
+    }
     if let Some(Command::Bonk { action }) = &cli.command {
         if let BonkCommand::Distill { apply } = action {
             let options = one_shot_options(cli);
@@ -955,6 +985,53 @@ async fn run_init(
             eprintln!("error: {error}");
             Ok(1)
         }
+    }
+}
+
+/// `tot changes`: list, diff, and roll back self-tuning changes.
+fn run_changes(paths: &Paths, action: &ChangesCommand) -> Result<i32> {
+    let log = crate::changes::ChangeLog::new(paths);
+    match action {
+        ChangesCommand::List { json } => {
+            let listed = log.list();
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ledger": log.ledger_path().display().to_string(),
+                        "changes": listed,
+                    }))?
+                );
+            } else {
+                print!("{}", crate::changes::render_list(&listed));
+            }
+            Ok(0)
+        }
+        ChangesCommand::Diff { id } => match log.diff(id) {
+            Ok(diff) => {
+                print!("{diff}");
+                Ok(0)
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                Ok(1)
+            }
+        },
+        ChangesCommand::Rollback { id, force } => match log.rollback(id, *force) {
+            Ok(change) => {
+                println!(
+                    "rolled back {} ({}); recorded as {}",
+                    change.reverts.as_deref().unwrap_or(id),
+                    change.subject,
+                    change.id
+                );
+                Ok(0)
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                Ok(1)
+            }
+        },
     }
 }
 
@@ -1527,6 +1604,9 @@ fn skill_add(paths: &Paths, source: &str, force: bool) -> Result<i32> {
         println!("previous copy moved to: {}", trash.display());
     }
     println!("lockfile: {}", paths.skills_lock_file().display());
+    if let Some(change) = &report.change {
+        println!("change: {change} (`tot changes rollback {change}` undoes it)");
+    }
     Ok(0)
 }
 
@@ -1564,6 +1644,9 @@ fn skill_update(paths: &Paths, name: Option<&str>, force: bool, frozen: bool) ->
         if let Some(trash) = &report.trash {
             println!("  previous copy moved to: {}", trash.display());
         }
+        if let Some(change) = &report.change {
+            println!("  change: {change}");
+        }
     }
     Ok(0)
 }
@@ -1576,6 +1659,9 @@ fn skill_remove(paths: &Paths, name: &str) -> Result<i32> {
     }
     if report.lock_removed {
         println!("lockfile: entry removed");
+    }
+    if let Some(change) = &report.change {
+        println!("change: {change} (`tot changes rollback {change}` restores it)");
     }
     Ok(0)
 }
@@ -2155,6 +2241,10 @@ fn print_workflow_event(event: &crate::workflows::engine::Event, json: bool) {
         Event::ArtifactChecked { artifact, ok } => eprintln!(
             "[workflow] artifact {artifact}: {}",
             if *ok { "ok" } else { "missing or empty" }
+        ),
+        Event::StaleCheck { step, artifacts } => eprintln!(
+            "[workflow] step {step}: its saved check is stale ({} changed since it completed); running it again",
+            artifacts.join(", ")
         ),
         Event::WorkflowFinished { status } => eprintln!("[workflow] finished: {status:?}"),
         Event::Failure {

@@ -98,7 +98,32 @@ pub async fn run_turn(
     if let Ok(mut counts) = core.gate_errors.lock() {
         counts.clear();
     }
+    let before = core
+        .session
+        .lock()
+        .ok()
+        .and_then(|session| session.active_leaf_id());
     let mut outcome = run_turn_inner(core.clone(), user_text, tx.clone(), cancel).await;
+    // Settings suggestions: read the finished turn, tell the user once.
+    if let Ok(mut session) = core.session.lock() {
+        let suggestions = crate::agent::suggest::for_turn(
+            &session,
+            before.as_deref(),
+            &core.config,
+            core.model.budget.context_window,
+        );
+        for suggestion in suggestions {
+            let _ = tx.send(AgentEvent::Notice(format!(
+                "[suggestion] {}",
+                suggestion.text
+            )));
+            if let Err(error) =
+                session.append(crate::session::EntryKind::Custom(suggestion.entry()))
+            {
+                tracing::warn!(%error, "cannot record the suggestion");
+            }
+        }
+    }
     outcome.gate_errors = core
         .gate_errors
         .lock()
@@ -240,6 +265,26 @@ async fn run_turn_inner(
     }
 
     let turn_start = core.session.lock().expect("session lock").active_leaf_id();
+
+    // Recheck what the compaction summary cites before the model relies on
+    // it: a cited file that changed since is reported once, on this prompt.
+    {
+        let mut session = core.session.lock().expect("session lock");
+        if let Some(recheck) = crate::context::compact::recheck_sources(&session, &core.paths.cwd) {
+            if let Some(text) = recheck
+                .payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+            {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "[totality] stale source: {text}"
+                )));
+            }
+            if let Err(error) = session.append(crate::session::EntryKind::Custom(recheck)) {
+                tracing::warn!(%error, "cannot record the source recheck");
+            }
+        }
+    }
 
     // Lifecycle hook: user_prompt may add context or block before the model
     // sees the prompt.

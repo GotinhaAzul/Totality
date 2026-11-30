@@ -9,6 +9,37 @@ release may change defaults when the change is called out below.
 
 ### Added
 
+- Durable state (#219):
+  - Background jobs survive a restart. `bg` records a `bg-job` entry when a
+    job starts and a `bg-exit` entry when it ends; a resumed session lists a
+    job the old process left behind as `unknown` with its log path, never
+    reruns it, and never reuses its id. `bg logs` still reads its log.
+  - A `[totality] state` block now ends every request, not only requests
+    after a compaction: the workflow step, background jobs, open todos,
+    files changed since the last verify, verify status, and the context
+    band. It rides on the last message, so the system prompt and the prefix
+    hash do not change, and it is capped at 1200 characters, dropping
+    lower-priority rows first. `[prompt] state_block = "always" |
+    "after_compaction" | "off"` chooses when it is sent.
+  - Saved checks expire. A completed workflow step stores the SHA-256 of each
+    artifact it was checked against; a resume that finds one changed outside
+    the workflow reports the stale check once and reruns the step (a later
+    step changing an earlier step's artifact during a run is the workflow's
+    own change and moves the saved hash). Compaction actions cite their
+    entry (`[e42]`), and the compaction stores entry ids, call ids, and file
+    hashes; a cited file that changed is reported once at the next prompt.
+  - `tot changes list|diff|rollback`: a ledger of self-tuning changes (bonk
+    rule files, skill installs, updates, and removals) with old and new
+    hashes, why, and the result. A change is marked stale when its target
+    changed underneath it. Rule files are trial-loaded and skills are loaded
+    from their staged copy before they replace what is in force. Blobs are
+    kept for the latest 20 changes per target.
+  - Settings suggestions (`[ui] suggestions`, default on): after a turn, the
+    harness reads what went wrong in it and shows a one-line `[suggestion]`
+    naming the setting that would help, once per session. The first rule:
+    repeated compactions in a small window suggest
+    `[prompt] state_block = "after_compaction"`.
+
 - `/bonk` and `tot bonk`: turn corrections into rules the harness enforces
   (see [docs/bonk.md](docs/bonk.md)). `/bonk <complaint>` records what the
   agent did wrong, with its last prompt and tool calls as evidence, without

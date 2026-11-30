@@ -327,6 +327,24 @@ pub struct CompactionData {
     /// session written before this field existed) keeps nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_from: Option<String>,
+    /// Where each action in the summary came from, so a claim can be traced
+    /// to the entry and call it summarizes and rechecked before it is
+    /// trusted. Empty in sessions written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<CompactionSource>,
+}
+
+/// One summarized action: the tool result entry and call it came from, and
+/// for a file the tool named, the file's SHA-256 when the summary was made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionSource {
+    pub entry: String,
+    pub call_id: String,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

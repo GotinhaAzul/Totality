@@ -64,6 +64,7 @@ PASS  cargo  42 passed (3.1 s)
 - **Verify before settle.** After changes, configured steps run; a real failure blocks the turn.
 - **Review after verify.** The `review` pass checks the diff for secrets, debug statements, lockfiles, deletion-heavy changes, and source changes whose module has no test.
 - **Stop the loop, not the work.** Loop and stall guards end a repeating run with a status, not a silent bill. A guard or budget stop gives the model one tool-less step to summarize what it changed and what is left. One progress ledger decides what counts: a file change, a passing verification, or a result the turn has not seen. Budget checkpoints renew on it, and `[budgets] idle_budget` idle calls are a stall. The first no-progress stop in a turn (a checkpoint, a stall, or a loop-guard trip) asks the model to change approach and gives it one more allowance; only the second ends the turn. Without a thinking control, the summary request gets 6144 output tokens instead of 1536 so a thinking model has room to reason and still answer.
+- **State on every turn.** Every request ends with a short `[totality] state` block: the workflow step, running background jobs (and jobs an earlier run left in an unknown state), open todos, files changed since the last verify, verify status, and a coarse context band. It rides on the last message, so the system prompt stays byte-stable, and it is budgeted: lower-priority rows drop first. `[prompt] state_block` turns it down to after-compaction only, or off.
 - **Name the next action.** Every error tells the model what to do instead of leaving it to guess.
 
 ### Set up a workspace with `/init`
@@ -103,6 +104,23 @@ pending bonks into regex rules on a fresh context, and `/bonk apply` writes them
 From then on, a file change that adds the flagged text lands with your advice
 attached, and the turn cannot finish until that line is fixed. A command that
 matches a rule is refused, and the agent reruns it. See [bonk](bonk.md).
+
+### See and undo self-tuning with `tot changes`
+
+Bonk rules and installed skills change how the agent works without a code
+change. Each write to one is recorded in `<data dir>/changes/ledger.jsonl`:
+the target, its hash before and after, why, and the result, with the old and
+new content kept as blobs. A new rule file is loaded into a scratch rule set
+first, and a skill is loaded from its staged copy, before either replaces what
+is in force.
+
+```sh
+tot changes list            # newest first; [stale] when the target changed underneath
+tot changes diff ch-3f2a    # what the change did
+tot changes rollback ch-3f2a   # restore; --force when the change is stale
+```
+
+A rollback is recorded as a change of its own, so it can be undone too.
 
 ## Tools that know the codebase
 
@@ -165,7 +183,7 @@ tot --rewind last:e42          # latest session, before entry e42
 tot --rewind 20261107-…:e9 --force
 ```
 
-Compaction is deterministic, not model-written. Tool output is archived with an id, and `recall` reads an exact range. The request prefix is cache-stable: tool order and schema key order do not drift, volatile session facts sit at the end of the system block, and a compaction logs how much of the prefix the engine can keep. `--no-session` writes nothing: no session file, no artifacts. Session files, artifacts, evidence, and reports are redacted on disk by default; `--no-redact` is the explicit opt-out and is recorded in the session header. Redaction applies only to what is written to disk: in a live session the model sees the real tool output, so it has no placeholder to copy into a file. A resumed session replays the saved, redacted form with a note, and `write`/`edit`/`patch`/`undo` refuse content that adds a `[REDACTED:...]` placeholder the file does not already hold.
+Compaction is deterministic, not model-written. Tool output is archived with an id, and `recall` reads an exact range. Every action the summary lists ends with the entry it came from (`[e42]`), and the compaction entry saves the entry id, call id, and, for a file the call named, the file's SHA-256. At the next prompt the cited files are hashed again; one that changed or vanished is reported once, on that prompt, so the model re-reads it instead of trusting the summary. Background jobs are saved too: `bg` writes a `bg-job` entry when a job starts and a `bg-exit` entry when it ends, so a resumed session lists a job the old process left behind as `unknown` with its log path. It is never rerun, its id is never reused, and `bg stop` on it only records that nobody is waiting on it. The request prefix is cache-stable: tool order and schema key order do not drift, volatile session facts sit at the end of the system block, and a compaction logs how much of the prefix the engine can keep. `--no-session` writes nothing: no session file, no artifacts. Session files, artifacts, evidence, and reports are redacted on disk by default; `--no-redact` is the explicit opt-out and is recorded in the session header. Redaction applies only to what is written to disk: in a live session the model sees the real tool output, so it has no placeholder to copy into a file. A resumed session replays the saved, redacted form with a note, and `write`/`edit`/`patch`/`undo` refuse content that adds a `[REDACTED:...]` placeholder the file does not already hold.
 
 `AGENTS.md` is read hierarchically: the chain from the git repository root to the working directory, nearest last, each with a source-path header. Files are capped at 12 KiB each and 32 KiB total, with deterministic truncation and a warning; a symlink that resolves outside the repository is refused. `tot context --show` prints the manifest (path, bytes, SHA-256, loaded/skipped/truncated), and `tot context --json` emits the same data for scripts. `--no-agents-md` or `TOT_AGENTS_MD=0` skips the chain. The files are advisory: they cannot add a tool, relax a gate, or change the profile.
 

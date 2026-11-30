@@ -408,6 +408,7 @@ fn state_block_after_compaction_leaves_the_head_byte_identical() {
             reason: "auto".into(),
             thread_id: None,
             keep_from: None,
+            sources: Vec::new(),
         }))
         .unwrap();
     session

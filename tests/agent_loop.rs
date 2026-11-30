@@ -1492,6 +1492,7 @@ async fn a_turn_after_compaction_keeps_system_messages_leading() {
             reason: "test".into(),
             thread_id: None,
             keep_from: None,
+            sources: Vec::new(),
         }))
         .unwrap();
 
@@ -7384,4 +7385,50 @@ async fn an_explicit_block_rule_still_refuses_the_write() {
     let (content, is_error, _) = tool_result_entry(&harness.session, "call_0001");
     assert!(is_error);
     assert!(content.contains("bonk_rule"), "{content}");
+}
+
+fn message_text(message: &ChatMessage) -> String {
+    match message {
+        ChatMessage::System { content } => content.clone(),
+        ChatMessage::User { content, .. } => content.clone(),
+        ChatMessage::Tool { content, .. } => content.clone(),
+        ChatMessage::Assistant { content, .. } => content.clone().unwrap_or_default(),
+    }
+}
+
+#[tokio::test]
+async fn every_request_ends_with_the_state_block_and_keeps_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script(
+                "c1",
+                "todo",
+                json!({"action": "plan", "tasks": ["look around", "report"]}),
+            ),
+            text_script("done"),
+        ],
+        &["todo"],
+    );
+    let (outcome, _) = run(&harness, "plan it").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    let requests = harness.provider.requests.lock().unwrap();
+    assert!(requests.len() >= 2);
+    for request in requests.iter() {
+        let last = message_text(request.messages.last().unwrap());
+        assert!(last.contains("[totality] state"), "{last}");
+        // The system message never carries the block, so it stays byte-stable.
+        assert!(!message_text(&request.messages[0]).contains("[totality] state"));
+    }
+    assert_eq!(
+        message_text(&requests[0].messages[0]),
+        message_text(&requests[1].messages[0])
+    );
+    // The second request sees the plan the first call recorded.
+    let last = message_text(requests[1].messages.last().unwrap());
+    assert!(
+        last.contains("todos open: look around (in progress); report"),
+        "{last}"
+    );
 }

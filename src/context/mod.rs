@@ -93,6 +93,24 @@ pub fn assemble(
         attach_pending_hooks(&mut messages, &mut pending_hooks, pending_from);
         match &entry.kind {
             EntryKind::Session(_) | EntryKind::Checkout(_) | EntryKind::Error(_) => {}
+            EntryKind::Custom(custom) if custom.kind == compact::SOURCE_RECHECK_ENTRY => {
+                // A stale-source report rides on the prompt it was made for,
+                // in place, like hook context that fires during the session.
+                if let Some(text) = custom.payload.get("text").and_then(|value| value.as_str())
+                    && !text.trim().is_empty()
+                {
+                    if pending_hooks.is_empty() {
+                        pending_from = messages.len();
+                    }
+                    pending_hooks.push(format!("[totality] source recheck\n{text}"));
+                    if matches!(
+                        messages.last(),
+                        Some(ChatMessage::User { .. } | ChatMessage::Tool { .. })
+                    ) {
+                        pending_from = messages.len() - 1;
+                    }
+                }
+            }
             EntryKind::Custom(custom) => {
                 // Hook context is configured, local text. Context written
                 // once (session start, compaction) joins the system turn.
@@ -541,16 +559,111 @@ fn push_assistant(
     }
 }
 
-/// Short post-compaction state block: changed files, verify, thread, findings,
-/// and budget. Keeps the model from re-reading half the repository.
+/// Live facts the session does not hold: background processes this run
+/// supervises.
+#[derive(Debug, Clone, Default)]
+pub struct LiveState {
+    /// `(id, command)` of every running background process.
+    pub running_jobs: Vec<(String, String)>,
+}
+
+/// Largest state block, in characters. Rows are dropped lowest priority
+/// first until the block fits; the budget line is always kept.
+pub const STATE_BLOCK_CHARS: usize = 1200;
+/// Longest single row.
+const STATE_ROW_CHARS: usize = 300;
+
+/// The state block without live facts. See [`state_block_with`].
 pub fn state_block(
     session: &Session,
     findings: Option<&FindingSummary>,
     used_percent: f32,
 ) -> String {
-    let mut out = String::from("[totality] state\n");
+    state_block_with(session, findings, used_percent, &LiveState::default())
+}
+
+/// Short state block sent at the end of every request: the workflow step, background jobs, open todos, files changed since the
+/// last verify, verify, thread, findings, and budget. It rides on the last
+/// message so the system prompt stays byte-stable, and keeps a long turn
+/// from forgetting live work after a compaction.
+pub fn state_block_with(
+    session: &Session,
+    findings: Option<&FindingSummary>,
+    used_percent: f32,
+    live: &LiveState,
+) -> String {
+    // (priority, row): a lower priority number is kept longer.
+    let mut rows: Vec<(u8, String)> = Vec::new();
+
+    if let Some(custom) = current_workflow_step(session) {
+        let text = |key: &str| {
+            custom
+                .payload
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let number = |key: &str| {
+            custom
+                .payload
+                .get(key)
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0)
+        };
+        rows.push((
+            1,
+            format!(
+                "workflow: {} step {} (attempt {} of {})",
+                text("workflow"),
+                text("step"),
+                number("attempt"),
+                number("attempts")
+            ),
+        ));
+    }
+
+    let mut jobs: Vec<String> = live
+        .running_jobs
+        .iter()
+        .map(|(id, command)| format!("{id} {}", crate::text::one_line(command, 60)))
+        .collect();
+    let supervised: Vec<&str> = live
+        .running_jobs
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for job in crate::tools::bg::persisted_jobs(session) {
+        // Recorded as started, never as ended, and not running here: it
+        // belonged to an earlier run of the harness.
+        if job.exit.is_none() && !supervised.contains(&job.id.as_str()) {
+            jobs.push(format!(
+                "{} unknown, from an earlier run (log {})",
+                job.id, job.log
+            ));
+        }
+    }
+    if !jobs.is_empty() {
+        rows.push((2, format!("jobs: {}", jobs.join("; "))));
+    }
+
+    let open: Vec<String> = crate::tools::todo::plan_snapshot(session)
+        .into_iter()
+        .filter(|(_, status)| *status != crate::tools::todo::PlanStatus::Completed)
+        .map(|(content, status)| {
+            if status == crate::tools::todo::PlanStatus::InProgress {
+                format!("{content} (in progress)")
+            } else {
+                content
+            }
+        })
+        .collect();
+    if !open.is_empty() {
+        rows.push((3, format!("todos open: {}", open.join("; "))));
+    }
+
     let mut changed: Vec<String> = Vec::new();
-    let mut verify: Option<(bool, usize)> = None;
+    let mut verify: Option<bool> = None;
     for entry in session.branch_entries() {
         if let EntryKind::Custom(custom) = &entry.kind {
             if custom.kind == "fs-change"
@@ -562,43 +675,105 @@ pub fn state_block(
             if custom.kind == "verify-result"
                 && crate::session::Session::counts_as_project_verify(&custom.payload)
             {
-                let passed = custom
-                    .payload
-                    .get("passed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                verify = Some((passed, 0));
+                verify = Some(
+                    custom
+                        .payload
+                        .get("passed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                );
+                // Only what changed after the latest verify is unverified.
+                changed.clear();
             }
         }
     }
     if !changed.is_empty() {
-        out.push_str(&format!("changed: {}\n", changed.join(", ")));
+        let label = if verify.is_some() {
+            "changed since verify"
+        } else {
+            "changed"
+        };
+        rows.push((4, format!("{label}: {}", changed.join(", "))));
     }
-    if let Some((passed, _)) = verify {
-        out.push_str(&format!(
-            "verify: {}",
-            if passed { "passed" } else { "failed" }
-        ));
-    } else {
-        out.push_str("verify: not run");
-    }
-    out.push('\n');
+    rows.push((
+        5,
+        match verify {
+            Some(true) => "verify: passed".to_string(),
+            Some(false) => "verify: failed".to_string(),
+            None => "verify: not run".to_string(),
+        },
+    ));
     if let Some(entry) = session.latest_custom_on_path("thread-state")
         && let EntryKind::Custom(custom) = &entry.kind
         && let Some(title) = custom.payload.get("title").and_then(|v| v.as_str())
     {
-        out.push_str(&format!("thread: {title}\n"));
+        rows.push((6, format!("thread: {title}")));
     }
     if let Some(findings) = findings
         && findings.open > 0
     {
-        out.push_str(&format!(
-            "findings: {} open ({} high)\n",
-            findings.open, findings.high
+        rows.push((
+            7,
+            format!("findings: {} open ({} high)", findings.open, findings.high),
         ));
     }
-    out.push_str(context_band(used_percent));
+
+    for (_, row) in &mut rows {
+        if row.chars().count() > STATE_ROW_CHARS {
+            *row = crate::text::one_line(row, STATE_ROW_CHARS);
+        }
+    }
+    let band = context_band(used_percent);
+    let render = |rows: &[(u8, String)]| {
+        let mut out = String::from("[totality] state\n");
+        for (_, row) in rows {
+            out.push_str(row);
+            out.push('\n');
+        }
+        out.push_str(band);
+        out
+    };
+    let mut out = render(&rows);
+    while out.chars().count() > STATE_BLOCK_CHARS && !rows.is_empty() {
+        // Drop the lowest-priority row (the last one with the highest number).
+        let Some(drop) = rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, (priority, _))| (*priority, *index))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        rows.remove(drop);
+        out = render(&rows);
+    }
     out
+}
+
+/// Session entry kind recording the workflow step a turn runs for.
+pub const WORKFLOW_STEP_ENTRY: &str = "workflow-step";
+
+/// The workflow step the current turn runs for. A step entry is followed by
+/// the step's own prompt; once the user writes another prompt, the step is
+/// history and no longer current.
+fn current_workflow_step(session: &Session) -> Option<&crate::session::CustomData> {
+    let branch = session.branch_entries();
+    let at = branch.iter().rposition(
+        |entry| matches!(&entry.kind, EntryKind::Custom(custom) if custom.kind == WORKFLOW_STEP_ENTRY),
+    )?;
+    let prompts = branch[at + 1..]
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.kind, EntryKind::User(user) if !compact::is_harness_message(&user.content))
+        })
+        .count();
+    if prompts > 1 {
+        return None;
+    }
+    match &branch[at].kind {
+        EntryKind::Custom(custom) => Some(custom),
+        _ => None,
+    }
 }
 
 /// The budget line of the state block, in coarse bands.
@@ -703,6 +878,7 @@ mod tests {
                 reason: "auto".into(),
                 thread_id: None,
                 keep_from,
+                sources: Vec::new(),
             }),
         );
     }
@@ -898,6 +1074,114 @@ mod tests {
     }
 
     #[test]
+    fn the_state_block_carries_live_work_and_fits_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        let custom = |kind: &str| CustomData::new(kind);
+        session
+            .append(EntryKind::Custom(
+                custom("fs-change").with("path", "old.rs"),
+            ))
+            .unwrap();
+        session
+            .append(EntryKind::Custom(
+                custom("verify-result").with("passed", true),
+            ))
+            .unwrap();
+        session
+            .append(EntryKind::Custom(
+                custom("fs-change").with("path", "new.rs"),
+            ))
+            .unwrap();
+        session
+            .append(EntryKind::Custom(custom("todo-state").with(
+                "tasks",
+                json!([
+                    {"content": "parse", "status": "completed"},
+                    {"content": "docs", "status": "in_progress"},
+                ]),
+            )))
+            .unwrap();
+        session
+            .append(EntryKind::Custom(
+                custom("bg-job")
+                    .with("id", "bg-1")
+                    .with("command", "npm run dev")
+                    .with("log", "/tmp/bg-1.log"),
+            ))
+            .unwrap();
+        let live = LiveState {
+            running_jobs: vec![("bg-2".into(), "cargo watch".into())],
+        };
+        let block = state_block_with(&session, None, 10.0, &live);
+        assert!(
+            block.starts_with("[totality] state\njobs: bg-2 cargo watch"),
+            "{block}"
+        );
+        assert!(
+            block.contains("bg-1 unknown, from an earlier run (log /tmp/bg-1.log)"),
+            "{block}"
+        );
+        assert!(block.contains("todos open: docs (in progress)"), "{block}");
+        // Only what changed after the last verify.
+        assert!(block.contains("changed since verify: new.rs"), "{block}");
+        assert!(!block.contains("old.rs"), "{block}");
+        assert!(block.ends_with("context: under 50% of usable prompt"));
+
+        // Over budget: low-priority rows go first; jobs and budget stay.
+        let crowded = LiveState {
+            running_jobs: (0..40)
+                .map(|n| (format!("bg-{n}"), "x".repeat(50)))
+                .collect(),
+        };
+        for n in 0..60 {
+            session
+                .append(EntryKind::Custom(
+                    custom("fs-change").with("path", format!("src/some/long/path/file_{n}.rs")),
+                ))
+                .unwrap();
+        }
+        let block = state_block_with(&session, None, 10.0, &crowded);
+        assert!(block.chars().count() <= STATE_BLOCK_CHARS, "{block}");
+        assert!(block.contains("jobs: bg-0"), "{block}");
+        assert!(block.ends_with("context: under 50% of usable prompt"));
+    }
+
+    #[test]
+    fn a_workflow_step_is_current_only_for_its_own_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        session
+            .append(EntryKind::Custom(
+                CustomData::new(WORKFLOW_STEP_ENTRY)
+                    .with("workflow", "release")
+                    .with("step", "notes")
+                    .with("attempt", 1)
+                    .with("attempts", 2),
+            ))
+            .unwrap();
+        let user = |content: &str| {
+            EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: content.into(),
+            })
+        };
+        session
+            .append(user("Workflow \"release\", step \"notes\""))
+            .unwrap();
+        session
+            .append(user("[totality] verify gate: run verify"))
+            .unwrap();
+        let block = state_block(&session, None, 1.0);
+        assert!(
+            block.contains("workflow: release step notes (attempt 1 of 2)"),
+            "{block}"
+        );
+        session.append(user("something else")).unwrap();
+        assert!(!state_block(&session, None, 1.0).contains("workflow:"));
+    }
+
+    #[test]
     fn attaching_state_later_matches_assembling_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
@@ -1052,6 +1336,7 @@ mod tests {
                 reason: "thread_split".into(),
                 thread_id: None,
                 keep_from: None,
+                sources: Vec::new(),
             }))
             .unwrap();
         let budget = TokenBudget::new(32768, 4096);

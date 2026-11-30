@@ -7,6 +7,7 @@ pub mod acp;
 pub mod agent;
 pub mod app;
 pub mod bonk;
+pub mod changes;
 pub mod cli;
 pub mod config;
 pub mod context;

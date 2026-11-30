@@ -441,26 +441,44 @@ pub(super) fn tokenize_text(messages: &[ChatMessage], tools_json: &str) -> Strin
 }
 
 /// The provider context for the next request: the active branch, the tool
-/// schema cost, and the state block when the context starts at a compaction
-/// summary. One assembly per call; the state block is sized from it.
+/// schema cost, and the state block at the end of the last message. One
+/// assembly per call; the state block is sized from it. The block goes on
+/// every request, not only after a compaction, so live work (jobs, todos, a
+/// mission) is never only in history; the system prompt stays byte-stable.
 pub(super) fn assemble_context(
     core: &Core,
     budget: &TokenBudget,
     findings: Option<&FindingSummary>,
     tool_specs_cost: ToolSpecCost,
 ) -> crate::context::AssembledContext {
+    // Read the registry before the session: never hold both locks.
+    let live = match core.services.bg.lock() {
+        Ok(mut registry) => {
+            registry.reap_all();
+            context::LiveState {
+                running_jobs: registry.running(),
+            }
+        }
+        Err(_) => context::LiveState::default(),
+    };
     let session = core.session.lock().expect("session lock");
     let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
     account_tools(tool_specs_cost, &mut assembled);
-    if session
-        .context_path()
-        .first()
-        .is_some_and(|entry| entry.is_compaction())
-    {
-        let state = context::state_block(
+    let wanted = match core.config.prompt.state_block {
+        crate::config::StateBlockMode::Always => true,
+        crate::config::StateBlockMode::AfterCompaction => session
+            .context_path()
+            .first()
+            .is_some_and(|entry| entry.is_compaction()),
+        crate::config::StateBlockMode::Off => false,
+    };
+    // A request that is only the system prompt has no message to carry it.
+    if wanted && assembled.messages.len() > 1 {
+        let state = context::state_block_with(
             &session,
             findings,
             budget.percent(assembled.estimated_tokens),
+            &live,
         );
         context::attach_state(&mut assembled, &state, budget);
     }
@@ -646,6 +664,7 @@ pub(super) fn compact_session(
         reason: reason.to_string(),
         thread_id,
         keep_from: keep_from.clone(),
+        sources: summary.sources.clone(),
     }))?;
     // No fsync here: compaction runs inside a turn and the turn end fsyncs
     // once, so a turn that compacts costs one fsync, not one per compaction.
