@@ -297,6 +297,30 @@ impl ToolContext {
 }
 
 /// Lexically normalize `.` and `..` without touching the filesystem.
+/// Lock the security state, or report the prescriptive error.
+pub(crate) fn lock_security(
+    ctx: &ToolContext,
+) -> Result<std::sync::MutexGuard<'_, crate::security::SecurityState>, ToolResult> {
+    ctx.services
+        .security
+        .lock()
+        .map_err(|_| ToolResult::err("SECURITY_IO", "security state is poisoned; restart tot"))
+}
+
+/// Why the policy gate in the security state refuses `command`, if it does.
+pub(crate) fn security_gate(
+    ctx: &ToolContext,
+    command: &str,
+) -> Result<Result<(), String>, ToolResult> {
+    let security = ctx.services.security.lock().map_err(|_| {
+        ToolResult::err(
+            "internal",
+            "security state lock is poisoned; restart the session",
+        )
+    })?;
+    Ok(security.gate(command))
+}
+
 /// Lock the session, or return the prescriptive error when the lock was
 /// poisoned by a panicking holder.
 pub(crate) fn lock_session(

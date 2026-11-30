@@ -137,14 +137,9 @@ impl BgTool {
             Err(err) => return err,
         };
 
-        let gate = match ctx.services.security.lock() {
-            Ok(security) => security.gate(&command),
-            Err(_) => {
-                return ToolResult::err(
-                    "internal",
-                    "security state lock is poisoned; restart the session",
-                );
-            }
+        let gate = match crate::tools::security_gate(ctx, &command) {
+            Ok(gate) => gate,
+            Err(err) => return err,
         };
         if let Err(message) = gate {
             return ToolResult::err("SEC_SCOPE", message);

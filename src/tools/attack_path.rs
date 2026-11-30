@@ -12,15 +12,7 @@ pub struct AttackPathTool;
 
 impl AttackPathTool {
     fn graph(ctx: &ToolContext) -> Result<(Graph, String), ToolResult> {
-        let mut state = match ctx.services.security.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                return Err(ToolResult::err(
-                    "SECURITY_IO",
-                    "security state is poisoned; restart tot",
-                ));
-            }
-        };
+        let mut state = crate::tools::lock_security(ctx)?;
         let scope = state.scope.clone();
         let engagement_name = state.engagement_name.clone();
         let engagement = match state.ensure_engagement(&ctx.paths) {
