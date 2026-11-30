@@ -310,16 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn three_coding_tasks_load_only_their_skills() {
-        const PACK: &[&str] = &[
-            "test-repair",
-            "code-review",
-            "refactor",
-            "dependency-upgrade",
-            "perf-profile",
-            "incident-triage",
-            "release-notes",
-            "issue-to-pr",
-        ];
+        const PACK: &[&str] = crate::skills::CODING_PACK;
         let dir = tempfile::tempdir().unwrap();
 
         // The coding index carries the whole pack and no security skill.
