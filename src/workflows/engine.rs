@@ -5,7 +5,7 @@
 //! fixed fact set, never code; steps cannot select tools or a profile; and an
 //! approval is recorded whether it is accepted or denied.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -459,6 +459,11 @@ pub struct StepRecord {
     /// completed on resume.
     #[serde(default)]
     pub fingerprint: String,
+    /// SHA-256 of every artifact the step was checked against when it
+    /// completed. A resume trusts the completed step only while each one
+    /// still hashes the same. Empty in journals written before this field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checked: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub started_at: String,
@@ -535,6 +540,7 @@ impl Journal {
                 status: StepState::Pending,
                 attempts: 0,
                 fingerprint: String::new(),
+                checked: BTreeMap::new(),
                 detail: None,
                 started_at: now(),
                 finished_at: None,
@@ -654,6 +660,12 @@ pub enum Event {
         artifact: String,
         ok: bool,
     },
+    /// A completed step's saved check no longer holds: an artifact it was
+    /// checked against changed or vanished. The step runs again.
+    StaleCheck {
+        step: String,
+        artifacts: Vec<String>,
+    },
     WorkflowFinished {
         status: RunState,
     },
@@ -771,8 +783,25 @@ pub async fn execute(
         let unchanged = prior
             .as_ref()
             .is_some_and(|record| record.fingerprint == fingerprint);
+        let stale = prior
+            .as_ref()
+            .filter(|record| record.status == StepState::Completed)
+            .map(|record| stale_artifacts(record, &options.cwd))
+            .unwrap_or_default();
+        if options.resume && unchanged && !stale.is_empty() {
+            // Reported once: the rerun replaces the record and its hashes.
+            push(
+                &mut events,
+                on_event,
+                Event::StaleCheck {
+                    step: step.id.clone(),
+                    artifacts: stale.clone(),
+                },
+            );
+        }
         if options.resume
             && unchanged
+            && stale.is_empty()
             && prior.as_ref().is_some_and(|record| {
                 matches!(record.status, StepState::Completed | StepState::Skipped)
             })
@@ -795,6 +824,7 @@ pub async fn execute(
             let record = journal.ensure_step(&step.id);
             record.fingerprint = fingerprint.clone();
             record.status = StepState::Pending;
+            record.checked.clear();
             record.detail = None;
             if !unchanged {
                 record.attempts = 0;
@@ -899,9 +929,11 @@ pub async fn execute(
                             },
                         );
                     }
+                    let checked = artifact_digests(step, &options.cwd);
                     let record = journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
                     record.attempts = 1;
+                    record.checked = checked;
                     record.detail = Some("accepted".into());
                     record.finished_at = Some(now());
                     facts.steps_completed = count_completed(&journal);
@@ -1039,8 +1071,10 @@ pub async fn execute(
                             },
                         );
                     }
+                    let checked = artifact_digests(step, &options.cwd);
                     let record = journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
+                    record.checked = checked;
                     record.detail = report
                         .detail
                         .as_deref()
@@ -1312,6 +1346,51 @@ fn requirement_failure(step: &StepSpec, report: &StepReport, cwd: &Path) -> Opti
             }
         }
     }
+}
+
+/// Every artifact a step is checked against: its declared artifacts and an
+/// artifact requirement.
+fn checked_artifacts(step: &StepSpec) -> Vec<String> {
+    let mut names = step.artifacts.clone();
+    if let Requirement::Artifact(name) = &step.require
+        && !names.contains(name)
+    {
+        names.push(name.clone());
+    }
+    names
+}
+
+/// SHA-256 of an artifact's content, when it passes [`artifact_ok`].
+pub fn artifact_digest(cwd: &Path, name: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !artifact_ok(cwd, name) {
+        return None;
+    }
+    let bytes = std::fs::read(cwd.join(name)).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+fn artifact_digests(step: &StepSpec, cwd: &Path) -> BTreeMap<String, String> {
+    checked_artifacts(step)
+        .into_iter()
+        .filter_map(|name| artifact_digest(cwd, &name).map(|digest| (name, digest)))
+        .collect()
+}
+
+/// Artifacts whose content no longer matches the hash saved when the step
+/// completed, or that are gone.
+fn stale_artifacts(record: &StepRecord, cwd: &Path) -> Vec<String> {
+    record
+        .checked
+        .iter()
+        .filter(|(name, digest)| artifact_digest(cwd, name).as_deref() != Some(digest.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// True when the artifact exists under `cwd`, is a non-empty file, and still
@@ -1896,6 +1975,85 @@ mod tests {
             event,
             Event::StepSkipped { step, .. } if step == "one"
         )));
+    }
+
+    #[tokio::test]
+    async fn a_changed_artifact_invalidates_a_completed_step_on_resume() {
+        let (dir, path) = temp_journal();
+        let output = dir.path().join("out.txt");
+        std::fs::write(&output, "first\n").unwrap();
+        let mut first = prompt_step("one", 0, Requirement::None);
+        first.artifacts = vec!["out.txt".into()];
+        let spec = spec(
+            vec![first, prompt_step("two", 0, Requirement::None)],
+            vec![],
+        );
+        let mut fake = Fake::new(
+            vec![
+                StepReport::succeeded(Facts::default()),
+                StepReport::failed("turn_failed", "boom"),
+            ],
+            vec![],
+        );
+        let report = execute(
+            &spec,
+            options(path.clone(), dir.path(), false),
+            &mut fake,
+            &mut |_| {},
+        )
+        .await;
+        assert_eq!(report.failure.unwrap().code, "workflow_step_failed");
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(journal.step("one").unwrap().checked.len(), 1);
+
+        // Unchanged: the completed step is trusted.
+        let mut fake = Fake::new(vec![StepReport::failed("turn_failed", "boom")], vec![]);
+        let report = execute(
+            &spec,
+            options(path.clone(), dir.path(), true),
+            &mut fake,
+            &mut |_| {},
+        )
+        .await;
+        assert!(
+            !report
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::StaleCheck { .. }))
+        );
+        assert_eq!(fake.calls.len(), 1);
+        assert_eq!(fake.calls[0].0, "two");
+
+        // Changed underneath the record: reported once, and the step reruns.
+        std::fs::write(&output, "edited by hand\n").unwrap();
+        let mut fake = Fake::new(vec![], vec![]);
+        let report = execute(
+            &spec,
+            options(path.clone(), dir.path(), true),
+            &mut fake,
+            &mut |_| {},
+        )
+        .await;
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let stale: Vec<&Event> = report
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::StaleCheck { step, artifacts } if step == "one" && artifacts == &vec!["out.txt".to_string()]))
+            .collect();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            fake.calls
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        // The record now holds the new hash.
+        let journal = Journal::load(&path).unwrap();
+        assert_eq!(
+            journal.step("one").unwrap().checked["out.txt"],
+            artifact_digest(dir.path(), "out.txt").unwrap()
+        );
     }
 
     #[test]

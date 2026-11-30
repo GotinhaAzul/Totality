@@ -659,6 +659,7 @@ mod tests {
                 reason: "manual".into(),
                 thread_id: None,
                 keep_from: None,
+                sources: Vec::new(),
             }),
         ));
         tree.push(entry(

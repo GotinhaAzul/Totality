@@ -150,6 +150,8 @@ pub struct InstallReport {
     pub digest: String,
     pub trash: Option<PathBuf>,
     pub warnings: Vec<String>,
+    /// The change-ledger id recording this install, when one was written.
+    pub change: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +172,8 @@ pub struct RemoveReport {
     pub name: String,
     pub trash: Option<PathBuf>,
     pub lock_removed: bool,
+    /// The change-ledger id recording this removal, when one was written.
+    pub change: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +321,7 @@ pub fn update(
                 digest: entry.digest(),
                 trash: None,
                 warnings: Vec::new(),
+                change: None,
             });
             continue;
         }
@@ -356,6 +361,11 @@ pub fn remove(paths: &Paths, name: &str) -> Result<RemoveReport> {
     let mut lock = LockFile::load(&paths.skills_lock_file())?;
     let lock_entry = lock.get(name).cloned();
     let target = paths.skills_dir().join(name);
+    let changes = crate::changes::ChangeLog::new(paths);
+    let lock_path = paths.skills_lock_file();
+    let pending = changes
+        .begin(&[target.as_path(), lock_path.as_path()])
+        .map_err(anyhow::Error::msg)?;
     let mut trash = None;
     if target.is_dir() {
         trash = Some(move_to_trash(paths, &target, name)?);
@@ -373,10 +383,24 @@ pub fn remove(paths: &Paths, name: &str) -> Result<RemoveReport> {
             paths.skills_dir().display()
         );
     }
+    let change = match changes.record(
+        pending,
+        crate::changes::KIND_SKILL,
+        &format!("skill {name}"),
+        "removed",
+        "removed; the copy is in the trash",
+    ) {
+        Ok(change) => change.map(|change| change.id),
+        Err(error) => {
+            tracing::warn!(%error, "the skill removal was not recorded");
+            None
+        }
+    };
     Ok(RemoveReport {
         name: name.to_string(),
         trash,
         lock_removed,
+        change,
     })
 }
 
@@ -864,7 +888,23 @@ fn materialize(
     if !files.contains_key("SKILL.md") && !files.contains_key("skill.md") {
         bail!("staged copy of `{}` has no SKILL.md", skill.name);
     }
+    // Load the staged copy the way the harness will, before it replaces
+    // anything: a copy that does not load as the same skill is refused.
+    let (trial, _) = inspect(staging.path())
+        .with_context(|| format!("the staged copy of `{}` failed its trial load", skill.name))?;
+    if trial.name != skill.name {
+        bail!(
+            "the staged copy loads as skill `{}`, not `{}`; nothing was installed",
+            trial.name,
+            skill.name
+        );
+    }
 
+    let changes = crate::changes::ChangeLog::new(paths);
+    let lock_path = paths.skills_lock_file();
+    let pending = changes
+        .begin(&[target.as_path(), lock_path.as_path()])
+        .map_err(anyhow::Error::msg)?;
     let mut trash = None;
     if target.exists() {
         trash = Some(move_to_trash(paths, &target, &skill.name)?);
@@ -903,9 +943,25 @@ fn materialize(
         files,
         trash,
         warnings,
+        change: None,
     };
     lock.upsert(entry);
     lock.save(&paths.skills_lock_file())?;
+    let verb = if updating { "updated" } else { "installed" };
+    let mut report = report;
+    match changes.record(
+        pending,
+        crate::changes::KIND_SKILL,
+        &format!("skill {}", skill.name),
+        &format!("{verb} from {}", spec.original),
+        &format!("{verb}; the staged copy loaded first"),
+    ) {
+        Ok(Some(change)) => report.change = Some(change.id),
+        Ok(None) => {}
+        Err(error) => report
+            .warnings
+            .push(format!("the change was not recorded: {error}")),
+    }
     Ok(report)
 }
 

@@ -545,8 +545,41 @@ pub fn apply(proposal: &Proposal, log: &Path) -> Result<String, String> {
             proposal.path.display()
         ));
     }
+    let mut recorded = None;
     if !proposal.rules.is_empty() {
+        trial(proposal)?;
+        // The change ledger lives next to the bonk log, in the data dir.
+        let changes = crate::changes::ChangeLog::at(
+            log.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("changes"),
+        );
+        let pending = changes.begin(&[proposal.path.as_path()])?;
         super::write_atomic(&proposal.path, &proposal.after)?;
+        let ids: Vec<&str> = proposal
+            .rules
+            .iter()
+            .map(|rule| rule.spec.id.as_str())
+            .collect();
+        let why = format!(
+            "distilled rules {} from bonks {}",
+            ids.join(", "),
+            proposal.considered.join(", ")
+        );
+        let result = format!(
+            "wrote {} rule(s); checked in a scratch rule set first",
+            ids.len()
+        );
+        match changes.record(
+            pending,
+            crate::changes::KIND_BONK_RULES,
+            &format!("rule file {}", proposal.path.display()),
+            &why,
+            &result,
+        ) {
+            Ok(change) => recorded = change.map(|change| change.id),
+            Err(error) => tracing::warn!(%error, "the rule change was not recorded"),
+        }
     }
     let missing = super::resolve(log, &proposal.resolutions())?;
     let mut message = if proposal.rules.is_empty() {
@@ -568,7 +601,52 @@ pub fn apply(proposal: &Proposal, log: &Path) -> Result<String, String> {
             missing.join(", ")
         ));
     }
+    if let Some(id) = recorded {
+        message.push_str(&format!(
+            "; recorded as {id} (`tot changes rollback {id}` undoes it)"
+        ));
+    }
     Ok(message)
+}
+
+/// Load the proposed file into a scratch rule set before it is written: it
+/// must parse, every proposed rule must compile, and it must not add an
+/// error the current file does not have. Nothing in force changes until
+/// this passes.
+fn trial(proposal: &Proposal) -> Result<(), String> {
+    let mut before = RuleSet::default();
+    if let Some(text) = &proposal.before {
+        before.add_file(&proposal.path, text);
+    }
+    let mut after = RuleSet::default();
+    after.add_file(&proposal.path, &proposal.after);
+    let new_errors: Vec<&String> = after
+        .errors
+        .iter()
+        .filter(|error| !before.errors.contains(error))
+        .collect();
+    if !new_errors.is_empty() {
+        return Err(format!(
+            "the proposed rule file failed its trial load; nothing was written: {}",
+            new_errors
+                .iter()
+                .map(|error| error.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    let loaded = after.ids();
+    if let Some(missing) = proposal
+        .rules
+        .iter()
+        .find(|rule| !loaded.contains(&rule.spec.id))
+    {
+        return Err(format!(
+            "rule {:?} did not load in the trial; nothing was written",
+            missing.spec.id
+        ));
+    }
+    Ok(())
 }
 
 /// Gather, ask the model once (no tools), and build the proposal.

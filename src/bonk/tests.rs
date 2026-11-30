@@ -177,8 +177,46 @@ fn a_distilled_rule_is_checked_replayed_and_rendered() {
     let saved = load(&log);
     assert_eq!(saved[0].status, Status::Distilled);
     assert_eq!(saved[0].rules, vec!["py-input-str".to_string()]);
+    // The write is in the change ledger, and rolling it back restores the
+    // file as it was (absent).
+    assert!(message.contains("recorded as ch-"), "{message}");
+    let changes = crate::changes::ChangeLog::at(dir.path().join("changes"));
+    let recorded = changes.load();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].kind, crate::changes::KIND_BONK_RULES);
+    assert!(recorded[0].why.contains("py-input-str"));
     // A second apply of the same proposal is refused: the file changed.
     assert!(distill::apply(&proposal, &log).is_err());
+    changes.rollback(&recorded[0].id, false).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_rule_file_that_fails_its_trial_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.toml");
+    let bonk = bonk_with_call("input", "write", json!({"path": "a.py", "content": "x"}));
+    let mut proposal = distill::build_proposal(
+        &path,
+        None,
+        &RuleSet::default(),
+        std::slice::from_ref(&bonk),
+        Ok(input_reply(&bonk.id)),
+    );
+    assert_eq!(proposal.rules.len(), 1, "{:?}", proposal.notes);
+    proposal
+        .after
+        .push_str("\n[[rule]]\nid = \"broken\"\npattern = \"(\"\nmessage = \"x\"\n");
+    let log = dir.path().join("bonks.jsonl");
+    append(&log, &bonk).unwrap();
+    let error = distill::apply(&proposal, &log).unwrap_err();
+    assert!(error.contains("trial"), "{error}");
+    assert!(!path.exists());
+    assert!(
+        crate::changes::ChangeLog::at(dir.path().join("changes"))
+            .load()
+            .is_empty()
+    );
 }
 
 #[test]

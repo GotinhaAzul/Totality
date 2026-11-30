@@ -1,7 +1,7 @@
 //! Deterministic compaction: built from session entries, never the model.
 
 use crate::context::budget::TokenBudget;
-use crate::session::{Entry, EntryKind, Session};
+use crate::session::{CompactionSource, CustomData, Entry, EntryKind, Session};
 use crate::text::one_line;
 
 /// Upper bound for a summary, kept for large windows.
@@ -73,6 +73,8 @@ pub struct FindingSummary {
 pub struct CompactionSummary {
     pub summary: String,
     pub tokens_before: u64,
+    /// The entry and call behind each action the summary cites.
+    pub sources: Vec<CompactionSource>,
 }
 
 #[derive(Default)]
@@ -165,7 +167,7 @@ pub fn build_summary_keeping(
     let thread = thread_info(session, &branch);
     let changed = changed_files(&branch);
     let verify = verify_status(&branch);
-    let actions = last_actions(session, summarized);
+    let (actions, sources) = last_actions(session, summarized);
     // The latest instruction, unless the kept range already shows it.
     let instruction = last_instruction(&branch)
         .filter(|_| kept_at.is_none_or(|kept| last_instruction(&branch[kept..]).is_none()));
@@ -330,6 +332,7 @@ pub fn build_summary_keeping(
     CompactionSummary {
         summary,
         tokens_before,
+        sources,
     }
 }
 
@@ -439,8 +442,15 @@ fn first_instruction(branch: &[&Entry]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn last_actions(session: &Session, branch: &[&Entry]) -> Vec<String> {
+/// The latest tool actions, newest first, each ending with the entry it
+/// came from, and the source record behind each line.
+fn last_actions(session: &Session, branch: &[&Entry]) -> (Vec<String>, Vec<CompactionSource>) {
     let mut actions = Vec::new();
+    let mut sources = Vec::new();
+    let cwd = session
+        .header()
+        .map(|header| std::path::PathBuf::from(&header.cwd))
+        .unwrap_or_default();
     for entry in branch.iter().rev() {
         if actions.len() >= 8 {
             break;
@@ -471,15 +481,125 @@ fn last_actions(session: &Session, branch: &[&Entry]) -> Vec<String> {
         let first_line = result.content.lines().next().unwrap_or("").trim();
         let status = if result.is_error { "error" } else { "ok" };
         let line = format!(
-            "{}({}) -> {} {}",
+            "{}({}) -> {} {} [{}]",
             call.name,
             one_line(argument, 60),
             status,
-            one_line(first_line, 100)
+            one_line(first_line, 100),
+            entry.id
         );
         actions.push(line);
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|path| !path.trim().is_empty())
+            .map(str::to_string);
+        let sha256 = path
+            .as_deref()
+            .and_then(|path| file_digest(&cwd.join(path)));
+        sources.push(CompactionSource {
+            entry: entry.id.clone(),
+            call_id: result.call_id.clone(),
+            tool: call.name.clone(),
+            path,
+            sha256,
+        });
     }
-    actions
+    (actions, sources)
+}
+
+/// SHA-256 of a file's bytes; `None` when it cannot be read.
+fn file_digest(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Session entry kind for a recheck of the files a compaction cited.
+pub const SOURCE_RECHECK_ENTRY: &str = "source-recheck";
+
+/// Recheck the files the compaction at the head of the context cited.
+///
+/// Each cited file is hashed again and compared with the hash in force: the
+/// one saved with the compaction, or the one a later recheck recorded. A
+/// file that changed (or vanished) is reported once in the returned
+/// `source-recheck` entry, which also records the new hash, so the same
+/// change is never reported twice. `None` when nothing is stale.
+pub fn recheck_sources(session: &Session, cwd: &std::path::Path) -> Option<CustomData> {
+    let path = session.context_path();
+    let head = path.first().filter(|entry| entry.is_compaction())?;
+    let EntryKind::Compaction(compaction) = &head.kind else {
+        return None;
+    };
+    // path -> hash in force (None: the file was missing).
+    let mut known: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    for source in &compaction.sources {
+        if let Some(file) = &source.path {
+            known.entry(file.clone()).or_insert(source.sha256.clone());
+        }
+    }
+    if known.is_empty() {
+        return None;
+    }
+    for entry in path.iter().skip(1) {
+        if let EntryKind::Custom(custom) = &entry.kind
+            && custom.kind == SOURCE_RECHECK_ENTRY
+            && custom.payload.get("compaction").and_then(|v| v.as_str()) == Some(head.id.as_str())
+            && let Some(items) = custom.payload.get("stale").and_then(|v| v.as_array())
+        {
+            for item in items {
+                if let Some(file) = item.get("path").and_then(|v| v.as_str()) {
+                    known.insert(
+                        file.to_string(),
+                        item.get("now").and_then(|v| v.as_str()).map(str::to_string),
+                    );
+                }
+            }
+        }
+    }
+    let mut stale = Vec::new();
+    let mut lines = Vec::new();
+    for (file, was) in &known {
+        let now = file_digest(&cwd.join(file));
+        if &now == was {
+            continue;
+        }
+        let cited: Vec<&CompactionSource> = compaction
+            .sources
+            .iter()
+            .filter(|source| source.path.as_deref() == Some(file.as_str()))
+            .collect();
+        let entries: Vec<&str> = cited.iter().map(|source| source.entry.as_str()).collect();
+        let calls: Vec<&str> = cited.iter().map(|source| source.call_id.as_str()).collect();
+        lines.push(format!(
+            "{file} {} since the summary cited it [{}]; re-read it before relying on the summary",
+            if now.is_some() { "changed" } else { "is gone" },
+            entries.join(", ")
+        ));
+        stale.push(serde_json::json!({
+            "path": file,
+            "entries": entries,
+            "calls": calls,
+            "was": was,
+            "now": now,
+        }));
+    }
+    if stale.is_empty() {
+        return None;
+    }
+    Some(
+        CustomData::new(SOURCE_RECHECK_ENTRY)
+            .with("compaction", head.id.as_str())
+            .with("stale", stale)
+            .with("text", lines.join("\n")),
+    )
 }
 
 fn entry_char_len(entry: &Entry) -> usize {
@@ -551,6 +671,82 @@ mod tests {
             true,
         )
         .unwrap()
+    }
+
+    fn read_call(session: &mut Session, id: &str, path: &str) {
+        session
+            .append(EntryKind::Assistant(AssistantData {
+                tool_calls: Some(vec![crate::session::ToolCall {
+                    id: id.into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": path }),
+                }]),
+                ..AssistantData::default()
+            }))
+            .unwrap();
+        session
+            .append(EntryKind::ToolResult(ToolResultData {
+                call_id: id.into(),
+                content: "1  fn main() {}".into(),
+                is_error: false,
+                details: None,
+                artifact: None,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn actions_cite_their_entry_and_a_changed_file_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let mut session = session(dir.path());
+        session
+            .append(EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: "look at main".into(),
+            }))
+            .unwrap();
+        read_call(&mut session, "call_7", "main.rs");
+        let summary = build_summary(&session, None, 4000);
+        assert_eq!(summary.sources.len(), 1);
+        let source = &summary.sources[0];
+        assert_eq!(source.call_id, "call_7");
+        assert_eq!(source.tool, "read");
+        assert_eq!(source.path.as_deref(), Some("main.rs"));
+        assert!(source.sha256.is_some());
+        // The summary line names the entry it came from.
+        assert!(
+            summary.summary.contains(&format!("[{}]", source.entry)),
+            "{}",
+            summary.summary
+        );
+        session
+            .append(EntryKind::Compaction(crate::session::CompactionData {
+                summary: summary.summary.clone(),
+                tokens_before: summary.tokens_before,
+                reason: "auto".into(),
+                thread_id: None,
+                keep_from: None,
+                sources: summary.sources.clone(),
+            }))
+            .unwrap();
+
+        // Unchanged: nothing to report.
+        assert!(recheck_sources(&session, dir.path()).is_none());
+
+        std::fs::write(dir.path().join("main.rs"), "fn main() { edited() }\n").unwrap();
+        let recheck = recheck_sources(&session, dir.path()).expect("stale");
+        let text = recheck.payload["text"].as_str().unwrap();
+        assert!(text.contains("main.rs changed"), "{text}");
+        assert!(text.contains(&source.entry), "{text}");
+        assert_eq!(recheck.payload["stale"][0]["calls"][0], "call_7");
+        session.append(EntryKind::Custom(recheck)).unwrap();
+        // Reported once: the recheck recorded the new hash.
+        assert!(recheck_sources(&session, dir.path()).is_none());
+
+        std::fs::remove_file(dir.path().join("main.rs")).unwrap();
+        let gone = recheck_sources(&session, dir.path()).expect("gone");
+        assert!(gone.payload["text"].as_str().unwrap().contains("is gone"));
     }
 
     #[test]
@@ -672,6 +868,7 @@ mod tests {
                 reason: "auto".into(),
                 thread_id: None,
                 keep_from: None,
+                sources: Vec::new(),
             }))
             .unwrap();
         // One large step since the compaction: keep its output verbatim.

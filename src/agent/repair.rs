@@ -337,11 +337,15 @@ fn coerce_array(text: &str, schema: &Value) -> Value {
     {
         return parsed;
     }
-    let wants_strings = schema
-        .get("items")
-        .and_then(|items| items.get("type"))
-        .and_then(Value::as_str)
-        == Some("string");
+    // Items that are strings, or may be (`anyOf` with a string branch).
+    let is_string = |items: &Value| items.get("type").and_then(Value::as_str) == Some("string");
+    let wants_strings = schema.get("items").is_some_and(|items| {
+        is_string(items)
+            || items
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .is_some_and(|options| options.iter().any(is_string))
+    });
     if !wants_strings {
         return Value::String(text.to_string());
     }

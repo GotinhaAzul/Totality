@@ -267,6 +267,22 @@ async fn run_turn_inner(
 
     let turn_start = core.session.lock().expect("session lock").active_leaf_id();
 
+    // Recheck what the compaction summary cites before the model relies on
+    // it: a cited file that changed since is reported once, on this prompt.
+    {
+        let mut session = core.session.lock().expect("session lock");
+        if let Some(recheck) = crate::context::compact::recheck_sources(&session, &core.paths.cwd) {
+            if let Some(text) = recheck.payload.get("text").and_then(Value::as_str) {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "[totality] stale source: {text}"
+                )));
+            }
+            if let Err(error) = session.append(EntryKind::Custom(recheck)) {
+                tracing::warn!(%error, "cannot record the source recheck");
+            }
+        }
+    }
+
     // Lifecycle hook: user_prompt may add context or block before the model
     // sees the prompt.
     let prompt_hooks = crate::hooks::user_prompt(&hook_env(&core), &user_text).await;
@@ -1380,6 +1396,52 @@ async fn run_loop(
                             && let Err(error) = session.append(EntryKind::Custom(settled))
                         {
                             tracing::warn!(%error, "cannot record the settled plan");
+                        }
+                    }
+                    // Mission gate: an active mission settles only when
+                    // every one of its checks passes.
+                    let decision = {
+                        let session = core.session.lock().expect("session lock");
+                        gates::mission_gate(&session, &core.paths.cwd)
+                    };
+                    match decision {
+                        gates::MissionDecision::None => {}
+                        gates::MissionDecision::Complete(outcomes) => {
+                            let mut session = core.session.lock().expect("session lock");
+                            if let Some(active) = crate::tools::mission::active(&session) {
+                                let goal = active.goal.clone();
+                                let entry = crate::tools::mission::closing_entry(
+                                    &active,
+                                    crate::tools::mission::MissionStatus::Complete,
+                                    &outcomes,
+                                    None,
+                                );
+                                if let Err(error) = session.append(EntryKind::Custom(entry)) {
+                                    tracing::warn!(%error, "cannot record the completed mission");
+                                }
+                                let _ = tx.send(AgentEvent::Notice(format!(
+                                    "[totality] mission complete: {goal} ({} checks pass)",
+                                    outcomes.len()
+                                )));
+                            }
+                        }
+                        gates::MissionDecision::Unmet { message, .. } => {
+                            if progress.can_continue_settle() {
+                                progress.settle_continuations += 1;
+                                if let Err(err) = append_user(&core.session, &message) {
+                                    return TurnOutcome::error("session_write", err.to_string());
+                                }
+                                let _ = tx.send(AgentEvent::Notice(message));
+                                continue;
+                            }
+                            count_gate_error(core, "mission_unmet");
+                            append_error(&core.session, "mission_unmet", &message, true);
+                            let _ = tx.send(AgentEvent::Error {
+                                code: "mission_unmet".into(),
+                                message,
+                                recoverable: true,
+                            });
+                            return TurnOutcome::ok(TurnStatus::Blocked);
                         }
                     }
                     if gate_tools.verify
@@ -4981,26 +5043,36 @@ fn tokenize_text(messages: &[ChatMessage], tools_json: &str) -> String {
 }
 
 /// The provider context for the next request: the active branch, the tool
-/// schema cost, and the state block when the context starts at a compaction
-/// summary. One assembly per call; the state block is sized from it.
+/// schema cost, and the state block at the end of the last message. One
+/// assembly per call; the state block is sized from it. The block goes on
+/// every request, not only after a compaction, so live work (jobs, todos, a
+/// mission) is never only in history; the system prompt stays byte-stable.
 fn assemble_context(
     core: &Core,
     budget: &TokenBudget,
     findings: Option<&FindingSummary>,
     tool_specs_cost: ToolSpecCost,
 ) -> crate::context::AssembledContext {
+    // Read the registry before the session: never hold both locks.
+    let live = match core.bg.lock() {
+        Ok(mut registry) => {
+            registry.reap_all();
+            context::LiveState {
+                running_jobs: registry.running(),
+            }
+        }
+        Err(_) => context::LiveState::default(),
+    };
     let session = core.session.lock().expect("session lock");
     let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
     account_tools(tool_specs_cost, &mut assembled);
-    if session
-        .context_path()
-        .first()
-        .is_some_and(|entry| entry.is_compaction())
-    {
-        let state = context::state_block(
+    // A request that is only the system prompt has no message to carry it.
+    if assembled.messages.len() > 1 {
+        let state = context::state_block_with(
             &session,
             findings,
             budget.percent(assembled.estimated_tokens),
+            &live,
         );
         context::attach_state(&mut assembled, &state, budget);
     }
@@ -5196,6 +5268,7 @@ fn compact_session(
         reason: reason.to_string(),
         thread_id,
         keep_from: keep_from.clone(),
+        sources: summary.sources.clone(),
     }))?;
     // No fsync here: compaction runs inside a turn and the turn end fsyncs
     // once, so a turn that compacts costs one fsync, not one per compaction.

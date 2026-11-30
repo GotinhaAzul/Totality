@@ -46,6 +46,102 @@ pub struct BgProcess {
     pub pid: u32,
     pub exit_code: Option<i32>,
     pub exited: bool,
+    /// A `bg-exit` session entry was written for this exit.
+    pub exit_recorded: bool,
+}
+
+/// Session entry kind written when a background job starts.
+pub const JOB_ENTRY: &str = "bg-job";
+/// Session entry kind written when a background job ends.
+pub const EXIT_ENTRY: &str = "bg-exit";
+
+/// A background job as the session recorded it. Survives a restart; the
+/// process itself does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedJob {
+    pub id: String,
+    pub command: String,
+    pub pid: u32,
+    pub log: String,
+    /// `Some` once a `bg-exit` entry was written: the exit code, `None`
+    /// inside when it ended by a signal or was stopped.
+    pub exit: Option<Option<i32>>,
+}
+
+/// Every job recorded on the session's active branch, oldest first.
+pub fn persisted_jobs(session: &crate::session::Session) -> Vec<PersistedJob> {
+    use crate::session::EntryKind;
+    let mut jobs: Vec<PersistedJob> = Vec::new();
+    for entry in session.branch_entries() {
+        let EntryKind::Custom(custom) = &entry.kind else {
+            continue;
+        };
+        let text = |key: &str| {
+            custom
+                .payload
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        match custom.kind.as_str() {
+            JOB_ENTRY => {
+                let id = text("id");
+                if id.is_empty() {
+                    continue;
+                }
+                jobs.retain(|job| job.id != id);
+                jobs.push(PersistedJob {
+                    id,
+                    command: text("command"),
+                    pid: custom
+                        .payload
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
+                    log: text("log"),
+                    exit: None,
+                });
+            }
+            EXIT_ENTRY => {
+                let id = text("id");
+                if let Some(job) = jobs.iter_mut().rev().find(|job| job.id == id) {
+                    job.exit = Some(
+                        custom
+                            .payload
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .map(|code| code as i32),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    jobs
+}
+
+/// Jobs a session recorded that no process in `registry` supervises and
+/// that never recorded an exit: they belonged to an earlier run of the
+/// harness, so their state is unknown. They are never rerun.
+pub fn orphaned_jobs(
+    session: &crate::session::Session,
+    registry: &BgRegistry,
+) -> Vec<PersistedJob> {
+    persisted_jobs(session)
+        .into_iter()
+        .filter(|job| job.exit.is_none() && !registry.processes.contains_key(&job.id))
+        .collect()
+}
+
+/// One `bg-exit` session entry, in the `details.session` form tools use.
+fn exit_entry(id: &str, exit_code: Option<i32>, reason: &str) -> Value {
+    json!({
+        "kind": EXIT_ENTRY,
+        "id": id,
+        "exit_code": exit_code,
+        "reason": reason,
+    })
 }
 
 impl BgRegistry {
@@ -60,6 +156,37 @@ impl BgRegistry {
         }
     }
 
+    /// Exits not yet written to the session, as `bg-exit` entries. Each exit
+    /// is handed out once.
+    pub fn take_unrecorded_exits(&mut self) -> Vec<Value> {
+        let mut ids: Vec<&String> = self.processes.keys().collect();
+        ids.sort();
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(process) = self.processes.get_mut(&id)
+                && process.exited
+                && !process.exit_recorded
+            {
+                process.exit_recorded = true;
+                out.push(exit_entry(&id, process.exit_code, "exited"));
+            }
+        }
+        out
+    }
+
+    /// Live processes, sorted by id: `(id, command)`.
+    pub fn running(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .processes
+            .values()
+            .filter(|process| !process.exited)
+            .map(|process| (process.id.clone(), process.command.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn live_count(&self) -> usize {
         self.processes
             .values()
@@ -67,8 +194,23 @@ impl BgRegistry {
             .count()
     }
 
-    /// Kill every process group. Used on session shutdown.
-    pub async fn shutdown(&mut self) {
+    /// Kill every process group. Used on session shutdown. Returns a
+    /// `bg-exit` entry for every job whose end was not recorded yet, so the
+    /// caller can write them before the session closes.
+    pub async fn shutdown(&mut self) -> Vec<Value> {
+        self.reap_all();
+        let mut exits = self.take_unrecorded_exits();
+        let mut live: Vec<String> = self
+            .processes
+            .values()
+            .filter(|process| !process.exited)
+            .map(|process| process.id.clone())
+            .collect();
+        live.sort();
+        exits.extend(
+            live.iter()
+                .map(|id| exit_entry(id, None, "stopped at shutdown")),
+        );
         let drained: Vec<BgProcess> = self.processes.drain().map(|(_, process)| process).collect();
         for process in &drained {
             if !process.exited {
@@ -109,6 +251,7 @@ impl BgRegistry {
             // Clean up any descendants that outlived the leader.
             kill_group(process.pid, Signal::SIGKILL);
         }
+        exits
     }
 }
 
@@ -155,6 +298,10 @@ impl BgTool {
             return ToolResult::err("GIT_DESTRUCTIVE", message);
         }
 
+        // Ids recorded by an earlier run stay reserved, so a resumed
+        // session never reuses one for a different command.
+        let taken: std::collections::HashSet<String> =
+            session_jobs(ctx).into_iter().map(|job| job.id).collect();
         let (id, log_path) = {
             let mut registry = match ctx.bg.lock() {
                 Ok(registry) => registry,
@@ -164,8 +311,13 @@ impl BgTool {
             if registry.live_count() >= MAX_LIVE {
                 return limit_error();
             }
-            registry.next_id += 1;
-            let id = format!("bg-{}", registry.next_id);
+            let id = loop {
+                registry.next_id += 1;
+                let id = format!("bg-{}", registry.next_id);
+                if !taken.contains(&id) && !registry.processes.contains_key(&id) {
+                    break id;
+                }
+            };
             let directory = match log_dir(ctx) {
                 Ok(directory) => directory,
                 Err(err) => return log_error(err),
@@ -221,12 +373,13 @@ impl BgTool {
         }
 
         let started = Instant::now();
-        {
+        let exits = {
             let mut registry = match ctx.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
             registry.reap_all();
+            let exits = registry.take_unrecorded_exits();
             registry.processes.insert(
                 id.clone(),
                 BgProcess {
@@ -238,10 +391,20 @@ impl BgTool {
                     pid,
                     exit_code: None,
                     exited: false,
+                    exit_recorded: false,
                 },
             );
-        }
+            exits
+        };
 
+        let mut entries = vec![json!({
+            "kind": JOB_ENTRY,
+            "id": id,
+            "command": command,
+            "pid": pid,
+            "log": log_path.display().to_string(),
+        })];
+        entries.extend(exits);
         ToolResult::ok(format!(
             "started {id} (pid {pid}); log {}\npoll with bg {{\"action\":\"status\",\"id\":\"{id}\"}} then bg {{\"action\":\"logs\",\"id\":\"{id}\",\"lines\":120}}",
             log_path.display()
@@ -252,30 +415,43 @@ impl BgTool {
             "running": true,
             "exit_code": null,
             "log": log_path.display().to_string(),
+            "session": entries,
         }))
     }
 
     fn status(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
         let wanted = optional_str(args, "id");
+        let recorded = session_jobs(ctx);
         let mut registry = match ctx.bg.lock() {
             Ok(registry) => registry,
             Err(_) => return poisoned(),
         };
         registry.reap_all();
+        let exits = registry.take_unrecorded_exits();
+        let orphans: Vec<&PersistedJob> = recorded
+            .iter()
+            .filter(|job| job.exit.is_none() && !registry.processes.contains_key(&job.id))
+            .collect();
 
         if let Some(id) = wanted {
-            let Some(process) = registry.processes.get(&id) else {
-                return unknown_id(&id);
-            };
-            let (line, details) = describe(process);
-            return ToolResult::ok(line).with_details(details);
+            if let Some(process) = registry.processes.get(&id) {
+                let (line, mut details) = describe(process);
+                details["session"] = json!(exits);
+                return ToolResult::ok(line).with_details(details);
+            }
+            if let Some(job) = orphans.iter().find(|job| job.id == id) {
+                let (line, mut details) = describe_orphan(job);
+                details["session"] = json!(exits);
+                return ToolResult::ok(line).with_details(details);
+            }
+            return unknown_id(&id).with_details(json!({"session": exits}));
         }
 
-        if registry.processes.is_empty() {
+        if registry.processes.is_empty() && orphans.is_empty() {
             return ToolResult::ok(
                 "no background processes; start one with bg {\"action\":\"start\",\"command\":\"...\"}",
             )
-            .with_details(json!({"processes": [], "max": MAX_LIVE}));
+            .with_details(json!({"processes": [], "max": MAX_LIVE, "session": exits}));
         }
 
         let mut ids: Vec<&String> = registry.processes.keys().collect();
@@ -290,11 +466,17 @@ impl BgTool {
             lines.push(line);
             details.push(described);
         }
+        for job in &orphans {
+            let (line, described) = describe_orphan(job);
+            lines.push(line);
+            details.push(described);
+        }
         let running = registry.live_count();
         ToolResult::ok(lines.join("\n")).with_details(json!({
             "processes": details,
             "running": running,
             "max": MAX_LIVE,
+            "session": exits,
         }))
     }
 
@@ -312,16 +494,29 @@ impl BgTool {
             .unwrap_or(DEFAULT_LOG_LINES)
             .clamp(1, MAX_LOG_LINES) as usize;
 
-        let (log_path, running, exit_code) = {
+        let recorded = session_jobs(ctx);
+        let (log_path, running, exit_code, exits) = {
             let mut registry = match ctx.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
             registry.reap_all();
-            let Some(process) = registry.processes.get(&id) else {
-                return unknown_id(&id);
-            };
-            (process.log_path.clone(), !process.exited, process.exit_code)
+            let exits = registry.take_unrecorded_exits();
+            match registry.processes.get(&id) {
+                Some(process) => (
+                    process.log_path.clone(),
+                    Some(!process.exited),
+                    process.exit_code,
+                    exits,
+                ),
+                // A job from an earlier run: its log is still on disk.
+                None => match recorded.iter().rev().find(|job| job.id == id) {
+                    Some(job) if !job.log.is_empty() => {
+                        (PathBuf::from(&job.log), None, job.exit.flatten(), exits)
+                    }
+                    _ => return unknown_id(&id).with_details(json!({"session": exits})),
+                },
+            }
         };
 
         let raw = match read_log(&log_path) {
@@ -333,7 +528,8 @@ impl BgTool {
                         "could not read {}: {err}; the process may have been stopped and its log removed",
                         log_path.display()
                     ),
-                );
+                )
+                .with_details(json!({"session": exits}));
             }
         };
         // Dev servers and watchers color their output and redraw spinners;
@@ -356,6 +552,7 @@ impl BgTool {
             "path": log_path.display().to_string(),
             "running": running,
             "exit_code": exit_code,
+            "session": exits,
         }))
     }
 
@@ -370,17 +567,45 @@ impl BgTool {
             }
         };
 
-        let removed = {
+        let recorded = session_jobs(ctx);
+        let (removed, mut exits) = {
             let mut registry = match ctx.bg.lock() {
                 Ok(registry) => registry,
                 Err(_) => return poisoned(),
             };
             registry.reap_all();
-            registry.processes.remove(&id)
+            let removed = registry.processes.remove(&id);
+            (removed, registry.take_unrecorded_exits())
         };
         let Some(mut process) = removed else {
-            return unknown_id(&id);
+            // A job from an earlier run is never signalled: its pid may
+            // belong to another process by now. Stopping it only records
+            // that nobody is waiting on it any more.
+            if let Some(job) = recorded
+                .iter()
+                .find(|job| job.id == id && job.exit.is_none())
+            {
+                exits.push(exit_entry(&id, None, "dismissed; state unknown"));
+                return ToolResult::ok(format!(
+                    "{id} was started by an earlier run and is not supervised; it was not signalled (its pid may be reused). Marked as ended; its log is {}",
+                    job.log
+                ))
+                .with_details(json!({
+                    "id": id,
+                    "running": null,
+                    "exit_code": null,
+                    "session": exits,
+                }));
+            }
+            return unknown_id(&id).with_details(json!({"session": exits}));
         };
+        if !process.exit_recorded {
+            exits.push(exit_entry(
+                &id,
+                process.exit_code,
+                if process.exited { "exited" } else { "stopped" },
+            ));
+        }
 
         let was_exited = process.exited;
         let exit_code = if was_exited {
@@ -411,11 +636,18 @@ impl BgTool {
                 process.log_path.display()
             )
         };
+        if !was_exited
+            && let Some(last) = exits.last_mut()
+            && last["id"] == json!(id)
+        {
+            last["exit_code"] = json!(exit_code);
+        }
         ToolResult::ok(content).with_details(json!({
             "id": id,
             "pid": process.pid,
             "running": false,
             "exit_code": exit_code,
+            "session": exits,
         }))
     }
 }
@@ -512,6 +744,33 @@ fn describe(process: &BgProcess) -> (String, Value) {
             "exit_code": process.exit_code,
         }),
     )
+}
+
+fn describe_orphan(job: &PersistedJob) -> (String, Value) {
+    (
+        format!(
+            "{} unknown (started by an earlier run; not rerun) command={} log={}",
+            job.id,
+            one_line(&job.command, MAX_COMMAND_CHARS),
+            job.log
+        ),
+        json!({
+            "id": job.id,
+            "pid": job.pid,
+            "running": null,
+            "state": "unknown",
+            "exit_code": null,
+            "log": job.log,
+        }),
+    )
+}
+
+/// Jobs the session recorded, read without holding the registry lock.
+fn session_jobs(ctx: &ToolContext) -> Vec<PersistedJob> {
+    match ctx.session.lock() {
+        Ok(session) => persisted_jobs(&session),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -729,6 +988,133 @@ mod tests {
         for id in ids {
             let _ = BgTool.call(&ctx, json!({"action": "stop", "id": id})).await;
         }
+    }
+
+    fn record(ctx: &ToolContext, result: &ToolResult) {
+        let Some(entries) = result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("session"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let mut session = ctx.session.lock().unwrap();
+        for entry in entries {
+            let mut payload = entry.as_object().cloned().unwrap();
+            let kind = payload.remove("kind").unwrap();
+            session
+                .append(crate::session::EntryKind::Custom(
+                    crate::session::CustomData {
+                        kind: kind.as_str().unwrap().to_string(),
+                        payload,
+                    },
+                ))
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn jobs_are_recorded_and_survive_a_restart_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let started = BgTool
+            .call(
+                &ctx,
+                json!({"action": "start", "command": "echo from-before; sleep 30"}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        let entries = &started.details.as_ref().unwrap()["session"];
+        assert_eq!(entries[0]["kind"], JOB_ENTRY);
+        assert_eq!(entries[0]["id"], "bg-1");
+        record(&ctx, &started);
+        let log = entries[0]["log"].as_str().unwrap().to_string();
+        for _ in 0..40 {
+            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("from-before")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // A restart: same session, new registry. The old process is gone
+        // from supervision; kill it the way a dying harness would.
+        let old = std::mem::take(&mut *ctx.bg.lock().unwrap());
+        let mut old = old;
+        for process in old.processes.values_mut() {
+            kill_group(process.pid, Signal::SIGKILL);
+            let _ = process.child.start_kill();
+        }
+        drop(old);
+
+        let status = BgTool.call(&ctx, json!({"action": "status"})).await;
+        assert!(!status.is_error, "{}", status.content);
+        assert!(
+            status.content.contains("bg-1 unknown") && status.content.contains(&log),
+            "{}",
+            status.content
+        );
+        let logs = BgTool
+            .call(&ctx, json!({"action": "logs", "id": "bg-1"}))
+            .await;
+        assert!(logs.content.contains("from-before"), "{}", logs.content);
+
+        // The old id stays reserved, and nothing was rerun.
+        let next = BgTool
+            .call(&ctx, json!({"action": "start", "command": "true"}))
+            .await;
+        assert_eq!(id_from(&next), "bg-2");
+        record(&ctx, &next);
+
+        let stopped = BgTool
+            .call(&ctx, json!({"action": "stop", "id": "bg-1"}))
+            .await;
+        assert!(!stopped.is_error, "{}", stopped.content);
+        assert!(
+            stopped.content.contains("not signalled"),
+            "{}",
+            stopped.content
+        );
+        record(&ctx, &stopped);
+        {
+            let session = ctx.session.lock().unwrap();
+            let jobs = persisted_jobs(&session);
+            assert_eq!(jobs.len(), 2);
+            assert!(jobs[0].exit.is_some(), "bg-1 is recorded as ended");
+            let registry = ctx.bg.lock().unwrap();
+            assert!(orphaned_jobs(&session, &registry).is_empty());
+        }
+        let _ = BgTool
+            .call(&ctx, json!({"action": "stop", "id": "bg-2"}))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_exit_is_recorded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let started = BgTool
+            .call(&ctx, json!({"action": "start", "command": "exit 3"}))
+            .await;
+        let id = id_from(&started);
+        let mut exits = Vec::new();
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let status = BgTool.call(&ctx, json!({"action": "status"})).await;
+            let entries = status.details.as_ref().unwrap()["session"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            exits.extend(entries);
+            if !exits.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0]["id"], json!(id));
+        assert_eq!(exits[0]["exit_code"], 3);
+        let again = BgTool.call(&ctx, json!({"action": "status"})).await;
+        assert_eq!(again.details.as_ref().unwrap()["session"], json!([]));
     }
 
     #[tokio::test]

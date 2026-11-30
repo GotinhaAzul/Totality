@@ -459,6 +459,7 @@ mod tests {
                     reason: "auto".into(),
                     thread_id: None,
                     keep_from: None,
+                    sources: Vec::new(),
                 }),
             ),
             user(3, Some("e2"), "new"),
@@ -479,6 +480,7 @@ mod tests {
                 reason: "auto".into(),
                 thread_id: None,
                 keep_from: keep_from.map(str::to_string),
+                sources: Vec::new(),
             }),
         )
     }

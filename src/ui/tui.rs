@@ -1952,7 +1952,23 @@ impl App {
                 };
                 std::mem::take(&mut *guard)
             };
-            registry.shutdown().await;
+            let exits = registry.shutdown().await;
+            // Record how each job ended, so a resumed session does not show
+            // a job this shutdown stopped as unknown.
+            if !exits.is_empty()
+                && let Ok(mut session) = runtime.session.lock()
+            {
+                for exit in exits {
+                    let mut payload = exit.as_object().cloned().unwrap_or_default();
+                    payload.remove("kind");
+                    let _ = session.append(crate::session::EntryKind::Custom(
+                        crate::session::CustomData {
+                            kind: crate::tools::bg::EXIT_ENTRY.into(),
+                            payload,
+                        },
+                    ));
+                }
+            }
         }
         if let Some(runtime) = &self.runtime
             && let Ok(mut session) = runtime.session.lock()

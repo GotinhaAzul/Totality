@@ -22,6 +22,7 @@ pub mod iocs;
 pub mod live;
 pub(crate) mod locations;
 pub mod lsp;
+pub mod mission;
 pub mod patch;
 pub mod pr;
 pub(crate) mod procenv;

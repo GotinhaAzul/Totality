@@ -102,6 +102,21 @@ impl StepExecutor for AgentExecutor {
         previous: Option<&str>,
     ) -> StepReport {
         let message = step_message(&self.workflow, step, attempt, previous);
+        // The state block shows the step on every request of the turn.
+        {
+            let mut session = match self.core.session.lock() {
+                Ok(session) => session,
+                Err(poison) => poison.into_inner(),
+            };
+            let entry = crate::session::CustomData::new(crate::context::WORKFLOW_STEP_ENTRY)
+                .with("workflow", self.workflow.as_str())
+                .with("step", step.id.as_str())
+                .with("attempt", attempt)
+                .with("attempts", step.retry + 1);
+            if let Err(error) = session.append(crate::session::EntryKind::Custom(entry)) {
+                tracing::warn!(%error, "cannot record the workflow step");
+            }
+        }
         let start = self.branch_length();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = self.cancel.child_token();

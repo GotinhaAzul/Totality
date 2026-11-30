@@ -15,9 +15,9 @@ use chrono::Utc;
 
 pub use artifact::{Artifact, ArtifactError, ArtifactSlice, ArtifactStore};
 pub use entry::{
-    AssistantData, Attachment, CheckoutData, CompactionData, CustomData, Entry, EntryKind,
-    ErrorData, FORMAT_VERSION, ImageRef, SessionContextWindow, SessionData, SessionPermissions,
-    ToolCall, ToolResultData, UserData,
+    AssistantData, Attachment, CheckoutData, CompactionData, CompactionSource, CustomData, Entry,
+    EntryKind, ErrorData, FORMAT_VERSION, ImageRef, SessionContextWindow, SessionData,
+    SessionPermissions, ToolCall, ToolResultData, UserData,
 };
 pub use rewind::{RewindPlan, RewindReport};
 pub use store::{SessionStore, StoreError};

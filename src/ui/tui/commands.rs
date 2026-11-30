@@ -1402,6 +1402,7 @@ impl App {
                     reason: "manual".into(),
                     thread_id: None,
                     keep_from: None,
+                    sources: summary.sources.clone(),
                 }))
                 .map(|_| summary.tokens_before);
             let _ = session.fsync();

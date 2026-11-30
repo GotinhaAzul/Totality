@@ -9,6 +9,35 @@ release may change defaults when the change is called out below.
 
 ### Added
 
+- Durable state and checked completion (#219):
+  - Background jobs survive a restart. `bg` records a `bg-job` entry when a
+    job starts and a `bg-exit` entry when it ends; a resumed session lists a
+    job the old process left behind as `unknown` with its log path, never
+    reruns it, and never reuses its id. `bg logs` still reads its log.
+  - A `[totality] state` block now ends every request, not only requests
+    after a compaction: the active mission, the workflow step, background
+    jobs, open todos, files changed since the last verify, verify status, and
+    the context band. It rides on the last message, so the system prompt and
+    the prefix hash do not change, and it is capped at 1200 characters,
+    dropping lower-priority rows first.
+  - Missions: `todo` action `mission` sets a goal whose criteria only passing
+    checks complete (a `bash` command that exited 0 after the last change, a
+    file, or a passing verify, plus built-in "verify passes", "nothing changed
+    since verify", and "no open todos"). A turn does not settle while a check
+    fails, and the gate names the next action. `todo check` reports progress
+    and `todo abandon` ends a mission with a reason. A plan task can name a
+    check and is marked done only when it passes.
+  - Saved checks expire. A completed workflow step stores the SHA-256 of each
+    artifact it was checked against; a resume that finds one changed reports
+    the stale check once and reruns the step. Compaction actions cite their
+    entry (`[e42]`), and the compaction stores entry ids, call ids, and file
+    hashes; a cited file that changed is reported once at the next prompt.
+  - `tot changes list|diff|rollback`: a ledger of self-tuning changes (bonk
+    rule files, skill installs, updates, and removals) with old and new
+    hashes, why, and the result. A change is marked stale when its target
+    changed underneath it. Rule files are trial-loaded and skills are loaded
+    from their staged copy before they replace what is in force.
+
 - `/bonk` and `tot bonk`: turn corrections into rules the harness enforces
   (see [docs/bonk.md](docs/bonk.md)). `/bonk <complaint>` records what the
   agent did wrong, with its last prompt and tool calls as evidence, without
