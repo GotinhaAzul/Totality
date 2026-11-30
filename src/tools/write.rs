@@ -442,37 +442,11 @@ pub(crate) fn refuse_new_placeholders(path: &Path, bytes: &[u8]) -> std::io::Res
 
 #[cfg(test)]
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
-    use std::sync::{Arc, Mutex};
-
-    use crate::paths::Paths;
-    use crate::session::{Session, SessionData};
-
     let cwd = dir.canonicalize().expect("canonical temp dir");
-    let paths = Paths {
-        config_dir: cwd.join(".tot-config"),
-        data_dir: cwd.join(".tot-data"),
-        cwd: cwd.clone(),
-        project_id: "test".into(),
-        sessions_dir_override: None,
-        home_dir: None,
-    };
-    let header = SessionData {
-        cwd: cwd.display().to_string(),
-        endpoint: "test".into(),
-        model: "test".into(),
-        profile: "test".into(),
-        app: "test".into(),
-        redact: true,
-        context: None,
-        permissions: None,
-    };
-    let session = Session::create(&paths, header, true).expect("in-memory session");
-    let session = Arc::new(Mutex::new(session));
-    ToolContext {
-        paths,
-        session: session.clone(),
-        ..ToolContext::for_dir(cwd, session)
-    }
+    let mut ctx = crate::tools::test_session_context(cwd);
+    ctx.paths.config_dir = ctx.cwd.join(".tot-config");
+    ctx.paths.data_dir = ctx.cwd.join(".tot-data");
+    ctx
 }
 
 /// Write `body` to `a.txt` and return a test context that has read it, as the
