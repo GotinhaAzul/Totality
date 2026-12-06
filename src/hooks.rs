@@ -411,18 +411,37 @@ async fn run_one(
         .kill_on_drop(true);
     // A hook timeout must not leave the hook's children running.
     crate::platform::process::own_group(&mut command);
+    enum HookRunError {
+        Io(std::io::Error),
+        TimedOut,
+    }
+
     let run = async move {
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(HookRunError::Io)?;
+        let pid = child.id();
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&input).await?;
-            stdin.shutdown().await?;
+            stdin.write_all(&input).await.map_err(HookRunError::Io)?;
+            stdin.shutdown().await.map_err(HookRunError::Io)?;
         }
-        child.wait_with_output().await
+        match tokio::time::timeout(deadline, child.wait_with_output()).await {
+            Ok(result) => result.map_err(HookRunError::Io),
+            Err(_) => {
+                // Dropping the future drops the child; kill the whole group
+                // first so a hook cannot leave grandchildren running.
+                if let Some(pid) = pid {
+                    crate::platform::process::kill_group(
+                        pid,
+                        crate::platform::process::Signal::Kill,
+                    );
+                }
+                Err(HookRunError::TimedOut)
+            }
+        }
     };
 
-    let output = match tokio::time::timeout(deadline, run).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
+    let output = match run.await {
+        Ok(output) => output,
+        Err(HookRunError::Io(error)) => {
             return failure(
                 name,
                 event,
@@ -436,7 +455,7 @@ async fn run_one(
                 env,
             );
         }
-        Err(_) => {
+        Err(HookRunError::TimedOut) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             let message = format!(
                 "hook {name:?} exceeded {} s and was killed; the action did not run",
