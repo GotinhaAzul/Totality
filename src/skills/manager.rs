@@ -642,8 +642,18 @@ fn looks_like_git(location: &str) -> bool {
 }
 
 fn is_windows_drive(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    // Only a Windows host treats `C:\repo` as local. On Unix the same text is
+    // scp-like git syntax and keeps its old meaning.
+    #[cfg(windows)]
+    {
+        let bytes = text.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 fn expand_path(paths: &Paths, raw: &str) -> PathBuf {
@@ -1170,9 +1180,12 @@ mod tests {
 
     #[test]
     fn windows_drive_paths_are_not_git_urls() {
-        assert!(!looks_like_git(r"C:\work\skills"));
-        assert!(!looks_like_git("C:/work/skills"));
-        assert!(!looks_like_git("C:relative"));
+        #[cfg(windows)]
+        {
+            assert!(!looks_like_git(r"C:\work\skills"));
+            assert!(!looks_like_git("C:/work/skills"));
+            assert!(!looks_like_git("C:relative"));
+        }
         assert!(looks_like_git("git@github.com:org/repo.git"));
         assert!(looks_like_git("https://example.com/a.git"));
         assert!(looks_like_git("ssh://git@example.com/repo"));
