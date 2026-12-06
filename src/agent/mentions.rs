@@ -378,8 +378,10 @@ mod tests {
         assert!(resolved.skipped[0].starts_with("@bin.dat"));
 
         // The read stamp lets edit/write proceed without a separate read.
+        // `test_context` canonicalizes the temp directory; on macOS `/var` is
+        // a symlink to `/private/var`, so compare against the canonical path.
         let reads = crate::tools::write::lock_reads(&ctx);
-        assert!(reads.is_current(&dir.path().join("a.rs")));
+        assert!(reads.is_current(&ctx.cwd.join("a.rs")));
     }
 
     #[test]
@@ -437,9 +439,7 @@ mod tests {
             "named paths are never reported: {:?}",
             resolved.skipped
         );
-        assert!(
-            crate::tools::write::lock_reads(&ctx).is_current(&dir.path().join("src/parser.rs"))
-        );
+        assert!(crate::tools::write::lock_reads(&ctx).is_current(&ctx.cwd.join("src/parser.rs")));
 
         // Off: only @ mentions attach.
         let ctx = test_context(dir.path());

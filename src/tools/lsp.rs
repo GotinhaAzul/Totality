@@ -2059,7 +2059,9 @@ while true; do
     esac
   done
   [ -z "$len" ] && exit 0
-  IFS= read -r -N "$len" body || exit 0
+  # `read -N` is a bash 4 option; macOS ships bash 3.2. `head -c` reads the
+  # same number of bytes on both.
+  body="$(head -c "$len")"
   case "$body" in
     *'"method":"initialize"'*)
       id=1
