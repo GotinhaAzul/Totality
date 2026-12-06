@@ -82,12 +82,10 @@ jobs:
         run: bash --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # The Linux-only integration tests (installer, rewind, ACP, serve, TUI
-      # screen checks) are still being ported to Windows. Until they run on
-      # windows-latest this is a compile check of every target, not
-      # `cargo test --locked`. Replace this step once the suite is ported.
-      - name: cargo check --all-targets (Windows test suite not ported yet)
-        run: cargo check --all-targets --locked
+      # Keep compiling every target while integration tests are being ported.
+      - run: cargo check --all-targets --locked
+      - name: Run library unit tests
+        run: cargo test --locked --lib
       - run: cargo build --release --locked
 
   cross:
