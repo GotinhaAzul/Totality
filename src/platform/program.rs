@@ -23,7 +23,7 @@ pub fn resolve(program: impl AsRef<OsStr>) -> Option<PathBuf> {
         let extensions = pathext();
         for dir in std::env::split_paths(&search) {
             let bare = dir.join(program);
-            if bare.is_file() {
+            if crate::platform::fs::is_executable(&bare) {
                 return Some(bare);
             }
             for extension in &extensions {

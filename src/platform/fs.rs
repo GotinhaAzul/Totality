@@ -210,7 +210,7 @@ pub fn is_executable(path: &Path) -> bool {
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        extension.is_empty() || matches!(extension.as_str(), "exe" | "com" | "bat" | "cmd" | "ps1")
+        matches!(extension.as_str(), "exe" | "com" | "bat" | "cmd" | "ps1")
     }
 }
 
