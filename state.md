@@ -28,16 +28,20 @@ and tests.
   groundwork, but launch is not wired and `wrap` fails closed. It is not
   merged because it adds no working sandbox yet.
 
-## Verified so far
+## Verified
 
-- Linux: full `cargo test --locked`, clippy, release build.
-- Windows: `cargo xwin check/clippy` on every target; release `tot.exe` built
-  with cargo-xwin and runs under Wine (`--version`, `doctor --json`,
-  `completions powershell`); the Windows unit suite runs under Wine with
-  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine`.
-- Wine unit suite: 1067 passed, 53 failed, all remaining failures need Git
-  Bash or `git` on Windows. The platform, path, DACL, CRLF, session, policy,
-  workflow, repo-map, serve, LSP URL, and skill tests pass.
+- Linux: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test --locked` (1435 passed, 0 failed, 2 ignored), the restrictive
+  umask write tests, `skill lint --all` (0 errors), and a release build.
+- Windows cross-compile: `cargo xwin check/clippy --all-targets` with
+  `-D warnings`; release `tot.exe` built with cargo-xwin and run under Wine
+  (`--version`, `doctor --json`, `completions powershell`, serve token).
+- Wine test run:
+  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine cargo xwin test --target x86_64-pc-windows-msvc --lib --tests`
+  gives 1128 lib tests plus 310 integration tests, 0 failed, 2 ignored.
+  Wine has no Git Bash or git, so shell/repository tests self-skip there; the
+  DACL, path, CRLF, session, policy, workflow, repo-map, serve, LSP URL, and
+  skill tests run.
 
 ## Next
 
