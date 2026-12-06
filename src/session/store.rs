@@ -168,6 +168,8 @@ fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError>
             Ok(())
         }
         Err(source) if lock_conflict(&source) => {
+            // Windows can deny reads of the locked bytes. The holder's PID is
+            // advisory; refusal to open a second writer does not depend on it.
             let mut holder = String::new();
             if let Ok(mut file) = File::open(lock_path) {
                 let _ = file.read_to_string(&mut holder);
@@ -280,9 +282,23 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let _first = SessionStore::create(&path).unwrap();
         let err = SessionStore::open(&path).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("locked by"), "{msg}");
-        assert!(msg.contains(&std::process::id().to_string()), "{msg}");
+        let StoreError::Busy {
+            path: locked,
+            holder,
+        } = err
+        else {
+            panic!("expected a busy session, got {err}");
+        };
+        assert_eq!(locked, path);
+        let expected = format!("totality (pid {})", std::process::id());
+        if cfg!(windows) {
+            assert!(
+                holder == expected || holder == "another totality process",
+                "{holder}"
+            );
+        } else {
+            assert_eq!(holder, expected);
+        }
     }
 
     #[cfg(windows)]

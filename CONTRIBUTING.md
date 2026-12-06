@@ -22,8 +22,8 @@ it before starting something new.
 
 Rust 1.88 or newer. Linux x86_64/aarch64 and macOS build and run the full
 test suite. Windows x86_64 builds and runs the app; its integration test suite
-is still being ported, so the Windows CI job compiles every target and runs
-`cargo check --all-targets` instead of `cargo test`. Read
+is still being ported, so the Windows CI job checks every target for compilation
+and runs only the library unit tests (`cargo test --locked --lib`). Read
 [docs/platforms.md](docs/platforms.md) before changing platform behavior.
 
 On Windows, install [Git for Windows](https://git-scm.com/download/win) for the

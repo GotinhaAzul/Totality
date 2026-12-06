@@ -320,8 +320,10 @@ mod tests {
         let registry = ToolRegistry::builtin();
         let tools = registry.select(config.profile(), &[]).unwrap();
 
+        let first_cwd = crate::platform::fs::display_path(&paths.cwd);
         let first = build_system_prompt(&config, &paths, &SkillIndex::bundled(), &tools, None);
-        paths.cwd = dir.path().join("another checkout");
+        paths.cwd = paths.cwd.join("another checkout");
+        let second_cwd = crate::platform::fs::display_path(&paths.cwd);
         let second = build_system_prompt(&config, &paths, &SkillIndex::bundled(), &tools, None);
 
         let head = |prompt: &str| prompt[..stable_prefix_chars(prompt)].to_string();
@@ -331,8 +333,13 @@ mod tests {
             "the stable head must not depend on the working directory"
         );
         assert_ne!(first, second, "the volatile tail must carry the cwd");
-        assert!(!head(&first).contains(&dir.path().display().to_string()));
-        assert!(first[stable_prefix_chars(&first)..].contains(&dir.path().display().to_string()));
+        assert!(!head(&first).contains(first_cwd.to_string_lossy().as_ref()));
+        assert!(
+            first[stable_prefix_chars(&first)..].contains(first_cwd.to_string_lossy().as_ref())
+        );
+        assert!(
+            second[stable_prefix_chars(&second)..].contains(second_cwd.to_string_lossy().as_ref())
+        );
     }
 
     #[test]

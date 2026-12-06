@@ -5,12 +5,10 @@ Totality runs on Linux, macOS, and Windows x86_64. Linux and macOS ship
 `install.ps1` installer. This page is the platform contract: what is shared,
 where the Windows implementation differs, and what has not been verified yet.
 
-The Windows port is new on this branch. The crate compiles for
-`x86_64-pc-windows-msvc`, the platform layer has unit coverage, and the
-workflows define a Windows CI job and installer check. **Neither workflow has
-run in CI from this branch, and the Windows sandbox has not been exercised on
-Windows hardware.** Treat Windows as buildable and documented, not as a
-certified release channel, until those jobs are green.
+The native Windows x86_64 CI job passed formatting, linting, compilation, and
+the release build after [the Windows port merged](https://github.com/GotinhaAzul/Totality/actions/runs/47676745715/job/146168186198).
+That run did not execute tests or validate the release installer. A green CI
+build does not establish Windows release parity.
 
 ## Prerequisites
 
@@ -186,17 +184,15 @@ Check the Windows target from Linux without a Windows machine:
 cargo xwin check --target x86_64-pc-windows-msvc --all-targets
 ```
 
-The Windows CI job runs `cargo fmt --check`, `cargo clippy --all-targets --
--D warnings`, `cargo check --all-targets --locked`, and `cargo build --release
---locked`, and prints `git --version` and `bash --version`. The integration
-suite is still being ported: the Linux-only tests (`installer`, `rewind`, ACP,
-`serve`, TUI screen checks) are gated or absent on Windows. That is why the job
-uses a clearly named compile step instead of `cargo test --locked`. A green
-`cargo check` is not a green test suite; do not present it as one.
+The Windows CI job checks formatting and runs Clippy, checks that all targets
+compile with `cargo check --all-targets --locked`, executes library unit tests
+with `cargo test --locked --lib`, and builds the release binary. It also prints
+`git --version` and `bash --version`.
 
-Local Windows test runs can use `cargo test --lib` for the platform-neutral
-unit tests. Run the full suite on Linux and macOS, where it is currently
-supported.
+Use `cargo test --locked --lib` to reproduce the test step locally on Windows.
+The Windows job does not run the integration suite, which still has
+platform-specific gaps (installer, rewind, ACP, serve, and TUI screen checks).
+Run the full suite on Linux or macOS.
 
 ## Install and uninstall
 
@@ -222,8 +218,8 @@ See [packaging](packaging.md) for the release zip layout and signing status.
 
 ## Known gaps
 
-- The Windows CI job, the Windows installer check, and this packaging have not
-  run in CI from this branch.
+- The Windows installer check and release packaging are separate from regular
+  CI and run in the release workflow.
 - The AppContainer sandbox backend is not included in this branch; `--sandbox`
   fails closed. Profile/DACL groundwork exists on `feat/windows-sandbox`, but a
   working launch needs a `CreateProcessW` trampoline and a hardware spike.

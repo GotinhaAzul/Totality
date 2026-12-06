@@ -268,6 +268,14 @@ impl HunkSet {
     /// removed. A file that changed while the review was open aborts before
     /// anything is written.
     pub fn commit(&self, decision: &HunkDecision) -> Result<Vec<ProposalOutcome>, String> {
+        self.commit_with_writer(decision, atomic_write)
+    }
+
+    fn commit_with_writer(
+        &self,
+        decision: &HunkDecision,
+        mut write: impl FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+    ) -> Result<Vec<ProposalOutcome>, String> {
         if decision.choices.len() != self.views.len() {
             return Err(format!(
                 "review returned {} decisions for {} hunks",
@@ -365,7 +373,7 @@ impl HunkSet {
                     proposal.write.encoding.label()
                 ));
             };
-            match atomic_write(&proposal.write.path, &encoded, mode) {
+            match write(&proposal.write.path, &encoded, mode) {
                 Ok(()) => written.push((proposal.write.path.clone(), previous, mode)),
                 Err(err) => {
                     rollback(&written);
@@ -619,10 +627,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("good.txt");
         std::fs::write(&good, "old\n").unwrap();
-        // `/proc` rejects a new directory on Linux and does not exist on
-        // macOS, so the second write fails deterministically without depending
-        // on permissions.
-        let bad = Path::new("/proc/totality-rewind-test/child.txt").to_path_buf();
+        let bad = dir.path().join("blocked.txt");
         let set = HunkSet::new(
             vec![
                 proposal(&good, Some("old\n"), "new\n"),
@@ -631,9 +636,20 @@ mod tests {
             dir.path(),
         );
         let error = set
-            .commit(&HunkDecision::accept_all(set.views().len()))
+            .commit_with_writer(
+                &HunkDecision::accept_all(set.views().len()),
+                |path, bytes, mode| {
+                    if path == bad.as_path() {
+                        assert_eq!(std::fs::read_to_string(&good).unwrap(), "new\n");
+                        return Err(std::io::Error::other("injected write failure"));
+                    }
+                    atomic_write(path, bytes, mode)
+                },
+            )
             .unwrap_err();
+        assert!(error.contains("injected write failure"), "{error}");
         assert!(error.contains("rolled back"), "{error}");
+        assert!(!bad.exists());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "old\n");
     }
 
@@ -673,7 +689,7 @@ mod tests {
         let good = dir.path().join("fixture.txt");
         let original = format!("expected = {}\n", placeholder());
         std::fs::write(&good, &original).unwrap();
-        let bad = Path::new("/proc/totality-rewind-test/child.txt").to_path_buf();
+        let bad = dir.path().join("blocked.txt");
         let set = HunkSet::new(
             vec![
                 proposal(&good, Some(&original), "expected = 1\n"),
@@ -682,9 +698,20 @@ mod tests {
             dir.path(),
         );
         let error = set
-            .commit(&HunkDecision::accept_all(set.views().len()))
+            .commit_with_writer(
+                &HunkDecision::accept_all(set.views().len()),
+                |path, bytes, mode| {
+                    if path == bad.as_path() {
+                        assert_eq!(std::fs::read_to_string(&good).unwrap(), "expected = 1\n");
+                        return Err(std::io::Error::other("injected write failure"));
+                    }
+                    atomic_write(path, bytes, mode)
+                },
+            )
             .unwrap_err();
+        assert!(error.contains("injected write failure"), "{error}");
         assert!(error.contains("rolled back"), "{error}");
+        assert!(!bad.exists());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), original);
     }
 
