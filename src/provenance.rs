@@ -1133,8 +1133,10 @@ mod tests {
             assert!(detection.is_none());
             elapsed = elapsed.min(took);
         }
+        // Debug build on shared CI runners (macOS Intel has measured ~12 ms):
+        // the bound catches pathological backtracking, not small noise.
         assert!(
-            elapsed < std::time::Duration::from_millis(10),
+            elapsed < std::time::Duration::from_millis(50),
             "detector took {elapsed:?}"
         );
     }
