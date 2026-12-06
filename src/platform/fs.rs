@@ -132,16 +132,27 @@ pub fn canonical_key(path: &Path) -> String {
 pub fn contains(parent: &Path, child: &Path) -> bool {
     let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     let child = std::fs::canonicalize(child).unwrap_or_else(|_| child.to_path_buf());
-    let parent = canonical_key(&parent);
-    let child = canonical_key(&child);
-    if child == parent {
-        return true;
+    // Unix compares path components exactly; a lossy string would collapse
+    // distinct non-UTF-8 paths and could widen the jail. Windows has no such
+    // byte paths and needs a case-folded comparison.
+    #[cfg(not(windows))]
+    {
+        child.starts_with(&parent)
     }
-    let mut prefix = parent;
-    if !prefix.ends_with(std::path::MAIN_SEPARATOR) && !(cfg!(windows) && prefix.ends_with('\\')) {
-        prefix.push(std::path::MAIN_SEPARATOR);
+    #[cfg(windows)]
+    {
+        let parent = canonical_key(&parent);
+        let child = canonical_key(&child);
+        if child == parent {
+            return true;
+        }
+        let prefix = if parent.ends_with('\\') {
+            parent
+        } else {
+            format!("{parent}\\")
+        };
+        child.starts_with(&prefix)
     }
-    child.starts_with(&prefix)
 }
 
 /// Replace `to` with `from` atomically. On Unix this is `rename`; Windows uses
