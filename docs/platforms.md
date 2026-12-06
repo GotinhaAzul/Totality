@@ -75,8 +75,8 @@ process. On Unix the order is `TOT_BASH`, `/bin/bash`, `/usr/bin/bash`,
 Agent-run commands get a non-interactive environment: a null stdin so a program
 cannot read the TUI's console, `CREATE_NO_WINDOW`, and a new process group. A
 command tree is stopped with `taskkill /T /F`, because Windows has no Unix
-process groups or signals. The AppContainer sandbox adds a Job Object for the
-processes it launches, so a sandboxed tree is terminated as one unit.
+process groups or signals. A future AppContainer backend will add a Job Object
+for the processes it launches, so a sandboxed tree is terminated as one unit.
 
 ## Config and data paths
 

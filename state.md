@@ -26,11 +26,23 @@ and tests.
   - `feat/windows-tests` — test-suite port and Windows-only tests
   - `feat/windows-runtime` — TUI/serve/session/LSP/MCP/skills polish
 
+## Verified so far
+
+- Linux: full `cargo test --locked`, clippy, release build.
+- Windows: `cargo xwin check/clippy` on every target; release `tot.exe` built
+  with cargo-xwin and runs under Wine (`--version`, `doctor --json`,
+  `completions powershell`); the Windows unit suite runs under Wine with
+  `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine`.
+- Wine unit suite: 1067 passed, 53 failed, all remaining failures need Git
+  Bash or `git` on Windows. The platform, path, DACL, CRLF, session, policy,
+  workflow, repo-map, serve, LSP URL, and skill tests pass.
+
 ## Next
 
-1. Review and merge each workstream branch into `feat/windows`.
-2. Re-run Linux tests and Windows cross-checks after every merge.
-3. Resolve the AppContainer verification gap (no Windows host here; Wine cannot
-   validate AppContainer/DACL behavior).
-4. Final report: what is verified on Linux and by cross-compilation, and what
-   needs a real Windows 10/11 run.
+1. Merge the remaining tests workstream.
+2. Re-run Linux tests and Windows cross-checks after the merge.
+3. Resolve the AppContainer verification gap: the backend is not included;
+   `--sandbox` fails closed. A `CreateProcessW`/`STARTUPINFOEX` trampoline and
+   a real Windows 10/11 spike remain.
+4. Final report: what is verified on Linux and under Wine, and what needs a
+   real Windows host.
