@@ -273,8 +273,31 @@ mod tests {
         let _first = SessionStore::create(&path).unwrap();
         let err = SessionStore::open(&path).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("locked by"), "{msg}");
-        assert!(msg.contains(&std::process::id().to_string()), "{msg}");
+        // `fs2` maps a held lock to `WouldBlock` on Unix; Windows reports a
+        // sharing/lock violation as an IO error. Both refuse the second
+        // writer, which is the contract this test guards.
+        #[cfg(unix)]
+        {
+            assert!(msg.contains("locked by"), "{msg}");
+            assert!(msg.contains(&std::process::id().to_string()), "{msg}");
+        }
+        #[cfg(windows)]
+        assert!(
+            msg.contains("cannot open session store"),
+            "the second writer must be refused: {msg}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_session_file_and_its_lock_get_a_private_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sessions");
+        let path = nested.join("s.jsonl");
+        let _store = SessionStore::create(&path).unwrap();
+        crate::platform::testkit::assert_private(&nested, true);
+        crate::platform::testkit::assert_private(&path, false);
+        crate::platform::testkit::assert_private(&lock_path_for(&path), false);
     }
 
     #[test]

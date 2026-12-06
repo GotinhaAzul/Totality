@@ -7,6 +7,8 @@ use std::process::{Command, Output};
 
 use sha2::{Digest, Sha256};
 
+mod common;
+
 struct Env {
     _dir: tempfile::TempDir,
     repo: PathBuf,
@@ -82,6 +84,10 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[test]
 fn context_show_lists_the_monorepo_chain_in_order_with_hashes() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     init_git(&env.repo);
     write(&env.repo.join("AGENTS.md"), "root rule\n");
@@ -141,6 +147,10 @@ fn context_show_lists_the_monorepo_chain_in_order_with_hashes() {
 
 #[test]
 fn context_show_truncates_at_the_total_cap_deterministically_with_a_warning() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     use totality::agent::agents_md::{PER_FILE_CAP_BYTES, TOTAL_CAP_BYTES};
 
     let env = env();
@@ -210,6 +220,10 @@ fn context_show_refuses_a_symlink_outside_the_repository() {
 
 #[test]
 fn no_agents_md_flag_env_and_config_disable_loading() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     init_git(&env.repo);
     write(&env.repo.join("AGENTS.md"), "root rule\n");

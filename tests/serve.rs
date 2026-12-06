@@ -18,6 +18,8 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
+
+mod common;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -235,6 +237,16 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // Its own group so `GenerateConsoleCtrlEvent` can deliver a
+            // graceful Ctrl+Break to the server and nobody else.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command
+                .as_std_mut()
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
         let mut child = command.spawn().expect("spawn tot serve");
         let stdout = Arc::new(Mutex::new(String::new()));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -346,7 +358,8 @@ impl Server {
         self.stdout.lock().unwrap().clone()
     }
 
-    /// SIGTERM (Unix) or a console terminate (Windows), then wait for exit.
+    /// SIGTERM (Unix) or Ctrl+Break (Windows), then wait for exit. Windows
+    /// falls back to a forced kill so a missing console still ends the test.
     async fn terminate(&mut self) -> std::process::ExitStatus {
         #[cfg(unix)]
         {
@@ -357,14 +370,32 @@ impl Server {
             )
             .unwrap();
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = self.child.start_kill();
+            use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+            const CTRL_BREAK_EVENT: u32 = 1;
+            let pid = self.child.id().expect("server pid");
+            // SAFETY: the server was spawned into its own process group and
+            // the event goes only to that group.
+            unsafe {
+                GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+            }
         }
-        let status = tokio::time::timeout(TIMEOUT, self.child.wait())
-            .await
-            .expect("tot serve did not stop")
-            .unwrap();
+        let status = match tokio::time::timeout(TIMEOUT, self.child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    let _ = self.child.start_kill();
+                    tokio::time::timeout(TIMEOUT, self.child.wait())
+                        .await
+                        .expect("tot serve did not stop after the fallback kill")
+                        .unwrap()
+                }
+                #[cfg(not(windows))]
+                panic!("tot serve did not stop")
+            }
+        };
         // Let the capture tasks drain the pipes.
         tokio::time::sleep(Duration::from_millis(100)).await;
         status
@@ -592,6 +623,36 @@ async fn a_script_creates_a_session_streams_a_turn_and_cancels_it() {
         !server.token_file.exists(),
         "the token file is removed on exit"
     );
+}
+
+#[tokio::test]
+async fn the_token_file_is_private_on_every_platform() {
+    let (endpoint, _fake) = spawn_endpoint(vec![Script::Text("ok".into())]).await;
+    let env = env();
+    let server = Server::start(&env, &endpoint, &[], &[]).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&server.token_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the token file must be private");
+    }
+    #[cfg(windows)]
+    {
+        // The same view a reviewer gets from `icacls`: no broad principal.
+        let output = std::process::Command::new("icacls")
+            .arg(&server.token_file)
+            .output()
+            .expect("icacls");
+        assert!(output.status.success(), "{output:?}");
+        let acl = String::from_utf8_lossy(&output.stdout);
+        for group in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
+            assert!(!acl.contains(group), "token ACL grants {group}: {acl}");
+        }
+    }
+    drop(server);
 }
 
 #[tokio::test]
@@ -882,6 +943,10 @@ async fn stopping_the_server_leaves_sessions_resumable() {
 
 #[tokio::test]
 async fn config_allow_and_deny_rules_apply_over_http() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let env = env();
     std::fs::create_dir_all(&env.config_dir).unwrap();
     std::fs::write(

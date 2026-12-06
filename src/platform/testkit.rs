@@ -17,6 +17,52 @@ pub fn bash_available() -> bool {
     crate::platform::shell::available()
 }
 
+/// Whether `program` resolves through the platform lookup, including
+/// `PATHEXT` on Windows. Repository-backed tests skip when Git is absent
+/// instead of failing for a missing host tool.
+pub fn program_available(program: &str) -> bool {
+    crate::platform::program::resolve(program).is_some()
+}
+
+/// Whether `git` is available. Git for Windows also ships the bash the
+/// shell-backed tests need, but the two are checked separately because a
+/// machine can have one without the other.
+pub fn git_available() -> bool {
+    program_available("git")
+}
+
+/// `sh` on `PATH`, for the tests whose tool still spawns `sh` by name.
+pub fn sh_available() -> bool {
+    program_available("sh")
+}
+
+/// Create a directory link the way each platform prefers: a symlink on Unix,
+/// a junction on Windows (no Developer Mode or elevation needed). Returns
+/// false when the host refuses, so the caller can skip.
+pub fn dir_link_or_skip(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        status.is_ok_and(|status| status.success()) && link.exists()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
 /// Run a bash script and return trimmed stdout. Panics with the stderr when
 /// the shell is missing or the script fails.
 pub fn run_shell(script: &str) -> String {
@@ -156,5 +202,74 @@ impl Env {
         let _ = std::fs::create_dir_all(self.home());
         let _ = std::fs::create_dir_all(self.config());
         let _ = std::fs::create_dir_all(self.data());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows {
+    use super::*;
+
+    #[test]
+    fn a_junction_outside_the_root_is_not_contained() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let link = root.path().join("link");
+        if !dir_link_or_skip(outside.path(), &link) {
+            eprintln!("SKIP: this host cannot create a junction");
+            return;
+        }
+        // The leaf file does not need to exist for `contains` to canonicalize
+        // the junction itself, but one that does proves the escape is real.
+        assert!(
+            !crate::platform::fs::contains(root.path(), &link.join("secret.txt")),
+            "a junction escaped the root"
+        );
+        // A sibling with the same prefix is not containment either.
+        let sibling = root.path().with_extension("sibling");
+        assert!(!crate::platform::fs::contains(root.path(), &sibling));
+    }
+
+    #[test]
+    fn kill_group_terminates_a_process_tree() {
+        use crate::platform::process::{Signal, kill_group, own_group_std};
+
+        let mut command = std::process::Command::new("cmd");
+        command
+            .args(["/d", "/c", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        own_group_std(&mut command);
+        let mut child = command.spawn().expect("spawn a long-running child");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        kill_group(pid, Signal::Kill);
+        // `taskkill /T /F` includes the `ping` grandchild. Waiting here would
+        // hang if the parent survived, so the timeout is the assertion.
+        let status = child.try_wait().ok().flatten();
+        if status.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let status = child.try_wait().expect("poll child");
+        assert!(status.is_some(), "the process survived taskkill /T /F");
+        // A missing or own-process id is ignored rather than killing us.
+        kill_group(0, Signal::Kill);
+        kill_group(1, Signal::Kill);
+    }
+
+    #[test]
+    fn a_private_file_and_directory_pass_the_dacl_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("private");
+        crate::platform::fs::create_private_dir(&nested).unwrap();
+        assert_private(&nested, true);
+        let file = nested.join("secret");
+        let mut handle = crate::platform::fs::create_private_file(&file).unwrap();
+        use std::io::Write as _;
+        handle.write_all(b"secret").unwrap();
+        drop(handle);
+        assert_private(&file, false);
     }
 }

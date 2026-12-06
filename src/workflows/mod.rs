@@ -774,9 +774,16 @@ profile = "shell"
         let error = load_file(&workflows.join("escape.toml")).unwrap_err();
         assert!(error.contains("must not contain"), "{error}");
 
+        // `/etc/passwd` is not absolute on Windows; both spellings must be
+        // refused by the same rule.
+        let absolute = if cfg!(windows) {
+            "C:/Windows/win.ini"
+        } else {
+            "/etc/passwd"
+        };
         std::fs::write(
             workflows.join("absolute.toml"),
-            "name = \"absolute\"\nprompt = \"/etc/passwd\"\n",
+            format!("name = \"absolute\"\nprompt = \"{absolute}\"\n"),
         )
         .unwrap();
         let error = load_file(&workflows.join("absolute.toml")).unwrap_err();

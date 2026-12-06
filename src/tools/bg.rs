@@ -889,6 +889,15 @@ mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
+    macro_rules! require_bash {
+        () => {
+            if !crate::platform::testkit::bash_available() {
+                eprintln!("SKIP: bash (Git for Windows) is not installed");
+                return;
+            }
+        };
+    }
+
     fn id_from(result: &ToolResult) -> String {
         result.details.as_ref().expect("details")["id"]
             .as_str()
@@ -898,6 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_status_logs_stop_roundtrip() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = BgTool
@@ -933,6 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_lists_all_and_unknown_ids_are_recovery_errors() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = BgTool
@@ -960,6 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_process_cap_is_four() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let mut ids = Vec::new();
@@ -1007,6 +1019,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_are_recorded_and_survive_a_restart_as_unknown() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = BgTool
@@ -1082,6 +1095,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_exit_is_recorded_once() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = BgTool

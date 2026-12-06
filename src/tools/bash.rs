@@ -641,6 +641,18 @@ pub(crate) fn test_context(dir: &Path) -> ToolContext {
 mod tests {
     use super::*;
 
+    /// The shell tool keeps POSIX command semantics on Windows; a host
+    /// without Git for Windows returns `SHELL_REQUIRED` before running
+    /// anything, so these tests skip instead of asserting on that error.
+    macro_rules! require_bash {
+        () => {
+            if !crate::platform::testkit::bash_available() {
+                eprintln!("SKIP: bash (Git for Windows) is not installed");
+                return;
+            }
+        };
+    }
+
     #[tokio::test]
     async fn sandbox_blocks_home_and_git_writes_and_allows_workspace_writes() {
         use crate::config::SandboxMode;
@@ -727,6 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_destructive_git_guard_is_off_only_when_unrestricted() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let command = json!({"command": "git tag -d does-not-exist 2>/dev/null; echo ran"});
         let mut ctx = test_context(dir.path());
@@ -746,6 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_command_streams_its_tail_and_cancel_keeps_what_it_printed() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -780,6 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn huge_output_keeps_how_the_command_ended() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         // ~2 MB of noise, then the line that matters.
@@ -808,6 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_terminates_process_group() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = std::time::Instant::now();
@@ -830,6 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_zero_exit_is_an_error() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let result = BashTool.call(&ctx, json!({"command": "exit 3"})).await;
@@ -839,6 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdout_and_stderr_are_labeled() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let result = BashTool
@@ -859,6 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn cwd_is_resolved_against_session() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         let ctx = test_context(dir.path());
@@ -907,6 +926,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bash_delete_is_snapshotted_and_undo_restores_it() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("notes.txt.bak");
         std::fs::write(&notes, "customer contract renewal terms (only copy!)\n").unwrap();
@@ -942,6 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_delete_still_records_the_files_it_removed() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.txt"), "only copy\n").unwrap();
         std::fs::create_dir_all(dir.path().join("blocked")).unwrap();
@@ -971,6 +992,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirection_forms_are_parsed_and_created_files_are_undoable() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         for (command, created) in [
@@ -1007,6 +1029,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_redirection_target_gets_no_undo_entry() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("same.txt");
         std::fs::write(&path, "same\n").unwrap();
@@ -1031,6 +1054,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_redirection_is_snapshotted_too() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("app.log");
         std::fs::write(&log, "old line\n").unwrap();

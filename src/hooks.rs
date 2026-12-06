@@ -758,12 +758,22 @@ mod tests {
     #[tokio::test]
     async fn exit_two_blocks_with_stderr_reason() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("block.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\ncat >/dev/null\necho 'no writes on main' >&2\nexit 2\n",
-        )
-        .unwrap();
+        // Hooks are spawned through `platform::program`, so the platform's
+        // native script is what a user would configure: `.sh` on Unix and
+        // `.cmd` on Windows.
+        let (name, body) = if cfg!(windows) {
+            (
+                "block.cmd",
+                "@echo off\r\nmore >nul\r\necho no writes on main 1>&2\r\nexit /b 2\r\n",
+            )
+        } else {
+            (
+                "block.sh",
+                "#!/bin/sh\ncat >/dev/null\necho 'no writes on main' >&2\nexit 2\n",
+            )
+        };
+        let script = dir.path().join(name);
+        std::fs::write(&script, body).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -779,6 +789,30 @@ mod tests {
             outcome.blocked.as_ref().unwrap().reason,
             "no writes on main"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_powershell_hook_runs_through_the_launcher() {
+        if !crate::platform::testkit::program_available("powershell") {
+            eprintln!("SKIP: powershell.exe is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("context.ps1");
+        std::fs::write(
+            &script,
+            "$null = [Console]::In.ReadToEnd()\r\n'{\"decision\":\"allow\",\"context\":\"from powershell\"}'\r\n",
+        )
+        .unwrap();
+        let mut config = HooksConfig::default();
+        config.entries.insert(
+            "note".into(),
+            hook(HookEvent::PreTool, &[script.to_str().unwrap()], None),
+        );
+        let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({"command": "ls"})).await;
+        assert!(!outcome.is_blocked());
+        assert_eq!(outcome.contexts[0].text, "from powershell");
     }
 
     #[tokio::test]

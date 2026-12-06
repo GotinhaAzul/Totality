@@ -1920,6 +1920,15 @@ mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
+    macro_rules! require_git {
+        () => {
+            if !crate::platform::testkit::git_available() {
+                eprintln!("SKIP: git is not installed");
+                return;
+            }
+        };
+    }
+
     fn repo(dir: &Path) {
         init_repo(dir);
     }
@@ -1953,6 +1962,7 @@ mod tests {
 
     #[test]
     fn working_state_writes_no_objects_for_untracked_files() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
@@ -1974,6 +1984,7 @@ mod tests {
 
     #[test]
     fn working_state_sees_a_working_tree_change() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
@@ -1991,6 +2002,7 @@ mod tests {
 
     #[test]
     fn working_state_is_scoped_to_the_working_directory() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let nested = dir.path().join("nested");
@@ -2187,6 +2199,7 @@ mod tests {
 
     #[test]
     fn commit_waits_for_approval_and_confirms_only_the_previewed_stage() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -2260,6 +2273,7 @@ mod tests {
 
     #[test]
     fn allow_commits_at_once_and_secrets_refuse() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let ctx = test_context(dir.path());
@@ -2305,6 +2319,7 @@ mod tests {
 
     #[test]
     fn stage_refuses_outside_paths_and_credential_files() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
@@ -2329,6 +2344,7 @@ mod tests {
 
     #[test]
     fn commit_commands_refuse_a_parent_repository() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("parent");
         let workspace = parent.join("ws");
@@ -2349,6 +2365,7 @@ mod tests {
 
     #[test]
     fn switching_with_dirty_files_needs_stash() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -2385,6 +2402,7 @@ mod tests {
 
     #[test]
     fn worktrees_add_and_remove_without_orphans() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
         std::fs::create_dir(&main).unwrap();
@@ -2430,6 +2448,7 @@ mod tests {
 
     #[test]
     fn read_only_sandbox_keeps_git_read_only() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("x.txt"), "x\n").unwrap();
