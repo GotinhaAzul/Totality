@@ -3,26 +3,18 @@
 //! Commands the model starts (`bash`, `bg`, `verify`, `test`) must never wait
 //! on a human. Two things make that hold regardless of what the command is:
 //!
-//! - The child starts a new session, so it has no controlling terminal. Anything that opens `/dev/tty` to prompt (git credentials, ssh
-//!   passphrases and host keys, sudo) fails at once instead of hanging the run
-//!   or reading keystrokes meant for the TUI. The new session is also a new
-//!   process group whose id is the child's pid, which `kill_group` relies on.
+//! - On Unix the child starts a new session, so it has no controlling terminal
+//!   and its own process group. Anything that opens `/dev/tty` to prompt (git
+//!   credentials, ssh passphrases and host keys, sudo) fails at once instead of
+//!   hanging the run or reading keystrokes meant for the TUI.
+//! - On Windows the child gets `CREATE_NO_WINDOW` and a null stdin. Console
+//!   programs that would prompt fail instead of taking the TUI's console.
 //! - A small fixed set of variables turns off prompts, editors, and pagers.
 //!
-//! The new session comes from the `setsid` utility (util-linux, or busybox)
-//! when it is installed, not from a `pre_exec` hook: a hook forces the
-//! standard library to `fork` instead of `posix_spawn`, and the longer window
-//! between fork and exec lets a child inherit other threads' open file
-//! descriptors, so a script another thread just wrote fails to start with
-//! "Text file busy". `setsid` is called by a process that is not a process
-//! group leader, so it calls `setsid()` and execs the program in place: the
-//! pid, session id, and process group id stay the same. Without the utility,
-//! the hook is the fallback.
+//! The platform details live in [`crate::platform::process`]; this module owns
+//! the shared variable list so sandbox setup and commands agree.
 
-use nix::libc;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 /// Variables set on every agent-run command. Each one removes a way a command
 /// could block on input; none of them changes what a build or test computes.
@@ -53,56 +45,12 @@ pub(crate) fn setenv_args() -> Vec<OsString> {
     args
 }
 
-/// The `setsid` utility on `PATH`, looked up once.
-fn setsid_program() -> Option<&'static PathBuf> {
-    static SETSID: OnceLock<Option<PathBuf>> = OnceLock::new();
-    SETSID
-        .get_or_init(|| {
-            let path = std::env::var_os("PATH")?;
-            std::env::split_paths(&path)
-                .chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
-                .map(|dir| dir.join("setsid"))
-                .find(|candidate| candidate.is_file())
-        })
-        .as_ref()
-}
-
-/// A command for `program` that runs in a new session with
-/// [`NONINTERACTIVE_ENV`]. The child leads its own process group (its pgid is
-/// its pid), which `kill_group` relies on. Add arguments as usual.
+/// A command for `program` in the non-interactive agent environment.
 pub(crate) fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    let mut cmd = match setsid_program() {
-        Some(setsid) => {
-            let mut cmd = tokio::process::Command::new(setsid);
-            cmd.arg("--").arg(program);
-            cmd
-        }
-        None => {
-            let mut cmd = tokio::process::Command::new(program);
-            detach_in_child(&mut cmd);
-            cmd
-        }
-    };
-    cmd.envs(NONINTERACTIVE_ENV.iter().copied());
-    cmd
+    crate::platform::process::agent_command(program)
 }
 
-/// The fallback without the `setsid` utility: call `setsid()` between fork
-/// and exec.
-fn detach_in_child(cmd: &mut tokio::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `setsid` is async-signal-safe and touches no memory.
-    unsafe {
-        cmd.as_std_mut().pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::Stdio;
@@ -175,26 +123,6 @@ mod tests {
         let pgid = unsafe { nix::libc::getpgid(pid) };
         stop_group(child, pid).await;
         assert_eq!(pgid, pid, "the child leads its own process group");
-    }
-
-    #[tokio::test]
-    async fn the_fallback_also_leads_a_new_session() {
-        let mut cmd = tokio::process::Command::new("bash");
-        detach_in_child(&mut cmd);
-        let (child, pid) = spawn_detached(cmd).await;
-        // SAFETY: both calls are pure queries for a live child.
-        let (sid, pgid) = unsafe { (nix::libc::getsid(pid), nix::libc::getpgid(pid)) };
-        stop_group(child, pid).await;
-        assert_eq!(sid, pid, "the fallback starts a session leader");
-        assert_eq!(pgid, pid, "the fallback leads its own process group");
-    }
-
-    #[test]
-    fn the_utility_is_used_when_installed() {
-        if let Some(setsid) = setsid_program() {
-            let cmd = command("bash");
-            assert_eq!(cmd.as_std().get_program(), setsid.as_os_str());
-        }
     }
 
     #[tokio::test]

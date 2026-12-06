@@ -219,6 +219,7 @@ fn apply_refuses_a_file_that_changed_since_the_proposal() {
     assert!(!dir.path().join(VERIFY_FILE).exists(), "nothing is written");
 }
 
+#[cfg(unix)]
 #[test]
 fn gathering_skips_symlinks_and_caps_each_file() {
     let dir = tempfile::tempdir().unwrap();

@@ -70,21 +70,19 @@ pub(super) fn external_editor() -> Option<String> {
 /// trailing newline editors add.
 pub(super) fn edit_in_editor(editor: &str, text: &str) -> Result<String> {
     let file = DraftFile::create(text)?;
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("tot-editor")
-        .arg(file.path())
+    let mut command = editor_command(editor, file.path())?;
+    let mut child = command
         .spawn()
         .with_context(|| format!("cannot run {editor}"))?;
     // The editor shares our foreground process group, so a Ctrl+C in it also
-    // reaches this process. Ignore SIGINT while it runs; otherwise the queued
-    // signal quits Totality as soon as the editor exits. Spawn first so the
-    // child inherits the normal disposition and Ctrl+C still works there.
-    let previous = ignore_sigint();
+    // reaches this process. Ignore SIGINT (a console control handler on
+    // Windows) while it runs; otherwise the queued signal quits Totality as
+    // soon as the editor exits. Spawn first so the child inherits the normal
+    // disposition and Ctrl+C still works there.
+    let previous = crate::platform::signal::ignore_interrupt();
     let status = child.wait();
     if let Some(previous) = previous {
-        restore_sigint(&previous);
+        crate::platform::signal::restore_interrupt(&previous);
     }
     let status = status.with_context(|| format!("cannot run {editor}"))?;
     if !status.success() {
@@ -100,31 +98,42 @@ pub(super) fn edit_in_editor(editor: &str, text: &str) -> Result<String> {
     Ok(edited)
 }
 
-/// Ignore SIGINT for this process while an external editor runs.
-#[cfg(unix)]
-fn ignore_sigint() -> Option<nix::sys::signal::SigAction> {
-    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-    let action = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-    // SAFETY: sigaction only stores the action; the mask and flags are valid.
-    unsafe { sigaction(Signal::SIGINT, &action).ok() }
-}
-
-#[cfg(not(unix))]
-fn ignore_sigint() -> Option<()> {
-    None
-}
-
-#[cfg(unix)]
-fn restore_sigint(previous: &nix::sys::signal::SigAction) {
-    use nix::sys::signal::{Signal, sigaction};
-    // SAFETY: `previous` came from sigaction on this process.
-    unsafe {
-        let _ = sigaction(Signal::SIGINT, previous);
+/// The editor runs through POSIX bash when it is installed (so a
+/// `VISUAL="code --wait"` line behaves the same everywhere) and through
+/// `cmd.exe` on Windows otherwise, where .cmd shims and native editors are
+/// still launchable without Git for Windows.
+fn editor_command(editor: &str, path: &Path) -> Result<std::process::Command> {
+    #[cfg(windows)]
+    {
+        if let Ok(mut shell) = crate::platform::shell::std_command() {
+            shell
+                .arg("-c")
+                .arg(format!("{editor} \"$1\""))
+                .arg("tot-editor")
+                .arg(path);
+            Ok(shell)
+        } else {
+            use std::os::windows::process::CommandExt as _;
+            let mut command = std::process::Command::new("cmd");
+            command.envs(crate::tools::procenv::NONINTERACTIVE_ENV.iter().copied());
+            command.args(["/d", "/s", "/c"]);
+            command.raw_arg(format!("{editor} \"{}\"", path.display()));
+            Ok(command)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut shell = crate::platform::shell::std_command()
+            .map_err(anyhow::Error::msg)
+            .context("the external editor needs bash; set TOT_BASH if it is not on PATH")?;
+        shell
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("tot-editor")
+            .arg(path);
+        Ok(shell)
     }
 }
-
-#[cfg(not(unix))]
-fn restore_sigint(_previous: &()) {}
 
 pub(super) fn install_panic_hook() {
     static ONCE: Once = Once::new();
@@ -149,8 +158,8 @@ pub(super) fn restore_terminal() {
             LeaveAlternateScreen,
             DisableBracketedPaste
         );
-        // Give the shell its title back (xterm title stack; ignored where
-        // unsupported).
+        // Give the shell its title back. The xterm title stack is honored by
+        // xterm-compatible terminals and ignored by conhost.
         let _ = out.write_all(b"\x1b[23;0t");
         let _ = out.flush();
     }
@@ -164,31 +173,26 @@ impl TerminalGuard {
         MOUSE_CAPTURE.store(mouse, Ordering::SeqCst);
         enable_raw_mode().context("cannot enable raw mode")?;
         let mut out = std::io::stdout();
-        // Focus reports let the UI repaint after the terminal was covered
-        // or a multiplexer reattached; terminals without them ignore it.
-        let entered = if mouse {
-            execute!(
-                out,
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableFocusChange,
-                EnableMouseCapture
-            )
-        } else {
-            execute!(
-                out,
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableFocusChange
-            )
-        };
-        if let Err(error) = entered {
+        // The alternate screen is required: without it the TUI would paint
+        // over the user's shell history. The input modes below are
+        // conveniences (legacy conhost and some multiplexers reject them), so
+        // one missing sequence must not stop the TUI from starting.
+        if let Err(error) = execute!(out, EnterAlternateScreen) {
+            let _ = execute!(out, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(error).context("cannot enter the alternate screen");
         }
         // Save the shell's title so leaving restores it.
         let _ = out.write_all(b"\x1b[22;0t");
         let _ = out.flush();
+        // Focus reports let the UI repaint after the terminal was covered or
+        // a multiplexer reattached, and bracketed paste keeps newlines from
+        // submitting a pasted prompt. A terminal without them still gets
+        // keystrokes, just not those two refinements.
+        let _ = execute!(out, EnableBracketedPaste, EnableFocusChange);
+        if mouse {
+            let _ = execute!(out, EnableMouseCapture);
+        }
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         Ok(TerminalGuard)
     }
@@ -200,23 +204,19 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// A private (0600, create-new) temporary file removed on drop.
+/// A private (0600, create-new; current-user-only DACL on Windows) temporary
+/// file removed on drop.
 struct DraftFile(PathBuf);
 
 impl DraftFile {
     fn create(text: &str) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or_default();
         let path =
             std::env::temp_dir().join(format!("tot-prompt-{}-{nanos:08x}.md", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
+        let mut file = crate::platform::fs::create_private_file(&path)
             .context("cannot create a temporary file")?;
         let draft = DraftFile(path);
         file.write_all(text.as_bytes())

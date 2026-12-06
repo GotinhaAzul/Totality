@@ -26,6 +26,37 @@ use totality::session::{
 };
 use totality::tools::{BgRegistry, ReadTracker, SessionHandle, ToolRegistry};
 
+mod common;
+
+// Runtime skips: a Windows host without Git for Windows (or `sh`) still runs
+// the rest of the suite instead of failing these tests for a missing tool.
+macro_rules! require_bash {
+    () => {
+        if !common::bash_available() {
+            common::skip("bash (Git for Windows) is not installed");
+            return;
+        }
+    };
+}
+
+macro_rules! require_sh {
+    () => {
+        if !common::sh_available() {
+            common::skip("sh is not installed");
+            return;
+        }
+    };
+}
+
+macro_rules! require_git {
+    () => {
+        if !common::git_available() {
+            common::skip("git is not installed");
+            return;
+        }
+    };
+}
+
 enum Script {
     Events(Vec<StreamEvent>),
     EventsThenWait(Vec<StreamEvent>),
@@ -492,6 +523,7 @@ async fn run(harness: &Harness, prompt: &str) -> (totality::agent::TurnOutcome, 
 
 #[tokio::test]
 async fn bash_records_evidence_and_findings_link_to_it() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -553,6 +585,7 @@ async fn bash_records_evidence_and_findings_link_to_it() {
 
 #[tokio::test]
 async fn bash_secrets_are_redacted_in_evidence_but_not_in_what_the_model_reads() {
+    require_bash!();
     const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
@@ -606,6 +639,7 @@ async fn bash_secrets_are_redacted_in_evidence_but_not_in_what_the_model_reads()
 
 #[tokio::test]
 async fn bash_output_updates_the_surface_inventory() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -642,6 +676,7 @@ async fn bash_output_updates_the_surface_inventory() {
 
 #[tokio::test]
 async fn security_flow_links_surface_detection_and_graph() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let rules = dir.path().join("rules");
     std::fs::create_dir_all(&rules).unwrap();
@@ -1118,6 +1153,7 @@ async fn reasoning_repeated_across_model_calls_is_cut_and_nudged() {
 
 #[tokio::test]
 async fn a_replan_after_a_file_change_is_not_cut_as_repetition() {
+    require_bash!();
     // The same plan before every write is legitimate: each write changes the
     // workspace, which resets the repetition streak.
     let dir = tempfile::tempdir().unwrap();
@@ -2113,6 +2149,7 @@ async fn loop_guard_blocks_the_fourth_identical_call() {
 
 #[tokio::test]
 async fn near_identical_failing_calls_end_the_turn_as_stalled() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     // Every call differs in arguments and output, so neither the loop guard
     // nor the consecutive-fingerprint stall guard fires. Only the operation is
@@ -2165,6 +2202,7 @@ async fn near_identical_failing_calls_end_the_turn_as_stalled() {
 /// time; the same bytes are still not news, so repeating it stalls.
 #[tokio::test]
 async fn repeating_a_capped_read_stalls() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let body: String = (0..400)
         .map(|line| format!("line {line} of a long file\n"))
@@ -2253,6 +2291,7 @@ fn init_repo(dir: &std::path::Path) {
 
 #[tokio::test]
 async fn repeated_successful_calls_between_probes_end_the_turn_as_stalled() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("receipt.txt"), "TOTAL 42\n").unwrap();
     for index in 0..30 {
@@ -2379,6 +2418,7 @@ async fn a_bash_edit_loop_that_changes_a_file_is_not_stopped() {
 /// the calls succeed without changing anything.
 #[tokio::test]
 async fn successful_reads_and_status_checks_do_not_trip() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     for index in 0..30 {
         std::fs::write(
@@ -2421,6 +2461,7 @@ async fn successful_reads_and_status_checks_do_not_trip() {
 /// not lump the poll in with the `start` that began the work.
 #[tokio::test]
 async fn polling_a_background_job_does_not_stop_the_turn() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let mut scripts = vec![call_script(
         "start",
@@ -2506,6 +2547,7 @@ async fn distinct_curl_get_calls_do_not_stop_the_turn() {
 /// identical guard watches a read, so they must not count as idle successes.
 #[tokio::test]
 async fn git_history_reads_do_not_stop_the_turn() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     init_repo(dir.path());
     for index in 0..26 {
@@ -3168,6 +3210,7 @@ async fn the_third_file_gets_a_derived_plan_instead_of_a_block() {
 
 #[tokio::test]
 async fn a_derived_plan_follows_the_run_and_ends_with_verify_when_configured() {
+    require_sh!();
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
     config.profiles.get_mut("test").expect("test profile").tools =
@@ -3380,6 +3423,7 @@ async fn re_editing_a_changed_file_does_not_trip_the_plan_gate() {
 
 #[tokio::test]
 async fn verify_gate_runs_configured_steps_and_review_settles() {
+    require_sh!();
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
     config.profiles.get_mut("test").expect("test profile").tools = ["write", "verify", "review"]
@@ -3897,6 +3941,7 @@ async fn malformed_parallel_fixture_is_contained_by_strict_not_full() {
 
 #[tokio::test]
 async fn shell_profile_reads_edits_and_tests_with_bash_only() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with_profile(
         dir.path(),
@@ -4448,12 +4493,13 @@ async fn headless_auto_accepts_a_risky_single_file_edit() {
 // Lifecycle hooks (#16)
 // ---------------------------------------------------------------------------
 
-const HOOK_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/hooks");
-
 fn hook_config(event: HookEvent, script: &str, timeout_secs: u64) -> HookConfig {
+    // Fixtures come in both flavours; `common::hook_fixture` picks `.cmd` on
+    // Windows so the test exercises the native launcher path.
+    let name = script.strip_suffix(".sh").unwrap_or(script);
     HookConfig {
         event,
-        command: vec![format!("{HOOK_DIR}/{script}")],
+        command: vec![common::hook_fixture(name).display().to_string()],
         timeout_secs,
         on_error: None,
     }
@@ -4587,19 +4633,34 @@ async fn session_start_retries_a_blocked_hook_and_stop_runs_for_the_blocked_turn
         "z-block".into(),
         hook_config(HookEvent::SessionStart, "block_exit2.sh", 0),
     );
+    // Append the hook payload (stdin) to the marker on the platform's shell.
+    let stop_command = if cfg!(windows) {
+        // A generated `.cmd` avoids re-parsing a long inline command line;
+        // `%~dp0` is the directory holding stop.log. `findstr` copies piped
+        // stdin on Wine, where `more` drops it.
+        let script = dir.path().join("stop-hook.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nfindstr /r /c:\"^\" >> \"%~dp0stop.log\"\r\necho. >> \"%~dp0stop.log\"\r\n",
+        )
+        .unwrap();
+        vec![script.display().to_string()]
+    } else {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "tee -a '{}' >/dev/null; echo >> '{}'",
+                stop_marker.display(),
+                stop_marker.display()
+            ),
+        ]
+    };
     config.hooks.entries.insert(
         "stop".into(),
         HookConfig {
             event: HookEvent::Stop,
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "tee -a '{}' >/dev/null; echo >> '{}'",
-                    stop_marker.display(),
-                    stop_marker.display()
-                ),
-            ],
+            command: stop_command,
             timeout_secs: 0,
             on_error: None,
         },
@@ -4694,6 +4755,10 @@ async fn a_hook_cannot_enable_a_denied_tool_or_widen_scope() {
 
 #[tokio::test]
 async fn hook_output_is_capped_and_stored_as_an_artifact() {
+    if cfg!(windows) && !common::powershell_available() {
+        common::skip("the 20 kB hook fixture is a .ps1 and PowerShell is not installed");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
     config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
@@ -4776,6 +4841,7 @@ fn readme_injection(dir: &std::path::Path) {
 
 #[tokio::test]
 async fn yolo_has_no_provenance_gate_but_keeps_the_warning() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     readme_injection(dir.path());
     let mut config = base_config();
@@ -4942,6 +5008,7 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
 
 #[tokio::test]
 async fn normal_readme_with_ignore_in_prose_does_not_warn() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("README.md"),
@@ -5042,6 +5109,7 @@ async fn session_start_hook_runs_once_and_its_context_reaches_the_model() {
 
 #[tokio::test]
 async fn failed_pre_tool_hook_with_warn_is_visible_but_does_not_block() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
     config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];
@@ -5180,6 +5248,7 @@ fn plan_entries(session: &SessionHandle) -> Vec<serde_json::Map<String, serde_js
 
 #[tokio::test]
 async fn a_deny_rule_blocks_git_push_even_when_a_workflow_lists_bash() {
+    require_bash!();
     use totality::policy::RuleAction;
     let dir = tempfile::tempdir().unwrap();
     let mut config = workflow_config(&["bash"]);
@@ -5225,6 +5294,7 @@ async fn a_deny_rule_blocks_git_push_even_when_a_workflow_lists_bash() {
 
 #[tokio::test]
 async fn a_third_approval_offers_a_rule_and_always_saves_it_to_the_global_config() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_in_mode(
         dir.path(),
@@ -5311,6 +5381,7 @@ async fn the_decision_log_names_the_rule_that_denied_and_the_mode_that_allowed()
 
 #[tokio::test]
 async fn ask_prompts_once_per_exact_command_not_per_prefix() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_in_mode(
         dir.path(),
@@ -5339,6 +5410,7 @@ async fn ask_prompts_once_per_exact_command_not_per_prefix() {
 
 #[tokio::test]
 async fn a_later_specific_allow_beats_an_earlier_broad_ask() {
+    require_bash!();
     use totality::policy::RuleAction;
     let dir = tempfile::tempdir().unwrap();
     let mut config = workflow_config(&["bash"]);
@@ -5469,6 +5541,7 @@ async fn plan_mode_refuses_every_mutation_at_dispatch() {
 
 #[tokio::test]
 async fn plan_mode_allows_read_only_bash() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
     let harness = harness_in_mode(
@@ -6166,6 +6239,7 @@ async fn a_blocking_hook_beats_an_allow_rule_and_nobody_is_asked() {
 
 #[tokio::test]
 async fn a_provenance_warning_beats_an_allow_rule_and_a_gated_call_keeps_the_approval() {
+    require_bash!();
     use totality::policy::RuleAction;
     let dir = tempfile::tempdir().unwrap();
     readme_injection(dir.path());
@@ -6841,6 +6915,7 @@ fn custom_kinds(session: &SessionHandle, kind: &str) -> usize {
 
 #[tokio::test]
 async fn auto_settle_runs_verify_and_review_without_extra_model_calls() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     let harness = auto_settle_harness(
         dir.path(),
@@ -6868,6 +6943,7 @@ async fn auto_settle_runs_verify_and_review_without_extra_model_calls() {
 
 #[tokio::test]
 async fn a_failing_harness_verify_continues_once_with_the_failure() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     let harness = auto_settle_harness(
         dir.path(),
@@ -6898,6 +6974,7 @@ async fn a_failing_harness_verify_continues_once_with_the_failure() {
 
 #[tokio::test]
 async fn a_flagged_harness_review_reaches_the_model_with_the_verify_result() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     let harness = auto_settle_harness(
         dir.path(),
@@ -6927,6 +7004,7 @@ async fn a_flagged_harness_review_reaches_the_model_with_the_verify_result() {
 
 #[tokio::test]
 async fn harness_settle_checks_fire_tool_hooks() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     let base = auto_settle_harness(dir.path(), Vec::new(), "true");
     // Rebuild with hooks on both tool events.
@@ -6954,6 +7032,7 @@ async fn harness_settle_checks_fire_tool_hooks() {
     assert_eq!(hook_invocations(&harness.session, "post_tool").len(), 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hook_context_does_not_push_a_sized_read_into_the_blind_cut() {
     use std::os::unix::fs::PermissionsExt;
@@ -7002,6 +7081,7 @@ async fn hook_context_does_not_push_a_sized_read_into_the_blind_cut() {
 
 #[tokio::test]
 async fn a_denied_harness_verify_is_skipped_not_reported_as_a_failure() {
+    require_git!();
     use totality::policy::RuleAction;
     let dir = tempfile::tempdir().unwrap();
     let base = auto_settle_harness(dir.path(), Vec::new(), "false");
@@ -7032,6 +7112,7 @@ async fn a_denied_harness_verify_is_skipped_not_reported_as_a_failure() {
 
 #[tokio::test]
 async fn a_harness_verify_that_needs_approval_without_a_frontend_is_skipped() {
+    require_git!();
     let dir = tempfile::tempdir().unwrap();
     let base = auto_settle_harness(dir.path(), Vec::new(), "false");
     let config = base.core.config.clone();
@@ -7091,6 +7172,7 @@ async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_batch() {
 
 #[tokio::test]
 async fn cancelling_a_running_bash_call_keeps_what_it_printed() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -7125,6 +7207,7 @@ async fn cancelling_a_running_bash_call_keeps_what_it_printed() {
 
 #[tokio::test]
 async fn cancelling_during_a_tool_keeps_the_queued_message_for_the_prompt() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -7174,6 +7257,7 @@ fn bash_and_verify_config() -> Config {
 
 #[tokio::test]
 async fn a_file_bash_writes_without_naming_it_still_needs_verify() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     let harness = harness_config(
@@ -7223,6 +7307,7 @@ async fn a_file_bash_writes_without_naming_it_still_needs_verify() {
 
 #[tokio::test]
 async fn a_plain_bash_read_counts_for_the_read_first_guard() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
     let harness = harness_config(
@@ -7363,6 +7448,7 @@ tools = ["bash"]
 
 #[tokio::test]
 async fn a_warn_bonk_rule_lets_the_call_run_with_the_advice_in_front() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("config")).unwrap();
     std::fs::write(

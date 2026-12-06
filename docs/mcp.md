@@ -18,7 +18,8 @@ The client negotiates protocol `2025-06-18` and accepts `2025-03-26` and
 
 ## Configure
 
-Add one `[mcp.<name>]` table per server to `~/.config/totality/config.toml`.
+Add one `[mcp.<name>]` table per server to `~/.config/totality/config.toml`
+(`%APPDATA%\totality\config.toml` on Windows).
 Project config (`.harness/config.toml`) can declare servers too, but only with
 `--trust`, the same as every other project-local setting.
 
@@ -146,6 +147,11 @@ external tool manifest:
 - stdio servers run **outside** `--sandbox` and `--path-jail`, as your user,
   with your environment plus `env`. The sandbox applies to `bash` and `bg`
   only.
+- On Windows the server `command` is resolved on `PATH` with `PATHEXT`; a
+  `.cmd`/`.bat` shim runs through `cmd /d /s /c`, and a `.ps1` runs through
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`. An `npx`-style
+  command works without naming `cmd.exe`. A server whose command is a POSIX
+  shell script needs Git for Windows bash on `PATH`.
 - Project-declared servers load only with `--trust`, because starting one runs
   a command from the repository.
 - Tool descriptions and results come from the server and are untrusted model

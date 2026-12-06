@@ -562,24 +562,15 @@ impl Journal {
         let Some(parent) = path.parent() else {
             return Err(format!("{} has no parent directory", path.display()));
         };
-        std::fs::create_dir_all(parent)
+        crate::platform::fs::create_private_dir(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
         let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("cannot encode workflow state: {error}"))?;
         let mut file = {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
+            crate::platform::fs::apply_private_mode(&mut options);
             options
                 .open(&tmp)
                 .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?
@@ -587,7 +578,8 @@ impl Journal {
         file.write_all(&body)
             .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
         drop(file);
-        if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = crate::platform::fs::set_private_file(&tmp);
+        if let Err(error) = crate::platform::fs::atomic_replace(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("cannot replace {}: {error}", path.display()));
         }
@@ -1500,7 +1492,7 @@ pub fn artifact_ok(cwd: &Path, name: &str) -> bool {
     let Ok(real) = cwd.join(name).canonicalize() else {
         return false;
     };
-    real.starts_with(&root)
+    crate::platform::fs::contains(&root, &real)
         && real.is_file()
         && std::fs::metadata(&real)
             .map(|meta| meta.len() > 0)
@@ -1655,7 +1647,9 @@ pub fn validate_artifact(name: &str) -> Result<(), String> {
         return Err("artifact name is empty".into());
     }
     let path = Path::new(name);
-    if path.is_absolute() {
+    // `has_root` catches `/etc/passwd` and `\Windows\...` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if path.is_absolute() || path.has_root() {
         return Err(format!(
             "artifact {name:?} must be relative to the working directory"
         ));
@@ -1675,7 +1669,7 @@ pub fn validate_artifact(name: &str) -> Result<(), String> {
 
 /// True when `name` resolves under `cwd`.
 pub fn artifact_within(cwd: &Path, name: &str) -> bool {
-    validate_artifact(name).is_ok() && cwd.join(name).starts_with(cwd)
+    validate_artifact(name).is_ok() && crate::platform::fs::contains(cwd, &cwd.join(name))
 }
 
 #[cfg(test)]

@@ -152,6 +152,11 @@ fn parse_entry(entry: &str) -> (String, Option<u64>, Option<u64>) {
         && !path.is_empty()
         && !range.is_empty()
     {
+        // `C:10` is a drive-relative path, not a range on drive `C`.
+        #[cfg(windows)]
+        if path.len() == 1 && path.as_bytes()[0].is_ascii_alphabetic() {
+            return (entry.to_string(), None, None);
+        }
         let (start, end) = match range.split_once('-') {
             Some((start, end)) => (start, Some(end)),
             None => (range, None),
@@ -567,6 +572,37 @@ mod tests {
     use super::*;
     use crate::tools::write::test_context;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_colon_is_not_a_line_range() {
+        assert_eq!(
+            parse_entry(r"c:\a.rs:10"),
+            (r"c:\a.rs".into(), Some(10), None)
+        );
+        assert_eq!(
+            parse_entry(r"\\server\share\a.rs:10-20"),
+            (r"\\server\share\a.rs".into(), Some(10), Some(20))
+        );
+        assert_eq!(
+            parse_entry(r"C:\a.rs:10-20"),
+            (r"C:\a.rs".into(), Some(10), Some(20))
+        );
+        assert_eq!(parse_entry("c:10"), ("c:10".into(), None, None));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_crlf_file_reads_as_logical_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"one\r\ntwo\r\n").unwrap();
+        let ctx = test_context(dir.path());
+        let result = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content, "1  one\n2  two");
+        assert!(!result.content.contains('\r'), "{}", result.content);
+        assert_eq!(result.details.unwrap()["total_lines"].as_u64(), Some(2));
+    }
 
     #[tokio::test]
     async fn explicit_end_is_not_clipped_to_the_default_page() {

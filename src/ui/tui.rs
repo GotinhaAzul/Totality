@@ -383,9 +383,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut signals = crate::platform::signal::Signals::new();
 
     // Frames are drawn on demand: immediately after input, at most every
     // FRAME_INTERVAL while output streams, and not at all while idle.
@@ -470,20 +468,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                     needs_draw = true;
                 }
             }
-            _ = async {
-                match sigint.as_mut() {
-                    Some(signal) => { signal.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                app.quit = true;
-            }
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(signal) => { signal.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = signals.recv() => {
                 app.quit = true;
             }
         }
@@ -652,7 +637,9 @@ impl App {
         let window = runtime.core.effective_window().0;
         let trust = config.trust || options.trust;
         let header = HeaderData {
-            cwd: paths.cwd.display().to_string(),
+            cwd: crate::platform::fs::display_path(&paths.cwd)
+                .display()
+                .to_string(),
             git: GitStatus::none(),
             profile: config.profile_name().to_string(),
             model: runtime.core.model.provider.model().to_string(),
@@ -1172,7 +1159,9 @@ impl App {
         self.header.trust = self.config.trust || self.options.trust;
         self.telemetry.window = runtime.core.effective_window().0;
         self.header.window = self.telemetry.window;
-        self.header.cwd = runtime.core.paths.cwd.display().to_string();
+        self.header.cwd = crate::platform::fs::display_path(&runtime.core.paths.cwd)
+            .display()
+            .to_string();
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }

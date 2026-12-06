@@ -69,12 +69,26 @@ fn default_data_dir() -> Option<PathBuf> {
     Some(macos_roots(dirs::config_dir()?).1)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// On Windows `dirs::config_dir()` and `dirs::data_dir()` both resolve to the
+/// roaming `%APPDATA%`, so config and data would collapse into one tree. Keep
+/// config in `%APPDATA%\totality` and data in `%LOCALAPPDATA%\totality`, like
+/// the platform's own convention for machine-local state.
+#[cfg(target_os = "windows")]
 fn default_config_dir() -> Option<PathBuf> {
     Some(named_dir(dirs::config_dir()?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn default_data_dir() -> Option<PathBuf> {
+    Some(named_dir(dirs::data_local_dir()?))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn default_config_dir() -> Option<PathBuf> {
+    Some(named_dir(dirs::config_dir()?))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn default_data_dir() -> Option<PathBuf> {
     Some(named_dir(dirs::data_dir()?))
 }
@@ -199,9 +213,8 @@ impl Paths {
         self.data_dir.join("totality.log")
     }
 
-    /// Create the directories the harness writes to, with `0700` permissions.
+    /// Create the directories the harness writes to, with private permissions.
     pub fn ensure_dirs(&self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         for dir in [
             self.config_dir.clone(),
             self.data_dir.clone(),
@@ -210,17 +223,23 @@ impl Paths {
             self.artifacts_root(),
             self.engagements_dir(),
         ] {
-            std::fs::create_dir_all(&dir)
+            crate::platform::fs::create_private_dir(&dir)
                 .with_context(|| format!("cannot create {}", dir.display()))?;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         Ok(())
     }
 }
 
 /// First 12 hex characters of SHA-256 over the canonical working directory.
+///
+/// Windows path spellings are case-insensitive, and canonicalization returns
+/// verbatim paths for long and UNC paths. Hash the normalized spelling so the
+/// same workspace does not split into several session stores.
 pub fn project_id(cwd: &Path) -> String {
     let mut hasher = Sha256::new();
+    #[cfg(windows)]
+    hasher.update(crate::platform::fs::canonical_key(cwd).as_bytes());
+    #[cfg(not(windows))]
     hasher.update(cwd.as_os_str().as_encoded_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(12);
@@ -229,6 +248,50 @@ pub fn project_id(cwd: &Path) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Whether `text` is an absolute path in another platform's spelling.
+///
+/// A session created on Unix and resumed on Windows (or the reverse) records
+/// its cwd as, say, `/home/me/repo` or `C:\work\repo`. `Path::is_absolute`
+/// rejects that spelling on the other platform, so a caller that silently
+/// joins it to the current directory resolves the wrong files. Callers use
+/// this to warn instead.
+pub fn foreign_absolute(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        windows_absolute(text)
+    }
+    #[cfg(windows)]
+    {
+        unix_absolute(text)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// `C:\...`, `C:/...`, or a UNC path. A drive-relative `C:foo` is not
+/// absolute and deliberately not matched.
+#[cfg(unix)]
+fn windows_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive || text.starts_with(r"\\")
+}
+
+#[cfg(windows)]
+fn unix_absolute(text: &str) -> bool {
+    // `//server/share` is a UNC spelling, not a Unix path.
+    text.starts_with('/') && !text.starts_with("//")
 }
 
 /// `YYYYMMDD-HHMMSS-<pid>` session id.
@@ -256,6 +319,28 @@ mod tests {
             id.len(),
             8 + 1 + 6 + 1 + std::process::id().to_string().len()
         );
+    }
+
+    #[test]
+    fn foreign_absolute_paths_are_recognized_per_platform() {
+        #[cfg(unix)]
+        {
+            assert!(foreign_absolute(r"C:\work\repo"));
+            assert!(foreign_absolute("C:/work/repo"));
+            assert!(foreign_absolute(r"\\server\share\repo"));
+            assert!(!foreign_absolute("/home/me/repo"));
+            assert!(!foreign_absolute("relative/dir"));
+            assert!(!foreign_absolute("C:relative"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(foreign_absolute("/home/me/repo"));
+            assert!(!foreign_absolute(r"C:\work\repo"));
+            assert!(!foreign_absolute("C:/work/repo"));
+            assert!(!foreign_absolute("C:relative"));
+            assert!(!foreign_absolute("relative/dir"));
+        }
+        assert!(!foreign_absolute(""));
     }
 }
 

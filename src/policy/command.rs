@@ -155,7 +155,10 @@ fn program(words: &[String]) -> Option<(&str, &[String])> {
     let start = words
         .iter()
         .position(|word| !(word.contains('=') && !word.starts_with('-')))?;
-    let name = words[start].rsplit('/').next().unwrap_or(&words[start]);
+    let name = words[start]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&words[start]);
     Some((name, &words[start + 1..]))
 }
 
@@ -413,6 +416,12 @@ pub fn touches_network(command: &str) -> bool {
         let Some((name, args)) = program(&words) else {
             return false;
         };
+        // `bash -c 'curl ...'`, `cmd /c curl ...`, and
+        // `powershell -Command 'curl ...'` are opaque to a word-level scan;
+        // classify their payload instead of silently missing the network.
+        if let Some(inner) = wrapper_payload(name, args) {
+            return touches_network(&inner);
+        }
         if NETWORK_PROGRAMS.contains(&name) {
             return true;
         }
@@ -426,6 +435,42 @@ pub fn touches_network(command: &str) -> bool {
                 .is_some_and(|sub| subs.contains(&sub.as_str()));
         }
         false
+    })
+}
+
+/// The string a shell wrapper would run, if this simple command is one.
+fn wrapper_payload(name: &str, args: &[String]) -> Option<String> {
+    let (index, join_rest) = match name {
+        // PowerShell and cmd may be invoked with a full path; `program`
+        // already reduced the basename. Flags are case-insensitive.
+        "bash" | "sh" | "zsh" | "dash" => (
+            args.iter().position(|arg| arg == "-c" || arg == "-lc")? + 1,
+            false,
+        ),
+        "cmd" | "cmd.exe" => (
+            args.iter()
+                .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))?
+                + 1,
+            true,
+        ),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => (
+            args.iter().position(|arg| {
+                arg.eq_ignore_ascii_case("-Command")
+                    || arg.eq_ignore_ascii_case("-c")
+                    || arg.eq_ignore_ascii_case("-File")
+            })? + 1,
+            true,
+        ),
+        _ => return None,
+    };
+    let rest = args.get(index..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(if join_rest {
+        rest.join(" ")
+    } else {
+        rest[0].clone()
     })
 }
 
@@ -580,6 +625,14 @@ mod tests {
         assert!(touches_network("cd x && git push origin main"));
         assert!(touches_network("npm install left-pad"));
         assert!(touches_network("/usr/bin/wget x"));
+        // Windows launchers and nested POSIX shells must not hide a network
+        // client from the classifier.
+        assert!(touches_network(r#"cmd /c curl https://example.com"#));
+        assert!(touches_network(
+            r#"powershell -NoProfile -Command "curl https://example.com""#
+        ));
+        assert!(touches_network(r#"bash -c "wget https://example.com/a""#));
+        assert!(!touches_network(r#"powershell -Command "git status""#));
         assert!(!touches_network("git status"));
         assert!(!touches_network("cargo test"));
         assert!(!touches_network("echo curl"));

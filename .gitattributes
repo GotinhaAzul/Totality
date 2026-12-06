@@ -1,0 +1,11 @@
+# Keep the tree LF so shell fixtures and their assertions agree on every host.
+* text=auto eol=lf
+
+# Fixtures are run by bash even on Windows (Git for Windows), which requires LF.
+*.sh text eol=lf
+
+# Windows launchers expect native CRLF even when the tree is checked out on
+# Linux; cmd.exe is the least forgiving of an LF-only batch file.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

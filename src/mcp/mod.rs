@@ -621,7 +621,8 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_tools_follow_the_tool_contract() {
-        if std::process::Command::new("python3")
+        let python = crate::tools::project::python_program();
+        if std::process::Command::new(&python)
             .arg("--version")
             .output()
             .map(|out| !out.status.success())
@@ -637,7 +638,7 @@ mod tests {
         config.mcp.insert(
             "fx".into(),
             McpServerConfig {
-                command: "python3".into(),
+                command: python.to_string_lossy().into_owned(),
                 args: vec![fixture.display().to_string()],
                 tools: vec!["echo".into(), "fail".into()],
                 ..Default::default()

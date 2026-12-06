@@ -10,8 +10,9 @@
 //!
 //! Security stance:
 //! - Loopback only unless `--allow-non-loopback` is passed, which warns.
-//! - A fresh random token per start, written to a `0600` file whose path is
-//!   printed; the token itself is never printed, logged, or echoed.
+//! - A fresh random token per start, written to a `0600` file (a
+//!   current-user-only DACL on Windows) whose path is printed; the token
+//!   itself is never printed, logged, or echoed.
 //! - The token is checked before routing, so an unauthenticated caller
 //!   cannot tell a missing session from a bad token.
 //! - No CORS headers; a request that carries `Origin` is refused, so a page
@@ -87,37 +88,77 @@ pub fn check_bind(address: SocketAddr, allow_non_loopback: bool) -> Result<Optio
         );
     }
     Ok(Some(format!(
-        "warning: tot serve is listening on non-loopback address {address}. Anyone who can reach it and obtain the token can drive the harness; the traffic is plain HTTP, so the token crosses the network unencrypted. Prefer 127.0.0.1 and an SSH tunnel."
+        "warning: tot serve is listening on non-loopback address {address}. Anyone who can reach it and obtain the token can drive the harness; the traffic is plain HTTP, so the token crosses the network unencrypted. Prefer 127.0.0.1 and an SSH tunnel.{}",
+        firewall_hint()
     )))
+}
+
+/// Platform-specific advice when the server is reachable beyond loopback.
+fn firewall_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        " On Windows, allow the port on private networks only in Windows Defender Firewall; do not add an inbound rule for public networks."
+    }
+    #[cfg(not(windows))]
+    {
+        ""
+    }
+}
+
+/// How to stop the server, named per platform.
+fn stop_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Ctrl+C, Ctrl+Break, or closing the console stops the server"
+    }
+    #[cfg(not(windows))]
+    {
+        "Ctrl+C stops the server"
+    }
+}
+
+/// The one-line way to read the token, using the shell the platform has.
+fn token_read_hint(token_file: &Path) -> String {
+    #[cfg(windows)]
+    {
+        format!(
+            "send `Authorization: Bearer <token>`; read it with PowerShell: Get-Content -Raw \"{}\"",
+            token_file.display()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "send `Authorization: Bearer $(cat {})`",
+            token_file.display()
+        )
+    }
 }
 
 /// A fresh 256-bit token, hex encoded.
 fn generate_token() -> Result<String> {
-    use std::io::Read;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .context("cannot read /dev/urandom for the server token")?;
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("cannot generate the server token: {error}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Write the token to `path`, created with mode 0600. A stale regular file
-/// is replaced; a symlink or anything else at the path is refused.
+/// Write the token to `path`, created private (`0600` on Unix, a
+/// current-user-only DACL on Windows). A stale regular file is replaced; a
+/// symlink or anything else at the path is refused.
 fn write_token_file(path: &Path, token: &str) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        // Only a directory created here is made private; an existing,
+        // user-chosen parent (such as /tmp) keeps its permissions.
+        crate::platform::fs::create_private_dir(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
             std::fs::remove_file(path)
                 .with_context(|| format!("cannot replace {}", path.display()))?;
         }
@@ -127,11 +168,7 @@ fn write_token_file(path: &Path, token: &str) -> Result<()> {
         ),
         Err(_) => {}
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut file = crate::platform::fs::create_private_file(path)
         .with_context(|| format!("cannot create token file {}", path.display()))?;
     file.write_all(token.as_bytes())
         .and_then(|()| file.sync_all())
@@ -139,7 +176,8 @@ fn write_token_file(path: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run the server until SIGINT or SIGTERM.
+/// Run the server until SIGINT/SIGTERM (Unix) or Ctrl+C/Ctrl+Break/console
+/// close (Windows).
 pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<i32> {
     let address = parse_bind(&options.bind)?;
     let warning = check_bind(address, options.allow_non_loopback)?;
@@ -186,8 +224,10 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
         })
     );
     eprintln!(
-        "tot serve listening on http://{local}\ntoken file: {}\nsend `Authorization: Bearer $(cat <token file>)`; Ctrl+C stops the server",
-        token_file.display()
+        "tot serve listening on http://{local}\ntoken file: {}\n{}; {}",
+        token_file.display(),
+        token_read_hint(&token_file),
+        stop_hint()
     );
     tracing::info!(%local, "tot serve started");
 
@@ -230,6 +270,15 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
 
     eprintln!("tot serve stopping: cancelling running turns");
     drop(listener);
+    // Remove the token before the graceful wait: a Windows console close only
+    // grants a few seconds, and no new connection can be accepted now.
+    match std::fs::remove_file(&token_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, path = %token_file.display(), "cannot remove the token file")
+        }
+    }
     // Refuse new work, cancel running turns, and wait until each has written
     // its cancellation (and published `done`); then end SSE streams and ask
     // every connection to close.
@@ -240,25 +289,12 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
     })
     .await;
     connections.abort_all();
-    let _ = std::fs::remove_file(&token_file);
     eprintln!("tot serve stopped; sessions are resumable with `tot --resume <id>`");
     Ok(0)
 }
 
 async fn stop_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = match signal(SignalKind::terminate()) {
-        Ok(term) => term,
-        Err(error) => {
-            tracing::warn!(%error, "cannot listen for SIGTERM");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
-        }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
+    crate::platform::signal::shutdown().await
 }
 
 #[cfg(test)]
@@ -284,6 +320,7 @@ mod tests {
         assert!(parse_bind("example.com:80").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_token_file_is_private_and_replaces_only_regular_files() {
         use std::os::unix::fs::PermissionsExt;
@@ -301,6 +338,53 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(write_token_file(&link, "third").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_token_file_gets_a_private_dacl_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("token");
+        write_token_file(&path, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        crate::platform::testkit::assert_private(&path, false);
+        crate::platform::testkit::assert_private(path.parent().unwrap(), true);
+        // A regular file is replaced, and a different file is not truncated.
+        write_token_file(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_file_leaves_an_existing_parent_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("token");
+        write_token_file(&path, "secret").unwrap();
+        let parent = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(parent & 0o777, 0o755);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_token_file_refuses_a_directory_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_token_file(&path, "secret").is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn non_loopback_advice_names_the_platform_firewall() {
+        let warning = check_bind("0.0.0.0:8080".parse().unwrap(), true)
+            .unwrap()
+            .unwrap();
+        assert!(warning.starts_with("warning:"), "{warning}");
+        #[cfg(windows)]
+        assert!(warning.contains("Windows Defender Firewall"), "{warning}");
     }
 
     #[test]

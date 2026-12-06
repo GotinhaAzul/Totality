@@ -132,6 +132,7 @@ impl SessionRule {
 fn parent(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
     if path.is_absolute()
+        || path.has_root()
         || path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -168,12 +169,18 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
+    /// A project root with a drive on Windows; `/w` is only root-relative
+    /// there and would make every joined path look like it was inside.
+    fn workdir() -> &'static str {
+        if cfg!(windows) { r"C:\w" } else { "/w" }
+    }
+
     fn bash(command: &str) -> CallFacts {
         CallFacts::new(
             "bash",
             false,
             &json!({ "command": command }),
-            Path::new("/w"),
+            Path::new(workdir()),
         )
     }
 
@@ -193,7 +200,7 @@ mod tests {
             "bg",
             false,
             &json!({ "command": "cargo test" }),
-            Path::new("/w"),
+            Path::new(workdir()),
         );
         assert!(!rule.matches(&bg));
 
@@ -219,24 +226,40 @@ mod tests {
 
     #[test]
     fn edit_patterns_cover_a_directory_inside_the_project() {
-        let edit =
-            |path: &str| CallFacts::new("edit", false, &json!({ "path": path }), Path::new("/w"));
+        let edit = |path: &str| {
+            CallFacts::new(
+                "edit",
+                false,
+                &json!({ "path": path }),
+                Path::new(workdir()),
+            )
+        };
+        let outside = if cfg!(windows) {
+            r"C:\Windows\win.ini"
+        } else {
+            "/etc/passwd"
+        };
+        let other_absolute = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        };
         let rule = SessionRule::for_call(&edit("src/ui/input.rs")).unwrap();
         assert_eq!(rule.label(), "file changes under src/ui/");
         assert!(rule.matches(&edit("src/ui/tui/keys.rs")));
         assert!(!rule.matches(&edit("src/main.rs")));
-        assert!(!rule.matches(&edit("/etc/passwd")));
+        assert!(!rule.matches(&edit(outside)));
         let root = SessionRule::for_call(&edit("README.md")).unwrap();
         assert_eq!(root.label(), "file changes in this project");
         assert!(root.matches(&edit("src/main.rs")));
         assert!(!root.matches(&edit("../other/x")));
-        assert_eq!(SessionRule::for_call(&edit("/etc/hosts")), None);
+        assert_eq!(SessionRule::for_call(&edit(other_absolute)), None);
     }
 
     #[test]
     fn fetch_patterns_cover_one_site() {
         let fetch =
-            |url: &str| CallFacts::new("fetch", true, &json!({ "url": url }), Path::new("/w"));
+            |url: &str| CallFacts::new("fetch", true, &json!({ "url": url }), Path::new(workdir()));
         let rule = SessionRule::for_call(&fetch("https://docs.rs/serde/latest")).unwrap();
         assert_eq!(rule.label(), "fetch https://docs.rs/*");
         assert!(rule.matches(&fetch("https://docs.rs/tokio")));

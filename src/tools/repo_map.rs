@@ -523,7 +523,8 @@ fn group_other(root: &Path, files: &[OtherFile]) -> Vec<(String, Vec<String>)> {
             .strip_prefix(root)
             .unwrap_or(&file.path)
             .to_string_lossy()
-            .into_owned();
+            // Model-facing paths are `/` on every platform.
+            .replace('\\', "/");
         let (dir, name) = match relative.rsplit_once('/') {
             Some((dir, name)) => (format!("{dir}/"), name.to_string()),
             None => ("./".to_string(), relative),

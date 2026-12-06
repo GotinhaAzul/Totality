@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -54,7 +52,7 @@ pub(crate) fn shell_command(
     if let Some(sandbox) = sandbox {
         return sandbox.wrap(command, cwd);
     }
-    let mut cmd = crate::tools::procenv::command("bash");
+    let mut cmd = crate::platform::shell::command()?;
     cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -67,6 +65,9 @@ pub(crate) fn shell_command(
 /// Error returned when the sandbox cannot build a command. Fail closed: the
 /// model gets an actionable message instead of an unsandboxed run.
 pub(crate) fn sandbox_error(message: &str) -> ToolResult {
+    if message.starts_with(crate::platform::SHELL_REQUIRED) {
+        return ToolResult::err(crate::platform::SHELL_REQUIRED, message.to_string());
+    }
     let hint = if message.contains("--no-sandbox") {
         String::new()
     } else {
@@ -77,11 +78,8 @@ pub(crate) fn sandbox_error(message: &str) -> ToolResult {
 
 /// Signal a process group. Guarded so a missing pid can never hit our own
 /// process group (`killpg(0, ...)` would do exactly that).
-pub(crate) fn kill_group(pid: u32, signal: Signal) {
-    if pid <= 1 {
-        return;
-    }
-    let _ = killpg(Pid::from_raw(pid as i32), signal);
+pub(crate) fn kill_group(pid: u32, signal: crate::platform::process::Signal) {
+    crate::platform::process::kill_group(pid, signal);
 }
 
 /// SIGTERM the child's process group, wait up to two seconds, then SIGKILL.
@@ -94,13 +92,13 @@ pub(crate) async fn terminate_group(
 ) -> Option<std::process::ExitStatus> {
     let pid = child.id();
     if let Some(pid) = pid {
-        kill_group(pid, Signal::SIGTERM);
+        kill_group(pid, crate::platform::process::Signal::Term);
     }
     let status = match tokio::time::timeout(TERM_GRACE, child.wait()).await {
         Ok(result) => result.ok(),
         Err(_) => {
             if let Some(pid) = pid {
-                kill_group(pid, Signal::SIGKILL);
+                kill_group(pid, crate::platform::process::Signal::Kill);
             }
             let _ = child.start_kill();
             match tokio::time::timeout(TERM_GRACE, child.wait()).await {
@@ -110,7 +108,7 @@ pub(crate) async fn terminate_group(
         }
     };
     if let Some(pid) = pid {
-        kill_group(pid, Signal::SIGKILL);
+        kill_group(pid, crate::platform::process::Signal::Kill);
     }
     status
 }
@@ -377,7 +375,7 @@ impl Tool for BashTool {
     fn schema(&self) -> Value {
         object_schema(
             json!({
-                "command": {"type": "string", "description": "Shell command run with bash -lc"},
+                "command": {"type": "string", "description": "Shell command run with bash -c"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds (default 120). Use bg for servers and watchers."},
                 "cwd": {"type": "string", "description": "Working directory, relative to the session cwd"}
             }),
@@ -643,6 +641,18 @@ pub(crate) fn test_context(dir: &Path) -> ToolContext {
 mod tests {
     use super::*;
 
+    /// The shell tool keeps POSIX command semantics on Windows; a host
+    /// without Git for Windows returns `SHELL_REQUIRED` before running
+    /// anything, so these tests skip instead of asserting on that error.
+    macro_rules! require_bash {
+        () => {
+            if !crate::platform::testkit::bash_available() {
+                eprintln!("SKIP: bash (Git for Windows) is not installed");
+                return;
+            }
+        };
+    }
+
     #[tokio::test]
     async fn sandbox_blocks_home_and_git_writes_and_allows_workspace_writes() {
         use crate::config::SandboxMode;
@@ -729,6 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_destructive_git_guard_is_off_only_when_unrestricted() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let command = json!({"command": "git tag -d does-not-exist 2>/dev/null; echo ran"});
         let mut ctx = test_context(dir.path());
@@ -748,6 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_command_streams_its_tail_and_cancel_keeps_what_it_printed() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -782,6 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn huge_output_keeps_how_the_command_ended() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         // ~2 MB of noise, then the line that matters.
@@ -810,6 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_terminates_process_group() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let started = std::time::Instant::now();
@@ -832,6 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_zero_exit_is_an_error() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let result = BashTool.call(&ctx, json!({"command": "exit 3"})).await;
@@ -841,6 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdout_and_stderr_are_labeled() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let result = BashTool
@@ -861,6 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn cwd_is_resolved_against_session() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         let ctx = test_context(dir.path());
@@ -909,6 +926,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bash_delete_is_snapshotted_and_undo_restores_it() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("notes.txt.bak");
         std::fs::write(&notes, "customer contract renewal terms (only copy!)\n").unwrap();
@@ -944,6 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_delete_still_records_the_files_it_removed() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.txt"), "only copy\n").unwrap();
         std::fs::create_dir_all(dir.path().join("blocked")).unwrap();
@@ -973,6 +992,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirection_forms_are_parsed_and_created_files_are_undoable() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         for (command, created) in [
@@ -1009,6 +1029,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_redirection_target_gets_no_undo_entry() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("same.txt");
         std::fs::write(&path, "same\n").unwrap();
@@ -1033,6 +1054,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_redirection_is_snapshotted_too() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("app.log");
         std::fs::write(&log, "old line\n").unwrap();

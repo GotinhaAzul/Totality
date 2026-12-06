@@ -730,7 +730,7 @@ mod tests {
         let reads = |command: &str| -> Vec<(String, Lines)> {
             plain_reads(command)
                 .into_iter()
-                .map(|read| (read.path.display().to_string(), read.lines))
+                .map(|read| (read.path.to_string_lossy().replace('\\', "/"), read.lines))
                 .collect()
         };
         assert_eq!(

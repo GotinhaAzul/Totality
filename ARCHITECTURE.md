@@ -1,7 +1,7 @@
 # Totality — Architecture and Implementation Specification
 
 Status: implementation-ready specification, v1.0
-Target: Linux and macOS, Rust, local models in the 27B dense to 35B MoE class
+Target: Linux, macOS, and Windows x86_64, Rust, local models in the 27B dense to 35B MoE class
 Audience: the implementer and contributors; no prior Pi context required
 
 ---
@@ -70,11 +70,13 @@ work.
 - Downloading GGUFs, choosing quantizations, or launching inference servers.
 - Subagents or multi-agent orchestration.
 - codemode, tool search, deferred tool loading.
-- Windows support.
+- Native Windows arm64 artifacts, MSI/winget packaging, and Authenticode-signed
+  Windows releases.
 - Pi extension or session compatibility.
 - A VM or container runtime. `--sandbox` provides OS-level isolation for
-  `bash` and `bg` (bubblewrap, with a Landlock fallback); stronger isolation
-  remains the user's responsibility and is documented separately.
+  `bash` and `bg` with bubblewrap or a Landlock fallback on Linux; the Windows
+  AppContainer backend is not included yet and fails closed. Stronger
+  isolation remains the user's responsibility and is documented separately.
 - Lua, Rhai, WASM, or any runtime scripting for loop hooks.
 - Model training or fine-tuning.
 
@@ -1713,6 +1715,11 @@ input characters. Missing input and unreadable files return prescriptive errors.
 - The workspace is canonicalized at construction, and a tool `cwd` outside it
   is rejected. A workspace equal to `/` is rejected in `workspace-write`
   because re-binding it would expose the whole filesystem.
+- The Windows AppContainer backend is not included yet. `--sandbox` fails
+  closed with `SANDBOX_UNAVAILABLE`; there is no unsandboxed fallback. A
+  working backend needs a `CreateProcessW` trampoline with
+  `STARTUPINFOEX`/`SECURITY_CAPABILITIES` and a Windows hardware spike. See
+  [docs/platforms.md](docs/platforms.md).
 
 ### 8.13 Instruction provenance
 
@@ -2081,7 +2088,11 @@ non-read-only tool call.
 
 `~/.config` and `~/.local/share` are `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME`.
 In each, `totality` gives way to the pre-0.3 `localharness` while only that
-exists. `TOT_CONFIG_DIR` and `TOT_DATA_DIR` replace the roots outright.
+exists. `TOT_CONFIG_DIR` and `TOT_DATA_DIR` replace the roots outright. On
+Windows the same table maps to `%APPDATA%\totality` for config and
+`%LOCALAPPDATA%\totality` for data; the pre-0.3 directories are
+`%APPDATA%\localharness` and `%LOCALAPPDATA%\localharness`. macOS uses
+`~/Library/Application Support/totality/config` and `.../data`.
 
 ### 10.2 Precedence
 
@@ -2183,8 +2194,10 @@ executable, and cannot change scope, tools, gates, or the endpoint. `tot context
 
 ### 10.5 Permissions and secrets
 
-- Config and data directories are created with `0700`.
-- Session, artifact, and engagement files are `0600`.
+- Config and data directories are created with `0700`; on Windows the
+  equivalent is a current-user-only DACL.
+- Session, artifact, and engagement files are `0600` (or a private DACL on
+  Windows).
 - API keys are never written to session logs. Persisted content passes through
   the redaction pass, and error rendering redacts `Authorization` and any
   configured key.
@@ -2332,7 +2345,8 @@ Build:
 - Edition 2024, MSRV 1.88 (ratatui 0.30).
 - Release profile: LTO, codegen-units 1, strip symbols.
 - Linux x86_64 and aarch64. Static musl builds are a packaging goal, not a v1
-  requirement.
+  requirement. Windows x86_64 is built with the MSVC target and shipped as a
+  zip; see [docs/platforms.md](docs/platforms.md).
 - License: MIT OR Apache-2.0.
 
 ---
@@ -2416,6 +2430,9 @@ Build:
 - `cargo audit` and `cargo deny` (advisory)
 - Build on Linux x86_64 and aarch64.
 - Build and test on macOS arm64 (`macos-15`) and x86_64 (`macos-15-intel`).
+- Format, clippy, and release-build on Windows x86_64 (`windows-latest`). The
+  Windows integration suite is still being ported, so CI runs
+  `cargo check --all-targets` there instead of `cargo test`.
 - No cloud credentials or network-dependent tests.
 
 ---
@@ -2493,7 +2510,7 @@ a new message, and resume the session.
 | Sessions | Tree in one JSONL file | `/tree`, fork, branch-aware state, easy resume |
 | Context | Deterministic compaction | No model-written summaries; exact facts |
 | TUI | Ratatui, semantic themes, Markdown colors | Required product surface |
-| Platform | Linux and macOS; no Windows; the `--sandbox` backend is Linux-only | Focus and process/TUI simplicity |
+| Platform contract | Linux, macOS, and Windows x86_64 share one POSIX bash and one harness contract; Windows uses `%APPDATA%`/`%LOCALAPPDATA%` and private DACLs, and `--sandbox` fails closed until the AppContainer backend lands | See [docs/platforms.md](docs/platforms.md) for the parity matrix and known gaps |
 | Security | First-class pack plus trust posture | Local models are adopted for sensitive work |
 | Models | Profile-driven, no pinned names | Community support across 27B/35B class |
 | Session format | Own, versioned | Pi compatibility is not a goal |
@@ -2515,11 +2532,17 @@ These do not block implementation; defaults are specified.
   graph or side-by-side diff of branches is not required.
 - **Packaging.** Static musl, AUR, Nix, and a shell installer are release
   tasks, not architecture.
+- **Windows.** x86_64 builds with the MSVC target and ships as a zip; shell
+  tools need Git for Windows or MSYS2 bash, config and data use
+  `%APPDATA%\totality` and `%LOCALAPPDATA%\totality`; `--sandbox` fails closed
+  until the AppContainer backend lands. The CI job uses
+  `cargo check --all-targets` while the integration suite is ported; see
+  [docs/platforms.md](docs/platforms.md).
 - **macOS.** Builds and the full test suite run on Apple silicon and Intel
   in CI, with per-architecture release artifacts. Config and data use separate
   Application Support subdirectories, and files follow the process umask. The
-  `--sandbox` backends (bubblewrap and Landlock) are Linux-only; on macOS the
-  flag fails closed and `--no-sandbox` is required. Developer ID signing and
+  Linux `--sandbox` backends (bubblewrap and Landlock) do not exist on macOS,
+  so the flag fails closed and `--no-sandbox` is required. Developer ID signing and
   notarization are wired into the release workflow but need Apple secrets.
 - **Multiple live sessions.** One active session per process in v1. Tabs or
   multiple windows are later.

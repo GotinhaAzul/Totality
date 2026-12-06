@@ -267,7 +267,9 @@ fn scope_path(path: &str, prefix: &str) -> Option<String> {
 /// Whether a reported path leaves the session root.
 fn escapes_root(path: &str) -> bool {
     let path = path.trim_matches('"');
-    Path::new(path).is_absolute() || path.split('/').any(|part| part == "..")
+    Path::new(path).is_absolute()
+        || Path::new(path).has_root()
+        || path.split(['/', '\\']).any(|part| part == "..")
 }
 
 async fn ensure_repo(cwd: &Path) -> Result<(), ToolResult> {

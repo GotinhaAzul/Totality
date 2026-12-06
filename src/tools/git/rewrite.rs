@@ -195,7 +195,7 @@ fn requested_paths(args: &Value) -> Result<Vec<String>, String> {
             return Err(format!("{raw:?} contains a control character"));
         }
         let path = Path::new(raw);
-        if path.is_absolute() {
+        if path.is_absolute() || path.has_root() {
             return Err(format!(
                 "{raw:?} is absolute; give it relative to the repository root"
             ));
@@ -426,7 +426,7 @@ fn backup(
         .canonicalize()
         .unwrap_or_else(|_| rewrites.to_path_buf());
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if real.starts_with(&root) {
+    if crate::platform::fs::contains(&root, &real) {
         return Err(ToolResult::err(
             "GIT_BACKUP_FAILED",
             format!(
@@ -752,6 +752,15 @@ mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
+    macro_rules! require_git {
+        () => {
+            if !crate::platform::testkit::git_available() {
+                eprintln!("SKIP: git is not installed");
+                return;
+            }
+        };
+    }
+
     fn ok(dir: &Path, args: &[&str]) -> String {
         let run = git(dir, args);
         assert!(run.ok, "{}", run.error());
@@ -841,6 +850,7 @@ mod tests {
 
     #[test]
     fn removes_a_path_from_every_branch_and_tag_and_keeps_the_rest() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (ctx, repo) = fixture(root.path());
         let blob = ok(&repo, &["rev-parse", "v1.0:assets/demo.mp4"]);
@@ -914,6 +924,7 @@ mod tests {
 
     #[test]
     fn reflog_only_commits_survive_in_the_bundle() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (ctx, repo) = fixture(root.path());
         // A reset-away commit: only the reflog still names it.
@@ -945,6 +956,7 @@ mod tests {
 
     #[test]
     fn a_path_is_data_not_shell_text() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (ctx, repo) = fixture(root.path());
         let hostile = "x'; touch pwned; echo '$(touch pwned2)";
@@ -971,6 +983,7 @@ mod tests {
 
     #[test]
     fn refuses_before_touching_anything() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (ctx, repo) = fixture(root.path());
         let main = ok(&repo, &["rev-parse", "main"]);
@@ -1011,6 +1024,7 @@ mod tests {
 
     #[test]
     fn a_backup_inside_the_work_tree_is_refused() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (mut ctx, repo) = fixture(root.path());
         ctx.paths.data_dir = repo.join("data");
@@ -1024,6 +1038,7 @@ mod tests {
 
     #[test]
     fn rollback_restores_every_ref_and_the_checkout() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (_ctx, repo) = fixture(root.path());
         let before = record(&repo);
@@ -1052,6 +1067,7 @@ mod tests {
 
     #[test]
     fn verify_catches_a_changed_message() {
+        require_git!();
         let root = tempfile::tempdir().unwrap();
         let (_ctx, repo) = fixture(root.path());
         let before = record(&repo);

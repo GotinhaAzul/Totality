@@ -189,10 +189,8 @@ impl Engagement {
     }
 
     pub fn open_with(paths: &Paths, name: &str, redact: bool) -> anyhow::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = paths.engagement_dir(name);
-        std::fs::create_dir_all(&dir)?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        crate::platform::fs::create_private_dir(&dir)?;
         let evidence = EvidenceLedger::open_with(&dir, redact)?;
         let surface = SurfaceMap::open(&dir)?;
         let path = dir.join("findings.jsonl");
@@ -354,12 +352,11 @@ impl Engagement {
     }
 
     fn append(&self, finding: &Finding) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.findings_path();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        crate::platform::fs::apply_private_mode(&mut options);
+        let mut file = options
             .open(&path)
             .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
         let line = serde_json::to_string(finding).map_err(|err| err.to_string())?;

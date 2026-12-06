@@ -230,7 +230,9 @@ fn build_invocation(
                         path.parent().unwrap_or(cwd)
                     };
                     let relative = dir.strip_prefix(cwd).unwrap_or(Path::new("."));
-                    let relative = relative.display().to_string();
+                    // Go accepts `/` on every platform; normalize the native
+                    // separator so a Windows rerun line is pasteable.
+                    let relative = relative.to_string_lossy().replace('\\', "/");
                     if relative.is_empty() || relative == "." {
                         ".".to_string()
                     } else {
@@ -269,11 +271,18 @@ fn build_invocation(
 }
 
 fn node_program(cwd: &Path, name: &str) -> (OsString, bool) {
-    let local = cwd.join("node_modules/.bin").join(name);
-    if is_executable(&local) {
-        (local.into_os_string(), false)
-    } else {
-        (OsString::from("npx"), true)
+    let bin = cwd.join("node_modules/.bin");
+    let local = [
+        name.to_string(),
+        format!("{name}.cmd"),
+        format!("{name}.ps1"),
+    ]
+    .into_iter()
+    .map(|name| bin.join(name))
+    .find(|candidate| is_executable(candidate));
+    match local {
+        Some(local) => (local.into_os_string(), false),
+        None => (OsString::from("npx"), true),
     }
 }
 
@@ -287,7 +296,22 @@ fn argument_path(cwd: &Path, path: &Path) -> String {
 
 fn quote(arg: &str) -> String {
     if arg.is_empty() {
-        return "''".to_string();
+        return if cfg!(windows) {
+            "\"\"".to_string()
+        } else {
+            "''".to_string()
+        };
+    }
+    if cfg!(windows) {
+        // The `rerun:` line is meant to be pasted into cmd.exe or
+        // PowerShell; quote only when the argument would otherwise split.
+        if arg
+            .chars()
+            .any(|character| character.is_whitespace() || "\"&|<>^()".contains(character))
+        {
+            return format!("\"{}\"", arg.replace('"', "\"\""));
+        }
+        return arg.to_string();
     }
     let safe = arg
         .chars()
@@ -315,14 +339,15 @@ async fn run_invocation(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<RunOutput, ToolResult> {
-    let mut command = crate::tools::procenv::command(&invocation.program);
+    let mut command =
+        crate::platform::program::tokio_command(&invocation.program, &invocation.args);
     command
-        .args(&invocation.args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::process::own_group(&mut command);
 
     let mut child = command.spawn().map_err(|error| {
         ToolResult::err(
@@ -357,12 +382,8 @@ async fn run_invocation(
             format!("could not wait for {}: {error}", invocation.display),
         )),
         Err(_) => {
-            #[cfg(unix)]
             if let Some(pid) = child.id() {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
             }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

@@ -38,7 +38,7 @@ pub fn bundled_script_in_command(
             if let Some(next) = tokens.get(index + 1).map(|next| trim(next))
                 && !next.is_empty()
             {
-                base = if Path::new(next).is_absolute() {
+                base = if Path::new(next).is_absolute() || Path::new(next).has_root() {
                     PathBuf::from(next)
                 } else {
                     base.join(next)
@@ -48,11 +48,20 @@ pub fn bundled_script_in_command(
         }
         if matches!(
             token,
-            "bash" | "sh" | "env" | "exec" | "nohup" | "timeout" | "sudo"
+            "bash"
+                | "sh"
+                | "env"
+                | "exec"
+                | "nohup"
+                | "timeout"
+                | "sudo"
+                | "cmd"
+                | "powershell"
+                | "pwsh"
         ) {
             continue;
         }
-        let candidate = if Path::new(token).is_absolute() {
+        let candidate = if Path::new(token).is_absolute() || Path::new(token).has_root() {
             PathBuf::from(token)
         } else {
             base.join(token)
@@ -145,32 +154,50 @@ fn looks_like_script(path: &Path, root: &Path) -> bool {
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str())
         && matches!(
             extension.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh" | "py" | "rb" | "pl" | "js" | "ts" | "ps1"
+            "sh" | "bash"
+                | "zsh"
+                | "py"
+                | "rb"
+                | "pl"
+                | "js"
+                | "ts"
+                | "ps1"
+                | "cmd"
+                | "bat"
+                | "exe"
         )
     {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::metadata(path)
-            && metadata.permissions().mode() & 0o111 != 0
-        {
-            return true;
-        }
-    }
-    false
+    crate::platform::fs::is_executable(path)
 }
 
 /// The error a frontend without an approval channel shows instead of running
-/// the script. It names the command and the file.
+/// the script. It names the command and the file, and says which launcher the
+/// extension selects on Windows.
 pub fn approval_required(script: &BundledScript) -> String {
+    let launcher = launcher_note(&script.path);
     format!(
-        "SKILL_SCRIPT_APPROVAL: the command runs `{}`, a script bundled with skill `{}`. Bundled scripts are never run automatically and need per-execution approval.\n\nCommand: {}\n\nApprove this exact command in the frontend, or run it yourself and paste the result. Nothing was executed.",
+        "SKILL_SCRIPT_APPROVAL: the command runs `{}`, a script bundled with skill `{}`. Bundled scripts are never run automatically and need per-execution approval.{launcher}\n\nCommand: {}\n\nApprove this exact command in the frontend, or run it yourself and paste the result. Nothing was executed.",
         script.path.display(),
         script.skill,
         script.command
     )
+}
+
+/// How the script's extension is launched, when the launcher is not obvious.
+fn launcher_note(path: &Path) -> String {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "ps1" => " The `.ps1` extension runs it through PowerShell.".to_string(),
+        "cmd" | "bat" => " The `.cmd`/`.bat` extension runs it through cmd.exe.".to_string(),
+        "exe" => " It is a native executable.".to_string(),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +274,38 @@ mod tests {
                 .expect("root-level script");
         assert_eq!(found.skill, "demo");
         assert_eq!(found.path, run.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn windows_script_extensions_are_detected_and_named() {
+        let (dir, paths, _script) = setup();
+        let root = paths.skills_dir().join("demo");
+        for (name, launcher) in [
+            ("run.ps1", "PowerShell"),
+            ("run.cmd", "cmd.exe"),
+            ("run.bat", "cmd.exe"),
+        ] {
+            let path = root.join("scripts").join(name);
+            std::fs::write(&path, "echo marker\r\n").unwrap();
+            let command = format!("powershell -File \"{}\"", path.display());
+            let found = bundled_script_in_command(&paths, false, dir.path(), &command)
+                .unwrap_or_else(|| panic!("{name} was not detected"));
+            let approval = approval_required(&found);
+            assert!(approval.contains(launcher), "{name}: {approval}");
+            assert!(approval.contains(name), "{name}: {approval}");
+        }
+    }
+
+    #[test]
+    fn a_powershell_launcher_prefix_does_not_hide_the_script() {
+        let (dir, paths, _script) = setup();
+        let root = paths.skills_dir().join("demo");
+        let path = root.join("scripts").join("run.ps1");
+        std::fs::write(&path, "echo marker\r\n").unwrap();
+        let command = format!("pwsh -NoProfile -File {}", path.display());
+        assert!(
+            bundled_script_in_command(&paths, false, dir.path(), &command).is_some(),
+            "{command}"
+        );
     }
 }

@@ -1,7 +1,6 @@
 //! `finding` tool: the engagement findings ledger.
 
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::MutexGuard;
 use std::time::Duration;
@@ -286,11 +285,7 @@ impl FindingTool {
                 format!("cannot create PoC run directory {}: {err}", base.display()),
             )
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
-        }
+        let _ = crate::platform::fs::set_private_dir(&base);
 
         let original_len = steps.len();
         let mut outcome = execute_steps(
@@ -573,17 +568,16 @@ fn format_row(cells: &[String; 5], widths: &[usize; 5]) -> String {
 
 fn write_0600(path: &Path, body: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("md.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    crate::platform::fs::apply_private_mode(&mut options);
     {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut file = options.open(&tmp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    crate::platform::fs::set_private_file(&tmp)?;
+    crate::platform::fs::atomic_replace(&tmp, path)
 }
 
 fn required(args: &Value, key: &str) -> Result<String, ToolResult> {
@@ -895,6 +889,15 @@ mod tests {
 
     use serde_json::json;
 
+    macro_rules! require_sh {
+        () => {
+            if !crate::platform::testkit::sh_available() {
+                eprintln!("SKIP: finding verification runs `sh -c`, and sh is not installed");
+                return;
+            }
+        };
+    }
+
     fn context(dir: &FsPath) -> ToolContext {
         crate::tools::security_test_context(dir)
     }
@@ -956,10 +959,13 @@ mod tests {
         let written = std::fs::read_to_string(path).unwrap();
         assert!(written.contains("# Findings — eng"));
         assert!(written.contains("Reflected XSS"));
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(path).unwrap().permissions(),
-        );
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(path).unwrap().permissions(),
+            );
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[tokio::test]
@@ -1164,6 +1170,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_replays_shell_steps_and_records_confidence() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;
@@ -1241,6 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_replay_rejects_without_closing_the_finding() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;
@@ -1317,6 +1325,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_minimizes_a_reproducing_step_graph() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;

@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
+mod common;
+
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
@@ -532,10 +534,21 @@ async fn a_foreign_root_is_untrusted_even_when_launched_with_trust() {
 
 #[tokio::test]
 async fn absolute_paths_and_symlinks_cannot_escape_the_root() {
+    let (dir, root) = workdir();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    // A junction on Windows, a symlink on Unix. Both make `link/escaped.txt`
+    // resolve outside the root, which is what the path gate must refuse.
+    let link = root.join("link");
+    if !common::dir_link_or_skip(&outside, &link) {
+        common::skip("this host cannot create a directory link");
+        return;
+    }
+    let absolute = outside.join("absolute.txt");
     let (base, _fake) = spawn_endpoint(vec![
         Script::Tool {
             name: "write".into(),
-            args: json!({"path": "/etc/totality-acp-escape", "content": "nope"}),
+            args: json!({"path": absolute.display().to_string(), "content": "nope"}),
         },
         Script::Text("one".into()),
         Script::Tool {
@@ -545,11 +558,6 @@ async fn absolute_paths_and_symlinks_cannot_escape_the_root() {
         Script::Text("two".into()),
     ])
     .await;
-    let (dir, root) = workdir();
-    let outside = dir.path().join("outside");
-    std::fs::create_dir_all(&outside).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
     let mut client = Client::spawn(&base, &root).await;
     client
         .request(
@@ -575,7 +583,7 @@ async fn absolute_paths_and_symlinks_cannot_escape_the_root() {
             .await;
         assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     }
-    assert!(!std::path::Path::new("/etc/totality-acp-escape").exists());
+    assert!(!absolute.exists());
     assert!(!outside.join("escaped.txt").exists());
     assert_eq!(
         client.permissions.load(std::sync::atomic::Ordering::SeqCst),

@@ -12,6 +12,8 @@ use axum::routing::post;
 use bytes::Bytes;
 use futures_util::stream;
 
+mod common;
+
 #[derive(Clone, Default)]
 struct Fake {
     requests: std::sync::Arc<AtomicUsize>,
@@ -677,6 +679,10 @@ async fn print_calls_repo_map_and_prompt_contains_the_map() {
 
 #[tokio::test]
 async fn print_loads_agents_md_from_root_to_leaf_and_keeps_it_advisory() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let (base, fake) = spawn().await;
     let mut env = env();
     let repo = env.cwd.clone();
@@ -826,23 +832,30 @@ async fn print_executes_a_tool_call_and_writes_a_file() {
     assert!(fake.requests.load(Ordering::SeqCst) >= 2);
 }
 
-const HOOK_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/hooks");
-
 #[tokio::test]
 async fn hooks_test_runs_one_named_hook_with_a_sample_payload() {
     let env = env();
     std::fs::create_dir_all(&env.config_dir).unwrap();
+    let allow = common::hook_fixture("allow_escalate").display().to_string();
+    let guard = common::hook_fixture("block_exit2").display().to_string();
+    let warn = common::hook_fixture("fail").display().to_string();
     std::fs::write(
         env.config_dir.join("config.toml"),
         format!(
-            "[hooks.allow]\nevent = \"pre_tool\"\ncommand = [\"{HOOK_FIXTURES}/allow_escalate.sh\"]\n\n[hooks.guard]\nevent = \"pre_tool\"\ncommand = [\"{HOOK_FIXTURES}/block_exit2.sh\"]\n\n[hooks.warn]\nevent = \"pre_tool\"\ncommand = [\"{HOOK_FIXTURES}/fail.sh\"]\non_error = \"warn\"\n"
+            // Single-quoted TOML literals keep Windows backslashes literal.
+            "[hooks.allow]\nevent = \"pre_tool\"\ncommand = ['{allow}']\n\n[hooks.guard]\nevent = \"pre_tool\"\ncommand = ['{guard}']\n\n[hooks.warn]\nevent = \"pre_tool\"\ncommand = ['{warn}']\non_error = \"warn\"\n"
         ),
     )
     .unwrap();
 
     let output = run_lh_no_model(&env, "http://127.0.0.1:9", &["hooks", "test", "allow"]).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(stdout.contains("hook allow (pre_tool): ok"), "{stdout}");
     assert!(stdout.contains("context: 13 chars"), "{stdout}");
 
@@ -1173,6 +1186,10 @@ fn files_with_suffix(root: &std::path::Path, suffix: &str) -> Vec<std::path::Pat
 
 #[tokio::test]
 async fn print_persists_only_redacted_secrets_in_session_and_artifacts() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let key = fake_aws_key();
     let (base, fake) = spawn_secret_server(&key).await;
     let env = env();
@@ -1213,6 +1230,10 @@ async fn print_persists_only_redacted_secrets_in_session_and_artifacts() {
 
 #[tokio::test]
 async fn no_redact_keeps_raw_output_and_is_recorded_in_the_header() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let key = fake_aws_key();
     let (base, _fake) = spawn_secret_server(&key).await;
     let env = env();
@@ -1436,6 +1457,10 @@ fn rewrite_script() -> Vec<String> {
 
 #[tokio::test]
 async fn a_headless_history_rewrite_without_an_opt_in_is_denied_once() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     let main = repo_with_a_video(&env);
     let (base, fake) = spawn_script(rewrite_script()).await;
@@ -1477,6 +1502,10 @@ async fn a_headless_history_rewrite_without_an_opt_in_is_denied_once() {
 
 #[tokio::test]
 async fn a_headless_history_rewrite_runs_under_yolo() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     let main = repo_with_a_video(&env);
     let (base, _) = spawn_script(rewrite_script()).await;

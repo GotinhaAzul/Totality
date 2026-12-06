@@ -599,7 +599,7 @@ fn program_and_args(words: &[String]) -> (Option<&str>, &[String]) {
     let Some(program) = words.get(index) else {
         return (None, &[]);
     };
-    let program = program.rsplit('/').next().unwrap_or(program);
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
     (Some(program), &words[index + 1..])
 }
 
@@ -839,6 +839,15 @@ mod tests {
     use crate::tools::edit::EditTool;
     use crate::tools::read::ReadTool;
     use crate::tools::write::{WriteTool, test_context};
+
+    macro_rules! require_bash {
+        () => {
+            if !crate::platform::testkit::bash_available() {
+                eprintln!("SKIP: bash (Git for Windows) is not installed");
+                return;
+            }
+        };
+    }
 
     /// Run a mutating tool and record its fs-change entry the way the agent
     /// loop does.
@@ -1109,6 +1118,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_in_place_edit_is_snapshotted_and_undone() {
+        require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         std::fs::write(dir.path().join("a.rs"), "one\n").unwrap();

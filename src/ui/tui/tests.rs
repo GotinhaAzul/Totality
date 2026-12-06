@@ -2035,6 +2035,7 @@ async fn ctrl_r_searches_prompt_history_and_fills_the_pick() {
     assert!(app.input.history().iter().any(|text| text == "half-typed"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_external_editor_round_trips_the_draft() {
     let dir = tempfile::tempdir().unwrap();

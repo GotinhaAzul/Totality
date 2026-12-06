@@ -449,7 +449,9 @@ fn validate_relative(value: &str) -> Result<(), String> {
         return Err("path contains NUL".into());
     }
     let path = Path::new(value);
-    if path.is_absolute() {
+    // `has_root` also catches `/tmp` and `\Windows` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if path.is_absolute() || path.has_root() {
         return Err(format!(
             "{value:?} is absolute; use a path inside the PoC run directory"
         ));
@@ -581,11 +583,7 @@ pub async fn execute_steps(steps: &[PocStep], opts: &ReplayOptions) -> ReplayOut
             ),
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&opts.run_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let _ = crate::platform::fs::set_private_dir(&opts.run_dir);
 
     for step in steps {
         if opts.cancel.is_cancelled() {
@@ -748,7 +746,10 @@ async fn execute_shell(
         );
     }
 
-    let mut cmd = tokio::process::Command::new("bash");
+    let mut cmd = match crate::platform::shell::command() {
+        Ok(cmd) => cmd,
+        Err(err) => return shell_failure(step, command, started, err, opts),
+    };
     cmd.arg("-c")
         .arg(command)
         .current_dir(&cwd)
@@ -758,17 +759,33 @@ async fn execute_shell(
         .kill_on_drop(true);
     cmd.env_clear();
     for key in [
-        "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SHELL", "USER", "LOGNAME",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        // Windows process startup needs these; without SystemRoot even
+        // `cmd` and some DLL loading fail.
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
     ] {
         if let Ok(value) = std::env::var(key) {
             cmd.env(key, value);
         }
     }
+    cmd.envs(crate::tools::procenv::NONINTERACTIVE_ENV.iter().copied());
     cmd.env("TOT_POC", "1");
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
-    }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -1460,7 +1477,10 @@ mod tests {
                 .contains("no expect")
         );
 
-        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some("/tmp"))];
+        // The validator must reject an absolute cwd on every platform; `/tmp`
+        // is not absolute on Windows, so use a native one there.
+        let absolute_dir = if cfg!(windows) { r"C:\Windows" } else { "/tmp" };
+        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some(absolute_dir))];
         assert!(validate_steps(&absolute).unwrap_err().contains("absolute"));
 
         let escape = vec![step(
@@ -1495,6 +1515,10 @@ mod tests {
 
     #[tokio::test]
     async fn shell_replay_reproduces_and_rejects() {
+        if !crate::platform::testkit::sh_available() {
+            eprintln!("SKIP: the PoC runner spawns sh, which is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let opts = ReplayOptions {
             run_dir: dir.path().join("run"),
@@ -1589,6 +1613,10 @@ mod tests {
 
     #[tokio::test]
     async fn minimization_keeps_reproducing_steps() {
+        if !crate::platform::testkit::sh_available() {
+            eprintln!("SKIP: the PoC runner spawns sh, which is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let steps = vec![
             PocStep {

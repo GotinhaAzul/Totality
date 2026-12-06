@@ -11,12 +11,15 @@ On Linux and other XDG systems the defaults are `$XDG_CONFIG_HOME` (default
 [Data and config directories](#data-and-config-directories).
 
 macOS has no XDG split: `dirs::config_dir()` and `dirs::data_dir()` both return
-`~/Library/Application Support`, so the harness uses two subdirectories there:
+`~/Library/Application Support`, so the harness uses two subdirectories there.
+Windows also has no XDG split, and `dirs` points both roots at roaming
+`%APPDATA%`, so config stays roaming and data follows the machine-local
+convention:
 
-| Purpose | macOS default |
-|---|---|
-| Config | `~/Library/Application Support/totality/config` |
-| Data | `~/Library/Application Support/totality/data` |
+| Purpose | macOS default | Windows default |
+|---|---|---|
+| Config | `~/Library/Application Support/totality/config` | `%APPDATA%\totality` |
+| Data | `~/Library/Application Support/totality/data` | `%LOCALAPPDATA%\totality` |
 
 | Purpose | Default |
 |---|---|
@@ -37,7 +40,8 @@ macOS has no XDG split: `dirs::config_dir()` and `dirs::data_dir()` both return
 On Linux, the full paths, with no override and no legacy directory present, are
 `~/.config/totality/config.toml` and `~/.local/share/totality/`. On macOS they
 are `~/Library/Application Support/totality/config/config.toml` and
-`~/Library/Application Support/totality/data/`.
+`~/Library/Application Support/totality/data/`. On Windows they are
+`%APPDATA%\totality\config.toml` and `%LOCALAPPDATA%\totality\`.
 
 ### Data and config directories
 
@@ -50,7 +54,10 @@ root is resolved on its own in this order:
    does not.
 
 On Linux the platform bases are the XDG config and data roots, so a fresh
-install uses `~/.config/totality` and `~/.local/share/totality`. On macOS the
+install uses `~/.config/totality` and `~/.local/share/totality`. On Windows
+they are `%APPDATA%` and `%LOCALAPPDATA%`: new installs use
+`%APPDATA%\totality` and `%LOCALAPPDATA%\totality`, and the legacy directories
+are `%APPDATA%\localharness` and `%LOCALAPPDATA%\localharness`. On macOS the
 base is `~/Library/Application Support`: new installs use
 `totality/config` and `totality/data`, while an existing
 `~/Library/Application Support/localharness` directory is used whole so its
@@ -68,6 +75,14 @@ mv ~/.config/localharness ~/.config/totality
 # Or leave them in place and pin the roots:
 export TOT_DATA_DIR=~/.local/share/localharness
 export TOT_CONFIG_DIR=~/.config/localharness
+```
+
+On Windows, move the two legacy directories separately, because config and
+data live under different bases:
+
+```powershell
+Move-Item "$env:APPDATA\localharness" "$env:APPDATA\totality"
+Move-Item "$env:LOCALAPPDATA\localharness" "$env:LOCALAPPDATA\totality"
 ```
 
 On macOS the legacy directory already holds both config and data; leave it in
@@ -262,7 +277,8 @@ extra_body = { chat_template_kwargs = { enable_thinking = true } }
 `/theme <name>`, `Ctrl+T`, a successful `/profile` switch, and `/settings`
 update the global config in place: the write is atomic, every unrelated key is
 preserved, an existing file keeps its mode, and a new file is created `0600`
-(a secret such as `model.api_key` always leaves the file `0600`). A failed
+(a secret such as `model.api_key` always leaves the file `0600`). On Windows a
+private DACL grants only the current user instead of a mode. A failed
 write leaves the change active for the session and shows a warning.
 `/permissions` remains session-only.
 
@@ -787,7 +803,7 @@ The TUI does not require `[model]` to be resolved at startup. If the endpoint is
 down or `model` is empty, the harness opens with `not logged in`; `/login`
 validates `GET /v1/models`, applies the selection, and writes `endpoint`,
 `model`, and `api_key` to the global config file (replacing only those keys,
-with `0600` permissions). `/model` opens a filterable picker over the endpoint's
+with `0600` permissions, or a current-user-only DACL on Windows). `/model` opens a filterable picker over the endpoint's
 models and switches the current session without rewriting the config. Headless `--print` exits with an
 error until a model is selected.
 
@@ -901,6 +917,7 @@ with evidence for each step, from the manifest, task runners, and CI
 | `NO_COLOR` | Disable color |
 | `TOT_DEBUG_CONTENT` | Allow content in debug logs (warns) |
 | `TOT_BWRAP` | Override the bubblewrap executable used by `--sandbox` on Linux |
+| `TOT_BASH` | Override the POSIX bash used on Windows (Git for Windows or MSYS2) |
 
 ## Flags
 

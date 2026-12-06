@@ -168,17 +168,17 @@ fn pytest_available() -> bool {
 /// The Python interpreter the `test` tool and [`pytest_available`] use:
 /// `python3` when it is on `PATH`, else `python`.
 pub(crate) fn python_program() -> OsString {
-    let search = std::env::var_os("PATH");
-    let has_python3 = search.is_some_and(|search| {
-        std::env::split_paths(&search)
-            .map(|dir| dir.join("python3"))
-            .any(|candidate| is_executable(&candidate))
-    });
-    if has_python3 {
-        OsString::from("python3")
-    } else {
-        OsString::from("python")
+    for name in ["python3", "python"] {
+        if crate::platform::program::resolve(name).is_some() {
+            return OsString::from(name);
+        }
     }
+    // The Windows launcher is `py -3`; the caller adds no arguments, so keep
+    // `py` only when no direct interpreter exists.
+    if crate::platform::program::resolve("py").is_some() {
+        return OsString::from("py");
+    }
+    OsString::from("python")
 }
 
 /// A `.py` file named `test_*.py` or `*_test.py` is a Python test even when the
@@ -264,21 +264,7 @@ fn node_runner(cwd: &Path) -> Option<Runner> {
 }
 
 pub(crate) fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::platform::fs::is_executable(path)
 }
 
 // ---------------------------------------------------------------------------

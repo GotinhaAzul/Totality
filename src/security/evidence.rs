@@ -94,17 +94,14 @@ impl EvidenceLedger {
     }
 
     pub fn open_with(engagement_dir: &Path, redact: bool) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-
         let evidence_dir = engagement_dir.join("evidence");
-        std::fs::create_dir_all(&evidence_dir)
+        crate::platform::fs::create_private_dir(&evidence_dir)
             .with_context(|| format!("cannot create {}", evidence_dir.display()))?;
-        let _ = std::fs::set_permissions(&evidence_dir, std::fs::Permissions::from_mode(0o700));
         let path = engagement_dir.join("evidence.jsonl");
         let mut entries: Vec<Evidence> = Vec::new();
         let mut next_id = 1u32;
         if path.exists() {
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = crate::platform::fs::set_private_file(&path);
             use std::io::BufRead;
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
@@ -177,8 +174,6 @@ impl EvidenceLedger {
     }
 
     pub fn add(&mut self, new: NewEvidence) -> Result<Evidence> {
-        use std::os::unix::fs::PermissionsExt;
-
         if self.entries.len() >= MAX_EVIDENCE {
             anyhow::bail!(
                 "engagement has {MAX_EVIDENCE} evidence entries; start a new engagement for a new phase"
@@ -236,18 +231,16 @@ impl EvidenceLedger {
         self.append(&entry)?;
         self.entries.push(entry.clone());
         self.next_id += 1;
-        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        let _ = crate::platform::fs::set_private_file(&self.path);
         Ok(entry)
     }
 
     fn append(&self, entry: &Evidence) -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let line = serde_json::to_string(entry).context("cannot serialize evidence")?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        crate::platform::fs::apply_private_mode(&mut options);
+        let mut file = options
             .open(&self.path)
             .with_context(|| format!("cannot append {}", self.path.display()))?;
         file.write_all(line.as_bytes())?;
@@ -262,22 +255,37 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::platform::fs::create_private_dir(parent)?;
     }
     let temp = path.with_extension("tmp");
     std::fs::write(&temp, bytes).with_context(|| format!("cannot write {}", temp.display()))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    crate::platform::fs::set_private_file(&temp)?;
+    crate::platform::fs::atomic_replace(&temp, path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_evidence_directory_and_ledger_get_a_private_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let engagement = dir.path().join("engagement");
+        let mut ledger = EvidenceLedger::open(&engagement).unwrap();
+        ledger.add(new_evidence("tool output")).unwrap();
+        crate::platform::testkit::assert_private(&engagement.join("evidence"), true);
+        crate::platform::testkit::assert_private(&engagement.join("evidence.jsonl"), false);
+        crate::platform::testkit::assert_private(
+            &engagement.join("evidence").join("e1.txt"),
+            false,
+        );
+    }
 
     fn new_evidence(output: &str) -> NewEvidence {
         let now = Utc::now();
@@ -321,6 +329,7 @@ mod tests {
         assert_eq!(reloaded.list()[0].id, "e1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn evidence_artifact_is_private() {
         use std::os::unix::fs::PermissionsExt;

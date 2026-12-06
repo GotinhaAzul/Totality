@@ -19,6 +19,8 @@ use bytes::Bytes;
 use futures_util::stream;
 use serde_json::Value;
 
+mod common;
+
 #[derive(Clone, Default)]
 struct Fake {
     scripts: Arc<Mutex<VecDeque<String>>>,
@@ -450,6 +452,10 @@ async fn explicit_shadow_makes_a_bundled_override_intentional() {
 
 #[tokio::test]
 async fn installing_from_a_directory_and_a_git_ref_writes_a_lockfile() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     let source = env._dir.path().join("source/deploy");
     std::fs::create_dir_all(source.join("references")).unwrap();

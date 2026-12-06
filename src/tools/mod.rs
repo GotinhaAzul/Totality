@@ -256,7 +256,7 @@ impl ToolContext {
                 "path is empty; pass the file path, for example {\"path\":\"src/main.rs\"}",
             ));
         }
-        let joined = if PathBuf::from(path).is_absolute() {
+        let joined = if PathBuf::from(path).is_absolute() || PathBuf::from(path).has_root() {
             PathBuf::from(path)
         } else {
             self.cwd.join(path)
@@ -277,7 +277,9 @@ impl ToolContext {
                 })
                 .unwrap_or_else(|_| normalized.clone());
             let cwd = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
-            if !real.starts_with(&cwd) {
+            // Case-insensitive and junction-aware on Windows; `starts_with`
+            // alone would let `C:\` vs `c:\` or a junction escape through.
+            if !crate::platform::fs::contains(&cwd, &real) {
                 return Err(ToolResult::err(
                     "path_jail",
                     format!(
@@ -1079,12 +1081,18 @@ pub fn configure_walker(walker: &mut ignore::WalkBuilder, include_hidden: bool) 
     }
 }
 
-/// Format a path relative to the working directory for display.
+/// Format a path relative to the working directory for display. Model-facing
+/// output uses `/` on every platform; filesystem calls keep native paths.
 pub fn display_path(cwd: &std::path::Path, path: &std::path::Path) -> String {
-    path.strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
+    let display = path.strip_prefix(cwd).unwrap_or(path).to_string_lossy();
+    #[cfg(windows)]
+    {
+        display.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        display.into_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1186,6 +1194,54 @@ mod tests {
         assert!(error.content.contains("path_jail"), "{}", error.content);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn path_jail_is_case_insensitive_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut ctx = crate::tools::write::test_context(dir.path());
+        ctx.path_jail = true;
+        let upper = dir.path().to_string_lossy().to_uppercase();
+        let path = format!(r"{upper}\a.txt");
+        assert!(
+            ctx.resolve(&path).is_ok(),
+            "a case variant inside the jail is allowed"
+        );
+        let outside = dir.path().parent().unwrap().join("outside.txt");
+        let error = ctx.resolve(&outside.to_string_lossy()).unwrap_err();
+        assert!(error.content.contains("path_jail"), "{}", error.content);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_jail_blocks_junction_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+            && link.exists();
+        if !made {
+            eprintln!("SKIP: this host cannot create a junction");
+            return;
+        }
+        let mut ctx = crate::tools::write::test_context(dir.path());
+        ctx.path_jail = true;
+        let error = ctx.resolve("link/secret.txt").unwrap_err();
+        assert!(error.content.contains("path_jail"), "{}", error.content);
+        ctx.path_jail = false;
+        assert!(ctx.resolve("link/secret.txt").is_ok());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn path_jail_blocks_symlink_escape() {
         let dir = tempfile::tempdir().unwrap();

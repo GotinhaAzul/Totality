@@ -143,7 +143,8 @@ fn resolve_schema_path(manifest_dir: &Path, input_schema: &str) -> Result<PathBu
         bail!("`input_schema` is empty; point it at a JSON schema file next to the manifest");
     }
     let raw = Path::new(input_schema);
-    if raw.is_absolute() {
+    // `has_root` rejects /etc and \Windows on Windows as well.
+    if raw.is_absolute() || raw.has_root() {
         bail!(
             "`input_schema` must be relative to the manifest, got {}",
             raw.display()

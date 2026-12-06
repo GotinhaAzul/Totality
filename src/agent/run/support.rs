@@ -220,7 +220,7 @@ pub(super) fn inside_workspace(cwd: &std::path::Path, target: &std::path::Path) 
     let path = target
         .canonicalize()
         .unwrap_or_else(|_| crate::tools::normalize(target));
-    path.starts_with(&root)
+    crate::platform::fs::contains(&root, &path)
 }
 
 /// Fingerprint the request prefix and record it on the session branch when it

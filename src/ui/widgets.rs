@@ -113,20 +113,43 @@ pub fn format_tokens(value: u32) -> String {
     }
 }
 
-/// Replace the home directory with `~`.
+/// Replace the home directory with `~`. Windows has no `HOME`; use
+/// `USERPROFILE`/`dirs::home_dir` and compare `\` and `/` alike.
 pub fn display_cwd(cwd: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = crate::platform::fs::home_dir() else {
         return cwd.to_string();
     };
-    let home = home.to_string_lossy().trim_end_matches('/').to_string();
+    display_cwd_under(cwd, &home.to_string_lossy())
+}
+
+/// [`display_cwd`] with an explicit home. Comparison is case-insensitive on
+/// Windows, but the path that comes back keeps the spelling the caller gave.
+fn display_cwd_under(cwd: &str, home: &str) -> String {
+    let home = home.replace('\\', "/");
+    let home = home.trim_end_matches('/');
+    let cwd = cwd.replace('\\', "/");
     if home.is_empty() {
-        return cwd.to_string();
+        return cwd;
     }
-    if cwd == home {
-        return "~".to_string();
+    if cwd.len() == home.len() {
+        #[cfg(windows)]
+        if cwd.eq_ignore_ascii_case(home) {
+            return "~".to_string();
+        }
+        #[cfg(not(windows))]
+        if cwd == home {
+            return "~".to_string();
+        }
     }
-    if let Some(rest) = cwd.strip_prefix(&format!("{home}/")) {
-        return format!("~/{rest}");
+    if cwd.len() > home.len() && cwd.is_char_boundary(home.len()) {
+        let (head, tail) = cwd.split_at(home.len());
+        #[cfg(windows)]
+        let same = head.eq_ignore_ascii_case(home);
+        #[cfg(not(windows))]
+        let same = head == home;
+        if same && tail.starts_with('/') {
+            return format!("~/{}", &tail[1..]);
+        }
     }
     cwd.to_string()
 }
@@ -1149,5 +1172,16 @@ mod reasoning_meter_tests {
         data.reasoning = 640;
         let line = text(&data);
         assert!(line.contains("think 640"), "{line}");
+    }
+
+    #[test]
+    fn home_directory_is_abbreviated_without_lowercasing_the_tail() {
+        let home = "C:/Users/Me";
+        assert_eq!(display_cwd_under("C:/Users/Me", home), "~");
+        assert_eq!(display_cwd_under("C:/Users/Me/Repo", home), "~/Repo");
+        assert_eq!(display_cwd_under(r"C:\Users\Me\Repo", home), "~/Repo");
+        #[cfg(windows)]
+        assert_eq!(display_cwd_under("c:/users/me/repo", home), "~/repo");
+        assert_eq!(display_cwd_under("C:/Users/Other", home), "C:/Users/Other");
     }
 }

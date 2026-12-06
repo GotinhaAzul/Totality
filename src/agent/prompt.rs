@@ -172,7 +172,7 @@ pub(crate) fn build_system_prompt_with_agents(
     out.push_str(SESSION_FACTS_HEADING);
     out.push_str(&format!(
         "Working directory: {}\nProfile: {}\n",
-        paths.cwd.display(),
+        crate::platform::fs::display_path(&paths.cwd).display(),
         config.profile_name()
     ));
     out

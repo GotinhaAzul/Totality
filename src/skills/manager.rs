@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use chrono::SecondsFormat;
@@ -89,19 +88,18 @@ impl LockFile {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::platform::fs::create_private_dir(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
         let raw = toml::to_string_pretty(self).context("cannot serialize skills.lock")?;
         let tmp = path.with_extension("lock.tmp");
         std::fs::write(&tmp, raw).with_context(|| format!("cannot write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path)
+        crate::platform::fs::set_private_file(&tmp)
+            .with_context(|| format!("cannot protect {}", tmp.display()))?;
+        crate::platform::fs::atomic_replace(&tmp, path)
             .with_context(|| format!("cannot replace {}", path.display()))?;
         Ok(())
     }
@@ -617,31 +615,60 @@ fn parse_source(paths: &Paths, raw: &str) -> Result<SourceSpec> {
 }
 
 fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
-        .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let mut command = crate::platform::program::std_command(
+        "git",
+        ["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"],
+    );
+    command.output().is_ok_and(|output| output.status.success())
 }
 
 fn looks_like_git(location: &str) -> bool {
-    location.starts_with("http://")
+    if location.starts_with("http://")
         || location.starts_with("https://")
         || location.starts_with("ssh://")
         || location.starts_with("git://")
         || location.starts_with("file://")
         || location.starts_with("git@")
         || location.ends_with(".git")
-        || (location.contains(':') && !location.starts_with('/'))
+    {
+        return true;
+    }
+    // `host:path` is scp-like git syntax. A Windows drive (`C:\repo` or
+    // `C:repo`) also has a colon but is a local path, and must not be cloned.
+    if is_windows_drive(location) {
+        return false;
+    }
+    location.contains(':') && !location.starts_with('/')
+}
+
+fn is_windows_drive(text: &str) -> bool {
+    // Only a Windows host treats `C:\repo` as local. On Unix the same text is
+    // scp-like git syntax and keeps its old meaning.
+    #[cfg(windows)]
+    {
+        let bytes = text.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 fn expand_path(paths: &Paths, raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = &paths.home_dir
-    {
-        return home.join(rest);
+    if let Some(home) = &paths.home_dir {
+        if raw == "~" {
+            return home.clone();
+        }
+        for prefix in ["~/", "~\\"] {
+            if let Some(rest) = raw.strip_prefix(prefix) {
+                return home.join(rest);
+            }
+        }
     }
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         paths.cwd.join(path)
@@ -701,8 +728,7 @@ fn resolve_source(paths: &Paths, spec: &SourceSpec) -> Result<ResolvedSource> {
 }
 
 fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
-    command.args(args);
+    let mut command = crate::platform::program::std_command("git", args.iter().copied());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -861,17 +887,10 @@ fn materialize(
         updating,
         action,
     } = request;
-    std::fs::create_dir_all(&paths.config_dir)
+    crate::platform::fs::create_private_dir(&paths.config_dir)
         .with_context(|| format!("cannot create {}", paths.config_dir.display()))?;
-    std::fs::create_dir_all(paths.skills_dir())
+    crate::platform::fs::create_private_dir(&paths.skills_dir())
         .with_context(|| format!("cannot create {}", paths.skills_dir().display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [&paths.config_dir, &paths.skills_dir()] {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
-    }
     let target = install_target(paths, &skill.name)
         .ok_or_else(|| anyhow::anyhow!("invalid skill name {:?}", skill.name))?;
     if target.exists() && !updating && !force {
@@ -971,12 +990,8 @@ fn install_target(paths: &Paths, name: &str) -> Option<PathBuf> {
 
 fn move_to_trash(paths: &Paths, target: &Path, name: &str) -> Result<PathBuf> {
     let root = paths.skills_trash_dir();
-    std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-    }
+    crate::platform::fs::create_private_dir(&root)
+        .with_context(|| format!("cannot create {}", root.display()))?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     for attempt in 0..1000u32 {
         let suffix = if attempt == 0 {
@@ -1136,13 +1151,8 @@ struct Scratch {
 impl Scratch {
     fn new(paths: &Paths, label: &str) -> Result<Self> {
         let root = paths.config_dir.join("skills-staging");
-        std::fs::create_dir_all(&root)
+        crate::platform::fs::create_private_dir(&root)
             .with_context(|| format!("cannot create {}", root.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-        }
         let unique = format!(
             "{label}-{}-{}",
             std::process::id(),
@@ -1161,5 +1171,40 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drive_paths_are_not_git_urls() {
+        #[cfg(windows)]
+        {
+            assert!(!looks_like_git(r"C:\work\skills"));
+            assert!(!looks_like_git("C:/work/skills"));
+            assert!(!looks_like_git("C:relative"));
+        }
+        assert!(looks_like_git("git@github.com:org/repo.git"));
+        assert!(looks_like_git("https://example.com/a.git"));
+        assert!(looks_like_git("ssh://git@example.com/repo"));
+        assert!(looks_like_git("example.com:repo"));
+        assert!(!looks_like_git("relative/path"));
+    }
+
+    #[test]
+    fn home_expansion_accepts_both_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::discover(dir.path()).unwrap();
+        let home = dir.path().join("home");
+        paths.home_dir = Some(home.clone());
+        assert_eq!(expand_path(&paths, "~"), home);
+        assert_eq!(expand_path(&paths, "~/skills"), home.join("skills"));
+        assert_eq!(expand_path(&paths, "~\\skills"), home.join("skills"));
+        assert_eq!(
+            expand_path(&paths, "relative/skills"),
+            paths.cwd.join("relative/skills")
+        );
     }
 }

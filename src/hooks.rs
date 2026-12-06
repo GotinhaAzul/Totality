@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::config::{HookConfig, HookEvent, HookOnError, HooksConfig};
 use crate::session::{ArtifactStore, CustomData, EntryKind};
@@ -403,26 +402,61 @@ async fn run_one(
         }
     };
 
-    let mut command = Command::new(&hook.command[0]);
+    let mut command = crate::platform::program::tokio_command(&hook.command[0], &hook.command[1..]);
     command
-        .args(&hook.command[1..])
         .current_dir(env.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A hook timeout must not leave the hook's children running.
+    crate::platform::process::own_group(&mut command);
+    enum HookRunError {
+        Io(std::io::Error),
+        TimedOut,
+    }
+
     let run = async move {
-        let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&input).await?;
-            stdin.shutdown().await?;
+        let mut child = command.spawn().map_err(HookRunError::Io)?;
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        // Deliver stdin while collecting output, both under the deadline: a
+        // hook that never reads stdin, or fills stdout first, must still time
+        // out instead of blocking the agent on a full pipe.
+        let feed = async move {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(&input).await?;
+                stdin.shutdown().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let io = async move {
+            let (fed, output) = tokio::join!(feed, child.wait_with_output());
+            match fed {
+                // A hook may exit without reading its payload.
+                Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error),
+                _ => output,
+            }
+        };
+        match tokio::time::timeout(deadline, io).await {
+            Ok(result) => result.map_err(HookRunError::Io),
+            Err(_) => {
+                // Dropping the future drops the child; kill the whole group
+                // first so a hook cannot leave grandchildren running.
+                if let Some(pid) = pid {
+                    crate::platform::process::kill_group(
+                        pid,
+                        crate::platform::process::Signal::Kill,
+                    );
+                }
+                Err(HookRunError::TimedOut)
+            }
         }
-        child.wait_with_output().await
     };
 
-    let output = match tokio::time::timeout(deadline, run).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
+    let output = match run.await {
+        Ok(output) => output,
+        Err(HookRunError::Io(error)) => {
             return failure(
                 name,
                 event,
@@ -436,7 +470,7 @@ async fn run_one(
                 env,
             );
         }
-        Err(_) => {
+        Err(HookRunError::TimedOut) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             let message = format!(
                 "hook {name:?} exceeded {} s and was killed; the action did not run",
@@ -757,28 +791,86 @@ mod tests {
 
     #[tokio::test]
     async fn exit_two_blocks_with_stderr_reason() {
+        #[cfg(unix)]
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("block.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\ncat >/dev/null\necho 'no writes on main' >&2\nexit 2\n",
-        )
-        .unwrap();
+        // Hooks are spawned through `platform::program`, so the platform's
+        // native script is what a user would configure: `.sh` on Unix and
+        // `.cmd` on Windows.
+        let (name, body) = if cfg!(windows) {
+            (
+                "block.cmd",
+                "@echo off\r\nmore >nul\r\necho no writes on main 1>&2\r\nexit /b 2\r\n",
+            )
+        } else {
+            (
+                "block.sh",
+                "#!/bin/sh\ncat >/dev/null\necho 'no writes on main' >&2\nexit 2\n",
+            )
+        };
+        let script = dir.path().join(name);
+        std::fs::write(&script, body).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let script_display = script.to_string_lossy().into_owned();
+        let bash = if cfg!(windows) {
+            String::new()
+        } else {
+            crate::platform::shell::bash()
+                .expect("bash is available")
+                .to_string_lossy()
+                .into_owned()
+        };
+        let command: Vec<&str> = if cfg!(windows) {
+            vec![&script_display]
+        } else {
+            vec![&bash, &script_display]
+        };
         let mut config = HooksConfig::default();
-        config.entries.insert(
-            "guard".into(),
-            hook(HookEvent::PreTool, &[script.to_str().unwrap()], None),
-        );
+        config
+            .entries
+            .insert("guard".into(), hook(HookEvent::PreTool, &command, None));
         let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({"command": "rm"})).await;
         assert_eq!(
             outcome.blocked.as_ref().unwrap().reason,
             "no writes on main"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_powershell_hook_runs_through_the_launcher() {
+        if !crate::platform::testkit::powershell_available() {
+            eprintln!("SKIP: powershell.exe is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("context.ps1");
+        std::fs::write(
+            &script,
+            concat!(
+                "$null = [Console]::In.ReadToEnd()\r\n",
+                "$json = '{\"decision\":\"allow\",\"context\":\"from powershell\"}'\r\n",
+                "$bytes = [Text.Encoding]::UTF8.GetBytes($json)\r\n",
+                "$out = [Console]::OpenStandardOutput()\r\n",
+                "$out.Write($bytes, 0, $bytes.Length)\r\n",
+                "$out.Flush()\r\n"
+            ),
+        )
+        .unwrap();
+        let mut config = HooksConfig::default();
+        config.entries.insert(
+            "note".into(),
+            hook(HookEvent::PreTool, &[script.to_str().unwrap()], None),
+        );
+        let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({"command": "ls"})).await;
+        assert!(!outcome.is_blocked());
+        assert_eq!(outcome.contexts[0].text, "from powershell");
     }
 
     #[tokio::test]
@@ -821,17 +913,50 @@ mod tests {
 
     #[tokio::test]
     async fn hook_timeout_blocks_without_hanging() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
+        let bash = crate::platform::shell::bash()
+            .expect("bash is available")
+            .to_string_lossy()
+            .into_owned();
         let mut config = HooksConfig {
             timeout_secs: 1,
             ..HooksConfig::default()
         };
         config.entries.insert(
             "slow".into(),
-            hook(HookEvent::PreTool, &["sleep", "5"], None),
+            hook(HookEvent::PreTool, &[&bash, "-c", "sleep 5"], None),
         );
         let started = Instant::now();
         let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({})).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert!(outcome.is_blocked());
+    }
+
+    #[tokio::test]
+    async fn hook_timeout_covers_a_payload_the_hook_never_reads() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bash = crate::platform::shell::bash()
+            .expect("bash is available")
+            .to_string_lossy()
+            .into_owned();
+        let mut config = HooksConfig {
+            timeout_secs: 1,
+            ..HooksConfig::default()
+        };
+        config.entries.insert(
+            "deaf".into(),
+            hook(HookEvent::PreTool, &[&bash, "-c", "sleep 5"], None),
+        );
+        // Far larger than any pipe buffer, so the write cannot finish.
+        let big = "x".repeat(4 * 1024 * 1024);
+        let started = Instant::now();
+        let outcome = pre_tool(&env(&config, dir.path()), "write", &json!({"content": big})).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
         assert!(outcome.is_blocked());
     }

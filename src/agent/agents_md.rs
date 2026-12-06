@@ -281,7 +281,7 @@ fn repository_root(cwd: &Path) -> PathBuf {
     }
     let root = PathBuf::from(root);
     let root = root.canonicalize().unwrap_or(root);
-    if cwd.starts_with(&root) {
+    if crate::platform::fs::contains(&root, cwd) {
         root
     } else {
         cwd.to_path_buf()
@@ -567,6 +567,10 @@ mod tests {
 
     #[test]
     fn loads_the_chain_from_repo_root_to_cwd_with_headers() {
+        if !crate::platform::testkit::git_available() {
+            eprintln!("SKIP: git is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git_init(root);
@@ -690,6 +694,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_outside_the_repository_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -723,6 +728,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_inside_the_repository_is_allowed() {
         let dir = tempfile::tempdir().unwrap();

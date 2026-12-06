@@ -811,9 +811,18 @@ pub fn path_outside(raw: &str, cwd: &Path) -> bool {
     if raw.starts_with('~') || raw.contains("$HOME") || raw.contains("$home") {
         return true;
     }
+    // Windows home/profile spellings. `~\` is already covered above.
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains("%USERPROFILE%")
+        || upper.contains("%APPDATA%")
+        || upper.contains("%LOCALAPPDATA%")
+        || upper.contains("$ENV:USERPROFILE")
+    {
+        return true;
+    }
     let path = Path::new(raw);
     if path.is_absolute() {
-        return !path.starts_with(cwd);
+        return !crate::platform::fs::contains(cwd, path);
     }
     raw.split(['/', '\\']).any(|segment| segment == "..")
 }
@@ -1124,8 +1133,10 @@ mod tests {
             assert!(detection.is_none());
             elapsed = elapsed.min(took);
         }
+        // Debug build on shared CI runners (macOS Intel has measured ~12 ms):
+        // the bound catches pathological backtracking, not small noise.
         assert!(
-            elapsed < std::time::Duration::from_millis(10),
+            elapsed < std::time::Duration::from_millis(50),
             "detector took {elapsed:?}"
         );
     }

@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -19,8 +19,9 @@ use tokio_util::sync::CancellationToken;
 /// further. Draining continues past the cap so the child never blocks on a
 /// full pipe.
 pub const STREAM_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL, and the maximum time spent draining
-/// pipes after the child exits (a grandchild may keep them open).
+/// Grace between the graceful stop and the hard kill (Unix), and the maximum
+/// time spent draining pipes after the child exits (a grandchild may keep them
+/// open). Windows has only the hard tree kill.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 /// One fully resolved invocation. Placeholder substitution already happened.
@@ -74,12 +75,11 @@ enum Outcome {
     Cancelled,
 }
 
-/// Run one external command. On timeout or cancellation the process group is
-/// terminated (SIGTERM, then SIGKILL after two seconds).
+/// Run one external command. On timeout or cancellation the process tree is
+/// terminated: SIGTERM then SIGKILL on Unix, `taskkill /T /F` on Windows.
 pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOutput, RunError> {
-    let mut command = Command::new(&call.program);
+    let mut command = crate::platform::program::tokio_command(&call.program, &call.args);
     command
-        .args(&call.args)
         .current_dir(&call.cwd)
         .envs(&call.env)
         .stdin(Stdio::piped())
@@ -87,8 +87,7 @@ pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOut
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // A dedicated process group lets a timeout kill the command's children too.
-    #[cfg(unix)]
-    command.process_group(0);
+    crate::platform::process::own_group(&mut command);
 
     let mut attempts = 0;
     let mut child = loop {
@@ -194,31 +193,24 @@ pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOut
     Ok(output)
 }
 
-/// SIGTERM the group, wait up to two seconds, then SIGKILL.
+/// On Unix SIGTERM the group, wait up to two seconds, then SIGKILL. On
+/// Windows `taskkill /T /F` immediately, because Windows has no SIGTERM for
+/// console programs.
 async fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, killpg};
-        use nix::unistd::Pid;
-
-        if let Some(pid) = child.id()
-            && pid <= i32::MAX as u32
-        {
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
-        }
-        if tokio::time::timeout(PIPE_GRACE, child.wait()).await.is_ok() {
-            return;
-        }
-        if let Some(pid) = child.id()
-            && pid <= i32::MAX as u32
-        {
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
-        }
+    let pid = child.id();
+    if let Some(pid) = pid {
+        crate::platform::process::kill_group(pid, crate::platform::process::Signal::Term);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = child.start_kill();
+    if tokio::time::timeout(PIPE_GRACE, child.wait()).await.is_ok() {
+        if let Some(pid) = pid {
+            crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
+        }
+        return;
     }
+    if let Some(pid) = pid {
+        crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
+    }
+    let _ = child.start_kill();
 }
 
 /// Read at most `cap` bytes, then keep draining so the writer cannot block.
@@ -285,58 +277,45 @@ mod tests {
         }
     }
 
+    /// A shell `call`, or `None` when the platform has no POSIX shell.
+    fn shell_call(script: &str, timeout: Duration) -> Option<PreparedCall> {
+        let shell = crate::platform::shell::bash().ok()?;
+        Some(call(&shell.to_string_lossy(), vec!["-c", script], timeout))
+    }
+
     #[tokio::test]
     async fn captures_stdout_and_exit_code() {
-        #[cfg(unix)]
-        {
-            let output = run(
-                call(
-                    "/bin/sh",
-                    vec!["-c", "printf 'hello'; exit 0"],
-                    Duration::from_secs(5),
-                ),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(output.code, Some(0));
-            assert_eq!(output.stdout, b"hello");
-            assert!(!output.stdout_truncated);
-        }
+        let Some(call) = shell_call("printf 'hello'; exit 0", Duration::from_secs(5)) else {
+            return;
+        };
+        let output = run(call, CancellationToken::new()).await.unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout, b"hello");
+        assert!(!output.stdout_truncated);
     }
 
     #[tokio::test]
     async fn timeout_kills_the_process() {
-        #[cfg(unix)]
-        {
-            let error = run(
-                call("/bin/sh", vec!["-c", "sleep 5"], Duration::from_millis(100)),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(error, RunError::Timeout { .. }));
-        }
+        let Some(call) = shell_call("sleep 5", Duration::from_millis(100)) else {
+            return;
+        };
+        let error = run(call, CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(error, RunError::Timeout { .. }));
     }
 
     #[tokio::test]
     async fn cancellation_stops_the_process() {
-        #[cfg(unix)]
-        {
-            let cancel = CancellationToken::new();
-            let token = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                token.cancel();
-            });
-            let error = run(
-                call("/bin/sh", vec!["-c", "sleep 5"], Duration::from_secs(5)),
-                cancel,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(error, RunError::Cancelled));
-        }
+        let Some(call) = shell_call("sleep 5", Duration::from_secs(5)) else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let error = run(call, cancel).await.unwrap_err();
+        assert!(matches!(error, RunError::Cancelled));
     }
 
     #[tokio::test]

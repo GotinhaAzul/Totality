@@ -207,7 +207,17 @@ pub fn plan(session: &Session, target: &str) -> Result<RewindPlan> {
         if post.is_empty() {
             continue;
         }
-        let path = resolve_path(&cwd, display);
+        let path = if crate::paths::foreign_absolute(display) {
+            unrestorable.push(Unrestorable {
+                display: display.clone(),
+                reason: "the recorded path is absolute in another platform's spelling, so it \
+                         cannot be resolved on this machine"
+                    .into(),
+            });
+            continue;
+        } else {
+            resolve_path(&cwd, display)
+        };
         let newest = post.last().expect("non-empty");
         let Some(expected) = newest.payload.get("after_sha256").and_then(Value::as_str) else {
             unrestorable.push(Unrestorable {
@@ -372,12 +382,8 @@ pub fn apply(session: &mut Session, plan: &RewindPlan, force: bool) -> Result<Re
         let backup = backup_path(&file.path);
         std::fs::write(&backup, bytes)
             .map_err(|err| anyhow::anyhow!("cannot back up {}: {err}", file.display))?;
-        if let Ok(mode) = std::fs::metadata(&file.path).map(|meta| {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o7777
-        }) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(mode));
+        if let Some(mode) = crate::platform::fs::file_mode(&file.path) {
+            let _ = crate::platform::fs::set_file_mode(&backup, mode);
         }
         let display = path_display(session, &backup);
         backups.push(display);
@@ -545,7 +551,9 @@ fn resolve_target(session: &Session, entries: &[&Entry], target: &str) -> Result
 
 fn resolve_path(cwd: &Path, display: &str) -> PathBuf {
     let path = PathBuf::from(display);
-    if path.is_absolute() {
+    // A POSIX-rooted path in a session resumed on Windows is foreign, not a
+    // child of the current drive. Keep it rooted so the failure is explicit.
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         cwd.join(path)

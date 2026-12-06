@@ -20,7 +20,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::tools::ToolContext;
@@ -188,8 +188,18 @@ fn prettier(path: &Path, dir: &Path, cwd: &Path, trust: bool) -> Option<Formatte
         return None;
     }
     // A project's own prettier is repository code: trusted projects only.
+    // Windows npm shims are `.cmd` (or `.ps1`); `platform::program` launches
+    // either one. The bare path is kept for Unix and for a real executable.
     let local = cwd.join("node_modules/.bin/prettier");
-    let program = if trust && local.is_file() {
+    let local = if local.is_file() {
+        Some(local)
+    } else {
+        ["prettier.cmd", "prettier.ps1", "prettier.exe"]
+            .iter()
+            .map(|name| cwd.join("node_modules/.bin").join(name))
+            .find(|candidate| candidate.is_file())
+    };
+    let program = if trust && let Some(local) = local {
         local
     } else {
         on_path("prettier")?
@@ -257,23 +267,18 @@ fn find_up(dir: &Path, cwd: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 fn on_path(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+    crate::platform::program::resolve(program)
 }
 
 /// Run the formatter on `input`; `None` on any failure.
 fn run(formatter: &Formatter, input: &str) -> Option<String> {
-    use std::os::unix::process::CommandExt;
-    let mut command = Command::new(&formatter.program);
+    let mut command = crate::platform::program::std_command(&formatter.program, &formatter.args);
     command
-        .args(&formatter.args)
         .current_dir(&formatter.dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    crate::platform::process::own_group_std(&mut command);
     let mut child = command.spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let input = input.to_string();

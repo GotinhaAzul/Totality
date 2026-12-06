@@ -62,22 +62,21 @@ impl SessionStore {
     }
 
     pub fn create(path: &Path) -> Result<Self, StoreError> {
-        use std::os::unix::fs::PermissionsExt;
         let io_err = |source| StoreError::Io {
             path: path.to_path_buf(),
             source,
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::platform::fs::create_private_dir(parent).map_err(io_err)?;
         }
         let (lock_path, lock) = Self::lock(path)?;
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .map_err(io_err)?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        crate::platform::fs::apply_private_mode(&mut options);
+        let file = options.open(path).map_err(io_err)?;
+        let _ = crate::platform::fs::set_private_file(path);
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -146,6 +145,14 @@ fn lock_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Whether a failed `try_lock_exclusive` means another process holds the
+/// lock. Windows reports `ERROR_LOCK_VIOLATION` (33), which does not always
+/// map to `WouldBlock`; Unix reports `EWOULDBLOCK`.
+fn lock_conflict(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && error.raw_os_error() == Some(33))
+}
+
 fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError> {
     match lock.try_lock_exclusive() {
         Ok(()) => {
@@ -160,7 +167,7 @@ fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError>
             let _ = lock_path;
             Ok(())
         }
-        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+        Err(source) if lock_conflict(&source) => {
             let mut holder = String::new();
             if let Ok(mut file) = File::open(lock_path) {
                 let _ = file.read_to_string(&mut holder);
@@ -276,6 +283,18 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("locked by"), "{msg}");
         assert!(msg.contains(&std::process::id().to_string()), "{msg}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_session_file_and_its_lock_get_a_private_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sessions");
+        let path = nested.join("s.jsonl");
+        let _store = SessionStore::create(&path).unwrap();
+        crate::platform::testkit::assert_private(&nested, true);
+        crate::platform::testkit::assert_private(&path, false);
+        crate::platform::testkit::assert_private(&lock_path_for(&path), false);
     }
 
     #[test]

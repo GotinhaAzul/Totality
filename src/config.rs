@@ -1824,13 +1824,8 @@ fn write_config_atomic(path: &Path, raw: &str, mode: Option<u32>) -> Result<()> 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
+        crate::platform::fs::create_private_dir(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
     }
     #[cfg(unix)]
     let mode = mode
@@ -1863,10 +1858,15 @@ fn write_config_atomic(path: &Path, raw: &str, mode: Option<u32>) -> Result<()> 
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("cannot set permissions on {}", temporary.display()))?;
     }
+    // The config can hold an API key. Windows has no mode bits, so it gets
+    // the same protected DACL as session and evidence data.
+    #[cfg(windows)]
+    crate::platform::fs::set_private_file(&temporary)
+        .with_context(|| format!("cannot protect {}", temporary.display()))?;
     file.sync_all()
         .with_context(|| format!("cannot flush {}", temporary.display()))?;
     drop(file);
-    std::fs::rename(&temporary, path)
+    crate::platform::fs::atomic_replace(&temporary, path)
         .with_context(|| format!("cannot replace {}", path.display()))?;
     Ok(())
 }
@@ -2285,6 +2285,8 @@ thinking_control = { chat_template_kwargs = { enable_thinking = false } }
                 "config with an API key must be private"
             );
         }
+        #[cfg(windows)]
+        crate::platform::testkit::assert_private(&path, false);
     }
 
     #[test]
@@ -2298,6 +2300,11 @@ thinking_control = { chat_template_kwargs = { enable_thinking = false } }
         };
         model.save_connection(&path).unwrap();
         assert!(path.is_file());
+        #[cfg(windows)]
+        {
+            crate::platform::testkit::assert_private(&path, false);
+            crate::platform::testkit::assert_private(path.parent().unwrap(), true);
+        }
     }
 
     #[test]

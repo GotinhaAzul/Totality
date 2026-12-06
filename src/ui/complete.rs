@@ -246,7 +246,7 @@ pub fn complete(
         if let Some(completion) = complete_mention(rest, token_start + 1, sources) {
             return Some(completion);
         }
-        if sources.files.is_empty() && rest.contains('/') {
+        if sources.files.is_empty() && rest.contains(['/', '\\']) {
             return complete_path(rest, token_start + 1, sources, true);
         }
         return None;
@@ -262,7 +262,11 @@ pub fn complete(
 }
 
 fn looks_like_path(token: &str) -> bool {
-    token.contains('/') || token.starts_with('.') || token.starts_with('~')
+    token.contains(['/', '\\'])
+        || token.starts_with('.')
+        || token.starts_with('~')
+        // A drive prefix alone (`C:`) is a path on Windows.
+        || token.as_bytes().get(1) == Some(&b':')
 }
 
 /// Repository-relative paths (directories with a trailing `/`) for live `@`
@@ -324,8 +328,9 @@ fn complete_mention(token: &str, start: usize, sources: &Sources) -> Option<Comp
 /// the shorter path, then alphabetical. Hidden paths appear only when the
 /// query itself starts with `.`.
 fn rank_files(query: &str, files: &[String]) -> Vec<Candidate> {
-    let wanted = query.to_lowercase();
-    let show_hidden = query.starts_with('.');
+    // `@src\main.rs` on Windows names the same file as the `/` index entry.
+    let wanted = query.to_lowercase().replace('\\', "/");
+    let show_hidden = wanted.starts_with('.');
     let mut ranked: Vec<(u8, &String)> = Vec::new();
     for path in files {
         if !show_hidden && path.split('/').any(|segment| segment.starts_with('.')) {
@@ -377,16 +382,16 @@ fn rank_files(query: &str, files: &[String]) -> Vec<Candidate> {
 
 /// The final path segment, without a directory's trailing `/`.
 fn basename(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(path)
 }
 
 /// The path's directory, empty for top-level entries.
 fn parent(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit_once('/')
+    path.trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])
         .map(|(directory, _)| directory)
         .unwrap_or("")
 }
@@ -634,10 +639,13 @@ fn complete_path(
     sources: &Sources,
     mention: bool,
 ) -> Option<Completion> {
-    let (dir_part, file_part) = match token.rfind('/') {
+    let (dir_part, file_part) = match token.rfind(['/', '\\']) {
         Some(index) => (&token[..=index], &token[index + 1..]),
         None => ("", token),
     };
+    // Keep the separator the user typed so `src\ma` completes as `src\main.rs`
+    // and `/` stays `/`.
+    let separator = if dir_part.ends_with('\\') { '\\' } else { '/' };
     let directory = resolve_dir(dir_part, sources, mention)?;
     let show_hidden = file_part.starts_with('.');
 
@@ -672,7 +680,12 @@ fn complete_path(
     let candidates = entries
         .into_iter()
         .map(|(is_dir, name)| {
-            let suffix = if is_dir { "/" } else { "" };
+            let suffix = if is_dir { separator } else { ' ' };
+            let suffix = if is_dir {
+                suffix.to_string()
+            } else {
+                String::new()
+            };
             Candidate {
                 value: format!("{dir_part}{name}{suffix}"),
                 label: format!("{name}{suffix}"),
@@ -693,10 +706,14 @@ fn resolve_dir(dir_part: &str, sources: &Sources, mention: bool) -> Option<PathB
         return Some(sources.cwd.clone());
     }
     if !mention {
-        if dir_part == "~/" || dir_part.starts_with("~/") {
+        if dir_part == "~/"
+            || dir_part.starts_with("~/")
+            || dir_part == "~\\"
+            || dir_part.starts_with("~\\")
+        {
             return Some(sources.home.as_ref()?.join(&dir_part[2..]));
         }
-        if Path::new(dir_part).is_absolute() {
+        if Path::new(dir_part).is_absolute() || Path::new(dir_part).has_root() {
             return Some(PathBuf::from(dir_part));
         }
     }

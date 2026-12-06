@@ -193,6 +193,12 @@ fn strip_line_range(path: &str) -> &str {
     let Some((file, range)) = path.rsplit_once(':') else {
         return path;
     };
+    // `C:10` is a drive-relative path, not a line range. A drive colon is
+    // followed by a separator in an absolute path, but not in this form.
+    #[cfg(windows)]
+    if file.len() == 1 && file.as_bytes()[0].is_ascii_alphabetic() {
+        return path;
+    }
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let is_range = match range.split_once('-') {
         Some((start, end)) => digits(start) && digits(end),
@@ -339,9 +345,19 @@ fn relative(path: &str, cwd: &Path) -> String {
         cwd.join(path)
     };
     let normalized = crate::tools::normalize(&joined);
-    match normalized.strip_prefix(cwd) {
+    let relative = match normalized.strip_prefix(cwd) {
         Ok(rel) => rel.to_string_lossy().to_string(),
         Err(_) => normalized.to_string_lossy().to_string(),
+    };
+    // Permission globs are written with `/`; `\` is a separator only on
+    // Windows, so normalize there for matching and display.
+    #[cfg(windows)]
+    {
+        relative.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        relative
     }
 }
 
@@ -480,6 +496,9 @@ impl Policy {
             let glob = |pattern: &str, field: &str| {
                 GlobBuilder::new(pattern)
                     .literal_separator(true)
+                    // Windows paths are case-insensitive; a permission glob
+                    // must not be bypassed by changing a letter's case.
+                    .case_insensitive(cfg!(windows))
                     .build()
                     .map(|glob| glob.compile_matcher())
                     .map_err(|error| {
@@ -960,7 +979,7 @@ pub fn preview(tool: &str, args: &Value, cwd: &Path, max_lines: usize) -> Option
         ),
         "write" => {
             let path = str_arg("path")?;
-            let full = if Path::new(path).is_absolute() {
+            let full = if Path::new(path).is_absolute() || Path::new(path).has_root() {
                 Path::new(path).to_path_buf()
             } else {
                 cwd.join(path)
@@ -1284,6 +1303,18 @@ mod tests {
                 other => panic!("{call:?}: {other:?}"),
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_colon_is_not_a_line_range() {
+        assert_eq!(strip_line_range("c:10"), "c:10", "drive-relative path");
+        assert_eq!(strip_line_range(r"c:\src\a.rs:10"), r"c:\src\a.rs");
+        assert_eq!(strip_line_range(r"c:\src\a.rs:10-20"), r"c:\src\a.rs");
+        assert_eq!(
+            strip_line_range(r"\\server\share\a.rs:10-20"),
+            r"\\server\share\a.rs"
+        );
     }
 
     #[test]

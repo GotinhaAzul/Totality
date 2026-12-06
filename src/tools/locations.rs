@@ -101,7 +101,7 @@ pub fn find(output: &str, cwd: &Path) -> Vec<Location> {
 /// `raw` as a path relative to `cwd`, when it names an existing project file.
 fn project_relative(raw: &str, cwd: &Path) -> Option<String> {
     let path = Path::new(raw);
-    let absolute = if path.is_absolute() {
+    let absolute = if path.is_absolute() || path.has_root() {
         path.to_path_buf()
     } else {
         cwd.join(path)

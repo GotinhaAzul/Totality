@@ -1627,7 +1627,7 @@ fn worktree_remove(ctx: &ToolContext, args: &Value) -> ToolResult {
             "worktree remove needs path; list them with {\"action\":\"worktree\",\"op\":\"list\"}",
         );
     };
-    let path = if Path::new(&raw).is_absolute() {
+    let path = if Path::new(&raw).is_absolute() || Path::new(&raw).has_root() {
         PathBuf::from(&raw)
     } else {
         ctx.cwd.join(&raw)
@@ -1797,8 +1797,24 @@ const REWRITERS: &[&str] = &["git-filter-repo", "git-filter-branch", "bfg"];
 const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "exec", "command", "nice", "nohup", "time", "xargs", "uvx", "pipx",
 ];
-/// Programs whose `-c` argument is a script to run.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+/// Programs whose `-c` argument is a script to run. Windows launchers count
+/// too: `cmd /c "git reset --hard"` must not hide a destructive command.
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "fish",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
 
 /// Index of the word that runs as the command: `VAR=value` assignments,
 /// wrappers, and their flags (`env -i`, `pipx run`, `uvx --from x`) come
@@ -1806,7 +1822,7 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fi
 fn command_index(tokens: &[String]) -> usize {
     let mut index = 0;
     while let Some(word) = tokens.get(index) {
-        let base = word.rsplit('/').next().unwrap_or(word);
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
         let is_assignment = word.contains('=') && !word.starts_with('-');
         if is_assignment || WRAPPERS.contains(&base) || word.starts_with('-') || word == "run" {
             index += 1;
@@ -1823,7 +1839,7 @@ fn command_index(tokens: &[String]) -> usize {
 fn shell_script(tokens: &[String]) -> Option<String> {
     let start = command_index(tokens);
     let program = tokens.get(start)?;
-    let base = program.rsplit('/').next().unwrap_or(program);
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     // `eval` runs its arguments as shell text, so a rewrite can hide there
     // without any `-c`.
     if base == "eval" {
@@ -1833,14 +1849,27 @@ fn shell_script(tokens: &[String]) -> Option<String> {
     if !SHELLS.contains(&base) {
         return None;
     }
+    let windows_launcher =
+        base.starts_with("cmd") || base.starts_with("powershell") || base.starts_with("pwsh");
     let mut words = tokens[start + 1..].iter();
     while let Some(word) = words.next() {
-        // `-c`, or a cluster such as `-lc` / `-ec`.
-        if word.starts_with('-') && !word.starts_with("--") && word[1..].contains('c') {
+        let windows_flag = windows_launcher
+            && (word.eq_ignore_ascii_case("/c")
+                || word.eq_ignore_ascii_case("/k")
+                || word.eq_ignore_ascii_case("-Command")
+                || word.eq_ignore_ascii_case("-c")
+                || word.eq_ignore_ascii_case("-File"));
+        // `-c`, or a cluster such as `-lc` / `-ec`. `-Command` and `/c` are
+        // the Windows launchers' forms.
+        let unix_flag = !windows_launcher
+            && word.starts_with('-')
+            && !word.starts_with("--")
+            && word[1..].contains('c');
+        if windows_flag || unix_flag {
             let script: Vec<&str> = words.map(String::as_str).collect();
             return (!script.is_empty()).then(|| script.join(" "));
         }
-        if !word.starts_with('-') {
+        if !word.starts_with('-') && !word.starts_with('/') {
             // A script file or an option argument before `-c`.
             return None;
         }
@@ -1855,7 +1884,7 @@ fn shell_script(tokens: &[String]) -> Option<String> {
 fn standalone_rewriter(tokens: &[String]) -> Option<&'static str> {
     let start = command_index(tokens);
     let program = tokens.get(start)?;
-    let base = program.rsplit('/').next().unwrap_or(program);
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let rest: Vec<&str> = tokens[start + 1..].iter().map(String::as_str).collect();
     if REWRITERS.contains(&base) || is_bfg_jar(base) {
         return Some("git-filter-repo / bfg");
@@ -1920,6 +1949,15 @@ mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
+    macro_rules! require_git {
+        () => {
+            if !crate::platform::testkit::git_available() {
+                eprintln!("SKIP: git is not installed");
+                return;
+            }
+        };
+    }
+
     fn repo(dir: &Path) {
         init_repo(dir);
     }
@@ -1953,6 +1991,7 @@ mod tests {
 
     #[test]
     fn working_state_writes_no_objects_for_untracked_files() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
@@ -1974,6 +2013,7 @@ mod tests {
 
     #[test]
     fn working_state_sees_a_working_tree_change() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
@@ -1991,6 +2031,7 @@ mod tests {
 
     #[test]
     fn working_state_is_scoped_to_the_working_directory() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let nested = dir.path().join("nested");
@@ -2016,6 +2057,9 @@ mod tests {
     fn destructive_commands_are_refused() {
         for command in [
             "git reset --hard HEAD~1",
+            r#"cmd /c "git reset --hard HEAD~1""#,
+            r#"powershell -NoProfile -Command "git clean -fd""#,
+            r#"C:\Program Files\Git\bin\bash.exe -c "git reset --hard""#,
             "cd x && git reset --hard",
             "git clean -fd",
             "git clean -xdf",
@@ -2187,6 +2231,7 @@ mod tests {
 
     #[test]
     fn commit_waits_for_approval_and_confirms_only_the_previewed_stage() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -2260,6 +2305,7 @@ mod tests {
 
     #[test]
     fn allow_commits_at_once_and_secrets_refuse() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let ctx = test_context(dir.path());
@@ -2305,6 +2351,7 @@ mod tests {
 
     #[test]
     fn stage_refuses_outside_paths_and_credential_files() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
@@ -2329,6 +2376,7 @@ mod tests {
 
     #[test]
     fn commit_commands_refuse_a_parent_repository() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("parent");
         let workspace = parent.join("ws");
@@ -2349,6 +2397,7 @@ mod tests {
 
     #[test]
     fn switching_with_dirty_files_needs_stash() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -2385,6 +2434,7 @@ mod tests {
 
     #[test]
     fn worktrees_add_and_remove_without_orphans() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
         std::fs::create_dir(&main).unwrap();
@@ -2430,6 +2480,7 @@ mod tests {
 
     #[test]
     fn read_only_sandbox_keeps_git_read_only() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         std::fs::write(dir.path().join("x.txt"), "x\n").unwrap();

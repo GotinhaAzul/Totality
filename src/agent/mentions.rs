@@ -93,7 +93,10 @@ pub fn parse_named(text: &str) -> Vec<String> {
                 break;
             }
         }
-        let path = path.trim_start_matches("./");
+        let path = path
+            .strip_prefix("./")
+            .or_else(|| path.strip_prefix(".\\"))
+            .unwrap_or(path);
         if path.is_empty()
             || path.starts_with('-')
             || path.starts_with('~')
@@ -110,7 +113,7 @@ pub fn parse_named(text: &str) -> Vec<String> {
 /// A word that could be a path: it has a directory separator, or a file
 /// name with an extension that is not just digits (`v1.2`, `3.14`).
 fn path_like(word: &str) -> bool {
-    if word.contains('/') {
+    if word.contains(['/', '\\']) {
         return word.chars().any(|c| c.is_ascii_alphabetic());
     }
     match word.rsplit_once('.') {
@@ -144,11 +147,12 @@ pub async fn resolve_with(
     let mut resolved = Resolved::default();
     let mut used = 0usize;
     for raw in parse(text) {
-        let candidate = if std::path::Path::new(&raw).is_absolute() {
-            std::path::PathBuf::from(&raw)
-        } else {
-            ctx.cwd.join(&raw)
-        };
+        let candidate =
+            if std::path::Path::new(&raw).is_absolute() || std::path::Path::new(&raw).has_root() {
+                std::path::PathBuf::from(&raw)
+            } else {
+                ctx.cwd.join(&raw)
+            };
         if !candidate.is_file() {
             continue;
         }

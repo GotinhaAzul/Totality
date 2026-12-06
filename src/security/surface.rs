@@ -109,8 +109,7 @@ impl SurfaceMap {
     pub fn open(engagement_dir: &Path) -> Result<Self> {
         let path = engagement_dir.join("surface.json");
         let assets = if path.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = crate::platform::fs::set_private_file(&path);
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
             let file: SurfaceFile = serde_json::from_str(&raw)
@@ -480,14 +479,13 @@ impl SurfaceMap {
     }
 
     fn save(&self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::platform::fs::create_private_dir(parent)?;
         }
         let raw = serde_json::to_string_pretty(&SurfaceFile {
             assets: self.assets.clone(),
@@ -495,8 +493,8 @@ impl SurfaceMap {
         .context("cannot serialize surface inventory")?;
         let temp = self.path.with_extension("json.tmp");
         std::fs::write(&temp, raw).with_context(|| format!("cannot write {}", temp.display()))?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&temp, &self.path)
+        crate::platform::fs::set_private_file(&temp)?;
+        crate::platform::fs::atomic_replace(&temp, &self.path)
             .with_context(|| format!("cannot replace {}", self.path.display()))?;
         Ok(())
     }

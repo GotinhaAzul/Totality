@@ -113,7 +113,7 @@ async fn ensure_endpoint(
         return Ok(());
     }
     tracing::info!(command = %command, "model endpoint is down; running model.start_command");
-    let mut process = tokio::process::Command::new("sh");
+    let mut process = crate::platform::shell::command().map_err(anyhow::Error::msg)?;
     process
         .arg("-c")
         .arg(command)
@@ -237,6 +237,19 @@ struct SessionSetup<'a> {
     window_notice: Option<String>,
 }
 
+/// A warning when a resumed session's recorded cwd cannot mean anything on
+/// this platform, so the user knows relative file paths will resolve from the
+/// current directory instead.
+fn foreign_cwd_warning(header_cwd: &str, current_cwd: &std::path::Path) -> Option<String> {
+    if !crate::paths::foreign_absolute(header_cwd) {
+        return None;
+    }
+    Some(format!(
+        "resumed session was recorded in {header_cwd}, an absolute path from another platform; this run resolves relative paths from {} and a rewind may not find the files it recorded",
+        current_cwd.display()
+    ))
+}
+
 /// Open the resume target or a new session, record this run's permissions,
 /// redaction mode, sandbox, and window facts, and return the shared sandbox.
 fn prepare_session(
@@ -273,13 +286,19 @@ fn prepare_session(
                     tracing::warn!("{warning}");
                     session.warnings.push(warning);
                 }
+                if let Some(warning) = foreign_cwd_warning(&header.cwd, &setup.paths.cwd) {
+                    tracing::warn!("{warning}");
+                    session.warnings.push(warning);
+                }
             }
             session
         }
         None => Session::create(
             setup.paths,
             SessionData {
-                cwd: setup.paths.cwd.display().to_string(),
+                cwd: crate::platform::fs::display_path(&setup.paths.cwd)
+                    .display()
+                    .to_string(),
                 endpoint: setup.config.model.endpoint.clone(),
                 model: setup.model.to_string(),
                 profile: setup.config.profile_name().to_string(),
@@ -2193,6 +2212,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_start_command_is_reported_without_the_retry_window() {
+        if !crate::platform::testkit::bash_available() {
+            eprintln!("SKIP: model.start_command runs through bash");
+            return;
+        }
         let mut config = Config::builtin();
         config.model.endpoint = unreachable_endpoint();
         config.model.model = "qwen3-coder".into();
@@ -2229,6 +2252,9 @@ mod tests {
 
     #[tokio::test]
     async fn start_command_does_not_hold_the_runtime_open() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         let mut config = Config::builtin();
@@ -2265,6 +2291,10 @@ mod tests {
 
     #[tokio::test]
     async fn background_start_failure_becomes_a_session_warning() {
+        if !crate::platform::testkit::bash_available() {
+            eprintln!("SKIP: model.start_command runs through bash");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         let mut config = Config::builtin();
@@ -2418,5 +2448,21 @@ mod tests {
             !with_schemas.contains("## Tool arguments"),
             "the request already carries the schemas; do not repeat them"
         );
+    }
+
+    #[test]
+    fn a_resumed_session_with_a_foreign_cwd_is_reported() {
+        let foreign = if cfg!(windows) {
+            "/home/me/repo"
+        } else {
+            r"C:\Users\me\repo"
+        };
+        let local = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let warning = foreign_cwd_warning(foreign, std::path::Path::new(local))
+            .expect("a foreign cwd needs a warning");
+        assert!(warning.contains(foreign), "{warning}");
+        assert!(warning.contains(local), "{warning}");
+        assert!(foreign_cwd_warning(local, std::path::Path::new(local)).is_none());
+        assert!(foreign_cwd_warning("", std::path::Path::new(local)).is_none());
     }
 }

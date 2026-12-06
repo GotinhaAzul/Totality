@@ -623,7 +623,9 @@ impl ToolApprover for AcpApprover {
             "rawInput": sanitize_value(args),
         });
         if let Some(raw) = args.get("path").and_then(Value::as_str) {
-            let path = if std::path::Path::new(raw).is_absolute() {
+            let path = if std::path::Path::new(raw).is_absolute()
+                || std::path::Path::new(raw).has_root()
+            {
                 PathBuf::from(raw)
             } else {
                 session.root.join(raw)

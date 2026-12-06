@@ -214,7 +214,9 @@ pub fn load_file(path: &Path) -> Result<WorkflowSpec, String> {
 /// rejected, so a workflow cannot pull arbitrary files into a prompt.
 fn read_prompt(base: &Path, reference: &str, what: &str) -> Result<String, String> {
     let relative = Path::new(reference);
-    if relative.is_absolute() {
+    // `has_root` catches `/etc/passwd` and `\Windows\...` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if relative.is_absolute() || relative.has_root() {
         return Err(format!(
             "{what} {reference:?} must be relative to the workflow file"
         ));
@@ -774,9 +776,16 @@ profile = "shell"
         let error = load_file(&workflows.join("escape.toml")).unwrap_err();
         assert!(error.contains("must not contain"), "{error}");
 
+        // `/etc/passwd` is not absolute on Windows; both spellings must be
+        // refused by the same rule.
+        let absolute = if cfg!(windows) {
+            "C:/Windows/win.ini"
+        } else {
+            "/etc/passwd"
+        };
         std::fs::write(
             workflows.join("absolute.toml"),
-            "name = \"absolute\"\nprompt = \"/etc/passwd\"\n",
+            format!("name = \"absolute\"\nprompt = \"{absolute}\"\n"),
         )
         .unwrap();
         let error = load_file(&workflows.join("absolute.toml")).unwrap_err();
