@@ -89,19 +89,18 @@ impl LockFile {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::platform::fs::create_private_dir(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
         let raw = toml::to_string_pretty(self).context("cannot serialize skills.lock")?;
         let tmp = path.with_extension("lock.tmp");
         std::fs::write(&tmp, raw).with_context(|| format!("cannot write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path)
+        crate::platform::fs::set_private_file(&tmp)
+            .with_context(|| format!("cannot protect {}", tmp.display()))?;
+        crate::platform::fs::atomic_replace(&tmp, path)
             .with_context(|| format!("cannot replace {}", path.display()))?;
         Ok(())
     }
@@ -861,17 +860,10 @@ fn materialize(
         updating,
         action,
     } = request;
-    std::fs::create_dir_all(&paths.config_dir)
+    crate::platform::fs::create_private_dir(&paths.config_dir)
         .with_context(|| format!("cannot create {}", paths.config_dir.display()))?;
-    std::fs::create_dir_all(paths.skills_dir())
+    crate::platform::fs::create_private_dir(&paths.skills_dir())
         .with_context(|| format!("cannot create {}", paths.skills_dir().display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [&paths.config_dir, &paths.skills_dir()] {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
-    }
     let target = install_target(paths, &skill.name)
         .ok_or_else(|| anyhow::anyhow!("invalid skill name {:?}", skill.name))?;
     if target.exists() && !updating && !force {
@@ -971,12 +963,8 @@ fn install_target(paths: &Paths, name: &str) -> Option<PathBuf> {
 
 fn move_to_trash(paths: &Paths, target: &Path, name: &str) -> Result<PathBuf> {
     let root = paths.skills_trash_dir();
-    std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-    }
+    crate::platform::fs::create_private_dir(&root)
+        .with_context(|| format!("cannot create {}", root.display()))?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     for attempt in 0..1000u32 {
         let suffix = if attempt == 0 {
@@ -1136,13 +1124,8 @@ struct Scratch {
 impl Scratch {
     fn new(paths: &Paths, label: &str) -> Result<Self> {
         let root = paths.config_dir.join("skills-staging");
-        std::fs::create_dir_all(&root)
+        crate::platform::fs::create_private_dir(&root)
             .with_context(|| format!("cannot create {}", root.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-        }
         let unique = format!(
             "{label}-{}-{}",
             std::process::id(),

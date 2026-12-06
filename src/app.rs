@@ -113,7 +113,7 @@ async fn ensure_endpoint(
         return Ok(());
     }
     tracing::info!(command = %command, "model endpoint is down; running model.start_command");
-    let mut process = tokio::process::Command::new("sh");
+    let mut process = crate::platform::shell::command().map_err(anyhow::Error::msg)?;
     process
         .arg("-c")
         .arg(command)

@@ -813,7 +813,7 @@ pub fn path_outside(raw: &str, cwd: &Path) -> bool {
     }
     let path = Path::new(raw);
     if path.is_absolute() {
-        return !path.starts_with(cwd);
+        return !crate::platform::fs::contains(cwd, path);
     }
     raw.split(['/', '\\']).any(|segment| segment == "..")
 }

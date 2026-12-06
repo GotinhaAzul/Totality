@@ -321,6 +321,7 @@ fn synthetic_continuation_prompts_are_not_rewind_turns() {
     assert_eq!(session.tree.get(&real).unwrap().id, real);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_multi_file_rewind_rolls_back_earlier_files() {
     use std::os::unix::fs::PermissionsExt;

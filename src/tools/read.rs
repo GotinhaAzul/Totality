@@ -152,6 +152,11 @@ fn parse_entry(entry: &str) -> (String, Option<u64>, Option<u64>) {
         && !path.is_empty()
         && !range.is_empty()
     {
+        // `C:10` is a drive-relative path, not a range on drive `C`.
+        #[cfg(windows)]
+        if path.len() == 1 && path.as_bytes()[0].is_ascii_alphabetic() {
+            return (entry.to_string(), None, None);
+        }
         let (start, end) = match range.split_once('-') {
             Some((start, end)) => (start, Some(end)),
             None => (range, None),
@@ -567,6 +572,20 @@ mod tests {
     use super::*;
     use crate::tools::write::test_context;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_colon_is_not_a_line_range() {
+        assert_eq!(
+            parse_entry(r"c:\a.rs:10"),
+            (r"c:\a.rs".into(), Some(10), None)
+        );
+        assert_eq!(
+            parse_entry(r"\\server\share\a.rs:10-20"),
+            (r"\\server\share\a.rs".into(), Some(10), Some(20))
+        );
+        assert_eq!(parse_entry("c:10"), ("c:10".into(), None, None));
+    }
 
     #[tokio::test]
     async fn explicit_end_is_not_clipped_to_the_default_page() {

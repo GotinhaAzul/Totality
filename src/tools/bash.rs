@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -54,7 +52,7 @@ pub(crate) fn shell_command(
     if let Some(sandbox) = sandbox {
         return sandbox.wrap(command, cwd);
     }
-    let mut cmd = crate::tools::procenv::command("bash");
+    let mut cmd = crate::platform::shell::command()?;
     cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -67,6 +65,9 @@ pub(crate) fn shell_command(
 /// Error returned when the sandbox cannot build a command. Fail closed: the
 /// model gets an actionable message instead of an unsandboxed run.
 pub(crate) fn sandbox_error(message: &str) -> ToolResult {
+    if message.starts_with(crate::platform::SHELL_REQUIRED) {
+        return ToolResult::err(crate::platform::SHELL_REQUIRED, message.to_string());
+    }
     let hint = if message.contains("--no-sandbox") {
         String::new()
     } else {
@@ -77,11 +78,8 @@ pub(crate) fn sandbox_error(message: &str) -> ToolResult {
 
 /// Signal a process group. Guarded so a missing pid can never hit our own
 /// process group (`killpg(0, ...)` would do exactly that).
-pub(crate) fn kill_group(pid: u32, signal: Signal) {
-    if pid <= 1 {
-        return;
-    }
-    let _ = killpg(Pid::from_raw(pid as i32), signal);
+pub(crate) fn kill_group(pid: u32, signal: crate::platform::process::Signal) {
+    crate::platform::process::kill_group(pid, signal);
 }
 
 /// SIGTERM the child's process group, wait up to two seconds, then SIGKILL.
@@ -94,13 +92,13 @@ pub(crate) async fn terminate_group(
 ) -> Option<std::process::ExitStatus> {
     let pid = child.id();
     if let Some(pid) = pid {
-        kill_group(pid, Signal::SIGTERM);
+        kill_group(pid, crate::platform::process::Signal::Term);
     }
     let status = match tokio::time::timeout(TERM_GRACE, child.wait()).await {
         Ok(result) => result.ok(),
         Err(_) => {
             if let Some(pid) = pid {
-                kill_group(pid, Signal::SIGKILL);
+                kill_group(pid, crate::platform::process::Signal::Kill);
             }
             let _ = child.start_kill();
             match tokio::time::timeout(TERM_GRACE, child.wait()).await {
@@ -110,7 +108,7 @@ pub(crate) async fn terminate_group(
         }
     };
     if let Some(pid) = pid {
-        kill_group(pid, Signal::SIGKILL);
+        kill_group(pid, crate::platform::process::Signal::Kill);
     }
     status
 }

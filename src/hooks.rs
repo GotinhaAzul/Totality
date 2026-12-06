@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::config::{HookConfig, HookEvent, HookOnError, HooksConfig};
 use crate::session::{ArtifactStore, CustomData, EntryKind};
@@ -403,14 +402,15 @@ async fn run_one(
         }
     };
 
-    let mut command = Command::new(&hook.command[0]);
+    let mut command = crate::platform::program::tokio_command(&hook.command[0], &hook.command[1..]);
     command
-        .args(&hook.command[1..])
         .current_dir(env.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A hook timeout must not leave the hook's children running.
+    crate::platform::process::own_group(&mut command);
     let run = async move {
         let mut child = command.spawn()?;
         if let Some(mut stdin) = child.stdin.take() {

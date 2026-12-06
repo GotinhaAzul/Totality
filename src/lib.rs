@@ -23,6 +23,7 @@ pub mod json_store;
 pub mod mcp;
 pub mod media;
 pub mod paths;
+pub mod platform;
 pub mod policy;
 pub mod provenance;
 pub mod provider;

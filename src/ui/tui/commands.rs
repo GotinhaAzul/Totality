@@ -1888,11 +1888,11 @@ impl App {
                 if let Some((name, markdown)) = rendered {
                     let path = paths.engagement_dir(&name).join("report.md");
                     let result = (|| -> std::io::Result<()> {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+                        crate::platform::fs::create_private_dir(
+                            path.parent().unwrap_or(Path::new(".")),
+                        )?;
                         std::fs::write(&path, markdown)?;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                        crate::platform::fs::set_private_file(&path)?;
                         Ok(())
                     })();
                     match result {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::LspGate;
@@ -177,14 +177,15 @@ impl LspService {
         key: &str,
         init_timeout: Duration,
     ) -> Result<Arc<AsyncMutex<LspClient>>, ToolResult> {
-        let mut command = Command::new(binary);
+        let mut command =
+            crate::platform::program::tokio_command(binary, spec.args.iter().cloned());
         command
-            .args(spec.args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        crate::platform::process::own_group(&mut command);
         let mut child = command.spawn().map_err(|error| {
             ToolResult::err(
                 "LSP_UNAVAILABLE",
@@ -1104,21 +1105,7 @@ fn find_binary(name: &str) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::platform::fs::is_executable(path)
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
@@ -1129,55 +1116,16 @@ fn is_binary(bytes: &[u8]) -> bool {
 // URIs and positions
 // ---------------------------------------------------------------------------
 
+/// `file:///C:/...` on Windows, `file:///tmp/...` on Unix, with percent
+/// encoding and UNC handled by the `url` crate.
 fn file_url(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let mut out = String::from("file://");
-    if !text.starts_with('/') {
-        out.push('/');
-    }
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
+    url::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(percent_decode(rest)))
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            out.push(high * 16 + low);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    url::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 fn locate_symbol(text: &str, symbol: &str) -> Option<(u64, u64)> {
@@ -2039,8 +1987,6 @@ mod tests {
     }
 
     fn fake_language_server(dir: &std::path::Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = dir.join("fake-lsp");
         std::fs::write(
             &script,
@@ -2088,8 +2034,7 @@ done
 "#,
         )
         .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            .expect("executable");
+        crate::platform::fs::set_file_mode(&script, 0o700).expect("executable");
         script
     }
 

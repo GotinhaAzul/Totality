@@ -1,7 +1,6 @@
 //! `write` tool.
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, PoisonError};
@@ -198,7 +197,19 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
         }
         None => String::new(),
     };
-    let content = formatted.content.as_str();
+    // A whole-file write follows the file's existing newline convention; a
+    // Windows checkout with `core.autocrlf=true` must not silently turn CRLF
+    // into LF. Formatters emit LF, so convert after formatting, not before the
+    // diff shown to the model.
+    let final_content = if existed {
+        match dominant_newline(&path) {
+            Some(Newline::Crlf) => convert_newlines(&formatted.content, Newline::Crlf),
+            _ => formatted.content.clone(),
+        }
+    } else {
+        formatted.content.clone()
+    };
+    let content = final_content.as_str();
     let bytes = crate::tools::encoding::encode(content, target_encoding).ok_or_else(|| {
         ToolResult::err(
             "ENCODING",
@@ -338,10 +349,41 @@ pub(crate) fn lock_reads(ctx: &ToolContext) -> MutexGuard<'_, ReadTracker> {
 }
 
 /// Existing permission bits for `path`, or `0o600` when they cannot be read.
+/// Windows has no mode bits; the value is ignored by the write path there.
 pub(crate) fn file_mode(path: &Path) -> u32 {
-    std::fs::metadata(path)
-        .map(|meta| meta.permissions().mode() & 0o7777)
-        .unwrap_or(0o600)
+    crate::platform::fs::file_mode(path).unwrap_or(0o600)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Newline {
+    Lf,
+    Crlf,
+}
+
+/// The file's dominant newline, from its decoded text so UTF-16 is covered.
+fn dominant_newline(path: &Path) -> Option<Newline> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = match crate::tools::encoding::decode(&bytes) {
+        crate::tools::encoding::Decoded::Text { text, .. } => text,
+        crate::tools::encoding::Decoded::Binary => return None,
+    };
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count().saturating_sub(crlf);
+    if crlf > lf {
+        Some(Newline::Crlf)
+    } else if lf > 0 {
+        Some(Newline::Lf)
+    } else {
+        None
+    }
+}
+
+fn convert_newlines(text: &str, newline: Newline) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    match newline {
+        Newline::Lf => normalized,
+        Newline::Crlf => normalized.replace('\n', "\r\n"),
+    }
 }
 
 /// The process umask, captured once.
@@ -350,16 +392,19 @@ pub(crate) fn file_mode(path: &Path) -> u32 {
 /// stays correct in a multi-threaded process. Other Unix hosts (macOS) have no
 /// such file, so `main` calls [`capture_process_umask`] before the async
 /// runtime starts worker threads; the first caller captures it otherwise.
+#[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
     *PROCESS_UMASK.get_or_init(|| read_umask().unwrap_or(0o022))
 }
 
+#[cfg(unix)]
 static PROCESS_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 /// Capture the umask before worker threads exist. On macOS `umask` is the only
 /// way to read it, and calling it after threads start would briefly change a
 /// process-wide value another thread may be using to create a file.
 pub fn capture_process_umask() {
+    #[cfg(unix)]
     let _ = PROCESS_UMASK.set(read_umask().unwrap_or(0o022));
 }
 
@@ -375,7 +420,7 @@ fn read_umask() -> Option<u32> {
         })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn read_umask() -> Option<u32> {
     // SAFETY: `umask` is process-global. The old value is restored in the next
     // statement, and `main` captures this before worker threads exist.
@@ -386,9 +431,17 @@ fn read_umask() -> Option<u32> {
 
 /// Mode for a newly created file: what `std::fs::write` and an editor get,
 /// `0o666` minus the umask. A private 0600 file breaks web roots, shared
-/// checkouts, and `docker build`, and git does not record it.
+/// checkouts, and `docker build`, and git does not record it. Windows has no
+/// equivalent; the file inherits its parent's DACL.
 pub(crate) fn new_file_mode() -> u32 {
-    0o666 & !process_umask()
+    #[cfg(unix)]
+    {
+        0o666 & !process_umask()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
 /// Replace `path` atomically: write a sibling temp file, fsync, then rename.
@@ -422,15 +475,16 @@ pub(crate) fn atomic_restore(path: &Path, bytes: &[u8], mode: u32) -> std::io::R
     ));
 
     let outcome = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The temporary starts private on Unix. On Windows it inherits the
+        // parent's DACL, which is what a workspace file should have.
+        crate::platform::fs::apply_private_mode(&mut options);
+        let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        std::fs::rename(&temp, path)
+        crate::platform::fs::set_file_mode(&temp, mode)?;
+        crate::platform::fs::atomic_replace(&temp, path)
     })();
 
     if outcome.is_err() {
@@ -534,28 +588,50 @@ mod tests {
 
         let written = std::fs::read_to_string(dir.path().join("fresh/nested/a.txt")).unwrap();
         assert_eq!(written, "one\ntwo\n");
-        let mode = std::fs::metadata(dir.path().join("fresh/nested/a.txt"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        // New files follow the process umask, like `std::fs::write`; a normal
-        // umask leaves them group-readable, and a restrictive one (077) makes
-        // them private. They are never unconditionally private.
-        assert_eq!(mode, new_file_mode());
-        let dir_mode = std::fs::metadata(dir.path().join("fresh"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o777 & !process_umask(), "directory umask");
-        assert!(mode & 0o400 != 0, "the owner can read a new file: {mode:o}");
-        if process_umask() & 0o040 == 0 {
-            assert!(
-                mode & 0o040 != 0,
-                "the group can read a new file when the umask allows it: {mode:o}"
-            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("fresh/nested/a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            // New files follow the process umask, like `std::fs::write`; a
+            // normal umask leaves them group-readable, and a restrictive one
+            // (077) makes them private. They are never unconditionally private.
+            assert_eq!(mode, new_file_mode());
+            let dir_mode = std::fs::metadata(dir.path().join("fresh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o777 & !process_umask(), "directory umask");
+            assert!(mode & 0o400 != 0, "the owner can read a new file: {mode:o}");
+            if process_umask() & 0o040 == 0 {
+                assert!(
+                    mode & 0o040 != 0,
+                    "the group can read a new file when the umask allows it: {mode:o}"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn write_preserves_an_existing_crlf_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"one\r\ntwo\r\n").unwrap();
+        let ctx = test_context(dir.path());
+        let read = ReadTool.call(&ctx, json!({"path": "a.txt"})).await;
+        assert!(!read.is_error, "{}", read.content);
+        // The model writes LF text; the file's CRLF convention survives.
+        let written = WriteTool
+            .call(&ctx, json!({"path": "a.txt", "content": "three\nfour\n"}))
+            .await;
+        assert!(!written.is_error, "{}", written.content);
+        assert_eq!(
+            std::fs::read(dir.path().join("a.txt")).unwrap(),
+            b"three\r\nfour\r\n"
+        );
     }
 
     #[tokio::test]

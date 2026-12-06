@@ -79,13 +79,11 @@ impl ArtifactStore {
         root: Option<PathBuf>,
         redact: bool,
     ) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
         let session_id = session_id.into();
         let mut next = 0u64;
         let mut next_image = 0u64;
         if let Some(root) = &root {
-            std::fs::create_dir_all(root)?;
-            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+            crate::platform::fs::create_private_dir(root)?;
             if let Ok(entries) = std::fs::read_dir(root) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
@@ -201,14 +199,12 @@ impl ArtifactStore {
         match &self.root {
             Some(root) => {
                 use std::io::Write;
-                use std::os::unix::fs::PermissionsExt;
                 let path = root.join(format!("{id}.txt"));
                 let tmp = root.join(format!(".{id}.tmp"));
-                let mut file = std::fs::File::create(&tmp)?;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                let mut file = crate::platform::fs::create_private_file(&tmp)?;
                 file.write_all(content.as_bytes())?;
                 file.sync_all()?;
-                std::fs::rename(&tmp, &path)?;
+                crate::platform::fs::atomic_replace(&tmp, &path)?;
             }
             None => {
                 self.memory
@@ -228,13 +224,11 @@ impl ArtifactStore {
         validate_image_id(&id).map_err(io::Error::other)?;
         if let Some(root) = &self.root {
             use std::io::Write;
-            use std::os::unix::fs::PermissionsExt;
             let tmp = root.join(format!(".{id}.tmp"));
-            let mut file = std::fs::File::create(&tmp)?;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            let mut file = crate::platform::fs::create_private_file(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            std::fs::rename(&tmp, root.join(&id))?;
+            crate::platform::fs::atomic_replace(&tmp, &root.join(&id))?;
         }
         self.images
             .lock()
@@ -556,6 +550,7 @@ mod tests {
         assert_eq!(reopened.write("three").unwrap().id, "out-3");
     }
 
+    #[cfg(unix)]
     #[test]
     fn disk_artifacts_are_private() {
         let dir = tempfile::tempdir().unwrap();

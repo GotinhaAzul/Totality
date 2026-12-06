@@ -62,22 +62,21 @@ impl SessionStore {
     }
 
     pub fn create(path: &Path) -> Result<Self, StoreError> {
-        use std::os::unix::fs::PermissionsExt;
         let io_err = |source| StoreError::Io {
             path: path.to_path_buf(),
             source,
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::platform::fs::create_private_dir(parent).map_err(io_err)?;
         }
         let (lock_path, lock) = Self::lock(path)?;
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .map_err(io_err)?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        crate::platform::fs::apply_private_mode(&mut options);
+        let file = options.open(path).map_err(io_err)?;
+        let _ = crate::platform::fs::set_private_file(path);
         Ok(Self {
             path: path.to_path_buf(),
             file,

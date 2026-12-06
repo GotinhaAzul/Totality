@@ -6954,6 +6954,7 @@ async fn harness_settle_checks_fire_tool_hooks() {
     assert_eq!(hook_invocations(&harness.session, "post_tool").len(), 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hook_context_does_not_push_a_sized_read_into_the_blind_cut() {
     use std::os::unix::fs::PermissionsExt;

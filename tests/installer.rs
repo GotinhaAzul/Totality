@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! The installer's offline happy path and checksum-mismatch refusal.
 //!
 //! Each test builds a fake release tarball, points `install.sh` at the local

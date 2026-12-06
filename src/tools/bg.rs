@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use crate::platform::process::Signal;
 use crate::text::one_line;
 use crate::tools::bash::{kill_group, sandbox_error, shell_command, terminate_group};
 use crate::tools::{
@@ -214,14 +214,14 @@ impl BgRegistry {
         let drained: Vec<BgProcess> = self.processes.drain().map(|(_, process)| process).collect();
         for process in &drained {
             if !process.exited {
-                kill_group(process.pid, Signal::SIGTERM);
+                kill_group(process.pid, Signal::Term);
             }
         }
         let deadline = Instant::now() + TERM_GRACE;
         for mut process in drained {
             if process.exited {
                 // Descendants may still be alive in the process group.
-                kill_group(process.pid, Signal::SIGKILL);
+                kill_group(process.pid, Signal::Kill);
                 continue;
             }
             loop {
@@ -244,12 +244,12 @@ impl BgRegistry {
                 }
             }
             if !process.exited {
-                kill_group(process.pid, Signal::SIGKILL);
+                kill_group(process.pid, Signal::Kill);
                 let _ = process.child.start_kill();
                 let _ = tokio::time::timeout(TERM_GRACE, process.child.wait()).await;
             }
             // Clean up any descendants that outlived the leader.
-            kill_group(process.pid, Signal::SIGKILL);
+            kill_group(process.pid, Signal::Kill);
         }
         exits
     }
@@ -604,12 +604,12 @@ impl BgTool {
 
         let was_exited = process.exited;
         let exit_code = if was_exited {
-            kill_group(process.pid, Signal::SIGKILL);
+            kill_group(process.pid, Signal::Kill);
             process.exit_code
         } else {
             let status = terminate_group(&mut process.child).await;
             let code = status.and_then(|status| status.code());
-            kill_group(process.pid, Signal::SIGKILL);
+            kill_group(process.pid, Signal::Kill);
             code
         };
 
@@ -825,25 +825,21 @@ where
 }
 
 fn log_dir(ctx: &ToolContext) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let directory = match ctx.artifacts.root() {
         Some(root) => root.to_path_buf(),
         None => {
             std::env::temp_dir().join(format!("tot-bg-{}", sanitize(ctx.artifacts.session_id())))
         }
     };
-    std::fs::create_dir_all(&directory)?;
-    let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    crate::platform::fs::create_private_dir(&directory)?;
     Ok(directory)
 }
 
 fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    crate::platform::fs::apply_private_mode(&mut options);
+    options.open(path)
 }
 
 fn sanitize(value: &str) -> String {
@@ -1037,7 +1033,7 @@ mod tests {
         let old = std::mem::take(&mut *ctx.services.bg.lock().unwrap());
         let mut old = old;
         for process in old.processes.values_mut() {
-            kill_group(process.pid, Signal::SIGKILL);
+            kill_group(process.pid, Signal::Kill);
             let _ = process.child.start_kill();
         }
         drop(old);

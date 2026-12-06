@@ -93,31 +93,25 @@ pub fn check_bind(address: SocketAddr, allow_non_loopback: bool) -> Result<Optio
 
 /// A fresh 256-bit token, hex encoded.
 fn generate_token() -> Result<String> {
-    use std::io::Read;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .context("cannot read /dev/urandom for the server token")?;
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("cannot generate the server token: {error}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Write the token to `path`, created with mode 0600. A stale regular file
-/// is replaced; a symlink or anything else at the path is refused.
+/// Write the token to `path`, created private (`0600` on Unix, a
+/// current-user-only DACL on Windows). A stale regular file is replaced; a
+/// symlink or anything else at the path is refused.
 fn write_token_file(path: &Path, token: &str) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        crate::platform::fs::create_private_dir(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
             std::fs::remove_file(path)
                 .with_context(|| format!("cannot replace {}", path.display()))?;
         }
@@ -127,11 +121,7 @@ fn write_token_file(path: &Path, token: &str) -> Result<()> {
         ),
         Err(_) => {}
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut file = crate::platform::fs::create_private_file(path)
         .with_context(|| format!("cannot create token file {}", path.display()))?;
     file.write_all(token.as_bytes())
         .and_then(|()| file.sync_all())
@@ -246,19 +236,7 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
 }
 
 async fn stop_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = match signal(SignalKind::terminate()) {
-        Ok(term) => term,
-        Err(error) => {
-            tracing::warn!(%error, "cannot listen for SIGTERM");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
-        }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
+    crate::platform::signal::shutdown().await
 }
 
 #[cfg(test)]
@@ -284,6 +262,7 @@ mod tests {
         assert!(parse_bind("example.com:80").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_token_file_is_private_and_replaces_only_regular_files() {
         use std::os::unix::fs::PermissionsExt;

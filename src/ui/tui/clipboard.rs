@@ -127,6 +127,19 @@ impl App {
                 return;
             }
         };
+        // conhost ignores OSC 52; the Win32 clipboard is the direct path
+        // there. Other terminals keep the escape sequence, which also works
+        // through SSH and tmux.
+        if crate::platform::console::set_clipboard(&text) {
+            self.set_notice(
+                format!(
+                    "copied {what} ({} chars) to the clipboard",
+                    text.chars().count()
+                ),
+                Role::Success,
+            );
+            return;
+        }
         let mut out = std::io::stdout();
         let written = std::io::Write::write_all(&mut out, osc52(&text).as_bytes())
             .and_then(|()| std::io::Write::flush(&mut out));

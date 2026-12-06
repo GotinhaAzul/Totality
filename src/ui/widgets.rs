@@ -113,15 +113,20 @@ pub fn format_tokens(value: u32) -> String {
     }
 }
 
-/// Replace the home directory with `~`.
+/// Replace the home directory with `~`. Windows has no `HOME`; use
+/// `USERPROFILE`/`dirs::home_dir` and compare `\` and `/` alike.
 pub fn display_cwd(cwd: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = crate::platform::fs::home_dir() else {
         return cwd.to_string();
     };
-    let home = home.to_string_lossy().trim_end_matches('/').to_string();
+    let home = home.to_string_lossy().replace('\\', "/");
+    let home = home.trim_end_matches('/');
+    let cwd = cwd.replace('\\', "/");
     if home.is_empty() {
-        return cwd.to_string();
+        return cwd;
     }
+    #[cfg(windows)]
+    let (home, cwd) = (home.to_lowercase(), cwd.to_lowercase());
     if cwd == home {
         return "~".to_string();
     }

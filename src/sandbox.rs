@@ -20,6 +20,7 @@
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -190,6 +191,7 @@ impl Sandbox {
             .stderr(Stdio::piped());
         // bwrap's `--new-session` detaches the shell; bwrap itself only needs
         // its own group so a timeout can signal the whole tree.
+        #[cfg(target_os = "linux")]
         cmd.as_std_mut().process_group(0);
 
         // `--seccomp` needs an fd number that survives the exec of bwrap.
@@ -275,7 +277,7 @@ impl Sandbox {
             Ok(resolved) => resolved,
             Err(_) => return Ok(cwd.to_path_buf()),
         };
-        if !resolved.starts_with(&self.workspace) {
+        if !crate::platform::fs::contains(&self.workspace, &resolved) {
             return Err(format!(
                 "sandbox cwd {} is outside the workspace {}; use a cwd inside the workspace",
                 resolved.display(),
@@ -309,7 +311,11 @@ fn no_backend_error() -> String {
     {
         "sandbox requested but no backend is available on Linux: install bubblewrap (bwrap) or enable Landlock; rerun with --no-sandbox to run unsandboxed".to_string()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        "sandbox requested but no Windows AppContainer backend is available in this build; rerun with --no-sandbox to run unsandboxed".to_string()
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     {
         "sandbox requested but the OS sandbox is only available on Linux (bubblewrap or Landlock); macOS and other Unix hosts must rerun with --no-sandbox to run unsandboxed".to_string()
     }

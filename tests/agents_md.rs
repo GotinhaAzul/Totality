@@ -189,6 +189,7 @@ fn context_show_truncates_at_the_total_cap_deterministically_with_a_warning() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn context_show_refuses_a_symlink_outside_the_repository() {
     let env = env();

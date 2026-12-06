@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -77,9 +77,8 @@ enum Outcome {
 /// Run one external command. On timeout or cancellation the process group is
 /// terminated (SIGTERM, then SIGKILL after two seconds).
 pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOutput, RunError> {
-    let mut command = Command::new(&call.program);
+    let mut command = crate::platform::program::tokio_command(&call.program, &call.args);
     command
-        .args(&call.args)
         .current_dir(&call.cwd)
         .envs(&call.env)
         .stdin(Stdio::piped())
@@ -87,8 +86,7 @@ pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOut
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // A dedicated process group lets a timeout kill the command's children too.
-    #[cfg(unix)]
-    command.process_group(0);
+    crate::platform::process::own_group(&mut command);
 
     let mut attempts = 0;
     let mut child = loop {
@@ -194,31 +192,23 @@ pub async fn run(call: PreparedCall, cancel: CancellationToken) -> Result<RunOut
     Ok(output)
 }
 
-/// SIGTERM the group, wait up to two seconds, then SIGKILL.
+/// SIGTERM the group, wait up to two seconds, then SIGKILL (Windows:
+/// `taskkill /T /F`).
 async fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{Signal, killpg};
-        use nix::unistd::Pid;
-
-        if let Some(pid) = child.id()
-            && pid <= i32::MAX as u32
-        {
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
-        }
-        if tokio::time::timeout(PIPE_GRACE, child.wait()).await.is_ok() {
-            return;
-        }
-        if let Some(pid) = child.id()
-            && pid <= i32::MAX as u32
-        {
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
-        }
+    let pid = child.id();
+    if let Some(pid) = pid {
+        crate::platform::process::kill_group(pid, crate::platform::process::Signal::Term);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = child.start_kill();
+    if tokio::time::timeout(PIPE_GRACE, child.wait()).await.is_ok() {
+        if let Some(pid) = pid {
+            crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
+        }
+        return;
     }
+    if let Some(pid) = pid {
+        crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
+    }
+    let _ = child.start_kill();
 }
 
 /// Read at most `cap` bytes, then keep draining so the writer cannot block.

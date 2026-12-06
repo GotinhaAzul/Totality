@@ -346,17 +346,24 @@ impl Server {
         self.stdout.lock().unwrap().clone()
     }
 
-    /// SIGTERM, then wait for a clean exit.
+    /// SIGTERM (Unix) or a console terminate (Windows), then wait for exit.
     async fn terminate(&mut self) -> std::process::ExitStatus {
-        let pid = self.child.id().expect("server pid") as i32;
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .unwrap();
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().expect("server pid") as i32;
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.start_kill();
+        }
         let status = tokio::time::timeout(TIMEOUT, self.child.wait())
             .await
-            .expect("tot serve did not stop on SIGTERM")
+            .expect("tot serve did not stop")
             .unwrap();
         // Let the capture tasks drain the pipes.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -486,12 +493,29 @@ async fn a_script_creates_a_session_streams_a_turn_and_cancels_it() {
     let env = env();
     let mut server = Server::start(&env, &endpoint, &[], &[]).await;
 
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&server.token_file)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600, "the token file must be private");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&server.token_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the token file must be private");
+    }
+    #[cfg(windows)]
+    {
+        // `icacls` reports the DACL in the same form a reviewer sees. The
+        // private file must not grant `Everyone`, `Users`, or `Authenticated
+        // Users` access.
+        let output = std::process::Command::new("icacls")
+            .arg(&server.token_file)
+            .output()
+            .expect("icacls");
+        let acl = String::from_utf8_lossy(&output.stdout);
+        for group in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
+            assert!(!acl.contains(group), "token ACL grants {group}: {acl}");
+        }
+    }
 
     let (status, health) = server.get("/v1/health").await;
     assert_eq!(status, 200);

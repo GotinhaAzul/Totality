@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -48,9 +48,8 @@ pub struct StdioSpec {
 
 impl StdioTransport {
     pub fn spawn(spec: StdioSpec) -> Result<Self, McpError> {
-        let mut command = Command::new(&spec.command);
+        let mut command = crate::platform::program::tokio_command(&spec.command, &spec.args);
         command
-            .args(&spec.args)
             .envs(&spec.env)
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
@@ -59,8 +58,7 @@ impl StdioTransport {
             .kill_on_drop(true);
         // Own process group so closing the server also stops its children
         // (`npx` and `uvx` launchers fork the real server).
-        #[cfg(unix)]
-        command.process_group(0);
+        crate::platform::process::own_group(&mut command);
         let mut child = command.spawn().map_err(|error| {
             McpError::Other(format!(
                 "cannot start `{}`: {error}; install it or fix `command` in [mcp.{}]",
@@ -133,14 +131,8 @@ impl StdioTransport {
 
     fn terminate(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        #[cfg(unix)]
-        if let Some(pid) = self.pid
-            && let Ok(pid) = i32::try_from(pid)
-        {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+        if let Some(pid) = self.pid {
+            crate::platform::process::kill_group(pid, crate::platform::process::Signal::Term);
         }
     }
 }

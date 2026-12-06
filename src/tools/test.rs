@@ -269,11 +269,18 @@ fn build_invocation(
 }
 
 fn node_program(cwd: &Path, name: &str) -> (OsString, bool) {
-    let local = cwd.join("node_modules/.bin").join(name);
-    if is_executable(&local) {
-        (local.into_os_string(), false)
-    } else {
-        (OsString::from("npx"), true)
+    let bin = cwd.join("node_modules/.bin");
+    let local = [
+        name.to_string(),
+        format!("{name}.cmd"),
+        format!("{name}.ps1"),
+    ]
+    .into_iter()
+    .map(|name| bin.join(name))
+    .find(|candidate| is_executable(candidate));
+    match local {
+        Some(local) => (local.into_os_string(), false),
+        None => (OsString::from("npx"), true),
     }
 }
 
@@ -315,14 +322,15 @@ async fn run_invocation(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<RunOutput, ToolResult> {
-    let mut command = crate::tools::procenv::command(&invocation.program);
+    let mut command =
+        crate::platform::program::tokio_command(&invocation.program, &invocation.args);
     command
-        .args(&invocation.args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::process::own_group(&mut command);
 
     let mut child = command.spawn().map_err(|error| {
         ToolResult::err(
@@ -357,12 +365,8 @@ async fn run_invocation(
             format!("could not wait for {}: {error}", invocation.display),
         )),
         Err(_) => {
-            #[cfg(unix)]
             if let Some(pid) = child.id() {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                crate::platform::process::kill_group(pid, crate::platform::process::Signal::Kill);
             }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

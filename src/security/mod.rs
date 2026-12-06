@@ -95,15 +95,13 @@ impl SecurityState {
     }
 
     pub fn save_scope(&self, paths: &Paths) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = paths.engagement_dir(&self.engagement_name);
-        std::fs::create_dir_all(&dir)?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        crate::platform::fs::create_private_dir(&dir)?;
         let path = Self::scope_path(paths, &self.engagement_name);
         let raw = toml::to_string_pretty(&self.scope)?;
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, raw)?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let _ = crate::platform::fs::set_private_file(&tmp);
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }

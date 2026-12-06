@@ -332,13 +332,10 @@ impl InputState {
         let Ok(line) = serde_json::to_string(text) else {
             return;
         };
-        use std::os::unix::fs::OpenOptionsExt as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        crate::platform::fs::apply_private_mode(&mut options);
+        if let Ok(mut file) = options.open(path) {
             let _ = writeln!(file, "{line}");
         }
     }

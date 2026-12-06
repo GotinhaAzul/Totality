@@ -17,6 +17,78 @@ use crate::provider::{EndpointUrls, Engine, Provider, SamplerSettings, endpoint_
 /// short enough that an unknown endpoint does not stall `tot doctor`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// OS, shell, and sandbox facts reported alongside the engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformStatus {
+    pub os: String,
+    pub arch: String,
+    /// Resolved `bash` and its first `--version` line, or why it is missing.
+    pub shell: String,
+    /// `bubblewrap`/`landlock` selection notes, `appcontainer`, or `off`.
+    pub sandbox: String,
+}
+
+impl Default for PlatformStatus {
+    fn default() -> Self {
+        Self {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            shell: "unknown".into(),
+            sandbox: "unknown".into(),
+        }
+    }
+}
+
+impl PlatformStatus {
+    pub fn current() -> Self {
+        let shell = match crate::platform::shell::bash() {
+            Ok(path) => {
+                let version = std::process::Command::new(path)
+                    .arg("--version")
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| {
+                        String::from_utf8_lossy(&output.stdout)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|version| !version.is_empty());
+                match version {
+                    Some(version) => format!("{} ({version})", path.display()),
+                    None => path.display().to_string(),
+                }
+            }
+            Err(error) => error,
+        };
+        let sandbox = {
+            #[cfg(target_os = "linux")]
+            {
+                "bubblewrap, else landlock".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "appcontainer".to_string()
+            }
+            #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+            {
+                "unavailable on this host; --no-sandbox required".to_string()
+            }
+        };
+        Self {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            shell,
+            sandbox,
+        }
+    }
+}
+
 /// What the configured engine can do, as reported by its own metadata.
 ///
 /// The JSON shape is stable: fields are always present; unknown optional
@@ -28,6 +100,9 @@ pub struct DoctorManifest {
     pub engine: String,
     pub build: Option<String>,
     pub model: String,
+    /// OS, shell, and sandbox backend this binary resolves at runtime.
+    #[serde(default)]
+    pub platform: PlatformStatus,
     pub context: WindowTruth,
     /// `native`, `repair`, `none`, or `unknown`.
     pub tool_dialect: String,
@@ -160,6 +235,7 @@ impl DoctorManifest {
             engine: detection.engine,
             build: detection.build,
             model,
+            platform: PlatformStatus::current(),
             context,
             tool_dialect: detection.tool_dialect,
             tool_parser: detection.tool_parser,
@@ -223,6 +299,10 @@ impl DoctorManifest {
             self.model.as_str()
         };
         out.push_str(&format!("model: {model}\n"));
+        out.push_str(&format!(
+            "platform: {} {} · shell: {} · sandbox: {}\n",
+            self.platform.os, self.platform.arch, self.platform.shell, self.platform.sandbox
+        ));
         out.push_str(&format!(
             "context: trained {} · allocated {} · per slot {} · effective {}\n",
             number(self.context.trained),
@@ -925,6 +1005,7 @@ mod tests {
             engine: "llama.cpp".into(),
             build: Some("b6040".into()),
             model: "qwen3".into(),
+            platform: PlatformStatus::current(),
             context: sample_context(),
             tool_dialect: "native".into(),
             tool_parser: None,

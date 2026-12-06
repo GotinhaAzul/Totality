@@ -3,6 +3,9 @@ use clap::Parser;
 use totality::cli::{Cli, run};
 
 fn main() {
+    // Windows needs UTF-8 code pages and VT processing before the TUI draws;
+    // Unix terminals need nothing.
+    totality::platform::console::init();
     // macOS has no /proc; capture the umask before the async runtime starts
     // worker threads, while calling umask twice is safe.
     totality::tools::write::capture_process_umask();

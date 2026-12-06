@@ -426,7 +426,7 @@ fn backup(
         .canonicalize()
         .unwrap_or_else(|_| rewrites.to_path_buf());
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if real.starts_with(&root) {
+    if crate::platform::fs::contains(&root, &real) {
         return Err(ToolResult::err(
             "GIT_BACKUP_FAILED",
             format!(

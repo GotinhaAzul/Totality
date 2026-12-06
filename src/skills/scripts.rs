@@ -145,21 +145,22 @@ fn looks_like_script(path: &Path, root: &Path) -> bool {
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str())
         && matches!(
             extension.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh" | "py" | "rb" | "pl" | "js" | "ts" | "ps1"
+            "sh" | "bash"
+                | "zsh"
+                | "py"
+                | "rb"
+                | "pl"
+                | "js"
+                | "ts"
+                | "ps1"
+                | "cmd"
+                | "bat"
+                | "exe"
         )
     {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::metadata(path)
-            && metadata.permissions().mode() & 0o111 != 0
-        {
-            return true;
-        }
-    }
-    false
+    crate::platform::fs::is_executable(path)
 }
 
 /// The error a frontend without an approval channel shows instead of running

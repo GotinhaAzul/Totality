@@ -372,12 +372,8 @@ pub fn apply(session: &mut Session, plan: &RewindPlan, force: bool) -> Result<Re
         let backup = backup_path(&file.path);
         std::fs::write(&backup, bytes)
             .map_err(|err| anyhow::anyhow!("cannot back up {}: {err}", file.display))?;
-        if let Ok(mode) = std::fs::metadata(&file.path).map(|meta| {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o7777
-        }) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(mode));
+        if let Some(mode) = crate::platform::fs::file_mode(&file.path) {
+            let _ = crate::platform::fs::set_file_mode(&backup, mode);
         }
         let display = path_display(session, &backup);
         backups.push(display);

@@ -70,7 +70,10 @@ pub(super) fn external_editor() -> Option<String> {
 /// trailing newline editors add.
 pub(super) fn edit_in_editor(editor: &str, text: &str) -> Result<String> {
     let file = DraftFile::create(text)?;
-    let mut child = std::process::Command::new("sh")
+    let mut shell = crate::platform::shell::std_command()
+        .map_err(anyhow::Error::msg)
+        .context("the external editor needs bash; set TOT_BASH if it is not on PATH")?;
+    let mut child = shell
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("tot-editor")
@@ -81,10 +84,10 @@ pub(super) fn edit_in_editor(editor: &str, text: &str) -> Result<String> {
     // reaches this process. Ignore SIGINT while it runs; otherwise the queued
     // signal quits Totality as soon as the editor exits. Spawn first so the
     // child inherits the normal disposition and Ctrl+C still works there.
-    let previous = ignore_sigint();
+    let previous = crate::platform::signal::ignore_interrupt();
     let status = child.wait();
     if let Some(previous) = previous {
-        restore_sigint(&previous);
+        crate::platform::signal::restore_interrupt(&previous);
     }
     let status = status.with_context(|| format!("cannot run {editor}"))?;
     if !status.success() {
@@ -99,32 +102,6 @@ pub(super) fn edit_in_editor(editor: &str, text: &str) -> Result<String> {
     }
     Ok(edited)
 }
-
-/// Ignore SIGINT for this process while an external editor runs.
-#[cfg(unix)]
-fn ignore_sigint() -> Option<nix::sys::signal::SigAction> {
-    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-    let action = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-    // SAFETY: sigaction only stores the action; the mask and flags are valid.
-    unsafe { sigaction(Signal::SIGINT, &action).ok() }
-}
-
-#[cfg(not(unix))]
-fn ignore_sigint() -> Option<()> {
-    None
-}
-
-#[cfg(unix)]
-fn restore_sigint(previous: &nix::sys::signal::SigAction) {
-    use nix::sys::signal::{Signal, sigaction};
-    // SAFETY: `previous` came from sigaction on this process.
-    unsafe {
-        let _ = sigaction(Signal::SIGINT, previous);
-    }
-}
-
-#[cfg(not(unix))]
-fn restore_sigint(_previous: &()) {}
 
 pub(super) fn install_panic_hook() {
     static ONCE: Once = Once::new();
@@ -205,18 +182,13 @@ struct DraftFile(PathBuf);
 
 impl DraftFile {
     fn create(text: &str) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or_default();
         let path =
             std::env::temp_dir().join(format!("tot-prompt-{}-{nanos:08x}.md", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
+        let mut file = crate::platform::fs::create_private_file(&path)
             .context("cannot create a temporary file")?;
         let draft = DraftFile(path);
         file.write_all(text.as_bytes())

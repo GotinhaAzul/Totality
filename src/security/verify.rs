@@ -581,11 +581,7 @@ pub async fn execute_steps(steps: &[PocStep], opts: &ReplayOptions) -> ReplayOut
             ),
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&opts.run_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let _ = crate::platform::fs::set_private_dir(&opts.run_dir);
 
     for step in steps {
         if opts.cancel.is_cancelled() {
@@ -748,7 +744,10 @@ async fn execute_shell(
         );
     }
 
-    let mut cmd = tokio::process::Command::new("bash");
+    let mut cmd = match crate::platform::shell::command() {
+        Ok(cmd) => cmd,
+        Err(err) => return shell_failure(step, command, started, err, opts),
+    };
     cmd.arg("-c")
         .arg(command)
         .current_dir(&cwd)
@@ -764,11 +763,8 @@ async fn execute_shell(
             cmd.env(key, value);
         }
     }
+    cmd.envs(crate::tools::procenv::NONINTERACTIVE_ENV.iter().copied());
     cmd.env("TOT_POC", "1");
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
-    }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
