@@ -599,7 +599,7 @@ fn program_and_args(words: &[String]) -> (Option<&str>, &[String]) {
     let Some(program) = words.get(index) else {
         return (None, &[]);
     };
-    let program = program.rsplit('/').next().unwrap_or(program);
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
     (Some(program), &words[index + 1..])
 }
 

@@ -375,7 +375,7 @@ impl Tool for BashTool {
     fn schema(&self) -> Value {
         object_schema(
             json!({
-                "command": {"type": "string", "description": "Shell command run with bash -lc"},
+                "command": {"type": "string", "description": "Shell command run with bash -c"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds (default 120). Use bg for servers and watchers."},
                 "cwd": {"type": "string", "description": "Working directory, relative to the session cwd"}
             }),

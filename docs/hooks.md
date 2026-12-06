@@ -28,7 +28,10 @@ command = ["notify-send", "Totality", "turn finished"]
 
 `command` is a program plus arguments. It is spawned directly. There is no
 shell: `"echo hi | tee out"` is not a command line, and shell syntax is never
-interpreted. Use `["sh", "-c", "..."]` only if you want a shell yourself.
+interpreted. Use `["sh", "-c", "..."]` only if you want a shell yourself. On
+Windows a bare name is resolved on `PATH` with `PATHEXT`; `.cmd`/`.bat` hooks
+run through `cmd /d /s /c` and `.ps1` hooks through
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File`.
 
 `timeout_secs` and `max_output_bytes` are reserved keys under `[hooks]`; they
 set defaults and cannot be hook names.

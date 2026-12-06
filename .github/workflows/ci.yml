@@ -65,6 +65,31 @@ jobs:
           cargo test --locked --target ${{ matrix.target }} --lib tools::write::tests
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
+  windows:
+    name: fmt, clippy, check, build (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Print git --version
+        run: git --version
+      - name: Print bash --version
+        shell: bash
+        run: bash --version
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # The Linux-only integration tests (installer, rewind, ACP, serve, TUI
+      # screen checks) are still being ported to Windows. Until they run on
+      # windows-latest this is a compile check of every target, not
+      # `cargo test --locked`. Replace this step once the suite is ported.
+      - name: cargo check --all-targets (Windows test suite not ported yet)
+        run: cargo check --all-targets --locked
+      - run: cargo build --release --locked
+
   cross:
     name: build aarch64
     runs-on: ubuntu-latest

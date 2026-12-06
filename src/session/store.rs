@@ -145,6 +145,14 @@ fn lock_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Whether a failed `try_lock_exclusive` means another process holds the
+/// lock. Windows reports `ERROR_LOCK_VIOLATION` (33), which does not always
+/// map to `WouldBlock`; Unix reports `EWOULDBLOCK`.
+fn lock_conflict(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && error.raw_os_error() == Some(33))
+}
+
 fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError> {
     match lock.try_lock_exclusive() {
         Ok(()) => {
@@ -159,7 +167,7 @@ fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError>
             let _ = lock_path;
             Ok(())
         }
-        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+        Err(source) if lock_conflict(&source) => {
             let mut holder = String::new();
             if let Ok(mut file) = File::open(lock_path) {
                 let _ = file.read_to_string(&mut holder);

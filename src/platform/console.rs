@@ -18,7 +18,7 @@ pub fn init() {
 pub fn set_clipboard(text: &str) -> bool {
     #[cfg(windows)]
     {
-        return win::set_clipboard(text);
+        win::set_clipboard(text)
     }
     #[cfg(not(windows))]
     {

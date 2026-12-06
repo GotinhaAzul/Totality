@@ -1112,13 +1112,67 @@ fn is_binary(bytes: &[u8]) -> bool {
 /// inverse: it percent-decodes and restores the drive or UNC prefix, so the
 /// document URI a server returns round-trips to the same `Path`.
 fn file_url(path: &Path) -> String {
-    url::Url::from_file_path(path)
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| format!("file://{}", path.display()))
+    match url::Url::from_file_path(path) {
+        Ok(url) => url.to_string(),
+        // A Unix-style absolute path on a Windows build (a resumed foreign
+        // session) is not a Windows file path, but still round-trips.
+        Err(()) => {
+            let text = path.to_string_lossy();
+            let mut out = String::from("file://");
+            if !text.starts_with('/') {
+                out.push('/');
+            }
+            for byte in text.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(byte as char)
+                    }
+                    other => out.push_str(&format!("%{other:02X}")),
+                }
+            }
+            out
+        }
+    }
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    url::Url::parse(uri).ok()?.to_file_path().ok()
+    let url = url::Url::parse(uri).ok()?;
+    if let Ok(path) = url.to_file_path() {
+        return Some(path);
+    }
+    // `Url::to_file_path` refuses a Unix absolute path on Windows; decode it
+    // by hand so a foreign session and the Unix tests round-trip.
+    let rest = uri.strip_prefix("file://")?;
+    Some(PathBuf::from(percent_decode(rest)))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn locate_symbol(text: &str, symbol: &str) -> Option<(u64, u64)> {

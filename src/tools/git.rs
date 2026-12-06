@@ -1797,8 +1797,24 @@ const REWRITERS: &[&str] = &["git-filter-repo", "git-filter-branch", "bfg"];
 const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "exec", "command", "nice", "nohup", "time", "xargs", "uvx", "pipx",
 ];
-/// Programs whose `-c` argument is a script to run.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+/// Programs whose `-c` argument is a script to run. Windows launchers count
+/// too: `cmd /c "git reset --hard"` must not hide a destructive command.
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "fish",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
 
 /// Index of the word that runs as the command: `VAR=value` assignments,
 /// wrappers, and their flags (`env -i`, `pipx run`, `uvx --from x`) come
@@ -1806,7 +1822,7 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fi
 fn command_index(tokens: &[String]) -> usize {
     let mut index = 0;
     while let Some(word) = tokens.get(index) {
-        let base = word.rsplit('/').next().unwrap_or(word);
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
         let is_assignment = word.contains('=') && !word.starts_with('-');
         if is_assignment || WRAPPERS.contains(&base) || word.starts_with('-') || word == "run" {
             index += 1;
@@ -1823,7 +1839,7 @@ fn command_index(tokens: &[String]) -> usize {
 fn shell_script(tokens: &[String]) -> Option<String> {
     let start = command_index(tokens);
     let program = tokens.get(start)?;
-    let base = program.rsplit('/').next().unwrap_or(program);
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     // `eval` runs its arguments as shell text, so a rewrite can hide there
     // without any `-c`.
     if base == "eval" {
@@ -1833,14 +1849,27 @@ fn shell_script(tokens: &[String]) -> Option<String> {
     if !SHELLS.contains(&base) {
         return None;
     }
+    let windows_launcher =
+        base.starts_with("cmd") || base.starts_with("powershell") || base.starts_with("pwsh");
     let mut words = tokens[start + 1..].iter();
     while let Some(word) = words.next() {
-        // `-c`, or a cluster such as `-lc` / `-ec`.
-        if word.starts_with('-') && !word.starts_with("--") && word[1..].contains('c') {
+        let windows_flag = windows_launcher
+            && (word.eq_ignore_ascii_case("/c")
+                || word.eq_ignore_ascii_case("/k")
+                || word.eq_ignore_ascii_case("-Command")
+                || word.eq_ignore_ascii_case("-c")
+                || word.eq_ignore_ascii_case("-File"));
+        // `-c`, or a cluster such as `-lc` / `-ec`. `-Command` and `/c` are
+        // the Windows launchers' forms.
+        let unix_flag = !windows_launcher
+            && word.starts_with('-')
+            && !word.starts_with("--")
+            && word[1..].contains('c');
+        if windows_flag || unix_flag {
             let script: Vec<&str> = words.map(String::as_str).collect();
             return (!script.is_empty()).then(|| script.join(" "));
         }
-        if !word.starts_with('-') {
+        if !word.starts_with('-') && !word.starts_with('/') {
             // A script file or an option argument before `-c`.
             return None;
         }
@@ -1855,7 +1884,7 @@ fn shell_script(tokens: &[String]) -> Option<String> {
 fn standalone_rewriter(tokens: &[String]) -> Option<&'static str> {
     let start = command_index(tokens);
     let program = tokens.get(start)?;
-    let base = program.rsplit('/').next().unwrap_or(program);
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let rest: Vec<&str> = tokens[start + 1..].iter().map(String::as_str).collect();
     if REWRITERS.contains(&base) || is_bfg_jar(base) {
         return Some("git-filter-repo / bfg");
@@ -2016,6 +2045,9 @@ mod tests {
     fn destructive_commands_are_refused() {
         for command in [
             "git reset --hard HEAD~1",
+            r#"cmd /c "git reset --hard HEAD~1""#,
+            r#"powershell -NoProfile -Command "git clean -fd""#,
+            r#"C:\Program Files\Git\bin\bash.exe -c "git reset --hard""#,
             "cd x && git reset --hard",
             "git clean -fd",
             "git clean -xdf",

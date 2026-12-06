@@ -811,6 +811,15 @@ pub fn path_outside(raw: &str, cwd: &Path) -> bool {
     if raw.starts_with('~') || raw.contains("$HOME") || raw.contains("$home") {
         return true;
     }
+    // Windows home/profile spellings. `~\` is already covered above.
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains("%USERPROFILE%")
+        || upper.contains("%APPDATA%")
+        || upper.contains("%LOCALAPPDATA%")
+        || upper.contains("$ENV:USERPROFILE")
+    {
+        return true;
+    }
     let path = Path::new(raw);
     if path.is_absolute() {
         return !crate::platform::fs::contains(cwd, path);

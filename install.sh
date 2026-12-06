@@ -62,8 +62,11 @@ if [ -z "${TOT_TARGET:-}" ]; then
                 *) fail "unsupported architecture $(uname -m) on macOS; release binaries exist for Apple silicon (arm64) and Intel (x86_64)" ;;
             esac
             ;;
+        MINGW* | MSYS* | CYGWIN* | Windows_NT)
+            fail "this installer is for Linux and macOS with a POSIX shell; on Windows, download https://github.com/${REPO}/releases/latest/download/install.ps1, read it, and run it in PowerShell"
+            ;;
         *)
-            fail "unsupported operating system ${os}; release binaries exist for Linux and macOS. Build from source with Rust 1.88 or newer: cargo install --git https://github.com/${REPO} --locked"
+            fail "unsupported operating system ${os}; release binaries exist for Linux and macOS, and install.ps1 covers Windows. Build from source with Rust 1.88 or newer: cargo install --git https://github.com/${REPO} --locked"
             ;;
     esac
 else
