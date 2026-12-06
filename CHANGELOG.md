@@ -36,9 +36,11 @@ release may change defaults when the change is called out below.
     being ported, so that job names `cargo check --all-targets` instead of
     `cargo test`; neither the CI job nor the release installer check has run
     from this branch.
-  - `--sandbox` selects the AppContainer backend. It fails closed with
-    `SANDBOX_UNAVAILABLE` if setup fails and has not been verified on Windows
-    hardware yet; `--no-sandbox` is the explicit opt-out.
+  - The Windows AppContainer sandbox backend is not included yet. `--sandbox`
+    fails closed with `SANDBOX_UNAVAILABLE` before anything runs;
+    `--no-sandbox` is the explicit opt-out. The profile/DACL groundwork is on
+    the `feat/windows-sandbox` worktree and still needs a `CreateProcessW`
+    trampoline and a Windows hardware spike.
 - macOS support (#177):
   - CI runs format, clippy, the full test suite, and a release build on
     `macos-15` (Apple silicon) and `macos-15-intel` (x86_64). Release tags

@@ -216,7 +216,8 @@ separate HTTP approver narrowing the call after the policy already decided.
 
 ## Stopping
 
-SIGINT (Ctrl+C) or SIGTERM stops the server. It refuses new sessions and turns
+SIGINT (Ctrl+C) or SIGTERM stops the server on Unix; on Windows Ctrl+C or a
+console close stops it. It refuses new sessions and turns
 (`503 shutting_down`), cancels running turns, and waits up to 10 seconds for
 each one to write its cancellation to the session file. An open event stream
 receives that turn's `done` (`"status":"Cancelled"`) before it closes. The

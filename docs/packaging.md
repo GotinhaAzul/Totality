@@ -241,7 +241,7 @@ macOS support has these known boundaries:
 | Shell | The system `/bin/bash` 3.2; shipped scripts are POSIX sh |
 | Config root | `~/Library/Application Support/totality/config` |
 | Data root | `~/Library/Application Support/totality/data` |
-| `--sandbox` | No macOS backend; fails closed and requires `--no-sandbox` (Windows uses AppContainer) |
+| `--sandbox` | No macOS backend; fails closed and requires `--no-sandbox` (the Windows AppContainer backend is not included yet) |
 | Release artifacts | `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs, per architecture |
 | Signing | Optional Developer ID signing and notarization when the release secrets are set; unsigned artifacts otherwise |
 

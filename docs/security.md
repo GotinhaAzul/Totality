@@ -115,14 +115,13 @@ Linux uses bubblewrap, then Landlock. macOS has no backend, so `--sandbox`
 fails closed with an error naming Linux and the `--no-sandbox` escape, even if
 a binary named `bwrap` is on `PATH`; no command runs unsandboxed by accident.
 
-Windows uses an AppContainer backend with the same modes and the same
-fail-closed rule. If the AppContainer cannot be created or applied, the command
-returns `SANDBOX_UNAVAILABLE` and nothing runs unsandboxed; if the backend
-cannot be set up at startup, `tot` refuses to run with the sandbox enabled and
-names `--no-sandbox` as the explicit opt-out. **The Windows backend has not been
-verified on Windows hardware in this branch.** Treat it as unverified until the
-Windows CI job and a manual hardware run exist; until then, `--no-sandbox` is
-the honest choice on Windows when you need to run commands.
+**The Windows AppContainer backend is not included in this branch.** On
+Windows, `--sandbox` fails closed before anything runs, with
+`SANDBOX_UNAVAILABLE` and a message naming `--no-sandbox`; there is no
+unsandboxed fallback. The profile/DACL groundwork is tracked separately, but a
+working launch still needs a `CreateProcessW` trampoline and a hardware spike.
+Until then, `--no-sandbox` is the explicit choice on Windows when you need to
+run shell commands.
 
 The default `sandbox = "off"` path is unchanged. macOS file-tool restrictions
 still come from `--path-jail` and the permission rules above; on Windows the
@@ -456,6 +455,6 @@ in the system prompt. This reduces, but does not eliminate, prompt injection.
 - `--sandbox` restricts `bash` and `bg` at the OS level: bubblewrap namespaces
   with a read-only root, private `/tmp`, hidden `$HOME`, no network, and a
   read-only `.git` in `workspace-write` mode; the Landlock fallback has fewer
-  guarantees. Windows uses AppContainer, which is not verified on hardware yet.
-  It fails closed, and `--no-sandbox` is the explicit opt-out. `--path-jail`
-  restricts only the file tools.
+  guarantees. The Windows AppContainer backend is not included yet; `--sandbox`
+  fails closed with `SANDBOX_UNAVAILABLE`, and `--no-sandbox` is the explicit
+  opt-out. `--path-jail` restricts only the file tools.

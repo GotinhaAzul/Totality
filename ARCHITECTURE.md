@@ -74,9 +74,9 @@ work.
   Windows releases.
 - Pi extension or session compatibility.
 - A VM or container runtime. `--sandbox` provides OS-level isolation for
-  `bash` and `bg` (bubblewrap with a Landlock fallback on Linux, AppContainer
-  on Windows); stronger isolation remains the user's responsibility and is
-  documented separately.
+  `bash` and `bg` with bubblewrap or a Landlock fallback on Linux; the Windows
+  AppContainer backend is not included yet and fails closed. Stronger
+  isolation remains the user's responsibility and is documented separately.
 - Lua, Rhai, WASM, or any runtime scripting for loop hooks.
 - Model training or fine-tuning.
 
@@ -1715,10 +1715,11 @@ input characters. Missing input and unreadable files return prescriptive errors.
 - The workspace is canonicalized at construction, and a tool `cwd` outside it
   is rejected. A workspace equal to `/` is rejected in `workspace-write`
   because re-binding it would expose the whole filesystem.
-- On Windows the backend is AppContainer with the same modes and the same
-  fail-closed rule. It has not been verified on Windows hardware in this
-  branch. If setup fails, the command returns `SANDBOX_UNAVAILABLE`; there is
-  no unsandboxed fallback. See [docs/platforms.md](docs/platforms.md).
+- The Windows AppContainer backend is not included yet. `--sandbox` fails
+  closed with `SANDBOX_UNAVAILABLE`; there is no unsandboxed fallback. A
+  working backend needs a `CreateProcessW` trampoline with
+  `STARTUPINFOEX`/`SECURITY_CAPABILITIES` and a Windows hardware spike. See
+  [docs/platforms.md](docs/platforms.md).
 
 ### 8.13 Instruction provenance
 
@@ -2509,7 +2510,7 @@ a new message, and resume the session.
 | Sessions | Tree in one JSONL file | `/tree`, fork, branch-aware state, easy resume |
 | Context | Deterministic compaction | No model-written summaries; exact facts |
 | TUI | Ratatui, semantic themes, Markdown colors | Required product surface |
-| Platform contract | Linux, macOS, and Windows x86_64 share one POSIX bash and one harness contract; Windows uses `%APPDATA%`/`%LOCALAPPDATA%`, private DACLs, and AppContainer | See [docs/platforms.md](docs/platforms.md) for the parity matrix and known gaps |
+| Platform contract | Linux, macOS, and Windows x86_64 share one POSIX bash and one harness contract; Windows uses `%APPDATA%`/`%LOCALAPPDATA%` and private DACLs, and `--sandbox` fails closed until the AppContainer backend lands | See [docs/platforms.md](docs/platforms.md) for the parity matrix and known gaps |
 | Security | First-class pack plus trust posture | Local models are adopted for sensitive work |
 | Models | Profile-driven, no pinned names | Community support across 27B/35B class |
 | Session format | Own, versioned | Pi compatibility is not a goal |
@@ -2533,8 +2534,8 @@ These do not block implementation; defaults are specified.
   tasks, not architecture.
 - **Windows.** x86_64 builds with the MSVC target and ships as a zip; shell
   tools need Git for Windows or MSYS2 bash, config and data use
-  `%APPDATA%\totality` and `%LOCALAPPDATA%\totality`, and the AppContainer
-  sandbox is not yet verified on hardware. The CI job uses
+  `%APPDATA%\totality` and `%LOCALAPPDATA%\totality`; `--sandbox` fails closed
+  until the AppContainer backend lands. The CI job uses
   `cargo check --all-targets` while the integration suite is ported; see
   [docs/platforms.md](docs/platforms.md).
 - **macOS.** Builds and the full test suite run on Apple silicon and Intel

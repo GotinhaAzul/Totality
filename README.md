@@ -82,8 +82,10 @@ and Windows x86_64. `install.ps1` installs `tot.exe` and `totality.exe`,
 installs the PowerShell completion `tot.ps1`, and changes the user PATH only
 with `-AddToPath`. On macOS the core loop runs natively; `--sandbox` fails
 closed unless `--no-sandbox` is passed. On Windows, the shell tools need Git for
-Windows or MSYS2 bash, and `--sandbox` selects the AppContainer backend, which
-is not verified on hardware yet. See [platforms](docs/platforms.md) and
+Windows or MSYS2 bash. The Windows AppContainer sandbox backend is not included
+in this branch: `--sandbox` fails closed with `SANDBOX_UNAVAILABLE`, so pass
+`--no-sandbox` explicitly when running shell commands. See
+[platforms](docs/platforms.md) and
 [packaging](docs/packaging.md).
 
 </details>

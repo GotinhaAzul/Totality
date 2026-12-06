@@ -74,8 +74,9 @@ process. On Unix the order is `TOT_BASH`, `/bin/bash`, `/usr/bin/bash`,
 
 Agent-run commands get a non-interactive environment: a null stdin so a program
 cannot read the TUI's console, `CREATE_NO_WINDOW`, and a new process group. A
-command tree is stopped with a Job Object and `taskkill /T` fallback, because
-Windows has no Unix process groups or signals.
+command tree is stopped with `taskkill /T /F`, because Windows has no Unix
+process groups or signals. The AppContainer sandbox adds a Job Object for the
+processes it launches, so a sandboxed tree is terminated as one unit.
 
 ## Config and data paths
 
@@ -116,26 +117,27 @@ not files another program creates beside them.
 
 ## Sandbox
 
-`--sandbox` selects the AppContainer backend on Windows. The intended contract
-is the same as the other platforms:
+**The Windows AppContainer backend is not included in this branch.** Running
+`bash` or `bg` with `--sandbox` on Windows fails closed before anything runs,
+with `SANDBOX_UNAVAILABLE` and a message naming `--no-sandbox`. There is no
+silent unsandboxed fallback.
+
+The intended contract, once the backend lands, is the same as on Linux:
 
 - `read-only` grants read/execute and no writes except a private temporary
   directory.
 - `workspace-write` adds writes under the workspace and keeps everything else
   read-only.
-- It fails closed. If the AppContainer cannot be created or applied, the
-  command returns `SANDBOX_UNAVAILABLE` and nothing runs unsandboxed. If the
-  backend cannot be set up at startup, `tot` refuses to run with the sandbox
-  enabled and names `--no-sandbox` as the explicit opt-out.
+- If the AppContainer cannot be created or applied, the command is refused and
+  nothing runs unsandboxed. The explicit opt-out is `--no-sandbox`.
 - `--path-jail` is a separate file-tool boundary and applies with or without
   the sandbox.
 
-**This backend is not verified on Windows hardware in this branch.** The
-existing code path without a usable Windows backend fails closed with a message
-naming `--no-sandbox`; the AppContainer workstream replaces that with the real
-backend. Do not rely on it for isolation until the Windows CI and a manual
-hardware run exist. Bubblewrap and Landlock remain the Linux backends; macOS
-has none and requires `--no-sandbox`.
+The profile, DACL, and temporary-directory groundwork is tracked on the
+`feat/windows-sandbox` worktree; a working launch needs a `CreateProcessW`
+trampoline with `STARTUPINFOEX`/`SECURITY_CAPABILITIES`, which has not been
+proven on Windows hardware. Bubblewrap and Landlock remain the Linux backends;
+macOS has none and requires `--no-sandbox`.
 
 ## Terminals and input
 
