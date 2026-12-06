@@ -47,6 +47,7 @@ impl super::turn::TurnState<'_> {
                 self.tool_specs_cost,
                 &mut partial,
                 &mut self.call_ledger,
+                Some(&mut self.progress),
             )
             .await;
             let err = match result {
@@ -898,6 +899,7 @@ pub(super) async fn stream_assistant(
     tool_specs_cost: ToolSpecCost,
     partial: &mut Option<AssistantData>,
     ledger: &mut CallLedger,
+    progress: Option<&mut RunProgress>,
 ) -> Result<AssistantData, ProviderError> {
     if cancel.is_cancelled() {
         return Err(ProviderError::new(
@@ -966,7 +968,29 @@ pub(super) async fn stream_assistant(
             "generation cancelled",
         ));
     }
-    Ok(accum.finalize(ledger))
+    // A plan restated in a later model call never fills the per-stream window.
+    // The reasoning is checked before `finalize`, which drops it when the
+    // profile strips reasoning from the session. The existing repetition
+    // recovery path does the rest.
+    let text_trip = if accum.degenerate {
+        None
+    } else {
+        progress.and_then(|progress| progress.observe_reasoning(Some(&accum.reasoning)))
+    };
+    let reasoning_chars = accum.reasoning.chars().count();
+    let mut assistant = accum.finalize(ledger);
+    if let Some(trip) = text_trip {
+        assistant.stop_reason = Some(REPETITION_STOP.into());
+        append_custom(
+            &core.session,
+            "reasoning-repeat",
+            json!({
+                "blocks": trip.blocks,
+                "reasoning_chars": reasoning_chars,
+            }),
+        );
+    }
+    Ok(assistant)
 }
 
 #[allow(clippy::too_many_arguments)]

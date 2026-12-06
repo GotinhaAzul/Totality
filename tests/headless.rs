@@ -1091,7 +1091,10 @@ struct SecretFake {
 async fn secret_chat(State(fake): State<SecretFake>) -> Response {
     let call = fake.calls.fetch_add(1, Ordering::SeqCst);
     let frames = if call == 0 {
-        let command = format!("echo {}; seq 1 3000", fake.key);
+        let command = format!(
+            "echo {}; i=0; while [ \"$i\" -lt 3000 ]; do i=$((i + 1)); echo $i; done",
+            fake.key
+        );
         let arguments = serde_json::json!({ "command": command }).to_string();
         format!(
             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",

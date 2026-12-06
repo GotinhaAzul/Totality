@@ -1962,10 +1962,13 @@ mod tests {
         let before = object_count(dir.path());
         let state = working_state(dir.path()).expect("a repository has a state");
         assert!(!state.is_empty());
-        assert_eq!(
-            object_count(dir.path()),
-            before,
-            "the fingerprint must not add blobs to the object store"
+        let after = object_count(dir.path());
+        // Git maintenance may pack or prune loose objects, which lowers the
+        // count without writing anything. Only growth means the fingerprint
+        // hashed content into the object store.
+        assert!(
+            after <= before,
+            "the fingerprint must not add blobs to the object store ({after} after, {before} before)"
         );
     }
 

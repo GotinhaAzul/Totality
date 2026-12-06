@@ -107,6 +107,8 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     async fn run(script: &str) -> String {
         let mut cmd = command("bash");
         cmd.arg("-c")
@@ -117,31 +119,74 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// Start a detached shell that prints its pid and stays alive, so the
+    /// parent can ask the OS for its session and process group. `ps` keywords
+    /// differ between Linux and macOS; `getsid`/`getpgid` do not.
+    async fn spawn_detached(mut cmd: tokio::process::Command) -> (tokio::process::Child, i32) {
+        cmd.arg("-c")
+            .arg("echo $$; sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn bash");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let line = lines
+            .next_line()
+            .await
+            .expect("read pid")
+            .expect("pid line");
+        let pid: i32 = line.trim().parse().expect("pid");
+        (child, pid)
+    }
+
+    /// Kill the process group the child leads, then reap it.
+    async fn stop_group(mut child: tokio::process::Child, pid: i32) {
+        // SAFETY: `kill` with a negated pid signals the process group; the
+        // child was started as its leader.
+        unsafe {
+            nix::libc::kill(-pid, nix::libc::SIGKILL);
+        }
+        let _ = child.wait().await;
+    }
+
     #[tokio::test]
     async fn detached_command_leads_a_new_session() {
         // A session leader started by setsid has no controlling terminal, so
         // git, ssh, and sudo cannot open /dev/tty to prompt.
-        let out = run("[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader").await;
-        assert_eq!(out, "leader");
+        let (child, pid) = spawn_detached(command("bash")).await;
+        // SAFETY: `getsid` is a pure query for a live child.
+        let sid = unsafe { nix::libc::getsid(pid) };
+        stop_group(child, pid).await;
+        assert_eq!(sid, pid, "the child is its own session leader");
+    }
+
+    #[tokio::test]
+    async fn detached_command_has_no_controlling_terminal() {
+        let out = run("if (: < /dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi").await;
+        assert_eq!(out, "no-tty");
     }
 
     #[tokio::test]
     async fn detached_command_leads_its_own_process_group() {
         // kill_group signals the group named by the child's pid.
-        let out = run("[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader").await;
-        assert_eq!(out, "leader");
+        let (child, pid) = spawn_detached(command("bash")).await;
+        // SAFETY: `getpgid` is a pure query for a live child.
+        let pgid = unsafe { nix::libc::getpgid(pid) };
+        stop_group(child, pid).await;
+        assert_eq!(pgid, pid, "the child leads its own process group");
     }
 
     #[tokio::test]
     async fn the_fallback_also_leads_a_new_session() {
         let mut cmd = tokio::process::Command::new("bash");
-        cmd.arg("-c")
-            .arg("[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped());
         detach_in_child(&mut cmd);
-        let out = cmd.output().await.expect("spawn bash");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "leader");
+        let (child, pid) = spawn_detached(cmd).await;
+        // SAFETY: both calls are pure queries for a live child.
+        let (sid, pgid) = unsafe { (nix::libc::getsid(pid), nix::libc::getpgid(pid)) };
+        stop_group(child, pid).await;
+        assert_eq!(sid, pid, "the fallback starts a session leader");
+        assert_eq!(pgid, pid, "the fallback leads its own process group");
     }
 
     #[test]

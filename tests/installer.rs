@@ -15,10 +15,12 @@ use tempfile::TempDir;
 const VERSION: &str = "0.3.0-test";
 
 fn target() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        other => panic!("the installer tests only run on x86_64 or aarch64, not {other}"),
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        (os, arch) => panic!("the installer tests only run on Linux or macOS, not {os}/{arch}"),
     }
 }
 
@@ -35,6 +37,10 @@ fn sha256(bytes: &[u8]) -> String {
 /// Build the same tarball layout the release workflow publishes: `tot`,
 /// `completions/`, and `man/` at the archive root.
 fn make_dist(root: &Path, version: &str, valid_checksum: bool) -> PathBuf {
+    make_dist_for(root, version, valid_checksum, target())
+}
+
+fn make_dist_for(root: &Path, version: &str, valid_checksum: bool, target: &str) -> PathBuf {
     fs::create_dir_all(root).unwrap();
     let stage = root.join("stage");
     fs::create_dir_all(stage.join("completions")).unwrap();
@@ -52,7 +58,7 @@ fn make_dist(root: &Path, version: &str, valid_checksum: bool) -> PathBuf {
     fs::write(stage.join("completions/tot.fish"), "# fish completion\n").unwrap();
     fs::write(stage.join("man/tot.1"), ".TH tot 1\n").unwrap();
 
-    let artifact_name = format!("tot-v{version}-{}.tar.gz", target());
+    let artifact_name = format!("tot-v{version}-{target}.tar.gz");
     let artifact = root.join(&artifact_name);
     let status = Command::new("tar")
         .arg("-czf")
@@ -79,10 +85,20 @@ fn make_dist(root: &Path, version: &str, valid_checksum: bool) -> PathBuf {
 }
 
 fn run_installer(root: &TempDir, dist: &Path, prefix: &Path) -> Output {
+    run_installer_with(root, dist, prefix, |_| {})
+}
+
+fn run_installer_with(
+    root: &TempDir,
+    dist: &Path,
+    prefix: &Path,
+    configure: impl FnOnce(&mut Command),
+) -> Output {
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
-    Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg(script)
         .env("TOT_VERSION", VERSION)
         .env("TOT_INSTALL_SOURCE_DIR", dist)
@@ -94,9 +110,27 @@ fn run_installer(root: &TempDir, dist: &Path, prefix: &Path) -> Output {
         .env_remove("TOT_NO_EXTRAS")
         .env_remove("LH_NO_EXTRAS")
         .env_remove("TOT_INSTALL_BASE_URL")
-        .env_remove("LH_INSTALL_BASE_URL")
+        .env_remove("LH_INSTALL_BASE_URL");
+    configure(&mut command);
+    command
         .output()
         .expect("sh must be available to run install.sh")
+}
+
+/// A fake `uname` so the installer's Darwin branch runs on any host.
+fn fake_uname(root: &TempDir, system: &str, machine: &str) -> PathBuf {
+    let bin = root.path().join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let uname = bin.join("uname");
+    fs::write(
+        &uname,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -s) printf '%s\\n' '{system}' ;;\n  -m) printf '%s\\n' '{machine}' ;;\n  *) printf 'unknown\\n' ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&uname, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
 }
 
 #[test]
@@ -137,6 +171,57 @@ fn installer_installs_a_verified_binary_and_extras() {
     assert!(data.join("zsh/site-functions/_tot").is_file());
     assert!(data.join("fish/vendor_completions.d/tot.fish").is_file());
     assert!(data.join("man/man1/tot.1").is_file());
+}
+
+#[test]
+fn installer_detects_each_macos_architecture() {
+    for (machine, target) in [
+        ("arm64", "aarch64-apple-darwin"),
+        ("x86_64", "x86_64-apple-darwin"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let dist = root.path().join("dist");
+        make_dist_for(&dist, VERSION, true, target);
+        let prefix = root.path().join("bin");
+        let fake = fake_uname(&root, "Darwin", machine);
+        let output = run_installer_with(&root, &dist, &prefix, |command| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            command.env(
+                "PATH",
+                format!("{}:{}", fake.display(), path.to_string_lossy()),
+            );
+        });
+        assert!(
+            output.status.success(),
+            "installer failed for {target}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(prefix.join("tot").is_file(), "{target} was not installed");
+    }
+}
+
+#[test]
+fn installer_refuses_an_unsupported_macos_architecture() {
+    let root = TempDir::new().unwrap();
+    let dist = root.path().join("dist");
+    make_dist_for(&dist, VERSION, true, "aarch64-apple-darwin");
+    let prefix = root.path().join("bin");
+    let fake = fake_uname(&root, "Darwin", "i386");
+    let output = run_installer_with(&root, &dist, &prefix, |command| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        command.env(
+            "PATH",
+            format!("{}:{}", fake.display(), path.to_string_lossy()),
+        );
+    });
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "i386 must not install");
+    assert!(
+        stderr.contains("unsupported architecture") && stderr.contains("Apple silicon"),
+        "{stderr}"
+    );
+    assert!(!prefix.join("tot").exists());
 }
 
 #[test]

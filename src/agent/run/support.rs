@@ -764,6 +764,7 @@ pub(super) async fn finish_with_summary(
         ToolSpecCost::default(),
         &mut partial,
         &mut ledger,
+        None,
     )
     .await
     {

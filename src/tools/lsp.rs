@@ -2059,7 +2059,10 @@ while true; do
     esac
   done
   [ -z "$len" ] && exit 0
-  IFS= read -r -N "$len" body || exit 0
+  # `read -N` is a bash 4 option (macOS ships bash 3.2), and `head -c` may
+  # over-read and discard the next message on BSD. `read -n` is available in
+  # bash 3.2 and reads exactly the body.
+  IFS= read -r -n "$len" body || exit 0
   case "$body" in
     *'"method":"initialize"'*)
       id=1

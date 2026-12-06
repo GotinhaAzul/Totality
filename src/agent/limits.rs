@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::agent::output::{TextLoopGuard, TextLoopTrip};
 use crate::config::BudgetConfig;
 
 #[derive(Debug, Clone)]
@@ -158,6 +159,11 @@ pub struct RunProgress {
     pub presend_compaction_used: bool,
     /// Whether the advance notice for the todo gate was attached this turn.
     pub todo_notice_sent: bool,
+    /// Reasoning text seen across the turn's model calls.
+    text_loop: TextLoopGuard,
+    /// Incremented when a tool result changes a file or passes a verification.
+    /// A repeated reasoning block after real progress is a re-plan, not a loop.
+    strong_progress: u64,
     /// Notes attached this turn to bash calls that only did a native tool's
     /// job.
     pub bash_native_notes: u32,
@@ -188,6 +194,8 @@ impl RunProgress {
             verify_attempts: 0,
             review_nudged: false,
             todo_notice_sent: false,
+            text_loop: TextLoopGuard::default(),
+            strong_progress: 0,
             bash_native_notes: 0,
             context_retry_used: false,
             last_stop: None,
@@ -212,6 +220,8 @@ impl RunProgress {
         self.settle_continuations = 0;
         self.verify_attempts = 0;
         self.pivot_used = false;
+        // A new instruction may legitimately revisit the earlier plan.
+        self.text_loop.reset();
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -291,7 +301,17 @@ impl RunProgress {
     pub fn record_tool_result(&mut self, cwd: &Path, outcome: ToolOutcome<'_>) -> ProgressEvent {
         self.tool_calls += 1;
         self.epoch_tool_calls += 1;
-        self.ledger.observe(cwd, outcome)
+        let event = self.ledger.observe(cwd, outcome);
+        if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
+            self.strong_progress = self.strong_progress.wrapping_add(1);
+        }
+        event
+    }
+
+    /// Compare one completed reasoning block with the turn's earlier blocks.
+    /// `Some` means the model is restating the same plan across model calls.
+    pub fn observe_reasoning(&mut self, reasoning: Option<&str>) -> Option<TextLoopTrip> {
+        self.text_loop.observe(reasoning?, self.strong_progress)
     }
 
     /// A certain loop (the loop guard's exact repeat or cycle): the idle

@@ -266,6 +266,168 @@ pub fn near_loop_tail(text: &str) -> Option<usize> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Turn-scoped repetition
+
+/// Reasoning words kept for the cross-message comparison. Each model call can
+/// add a block; the history is bounded so a long turn stays cheap.
+const TEXT_LOOP_HISTORY_WORDS: usize = 2_000;
+/// A block shorter than this is not compared: a heading or one-line
+/// acknowledgement cannot carry a plan.
+const TEXT_LOOP_MIN_WORDS: usize = 12;
+/// Word n-gram used for containment. Five words survive a changed file name
+/// inside a sentence without making an unrelated block look contained.
+const TEXT_LOOP_GRAM_WORDS: usize = 5;
+/// A block is "near" an earlier one when at least this share of its n-grams
+/// already appeared in the turn's reasoning.
+const TEXT_LOOP_CONTAINMENT: f64 = 0.8;
+/// Consecutive near blocks, after the first occurrence, that trip the guard.
+/// Two means the third block with the same plan is caught.
+const TEXT_LOOP_MIN_BLOCKS: u32 = 2;
+/// A decision phrase is a sentence with at least this many words. Exact phrase
+/// recurrence separates a repeated plan from a formulaic list that merely has
+/// common wording.
+const TEXT_LOOP_MIN_PHRASE_WORDS: usize = 4;
+/// Decision phrases remembered from earlier blocks.
+const TEXT_LOOP_MAX_PHRASES: usize = 256;
+
+/// The result of a cross-message reasoning check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextLoopTrip {
+    /// Consecutive blocks that repeated earlier text, counting this one.
+    pub blocks: u32,
+}
+
+/// Watches reasoning across the model calls of one turn.
+///
+/// [`RepetitionGuard`] starts fresh for every model call, so a plan, blocker or
+/// diagnosis restated in separate calls separated by tool results never fills
+/// its window. This guard keeps a bounded word history for the turn and trips
+/// when a block is mostly n-grams already seen and repeats a decision phrase.
+///
+/// The caller passes a strong-progress generation that it increments on a file
+/// change or a passing verification. A repeated block after such progress is a
+/// legitimate re-plan, not a loop, so the streak restarts instead of tripping.
+#[derive(Debug, Default)]
+pub struct TextLoopGuard {
+    /// Normalized words from earlier reasoning blocks, oldest first.
+    history: Vec<String>,
+    /// Hashes of decision phrases from earlier blocks.
+    phrases: std::collections::VecDeque<u64>,
+    /// Consecutive near blocks since the last strong progress.
+    streak: u32,
+    /// The strong-progress generation when the streak started.
+    streak_progress: u64,
+}
+
+impl TextLoopGuard {
+    /// Compare one completed reasoning block with the turn's earlier blocks,
+    /// then remember it. `strong_progress` must be the caller's monotonic
+    /// counter of file changes and passing verifications.
+    pub fn observe(&mut self, text: &str, strong_progress: u64) -> Option<TextLoopTrip> {
+        let words = normalized_words(text);
+        if words.len() < TEXT_LOOP_MIN_WORDS {
+            self.remember(&words, text);
+            return None;
+        }
+        let grams = gram_hashes(&words);
+        let mut earlier = std::collections::HashSet::with_capacity(self.history.len());
+        for window in self.history.windows(TEXT_LOOP_GRAM_WORDS) {
+            earlier.insert(hash_words(window));
+        }
+        let contained = grams.iter().filter(|gram| earlier.contains(gram)).count();
+        let near =
+            !grams.is_empty() && (contained as f64) >= (grams.len() as f64) * TEXT_LOOP_CONTAINMENT;
+        let phrase = decision_phrases(text)
+            .iter()
+            .any(|phrase| self.phrases.contains(phrase));
+        if near && phrase {
+            if self.streak_progress == strong_progress {
+                self.streak += 1;
+            } else {
+                // Progress happened since the earlier block: this is the first
+                // occurrence of the repeated plan, not a loop.
+                self.streak = 1;
+                self.streak_progress = strong_progress;
+            }
+        } else {
+            self.streak = 0;
+            self.streak_progress = strong_progress;
+        }
+        self.remember(&words, text);
+        (self.streak >= TEXT_LOOP_MIN_BLOCKS).then_some(TextLoopTrip {
+            blocks: self.streak,
+        })
+    }
+
+    /// Forget the turn's reasoning. A new user instruction is new intent and
+    /// may legitimately revisit an earlier plan.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.phrases.clear();
+        self.streak = 0;
+        self.streak_progress = 0;
+    }
+
+    fn remember(&mut self, words: &[String], text: &str) {
+        self.history.extend(words.iter().cloned());
+        if self.history.len() > TEXT_LOOP_HISTORY_WORDS {
+            let excess = self.history.len() - TEXT_LOOP_HISTORY_WORDS;
+            self.history.drain(..excess);
+        }
+        for phrase in decision_phrases(text) {
+            if !self.phrases.contains(&phrase) {
+                self.phrases.push_back(phrase);
+            }
+        }
+        while self.phrases.len() > TEXT_LOOP_MAX_PHRASES {
+            self.phrases.pop_front();
+        }
+    }
+}
+
+/// Lowercase alphanumeric runs: case, punctuation, and whitespace noise cannot
+/// hide a repeated plan.
+fn normalized_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            current.extend(ch.to_lowercase());
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn hash_words(words: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn gram_hashes(words: &[String]) -> Vec<u64> {
+    words
+        .windows(TEXT_LOOP_GRAM_WORDS)
+        .map(hash_words)
+        .collect()
+}
+
+/// Hashes of the block's sentences long enough to be a decision.
+fn decision_phrases(text: &str) -> Vec<u64> {
+    text.split(['.', '!', '?', '\n'])
+        .filter_map(|sentence| {
+            let words = normalized_words(sentence);
+            (words.len() >= TEXT_LOOP_MIN_PHRASE_WORDS).then(|| hash_words(&words))
+        })
+        .collect()
+}
+
 /// If `text` ends with one unit repeated back to back (at least
 /// `REPEAT_MIN_REPEATS` times and `REPEAT_MIN_SPAN` bytes), return the byte
 /// length that keeps everything before the loop plus one copy of the unit.
@@ -1064,6 +1226,88 @@ mod tests {
 
         // Too short to judge.
         assert!(near_loop_tail(&"Good. ".repeat(100)).is_none());
+    }
+
+    const REPEATED_BLOCK: &str = "The user wants the export feature. I already created the \
+        branch feat/export-html-md. Now I need to write the plan. Let me check if there is a \
+        docs/plans directory or similar convention first.";
+
+    #[test]
+    fn near_identical_reasoning_across_model_calls_trips() {
+        let mut guard = TextLoopGuard::default();
+        assert!(
+            guard.observe(REPEATED_BLOCK, 0).is_none(),
+            "the first block has nothing to repeat"
+        );
+        assert!(
+            guard.observe(REPEATED_BLOCK, 0).is_none(),
+            "the second block starts the streak"
+        );
+        let trip = guard
+            .observe(REPEATED_BLOCK, 0)
+            .expect("the third near-identical block trips");
+        assert_eq!(trip.blocks, 2);
+        // A changed file name does not hide the same plan.
+        let variant = REPEATED_BLOCK.replace("docs/plans", "docs/plan");
+        assert!(guard.observe(&variant, 0).is_some());
+    }
+
+    #[test]
+    fn a_file_change_since_the_first_occurrence_restarts_the_streak() {
+        let mut guard = TextLoopGuard::default();
+        assert!(guard.observe(REPEATED_BLOCK, 0).is_none());
+        assert!(
+            guard.observe(REPEATED_BLOCK, 1).is_none(),
+            "a change between the blocks is a legitimate re-plan"
+        );
+        assert!(
+            guard.observe(REPEATED_BLOCK, 1).is_some(),
+            "two repeats after the last change still trip"
+        );
+
+        // A replay after every change never trips, however long the turn is.
+        let mut guard = TextLoopGuard::default();
+        for generation in 0..10 {
+            assert!(guard.observe(REPEATED_BLOCK, generation).is_none());
+        }
+    }
+
+    #[test]
+    fn checklists_code_tables_and_varied_reviews_are_not_cross_message_loops() {
+        let mut checklist = TextLoopGuard::default();
+        for n in 0..300 {
+            let block =
+                format!("Check src/module_{n}.rs: it imports config and returns early, fine.");
+            assert!(checklist.observe(&block, 0).is_none(), "checklist {n}");
+        }
+
+        let mut tables = TextLoopGuard::default();
+        for table in 0..20 {
+            let block: String = (0..40)
+                .map(|row| {
+                    format!(
+                        "row {table}{row}: parse input, return Ok(value), log the error path.\n"
+                    )
+                })
+                .collect();
+            assert!(tables.observe(&block, 0).is_none(), "code table {table}");
+        }
+
+        let mut review = TextLoopGuard::default();
+        let reviews = [
+            "The parser handles nested brackets correctly. The tokenizer drops comments and \
+             keeps spans stable. Error recovery is missing a case for unterminated strings, \
+             and the fixture should cover it.",
+            "The new endpoint checks the session cookie before parsing the body. It rejects a \
+             stale token with a 401 and logs the user id. The handler repeats the permission \
+             check that middleware already does, which is harmless but worth deleting.",
+            "Three tests fail on the release build. The first is a timing assertion that is \
+             too tight on a loaded machine. The second reads a path that only exists in the \
+             development fixture. The third compares a float without a tolerance.",
+        ];
+        for block in reviews {
+            assert!(review.observe(block, 0).is_none(), "varied review");
+        }
     }
 
     fn one(content: &str) -> (TextCall, String, &'static str) {

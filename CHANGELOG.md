@@ -7,6 +7,35 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Added
+
+- macOS support (#177):
+  - CI runs format, clippy, the full test suite, and a release build on
+    `macos-15` (Apple silicon) and `macos-15-intel` (x86_64). Release tags
+    publish `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs with the
+    Linux artifacts and one `SHA256SUMS`.
+  - `install.sh` detects Darwin and picks the matching artifact; the offline
+    installer tests run on macOS and cover the Darwin branch on every host.
+  - Config and data use separate subdirectories under
+    `~/Library/Application Support/totality`; a pre-0.3 `localharness`
+    directory is still used whole, including one renamed to `totality`.
+  - The process umask is captured before the async runtime starts on macOS, so
+    new files get `0666 & !umask` without reading `/proc`.
+  - `--sandbox` fails closed on macOS with an error naming Linux and
+    `--no-sandbox`; a `bwrap` binary on `PATH` is never selected.
+  - The release workflow signs and notarizes macOS binaries when the Apple
+    Developer secrets are configured, and ships unsigned artifacts otherwise.
+
+### Fixed
+
+- Reasoning that repeats across model calls, separated by tool results, now
+  reaches the repetition guard (#225). A turn-scoped history of normalized
+  reasoning trips when a block is at least 80% contained in earlier blocks and
+  the same decision phrase recurs in two consecutive blocks after the first
+  occurrence. A file change or a passing verification restarts the streak, so a
+  legitimate re-plan is not cut. The existing `repetition` recovery then drops
+  the tool calls, nudges once, and ends the turn as stalled if it repeats.
+
 ## [0.5.0] - 2026-11-30
 
 A minor release about the harness checking and keeping the work: durable

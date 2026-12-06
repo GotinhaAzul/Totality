@@ -344,10 +344,27 @@ pub(crate) fn file_mode(path: &Path) -> u32 {
         .unwrap_or(0o600)
 }
 
-/// The process umask, from `/proc/self/status` on Linux. Reading it from the
-/// kernel avoids the race of calling `umask` twice in a multi-threaded
-/// process; the conventional 022 is used when the file cannot be read.
+/// The process umask, captured once.
+///
+/// Linux reads it from `/proc/self/status`, which needs no `umask` call and
+/// stays correct in a multi-threaded process. Other Unix hosts (macOS) have no
+/// such file, so `main` calls [`capture_process_umask`] before the async
+/// runtime starts worker threads; the first caller captures it otherwise.
 pub(crate) fn process_umask() -> u32 {
+    *PROCESS_UMASK.get_or_init(|| read_umask().unwrap_or(0o022))
+}
+
+static PROCESS_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Capture the umask before worker threads exist. On macOS `umask` is the only
+/// way to read it, and calling it after threads start would briefly change a
+/// process-wide value another thread may be using to create a file.
+pub fn capture_process_umask() {
+    let _ = PROCESS_UMASK.set(read_umask().unwrap_or(0o022));
+}
+
+#[cfg(target_os = "linux")]
+fn read_umask() -> Option<u32> {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -356,7 +373,15 @@ pub(crate) fn process_umask() -> u32 {
                     .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
             })
         })
-        .unwrap_or(0o022)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_umask() -> Option<u32> {
+    // SAFETY: `umask` is process-global. The old value is restored in the next
+    // statement, and `main` captures this before worker threads exist.
+    let old = unsafe { nix::libc::umask(0) };
+    unsafe { nix::libc::umask(old) };
+    Some(u32::from(old))
 }
 
 /// Mode for a newly created file: what `std::fs::write` and an editor get,
@@ -514,8 +539,9 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        // New files follow the process umask, like `std::fs::write`; they are
-        // not private 0600, which breaks web roots and other uids.
+        // New files follow the process umask, like `std::fs::write`; a normal
+        // umask leaves them group-readable, and a restrictive one (077) makes
+        // them private. They are never unconditionally private.
         assert_eq!(mode, new_file_mode());
         let dir_mode = std::fs::metadata(dir.path().join("fresh"))
             .unwrap()
@@ -523,10 +549,13 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o777 & !process_umask(), "directory umask");
-        assert!(
-            mode & 0o400 != 0 && mode & 0o040 != 0,
-            "the owner and group can read a new file: {mode:o}"
-        );
+        assert!(mode & 0o400 != 0, "the owner can read a new file: {mode:o}");
+        if process_umask() & 0o040 == 0 {
+            assert!(
+                mode & 0o040 != 0,
+                "the group can read a new file when the umask allows it: {mode:o}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -31,8 +31,39 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: umask 077 && cargo test --locked --lib tools::write::tests
       - run: cargo run --locked --quiet -- skill lint --all
       - run: cargo build --release --locked
+
+  macos:
+    name: fmt, clippy, test (macOS ${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-13 (Intel) retired in December 2025; GitHub's x86_64
+          # replacement is macos-15-intel. macos-15 is Apple silicon.
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - name: Files follow a restrictive umask
+        run: |
+          umask 077
+          cargo test --locked --target ${{ matrix.target }} --lib tools::write::tests
+      - run: cargo build --release --locked --target ${{ matrix.target }}
 
   cross:
     name: build aarch64

@@ -15,25 +15,24 @@ class Totality < Formula
   end
 
   on_macos do
-    # macOS is best-effort: build from the tagged source with the local Rust
-    # toolchain. Linux users get the static musl binary above.
-    url "https://github.com/GotinhaAzul/Totality/archive/refs/tags/v#{version}.tar.gz"
-    sha256 "__SHA256_SOURCE__"
-    depends_on "rust" => :build
+    # Prebuilt binaries are signed when the release secrets are configured and
+    # unsigned otherwise. Homebrew does not set the quarantine attribute, so a
+    # release artifact starts without a Gatekeeper override.
+    if Hardware::CPU.arm?
+      url "https://github.com/GotinhaAzul/Totality/releases/download/v#{version}/tot-v#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "__SHA256_MACOS_AARCH64__"
+    else
+      url "https://github.com/GotinhaAzul/Totality/releases/download/v#{version}/tot-v#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "__SHA256_MACOS_X86_64__"
+    end
   end
 
   def install
-    if OS.mac?
-      system "cargo", "install", *std_cargo_args
-      generate_completions_from_executable(bin/"tot", "completions")
-      (man1/"tot.1").write Utils.safe_popen_read(bin/"tot", "man")
-    else
-      bin.install "tot"
-      bash_completion.install "completions/tot.bash" => "tot"
-      zsh_completion.install "completions/tot.zsh" => "_tot"
-      fish_completion.install "completions/tot.fish" => "tot.fish"
-      man1.install "man/tot.1"
-    end
+    bin.install "tot"
+    bash_completion.install "completions/tot.bash" => "tot"
+    zsh_completion.install "completions/tot.zsh" => "_tot"
+    fish_completion.install "completions/tot.fish" => "tot.fish"
+    man1.install "man/tot.1"
   end
 
   test do

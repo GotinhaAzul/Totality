@@ -619,8 +619,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("good.txt");
         std::fs::write(&good, "old\n").unwrap();
-        // `/proc` rejects a new directory for every user, so the second
-        // write fails deterministically without depending on permissions.
+        // `/proc` rejects a new directory on Linux and does not exist on
+        // macOS, so the second write fails deterministically without depending
+        // on permissions.
         let bad = Path::new("/proc/totality-rewind-test/child.txt").to_path_buf();
         let set = HunkSet::new(
             vec![

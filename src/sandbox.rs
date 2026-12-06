@@ -305,19 +305,35 @@ pub fn detect(mode: SandboxMode, workspace: &Path) -> Result<SandboxBackend, Str
 }
 
 fn no_backend_error() -> String {
-    "sandbox requested but no backend is available: install bubblewrap (bwrap) or enable Landlock; rerun with --no-sandbox to run unsandboxed".to_string()
+    #[cfg(target_os = "linux")]
+    {
+        "sandbox requested but no backend is available on Linux: install bubblewrap (bwrap) or enable Landlock; rerun with --no-sandbox to run unsandboxed".to_string()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "sandbox requested but the OS sandbox is only available on Linux (bubblewrap or Landlock); macOS and other Unix hosts must rerun with --no-sandbox to run unsandboxed".to_string()
+    }
 }
 
 fn detect_backend() -> Result<(SandboxBackend, Option<PathBuf>), String> {
-    if let Some(path) = bwrap_path() {
-        return Ok((SandboxBackend::Bubblewrap, Some(path)));
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Even a `bwrap` binary on PATH is not a working backend here: it
+        // needs Linux namespaces. Fail closed instead of selecting it.
+        Err(no_backend_error())
     }
-    match landlock_abi() {
-        Some(abi) if abi >= MIN_LANDLOCK_ABI => Ok((SandboxBackend::Landlock, None)),
-        Some(abi) => Err(format!(
-            "sandbox requested but no backend is available: bubblewrap (bwrap) is missing and Landlock ABI {abi} cannot restrict TCP network access (ABI {MIN_LANDLOCK_ABI} or newer is required); install bubblewrap (bwrap) or rerun with --no-sandbox to run unsandboxed"
-        )),
-        None => Err(no_backend_error()),
+    #[cfg(target_os = "linux")]
+    {
+        match bwrap_path() {
+            Some(path) => Ok((SandboxBackend::Bubblewrap, Some(path))),
+            None => match landlock_abi() {
+                Some(abi) if abi >= MIN_LANDLOCK_ABI => Ok((SandboxBackend::Landlock, None)),
+                Some(abi) => Err(format!(
+                    "sandbox requested but no backend is available: bubblewrap (bwrap) is missing and Landlock ABI {abi} cannot restrict TCP network access (ABI {MIN_LANDLOCK_ABI} or newer is required); install bubblewrap (bwrap) or rerun with --no-sandbox to run unsandboxed"
+                )),
+                None => Err(no_backend_error()),
+            },
+        }
     }
 }
 
@@ -345,6 +361,10 @@ fn resolve_workspace(mode: SandboxMode, workspace: &Path) -> Result<PathBuf, Str
 
 /// Locate the bubblewrap executable. `TOT_BWRAP` overrides the name/path; tests
 /// point it at a missing file to exercise the fail-closed path.
+///
+/// Only Linux can run it: on another host a same-named binary on `PATH` is not
+/// a working sandbox and is never selected.
+#[cfg(target_os = "linux")]
 fn bwrap_path() -> Option<PathBuf> {
     let name = crate::paths::env_os("BWRAP").unwrap_or_else(|| OsString::from("bwrap"));
     let path = PathBuf::from(name.clone());
@@ -357,6 +377,12 @@ fn bwrap_path() -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn bwrap_path() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)

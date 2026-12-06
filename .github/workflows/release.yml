@@ -1,8 +1,9 @@
 name: Release
 
-# Tag push publishes static musl binaries, checksums, completions, the man
-# page, packaging files, and the installer, then proves the installer works in
-# a clean container without a Rust toolchain.
+# Tag push publishes Linux (static musl) and macOS binaries, checksums,
+# completions, the man page, packaging files, and the installer, then proves the
+# installer works on Linux in a clean container and on both macOS architectures
+# without a Rust toolchain.
 #
 # This workflow has never run against a real tag in this branch. The build,
 # packaging, and installer steps are exercised by hand and by tests/packaging.rs
@@ -56,14 +57,35 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: assets
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            builder: cross
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            builder: cross
+          # macos-13 retired in December 2025; macos-15-intel is the
+          # GitHub-hosted x86_64 runner. macos-15 is Apple silicon.
+          - os: macos-15
+            target: aarch64-apple-darwin
+            builder: cargo
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            builder: cargo
+    env:
+      # Optional Developer ID signing and notarization. All five secrets must
+      # be set for a signed release; without them the artifact is unsigned.
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -71,25 +93,67 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
+        if: matrix.builder == 'cross'
         with:
           tool: cross
       - uses: actions/download-artifact@v8
         with:
           name: cli-assets
           path: dist
-      - name: Build the static binary
-        run: cross build --release --locked --target ${{ matrix.target }}
+      - name: Build the binary
+        run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
+      - name: Import the Developer ID certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          set -eu
+          keychain="$RUNNER_TEMP/tot-build.keychain-db"
+          password="$(openssl rand -base64 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '\n' \
+            | openssl base64 -d -A -out "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$password" "$keychain"
+      - name: Sign the macOS binary
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          set -eu
+          codesign --force --options runtime --timestamp \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            "target/${{ matrix.target }}/release/tot"
+          codesign --verify --strict "target/${{ matrix.target }}/release/tot"
+      - name: Notarize the macOS binary
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          set -eu
+          ditto -c -k --keepParent \
+            "target/${{ matrix.target }}/release/tot" "$RUNNER_TEMP/tot.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/tot.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait
       - name: Package the release tarball
+        shell: bash
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
           binary="target/${{ matrix.target }}/release/tot"
           test -x "$binary"
-          install -Dm755 "$binary" dist/tot
+          mkdir -p dist
+          cp "$binary" dist/tot
+          chmod 755 dist/tot
           cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md dist/
           artifact="tot-v${version}-${{ matrix.target }}.tar.gz"
           tar -czf "$artifact" -C dist .
-          sha256sum "$artifact" > "${artifact}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$artifact" > "${artifact}.sha256"
+          else
+            shasum -a 256 "$artifact" > "${artifact}.sha256"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
@@ -97,9 +161,45 @@ jobs:
             tot-v*.tar.gz
             tot-v*.tar.gz.sha256
 
+  verify-installer-macos:
+    name: installer on macOS ${{ matrix.target }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ matrix.target }}
+          path: dist
+      - name: Install the native artifact with install.sh
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          artifact="dist/tot-v${version}-${{ matrix.target }}.tar.gz"
+          test -f "$artifact"
+          (cd dist && shasum -a 256 tot-v*.tar.gz > SHA256SUMS)
+          TOT_VERSION="$version" \
+          TOT_INSTALL_SOURCE_DIR="$PWD/dist" \
+          TOT_INSTALL_DIR="$RUNNER_TEMP/bin" \
+          XDG_DATA_HOME="$RUNNER_TEMP/share" \
+            sh install.sh
+          "$RUNNER_TEMP/bin/tot" --version
+          "$RUNNER_TEMP/bin/tot" man | head -n 1
+          test -s "$RUNNER_TEMP/share/man/man1/tot.1"
+          test -s "$RUNNER_TEMP/share/zsh/site-functions/_tot"
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, verify-installer-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -115,6 +215,15 @@ jobs:
           find downloaded -name 'tot-v*.tar.gz' -exec cp {} release/ \;
           (cd release && sha256sum -- *.tar.gz > SHA256SUMS)
           cp install.sh release/install.sh
+
+          for target in \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin
+          do
+            test -f "release/tot-v${version}-${target}.tar.gz"
+          done
 
           # Checksums for the mutable AUR and Homebrew files are filled here so
           # a maintainer can copy the attached file into the tap/AUR verbatim.
@@ -139,7 +248,7 @@ jobs:
             -e "s/^sha256sums=('SKIP')/sha256sums=('${source_sha}')/" \
             packaging/aur/totality/PKGBUILD > release/PKGBUILD-totality
 
-          sh packaging/homebrew/render.sh "$version" release/SHA256SUMS "$source_sha" > release/totality.rb
+          sh packaging/homebrew/render.sh "$version" release/SHA256SUMS > release/totality.rb
 
           test -s release/SHA256SUMS
           test -s release/totality.rb

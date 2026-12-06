@@ -169,6 +169,21 @@ fn tool_script(name: &str, args: serde_json::Value) -> Script {
     ])
 }
 
+/// A call with an explicit id and a reasoning block, as a thinking model
+/// streams one before deciding what to do.
+fn reasoning_call_script(id: &str, reasoning: &str, name: &str, args: serde_json::Value) -> Script {
+    Script::Events(vec![
+        StreamEvent::ReasoningDelta(reasoning.into()),
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some(id.into()),
+            name: Some(name.into()),
+            arguments: Some(args.to_string()),
+        },
+        StreamEvent::Finish("tool_calls".into()),
+    ])
+}
+
 /// A single call with an explicit id, so a multi-step script does not reuse
 /// `call_1` and trip the duplicate-call check.
 fn call_script(id: &str, name: &str, args: serde_json::Value) -> Script {
@@ -1044,6 +1059,109 @@ async fn noisy_reasoning_loops_are_cut_and_nudged() {
         "generation stopped early: {streamed} deltas"
     );
     assert_eq!(last_assistant(&harness.session), "Done.");
+}
+
+#[tokio::test]
+async fn reasoning_repeated_across_model_calls_is_cut_and_nudged() {
+    // Each call reasons, then reads another file. No call fills the 600-word
+    // per-stream window, so only the turn-scoped history can catch the plan
+    // being restated after every tool result.
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.path().join(name), "same contents\n").unwrap();
+    }
+    let block = "The user wants the export feature. I already created the branch \
+        feat/export-html-md. Now I need to write the plan. Let me check if there is a \
+        docs/plans directory or similar convention first.";
+    let harness = harness(
+        dir.path(),
+        vec![
+            reasoning_call_script("read_a", block, "read", json!({"path": "a.txt"})),
+            reasoning_call_script("read_b", block, "read", json!({"path": "b.txt"})),
+            reasoning_call_script("read_c", block, "read", json!({"path": "c.txt"})),
+            text_script("Done."),
+        ],
+        &["read"],
+    );
+    let (outcome, events) = run(&harness, "go").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    let replies = assistants(&harness.session);
+    let tripped: Vec<_> = replies
+        .iter()
+        .filter(|reply| reply.stop_reason.as_deref() == Some("repetition"))
+        .collect();
+    assert_eq!(tripped.len(), 1, "one cross-call repetition is cut");
+    assert!(
+        tripped[0].tool_calls.is_none(),
+        "the tool call streamed with the repeating block did not run"
+    );
+    assert!(
+        user_messages(&harness.session)
+            .iter()
+            .any(|message| message.contains("repetition guard")),
+        "the model is told not to restate it"
+    );
+    assert_eq!(last_assistant(&harness.session), "Done.");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(notice) if notice.contains("looping")
+    )));
+    let session = harness.session.lock().unwrap();
+    assert!(
+        session.branch_entries().iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Custom(data) if data.kind == "reasoning-repeat"
+        )),
+        "the cross-message trip is recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_replan_after_a_file_change_is_not_cut_as_repetition() {
+    // The same plan before every write is legitimate: each write changes the
+    // workspace, which resets the repetition streak.
+    let dir = tempfile::tempdir().unwrap();
+    let block = "The user wants the export feature. I already created the branch \
+        feat/export-html-md. Now I need to write the plan. Let me check if there is a \
+        docs/plans directory or similar convention first.";
+    let harness = harness(
+        dir.path(),
+        vec![
+            reasoning_call_script(
+                "write_a",
+                block,
+                "bash",
+                json!({"command": "echo one > a.txt"}),
+            ),
+            reasoning_call_script(
+                "write_b",
+                block,
+                "bash",
+                json!({"command": "echo two > b.txt"}),
+            ),
+            reasoning_call_script(
+                "write_c",
+                block,
+                "bash",
+                json!({"command": "echo three > c.txt"}),
+            ),
+            text_script("Done."),
+        ],
+        &["bash"],
+    );
+    let (outcome, _) = run(&harness, "go").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(
+        assistants(&harness.session)
+            .iter()
+            .all(|reply| reply.stop_reason.as_deref() != Some("repetition")),
+        "a re-plan after a change is not a loop"
+    );
+    assert_eq!(
+        tool_results(&harness.session).len(),
+        3,
+        "every write after a new plan ran"
+    );
 }
 
 #[tokio::test]
@@ -2238,7 +2356,7 @@ async fn a_bash_edit_loop_that_changes_a_file_is_not_stopped() {
             call_script(
                 &format!("fix_{index}"),
                 "bash",
-                json!({"command": format!("sed -i '1s/^/x{index} /' code.txt; exit 1")}),
+                json!({"command": format!("printf 'x{index} ' >> code.txt; exit 1")}),
             )
         })
         .collect();
@@ -3788,7 +3906,15 @@ async fn shell_profile_reads_edits_and_tests_with_bash_only() {
                 json!({"command": "printf 'alpha\\nbeta\\n' > toy.txt"}),
             ),
             tool_script("bash", json!({"command": "cat toy.txt"})),
-            tool_script("bash", json!({"command": "sed -i 's/beta/gamma/' toy.txt"})),
+            // BSD sed wants an argument after -i; use Perl on macOS.
+            tool_script(
+                "bash",
+                if cfg!(target_os = "macos") {
+                    json!({"command": "perl -pi -e 's/beta/gamma/' toy.txt"})
+                } else {
+                    json!({"command": "sed -i 's/beta/gamma/' toy.txt"})
+                },
+            ),
             tool_script(
                 "bash",
                 json!({"command": "grep -qx gamma toy.txt && test \"$(wc -l < toy.txt)\" -eq 2"}),
@@ -7056,7 +7182,7 @@ async fn a_file_bash_writes_without_naming_it_still_needs_verify() {
             // `dd of=` is no command the snapshot parser names.
             tool_script(
                 "bash",
-                json!({"command": "printf 'two\\n' | dd of=a.txt status=none"}),
+                json!({"command": "printf 'two\\n' | dd of=a.txt 2>/dev/null"}),
             ),
             text_script("changed it"),
             tool_script("verify", json!({})),
