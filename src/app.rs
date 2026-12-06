@@ -296,7 +296,9 @@ fn prepare_session(
         None => Session::create(
             setup.paths,
             SessionData {
-                cwd: setup.paths.cwd.display().to_string(),
+                cwd: crate::platform::fs::display_path(&setup.paths.cwd)
+                    .display()
+                    .to_string(),
                 endpoint: setup.config.model.endpoint.clone(),
                 model: setup.model.to_string(),
                 profile: setup.config.profile_name().to_string(),

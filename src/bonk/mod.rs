@@ -153,7 +153,7 @@ impl Bonk {
             id: new_id(&now, complaint),
             at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             complaint: complaint.to_string(),
-            cwd: cwd.display().to_string(),
+            cwd: crate::platform::fs::display_path(cwd).display().to_string(),
             session: session_id,
             model,
             context,

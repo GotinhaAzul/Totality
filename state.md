@@ -20,11 +20,13 @@ and tests.
   - Linux `cargo test`, `cargo clippy -D warnings` pass
   - Windows shell wrappers classified in the network and destructive-git gates
   - `bash` schema now says `bash -c` (snapshots regenerated)
-- In parallel worktrees:
-  - `feat/windows-sandbox` — AppContainer backend
-  - `feat/windows-packaging` — CI, release zip, install.ps1, docs
-  - `feat/windows-tests` — test-suite port and Windows-only tests
+- Merged into `feat/windows`:
+  - `feat/windows-packaging` — CI, release zip, install.ps1/uninstall.ps1, docs
+  - `feat/windows-tests` — test-suite port, Windows fixtures, Wine runner notes
   - `feat/windows-runtime` — TUI/serve/session/LSP/MCP/skills polish
+- Still separate: `feat/windows-sandbox` — AppContainer profile/ACL/temp/job
+  groundwork, but launch is not wired and `wrap` fails closed. It is not
+  merged because it adds no working sandbox yet.
 
 ## Verified so far
 

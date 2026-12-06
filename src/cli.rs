@@ -915,14 +915,14 @@ fn run_verify(config: &Config, paths: &Paths, init: bool) -> Result<i32> {
     if detected.steps.is_empty() {
         println!(
             "no verify steps detected in {}; looked for Cargo.toml, package.json, pyproject.toml/setup.py/pytest.ini, test_*.py or *_test.py, and go.mod. Add [[steps]] to a [verify] config section instead.",
-            paths.cwd.display()
+            crate::platform::fs::display_path(&paths.cwd).display()
         );
         return Ok(1);
     }
     println!(
         "saved {} verify step(s) for {} in {}:",
         detected.steps.len(),
-        paths.cwd.display(),
+        crate::platform::fs::display_path(&paths.cwd).display(),
         path.display()
     );
     for step in &detected.steps {

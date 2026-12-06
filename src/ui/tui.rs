@@ -637,7 +637,9 @@ impl App {
         let window = runtime.core.effective_window().0;
         let trust = config.trust || options.trust;
         let header = HeaderData {
-            cwd: paths.cwd.display().to_string(),
+            cwd: crate::platform::fs::display_path(&paths.cwd)
+                .display()
+                .to_string(),
             git: GitStatus::none(),
             profile: config.profile_name().to_string(),
             model: runtime.core.model.provider.model().to_string(),
@@ -1157,7 +1159,9 @@ impl App {
         self.header.trust = self.config.trust || self.options.trust;
         self.telemetry.window = runtime.core.effective_window().0;
         self.header.window = self.telemetry.window;
-        self.header.cwd = runtime.core.paths.cwd.display().to_string();
+        self.header.cwd = crate::platform::fs::display_path(&runtime.core.paths.cwd)
+            .display()
+            .to_string();
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }
