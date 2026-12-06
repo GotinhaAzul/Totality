@@ -9,6 +9,36 @@ release may change defaults when the change is called out below.
 
 ### Added
 
+- Windows x86_64 support (#226):
+  - The crate compiles for `x86_64-pc-windows-msvc`. A `src/platform` layer
+    keeps the Unix implementation and gives Windows the same contracts:
+    private filesystem DACLs, atomic replacement, path identity, process-tree
+    termination, bash discovery, `PATHEXT` and `.cmd`/`.ps1` launchers, console
+    setup, and shutdown signals. Linux and macOS behavior is unchanged.
+  - Config stays in `%APPDATA%\totality` and data in `%LOCALAPPDATA%\totality`.
+    Sensitive files get a current-user-only DACL instead of mode bits. The
+    path jail and permission globs are case-insensitive and refuse a junction
+    escape.
+  - Shell-backed tools need Git for Windows or MSYS2 bash. Discovery follows
+    `TOT_BASH`, the Git installation that owns `git --exec-path`, `PATH`, then
+    the standard install locations, and skips the WSL launcher in
+    `System32`. Without a shell they return `SHELL_REQUIRED` and the other
+    tools keep working.
+  - `install.ps1` (PowerShell 5.1 compatible, TLS 1.2, SHA-256 verified) installs
+    `tot.exe`, `totality.exe`, and the PowerShell completion under
+    `%LOCALAPPDATA%\Programs\Totality`; `uninstall.ps1` removes them and
+    optionally the config and data directories.
+  - Release tags build `x86_64-pc-windows-msvc` and publish
+    `tot-vX.Y.Z-x86_64-pc-windows-msvc.zip` with `tot.exe`, `tot.ps1`, the man
+    page, licenses, and README; `SHA256SUMS` covers the zip.
+  - `ci.yml` adds a `windows-latest` job for format, clippy, a compile check of
+    every target, and a release build. The Windows integration suite is still
+    being ported, so that job names `cargo check --all-targets` instead of
+    `cargo test`; neither the CI job nor the release installer check has run
+    from this branch.
+  - `--sandbox` selects the AppContainer backend. It fails closed with
+    `SANDBOX_UNAVAILABLE` if setup fails and has not been verified on Windows
+    hardware yet; `--no-sandbox` is the explicit opt-out.
 - macOS support (#177):
   - CI runs format, clippy, the full test suite, and a release build on
     `macos-15` (Apple silicon) and `macos-15-intel` (x86_64). Release tags

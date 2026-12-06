@@ -5,7 +5,8 @@ response. No plugin ABI.
 
 ## Manifest
 
-Global manifests live in `~/.config/totality/tools/*.toml` and are trusted.
+Global manifests live in `~/.config/totality/tools/*.toml`
+(`%APPDATA%\totality\tools\*.toml` on Windows) and are trusted.
 Project manifests live in `.harness/tools/` and require `--trust`.
 
 ```toml
@@ -25,7 +26,10 @@ SEMGREP_SEND_METRICS = "off"
 - Placeholders `{key}` are substituted from validated arguments. Values must be
   strings, numbers, or booleans.
 - `shell = true` is required for shell syntax; the default spawns the program
-  directly.
+  directly. On Windows `shell = true` uses the discovered POSIX bash (Git for
+  Windows or MSYS2), so the command is shell syntax, not `cmd` syntax.
+- On Windows `command` is resolved on `PATH` with `PATHEXT`; `.cmd`/`.bat`
+  shims go through `cmd /d /s /c` and `.ps1` scripts through PowerShell.
 - `scope_gate = true` checks string arguments against the engagement scope.
 - The schema file is a JSON Schema object with flat properties and a `required`
   list.

@@ -20,8 +20,15 @@ it before starting something new.
 
 ## Setup
 
-Rust 1.88 or newer. Linux x86_64 or aarch64; the harness is not supported on
-macOS or Windows.
+Rust 1.88 or newer. Linux x86_64/aarch64 and macOS build and run the full
+test suite. Windows x86_64 builds and runs the app; its integration test suite
+is still being ported, so the Windows CI job compiles every target and runs
+`cargo check --all-targets` instead of `cargo test`. Read
+[docs/platforms.md](docs/platforms.md) before changing platform behavior.
+
+On Windows, install [Git for Windows](https://git-scm.com/download/win) for the
+POSIX `bash` that `bash`, `bg`, verify steps, and skill scripts use. Without it
+those tools return `SHELL_REQUIRED`; the rest of the harness works.
 
 ```sh
 git clone https://github.com/GotinhaAzul/Totality
@@ -41,7 +48,7 @@ to develop or to run the test suite.
 
 ## Checks
 
-CI runs these and they are all required:
+CI runs these and they are all required on Linux and macOS:
 
 ```sh
 cargo fmt --check
@@ -49,6 +56,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 ```
+
+The Windows job runs the same format, clippy, and release-build steps, but uses
+`cargo check --all-targets --locked` while the Linux-only integration tests are
+ported. Do not replace that step with `cargo test` until the suite actually
+passes on `windows-latest`; a green compile is not a green test run.
 
 Advisories and licenses run alongside CI and are advisory today:
 
