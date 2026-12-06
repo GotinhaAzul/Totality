@@ -49,7 +49,7 @@ jobs:
           test -s dist/completions/tot.zsh
           test -s dist/completions/tot.fish
           test -s dist/man/tot.1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-assets
           path: dist
@@ -96,7 +96,7 @@ jobs:
         if: matrix.builder == 'cross'
         with:
           tool: cross
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: cli-assets
           path: dist
@@ -154,7 +154,7 @@ jobs:
           else
             shasum -a 256 "$artifact" > "${artifact}.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -176,7 +176,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-${{ matrix.target }}
           path: dist
@@ -204,7 +204,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: downloaded
       - name: Assemble release assets
@@ -267,7 +267,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: downloaded
       - name: Assemble the local release directory
