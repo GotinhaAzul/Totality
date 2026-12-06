@@ -177,6 +177,7 @@ impl TerminalGuard {
         // conveniences (legacy conhost and some multiplexers reject them), so
         // one missing sequence must not stop the TUI from starting.
         if let Err(error) = execute!(out, EnterAlternateScreen) {
+            let _ = execute!(out, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(error).context("cannot enter the alternate screen");
         }
