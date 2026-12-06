@@ -15,8 +15,8 @@ pub mod process;
 pub mod program;
 pub mod shell;
 pub mod signal;
-
-#[cfg(test)]
+// Exposed to integration tests as well as unit tests; it contains no
+// production code paths.
 pub mod testkit;
 
 /// Error code returned when a tool needs a POSIX shell and none is installed.

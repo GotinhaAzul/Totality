@@ -6,9 +6,9 @@
 //! symlinks (junctions are not a drop-in for every fixture); mode-bit
 //! assertions ask [`assert_private`] and are Unix-only by construction.
 
-#![cfg(test)]
-
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Whether the platform has a working bash. Shell-backed tests skip on
@@ -124,16 +124,19 @@ fn is_private_windows(path: &Path) -> bool {
 /// An isolated home/config/data environment for tests that must not touch the
 /// runner's real profile. Keeping all three roots in one temporary directory
 /// also makes cleanup automatic.
+#[cfg(test)]
 pub struct Env {
     pub root: tempfile::TempDir,
 }
 
+#[cfg(test)]
 impl Default for Env {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl Env {
     pub fn new() -> Self {
         Self {
