@@ -12,8 +12,8 @@ failing for a missing tool, so the rest of the suite still runs:
 
 | Helper | Needs |
 |---|---|
-| `bash_available()` | `bash` (Git for Windows / MSYS2); `bash`, `bg`, undo snapshots, findings replay |
-| `sh_available()` | `sh`; `verify`, PoC replay, the Homebrew renderer |
+| `bash_available()` | `bash` (Git for Windows / MSYS2); `bash`, `bg`, undo snapshots, findings replay, PoC replay, `model.start_command` |
+| `sh_available()` | `sh`; `verify` test fixtures and the Homebrew renderer |
 | `git_available()` | `git`; repository, history, PR, and `AGENTS.md` tests |
 | `powershell_available()` | a PowerShell that actually writes stdout; `.ps1` fixtures |
 | `program_available("python3")` | the MCP stdio fixture |
@@ -66,8 +66,10 @@ the real-Windows token test additionally inspects `icacls` output.
 
 ## Known gaps
 
-`src/tools/lsp.rs` builds its fake language server as a `bash` script without
-an extension. On Windows (and under Wine) `CreateProcess` cannot launch it, so
-the eight LSP gate tests fail there. That file is owned by another workstream;
-the fix is a `.cmd`/`.exe` fixture or a launcher path. The PoC verifier and
-`verify` also spawn `sh` by name, so they skip on a host without `sh`.
+`src/tools/lsp.rs` builds its fake language server as an extensionless `bash`
+script. `CreateProcess` cannot launch that on Windows, so the eight LSP gate
+tests return early there; a native `.cmd` or `.exe` fixture would let them run.
+`verify` steps are a direct argv chosen by the user, and the test fixtures use
+`sh -c`; on a Windows host without Git Bash those fixtures skip, while a step
+written as `["bash", "-c", ...]` or `["pwsh", "-File", ...]` runs normally.
+Security PoC replay uses the discovered POSIX bash, not a hard-coded `sh`.
