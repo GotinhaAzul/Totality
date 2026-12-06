@@ -111,14 +111,15 @@ fn editor_command(editor: &str, path: &Path) -> Result<std::process::Command> {
                 .arg(format!("{editor} \"$1\""))
                 .arg("tot-editor")
                 .arg(path);
-            return Ok(shell);
+            Ok(shell)
+        } else {
+            use std::os::windows::process::CommandExt as _;
+            let mut command = std::process::Command::new("cmd");
+            command.envs(crate::tools::procenv::NONINTERACTIVE_ENV.iter().copied());
+            command.args(["/d", "/s", "/c"]);
+            command.raw_arg(format!("{editor} \"{}\"", path.display()));
+            Ok(command)
         }
-        use std::os::windows::process::CommandExt as _;
-        let mut command = std::process::Command::new("cmd");
-        command.envs(crate::tools::procenv::NONINTERACTIVE_ENV.iter().copied());
-        command.args(["/d", "/s", "/c"]);
-        command.raw_arg(format!("{editor} \"{}\"", path.display()));
-        return Ok(command);
     }
     #[cfg(not(windows))]
     {

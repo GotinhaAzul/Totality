@@ -39,7 +39,7 @@ other tool keeps working.
 | `bash`, `bg`, external tools | Yes | Yes | Needs Git for Windows or MSYS2 bash |
 | Sessions, rewind, artifacts | Yes | Yes | Yes; private DACLs instead of modes |
 | `--path-jail` | Yes | Yes | Yes; case-insensitive path identity |
-| `--sandbox` | bubblewrap, then Landlock | Fails closed | AppContainer backend (unverified) |
+| `--sandbox` | bubblewrap, then Landlock | Fails closed | Fails closed; AppContainer backend not included yet |
 | Completions | bash, zsh, fish, PowerShell | Same | PowerShell (`tot.ps1`); the other scripts also work under Git Bash |
 | Man page | `tot man` | `tot man` | `tot man`; rendered roff, no `man` command |
 | Installer | `install.sh` | `install.sh` | `install.ps1` |
@@ -224,8 +224,9 @@ See [packaging](packaging.md) for the release zip layout and signing status.
 
 - The Windows CI job, the Windows installer check, and this packaging have not
   run in CI from this branch.
-- The AppContainer sandbox is implemented as the Windows backend but has not
-  been verified on Windows hardware.
+- The AppContainer sandbox backend is not included in this branch; `--sandbox`
+  fails closed. Profile/DACL groundwork exists on `feat/windows-sandbox`, but a
+  working launch needs a `CreateProcessW` trampoline and a hardware spike.
 - Only `x86_64-pc-windows-msvc` is built. ARM64 Windows runs the x64 binary
   under emulation; there is no native ARM64 artifact.
 - The release zip is not Authenticode-signed. The installer can verify a
