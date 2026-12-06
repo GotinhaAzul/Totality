@@ -49,7 +49,7 @@ A smaller local model, kept honest, gets real work done.
 ```sh
 curl -fsSLO https://github.com/GotinhaAzul/Totality/releases/latest/download/install.sh
 less install.sh   # read it first
-sh install.sh     # static binary into ~/.local/bin, checksum-verified, no sudo
+sh install.sh     # checksum-verified binary into ~/.local/bin, no sudo
 ```
 
 <details>
@@ -61,12 +61,14 @@ sh install.sh     # static binary into ~/.local/bin, checksum-verified, no sudo
 | Nix | `nix profile install github:GotinhaAzul/Totality` |
 | Docker | `docker build -f packaging/docker/Dockerfile -t totality .` then `docker run --rm -it -v "$PWD:/workspace" totality` |
 | AUR | `totality` and `totality-bin` recipes in [`packaging/aur/`](packaging/aur/) (publish pending) |
-| Homebrew | Best-effort formula in [`packaging/homebrew/`](packaging/homebrew/) (not in a tap yet) |
+| Homebrew | Formula in [`packaging/homebrew/`](packaging/homebrew/) for Linux and macOS (not in a tap yet) |
 
 The installer verifies the release `SHA256SUMS` and refuses to install on a
 mismatch. `TOT_VERSION` pins a release and `TOT_INSTALL_DIR` changes the prefix;
 completions and the man page go under `$XDG_DATA_HOME`. Prebuilt binaries cover
-Linux x86_64 and aarch64. See [packaging](docs/packaging.md).
+Linux x86_64/aarch64 (static musl) and macOS Apple silicon/Intel. On macOS the
+core loop runs natively; `--sandbox` is Linux-only and fails closed unless
+`--no-sandbox` is passed. See [packaging](docs/packaging.md).
 
 </details>
 

@@ -1,7 +1,7 @@
 # Totality — Architecture and Implementation Specification
 
 Status: implementation-ready specification, v1.0
-Target: Linux first, Rust, local models in the 27B dense to 35B MoE class
+Target: Linux and macOS, Rust, local models in the 27B dense to 35B MoE class
 Audience: the implementer and contributors; no prior Pi context required
 
 ---
@@ -2415,6 +2415,7 @@ Build:
 - `cargo test`
 - `cargo audit` and `cargo deny` (advisory)
 - Build on Linux x86_64 and aarch64.
+- Build and test on macOS arm64 (`macos-15`) and x86_64 (`macos-15-intel`).
 - No cloud credentials or network-dependent tests.
 
 ---
@@ -2492,7 +2493,7 @@ a new message, and resume the session.
 | Sessions | Tree in one JSONL file | `/tree`, fork, branch-aware state, easy resume |
 | Context | Deterministic compaction | No model-written summaries; exact facts |
 | TUI | Ratatui, semantic themes, Markdown colors | Required product surface |
-| Platform | Linux first; macOS best-effort; no Windows | Focus and process/TUI simplicity |
+| Platform | Linux and macOS; no Windows; the `--sandbox` backend is Linux-only | Focus and process/TUI simplicity |
 | Security | First-class pack plus trust posture | Local models are adopted for sensitive work |
 | Models | Profile-driven, no pinned names | Community support across 27B/35B class |
 | Session format | Own, versioned | Pi compatibility is not a goal |
@@ -2514,10 +2515,12 @@ These do not block implementation; defaults are specified.
   graph or side-by-side diff of branches is not required.
 - **Packaging.** Static musl, AUR, Nix, and a shell installer are release
   tasks, not architecture.
-- **macOS.** The code avoids Linux-only APIs except process groups, git, and
-  the `--sandbox` backends; on non-Linux hosts the sandbox reports that no
-  backend is available and `--no-sandbox` is required. A best-effort build is
-  acceptable after Linux is stable.
+- **macOS.** Builds and the full test suite run on Apple silicon and Intel
+  in CI, with per-architecture release artifacts. Config and data use separate
+  Application Support subdirectories, and files follow the process umask. The
+  `--sandbox` backends (bubblewrap and Landlock) are Linux-only; on macOS the
+  flag fails closed and `--no-sandbox` is required. Developer ID signing and
+  notarization are wired into the release workflow but need Apple secrets.
 - **Multiple live sessions.** One active session per process in v1. Tabs or
   multiple windows are later.
 - **Redaction coverage.** Secret redaction is shape-based and applies to

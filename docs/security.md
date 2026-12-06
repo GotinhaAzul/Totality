@@ -109,6 +109,12 @@ need those guarantees. The bubblewrap executable can be overridden with
 `--path-jail` is a separate file-tool boundary; it does not change how `bash`
 runs.
 
+The OS sandbox is Linux-only. On macOS and other Unix hosts, `--sandbox`
+fails closed with an error naming Linux and the `--no-sandbox` escape, even if
+a binary named `bwrap` is on `PATH`; no command runs unsandboxed by accident.
+The default `sandbox = "off"` path is unchanged. macOS file-tool restrictions
+still come from `--path-jail` and the permission rules above.
+
 ## Network fetch
 
 `fetch` is the only built-in tool that reads arbitrary URLs (`pr` reaches

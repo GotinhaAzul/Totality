@@ -5,10 +5,18 @@ defaults. Environment variables fill the gaps.
 
 ## Paths
 
-Defaults use the XDG bases: `$XDG_CONFIG_HOME` (default `~/.config`) and
-`$XDG_DATA_HOME` (default `~/.local/share`). Each holds a `totality/`
-directory, or an existing pre-0.3 `localharness/` one — see
+On Linux and other XDG systems the defaults are `$XDG_CONFIG_HOME` (default
+`~/.config`) and `$XDG_DATA_HOME` (default `~/.local/share`). Each holds a
+`totality/` directory, or an existing pre-0.3 `localharness/` one — see
 [Data and config directories](#data-and-config-directories).
+
+macOS has no XDG split: `dirs::config_dir()` and `dirs::data_dir()` both return
+`~/Library/Application Support`, so the harness uses two subdirectories there:
+
+| Purpose | macOS default |
+|---|---|
+| Config | `~/Library/Application Support/totality/config` |
+| Data | `~/Library/Application Support/totality/data` |
 
 | Purpose | Default |
 |---|---|
@@ -26,27 +34,31 @@ directory, or an existing pre-0.3 `localharness/` one — see
 | Engagements | `<data dir>/engagements/<name>/` |
 | Project config | `<cwd>/.harness/` (requires `--trust`) |
 
-The full paths, with no override and no legacy directory present, are
-`~/.config/totality/config.toml` and `~/.local/share/totality/`.
+On Linux, the full paths, with no override and no legacy directory present, are
+`~/.config/totality/config.toml` and `~/.local/share/totality/`. On macOS they
+are `~/Library/Application Support/totality/config/config.toml` and
+`~/Library/Application Support/totality/data/`.
 
 ### Data and config directories
 
 `TOT_CONFIG_DIR` and `TOT_DATA_DIR` set the roots outright; when unset, each
 root is resolved on its own in this order:
 
-1. `<XDG base>/totality`, unless it does not exist and the legacy directory
-   does.
-2. `<XDG base>/localharness`, when it exists as a directory and `totality`
+1. `<platform base>/totality`, unless it does not exist and the legacy
+   directory does.
+2. `<platform base>/localharness`, when it exists as a directory and `totality`
    does not.
 
-So a fresh install uses `~/.config/totality` and `~/.local/share/totality`,
-while an install upgraded from a pre-0.3 release keeps reading and writing
-`~/.config/localharness` and `~/.local/share/localharness`, with its config
-and sessions intact. If both exist, `totality` wins; if neither exists, it is
-created.
+On Linux the platform bases are the XDG config and data roots, so a fresh
+install uses `~/.config/totality` and `~/.local/share/totality`. On macOS the
+base is `~/Library/Application Support`: new installs use
+`totality/config` and `totality/data`, while an existing
+`~/Library/Application Support/localharness` directory is used whole so its
+`config.toml` and `sessions/` keep working. If both exist, `totality` wins; if
+neither exists, it is created.
 
-To migrate, stop every `tot` process, then either move the directories or point
-the variables at the old paths:
+To migrate on Linux, stop every `tot` process, then either move the directories
+or point the variables at the old paths:
 
 ```sh
 # Stop `tot` first, then rename while the new name does not exist yet:
@@ -56,6 +68,14 @@ mv ~/.config/localharness ~/.config/totality
 # Or leave them in place and pin the roots:
 export TOT_DATA_DIR=~/.local/share/localharness
 export TOT_CONFIG_DIR=~/.config/localharness
+```
+
+On macOS the legacy directory already holds both config and data; leave it in
+place (it is used until `totality` exists) or move it whole:
+
+```sh
+mv "$HOME/Library/Application Support/localharness" \
+   "$HOME/Library/Application Support/totality"
 ```
 
 If a `totality` directory already exists, merge the two by hand; `mv` would put
@@ -880,7 +900,7 @@ with evidence for each step, from the manifest, task runners, and CI
 | `TOT_SKIP_TOOL_PROBE` | Skip the one-shot tool-call conformance probe |
 | `NO_COLOR` | Disable color |
 | `TOT_DEBUG_CONTENT` | Allow content in debug logs (warns) |
-| `TOT_BWRAP` | Override the bubblewrap executable used by `--sandbox` |
+| `TOT_BWRAP` | Override the bubblewrap executable used by `--sandbox` on Linux |
 
 ## Flags
 

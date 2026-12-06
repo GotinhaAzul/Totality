@@ -785,7 +785,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         // ~2 MB of noise, then the line that matters.
-        let command = "for i in $(seq 1 40000); do echo \"   Compiling crate-$i v0.1.0 (padding padding)\"; done; echo 'error: THE-REAL-FAILURE' >&2; exit 1";
+        let command = "i=0; while [ \"$i\" -lt 40000 ]; do i=$((i + 1)); echo \"   Compiling crate-$i v0.1.0 (padding padding)\"; done; echo 'error: THE-REAL-FAILURE' >&2; exit 1";
         let result = BashTool.call(&ctx, json!({"command": command})).await;
         assert!(result.is_error);
         assert!(

@@ -22,6 +22,7 @@ pub struct Paths {
 
 /// The product's directory under `base`, or the pre-0.3 one while only that
 /// exists.
+#[cfg(any(not(target_os = "macos"), test))]
 fn named_dir(base: PathBuf) -> PathBuf {
     let current = base.join(APP_DIR);
     let legacy = base.join(LEGACY_APP_DIR);
@@ -30,6 +31,52 @@ fn named_dir(base: PathBuf) -> PathBuf {
     } else {
         current
     }
+}
+
+/// macOS roots under one Application Support tree.
+///
+/// `dirs::config_dir()` and `dirs::data_dir()` both resolve to
+/// `~/Library/Application Support`, so the old [`named_dir`] scheme put config
+/// and data in one directory. New installs use `totality/config` and
+/// `totality/data`; an existing pre-0.3 `localharness` directory is kept whole
+/// so its config and sessions still load.
+#[cfg(any(target_os = "macos", test))]
+fn macos_roots(base: PathBuf) -> (PathBuf, PathBuf) {
+    let current = base.join(APP_DIR);
+    let legacy = base.join(LEGACY_APP_DIR);
+    // A pre-0.3 tree renamed to `totality` still has config.toml and sessions
+    // at its root; keep using it whole until the user splits it.
+    if current.exists()
+        && !current.join("config").exists()
+        && (current.join("config.toml").is_file() || current.join("sessions").is_dir())
+    {
+        return (current.clone(), current);
+    }
+    if !current.exists() && legacy.is_dir() {
+        (legacy.clone(), legacy)
+    } else {
+        (current.join("config"), current.join("data"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn default_config_dir() -> Option<PathBuf> {
+    Some(macos_roots(dirs::config_dir()?).0)
+}
+
+#[cfg(target_os = "macos")]
+fn default_data_dir() -> Option<PathBuf> {
+    Some(macos_roots(dirs::config_dir()?).1)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_config_dir() -> Option<PathBuf> {
+    Some(named_dir(dirs::config_dir()?))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_data_dir() -> Option<PathBuf> {
+    Some(named_dir(dirs::data_dir()?))
 }
 
 /// Directory name under the XDG config and data roots.
@@ -60,13 +107,11 @@ impl Paths {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let config_dir = match env_os("CONFIG_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => {
-                named_dir(dirs::config_dir().context("no config directory; set TOT_CONFIG_DIR")?)
-            }
+            None => default_config_dir().context("no config directory; set TOT_CONFIG_DIR")?,
         };
         let data_dir = match env_os("DATA_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => named_dir(dirs::data_dir().context("no data directory; set TOT_DATA_DIR")?),
+            None => default_data_dir().context("no data directory; set TOT_DATA_DIR")?,
         };
         let cwd = cwd
             .canonicalize()
@@ -235,5 +280,30 @@ mod rename_tests {
             named_dir(base.path().to_path_buf()),
             base.path().join(APP_DIR)
         );
+    }
+
+    #[test]
+    fn macos_roots_are_distinct_and_keep_the_legacy_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let (config, data) = macos_roots(base.path().to_path_buf());
+        assert_eq!(config, base.path().join(APP_DIR).join("config"));
+        assert_eq!(data, base.path().join(APP_DIR).join("data"));
+        assert_ne!(config, data);
+
+        std::fs::create_dir(base.path().join(LEGACY_APP_DIR)).unwrap();
+        let (config, data) = macos_roots(base.path().to_path_buf());
+        assert_eq!(config, base.path().join(LEGACY_APP_DIR));
+        assert_eq!(data, base.path().join(LEGACY_APP_DIR));
+
+        std::fs::create_dir(base.path().join(APP_DIR)).unwrap();
+        let (config, data) = macos_roots(base.path().to_path_buf());
+        assert_eq!(config, base.path().join(APP_DIR).join("config"));
+        assert_eq!(data, base.path().join(APP_DIR).join("data"));
+
+        // A renamed pre-0.3 tree keeps its old layout.
+        std::fs::write(base.path().join(APP_DIR).join("config.toml"), "").unwrap();
+        let (config, data) = macos_roots(base.path().to_path_buf());
+        assert_eq!(config, base.path().join(APP_DIR));
+        assert_eq!(data, base.path().join(APP_DIR));
     }
 }

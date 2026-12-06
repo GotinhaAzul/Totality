@@ -120,9 +120,16 @@ mod tests {
     #[tokio::test]
     async fn detached_command_leads_a_new_session() {
         // A session leader started by setsid has no controlling terminal, so
-        // git, ssh, and sudo cannot open /dev/tty to prompt.
-        let out = run("[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader").await;
+        // git, ssh, and sudo cannot open /dev/tty to prompt. `sess` is the
+        // portable ps keyword; Linux also accepts it as an alias for `sid`.
+        let out = run("[ \"$(ps -o sess= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader").await;
         assert_eq!(out, "leader");
+    }
+
+    #[tokio::test]
+    async fn detached_command_has_no_controlling_terminal() {
+        let out = run("if (: < /dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi").await;
+        assert_eq!(out, "no-tty");
     }
 
     #[tokio::test]
@@ -136,7 +143,7 @@ mod tests {
     async fn the_fallback_also_leads_a_new_session() {
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c")
-            .arg("[ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader")
+            .arg("[ \"$(ps -o sess= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
         detach_in_child(&mut cmd);

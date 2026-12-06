@@ -1,6 +1,6 @@
 #!/bin/sh
-# Totality installer: download a static `tot` binary, verify its SHA-256
-# checksum, and install it under ~/.local/bin without sudo.
+# Totality installer: download a `tot` binary for Linux or macOS, verify its
+# SHA-256 checksum, and install it under ~/.local/bin without sudo.
 #
 # Usage:
 #   sh install.sh [VERSION]
@@ -45,13 +45,26 @@ if [ -z "$SOURCE_DIR" ]; then
 fi
 
 TOT_TARGET="${TOT_TARGET:-${LH_TARGET:-}}"
+os="$(uname -s)"
 if [ -z "${TOT_TARGET:-}" ]; then
-    os="$(uname -s)"
-    [ "$os" = "Linux" ] || fail "unsupported operating system ${os}; release binaries are Linux only (macOS can build from source)"
-    case "$(uname -m)" in
-        x86_64 | amd64) TARGET="x86_64-unknown-linux-musl" ;;
-        aarch64 | arm64) TARGET="aarch64-unknown-linux-musl" ;;
-        *) fail "unsupported architecture $(uname -m); release binaries exist for x86_64 and aarch64" ;;
+    case "$os" in
+        Linux)
+            case "$(uname -m)" in
+                x86_64 | amd64) TARGET="x86_64-unknown-linux-musl" ;;
+                aarch64 | arm64) TARGET="aarch64-unknown-linux-musl" ;;
+                *) fail "unsupported architecture $(uname -m) on Linux; release binaries exist for x86_64 and aarch64" ;;
+            esac
+            ;;
+        Darwin)
+            case "$(uname -m)" in
+                x86_64 | amd64) TARGET="x86_64-apple-darwin" ;;
+                arm64 | aarch64) TARGET="aarch64-apple-darwin" ;;
+                *) fail "unsupported architecture $(uname -m) on macOS; release binaries exist for Apple silicon (arm64) and Intel (x86_64)" ;;
+            esac
+            ;;
+        *)
+            fail "unsupported operating system ${os}; release binaries exist for Linux and macOS. Build from source with Rust 1.88 or newer: cargo install --git https://github.com/${REPO} --locked"
+            ;;
     esac
 else
     TARGET="$TOT_TARGET"
@@ -159,6 +172,9 @@ if [ "${TOT_NO_EXTRAS:-${LH_NO_EXTRAS:-}}" != "1" ]; then
     if [ -f "${tmp}/man/${BIN}.1" ]; then
         mkdir -p "${data}/man/man1"
         cp "${tmp}/man/${BIN}.1" "${data}/man/man1/${BIN}.1"
+    fi
+    if [ "$os" = "Darwin" ]; then
+        note "on macOS, add ${data}/zsh/site-functions to fpath and ${data}/man to MANPATH for completion and man pages"
     fi
 fi
 

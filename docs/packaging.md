@@ -1,8 +1,9 @@
 # Packaging and releases
 
-Totality ships one static binary named `tot` for Linux x86_64 and aarch64.
-This guide covers the release artifacts, the installer, the package recipes in
-`packaging/`, and what CI verifies before and after a tag.
+Totality ships prebuilt binaries named `tot` for Linux x86_64/aarch64 (static
+musl) and macOS Apple silicon/Intel. This guide covers the release artifacts,
+the installer, the package recipes in `packaging/`, and what CI verifies before
+and after a tag.
 
 ## Release artifacts
 
@@ -11,9 +12,11 @@ Pushing a tag `vX.Y.Z` whose version matches `Cargo.toml` runs
 
 | Asset | Contents |
 |---|---|
-| `tot-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | static x86_64 binary |
-| `tot-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` | static aarch64 binary |
-| `SHA256SUMS` | SHA-256 of both tarballs |
+| `tot-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | static x86_64 Linux binary |
+| `tot-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` | static aarch64 Linux binary |
+| `tot-vX.Y.Z-x86_64-apple-darwin.tar.gz` | Intel macOS binary |
+| `tot-vX.Y.Z-aarch64-apple-darwin.tar.gz` | Apple silicon macOS binary |
+| `SHA256SUMS` | SHA-256 of every tarball |
 | `install.sh` | installer from this repository |
 | `PKGBUILD-totality-bin`, `PKGBUILD-totality` | AUR recipes with checksums filled in |
 | `totality.rb` | rendered Homebrew formula |
@@ -35,19 +38,21 @@ THIRD_PARTY_NOTICES.md
 Verify a download before running it:
 
 ```sh
-sha256sum -c SHA256SUMS
+sha256sum -c SHA256SUMS     # Linux
+shasum -a 256 -c SHA256SUMS # macOS
 ```
 
 `SHA256SUMS` is integrity data, not a signature. It protects against a corrupt
 download and against a tampered mirror only as far as the checksum file itself
-is authentic. Release signing is not implemented yet.
+is authentic. macOS binaries are Developer ID signed and notarized when the
+Apple release secrets are configured; Linux artifacts are not signed yet.
 
 ## installer
 
-`install.sh` detects the architecture, downloads the matching tarball and
-`SHA256SUMS`, verifies the checksum, and installs to `~/.local/bin`. It never
-uses `sudo` and never runs a package manager. Download it and read it before
-running; do not pipe it into a shell:
+`install.sh` detects the OS and architecture, downloads the matching tarball
+and `SHA256SUMS`, verifies the checksum, and installs to `~/.local/bin`. It
+never uses `sudo` and never runs a package manager. Download it and read it
+before running; do not pipe it into a shell:
 
 ```sh
 curl -fsSLO https://github.com/GotinhaAzul/Totality/releases/latest/download/install.sh
@@ -75,10 +80,26 @@ Installed extras:
 | `$XDG_DATA_HOME/fish/vendor_completions.d/tot.fish` | fish completion |
 | `$XDG_DATA_HOME/man/man1/tot.1` | man page |
 
+The installer picks `x86_64-unknown-linux-musl` or
+`aarch64-unknown-linux-musl` on Linux and `x86_64-apple-darwin` or
+`aarch64-apple-darwin` on macOS. It refuses any other OS or architecture with
+the list of supported targets. `TOT_TARGET` overrides detection.
+
+On macOS the extras still default to `~/.local/share`, which is user-writable
+but not on zsh's or man's default search path. Add these lines to `~/.zshrc`
+(or the equivalent for your shell) after installing:
+
+```sh
+fpath=("$HOME/.local/share/zsh/site-functions" $fpath)
+export MANPATH="$HOME/.local/share/man:$MANPATH"
+```
+
+Homebrew users get the right locations automatically from the formula.
+
 A checksum mismatch stops before anything is written and names both hashes. The
 installer is tested offline against a fake release directory by
-`tests/installer.rs`, and against real artifacts in a clean `debian:bookworm-slim`
-container by the release workflow.
+`tests/installer.rs` on Linux and macOS, and against real Linux artifacts in a
+clean `debian:bookworm-slim` container by the release workflow.
 
 ## Completions and man page
 
@@ -139,12 +160,57 @@ workflow renders it with real checksums and attaches `totality.rb`; a tap
 maintainer can also do it by hand:
 
 ```sh
-sh packaging/homebrew/render.sh 0.3.0 SHA256SUMS <source-sha256> > totality.rb
+sh packaging/homebrew/render.sh 0.5.0 SHA256SUMS > totality.rb
 ```
 
-Linux installs the prebuilt static binary. macOS is best-effort and builds from
-the tagged source with Homebrew's Rust. The formula is not in a tap and
-`brew install` has not been exercised.
+The formula installs the prebuilt binary for Linux or macOS, selecting the
+architecture it runs on, plus completions and the man page. The formula is not
+in a tap and `brew install` has not been exercised by this repository's CI, so
+treat it as a reviewed recipe rather than a supported channel until that run
+exists.
+
+## macOS
+
+macOS support has these known boundaries:
+
+| Area | Status |
+|---|---|
+| Build and tests | `macos-15` (arm64) and `macos-15-intel` jobs in `ci.yml` |
+| Core loop (`read`, `edit`, `write`, `bash`, `bg`, `verify`, `test`, `git`, LSP, sessions, rewind, redaction, `serve`, `acp`) | Runs natively; no Linux-only APIs in these paths |
+| Shell | The system `/bin/bash` 3.2; shipped scripts are POSIX sh |
+| Config root | `~/Library/Application Support/totality/config` |
+| Data root | `~/Library/Application Support/totality/data` |
+| `--sandbox` | Linux-only; on macOS it fails closed and requires `--no-sandbox` |
+| Release artifacts | `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs, per architecture |
+| Signing | Optional Developer ID signing and notarization when the release secrets are set; unsigned artifacts otherwise |
+
+The two macOS roots are distinct, unlike `dirs::config_dir()` and
+`dirs::data_dir()` which both return `~/Library/Application Support`. An
+existing pre-0.3 `~/Library/Application Support/localharness` directory is used
+whole until `totality` exists, so config and sessions survive the upgrade.
+
+### Signing and Gatekeeper
+
+`release.yml` imports a Developer ID certificate, signs the binary with the
+hardened runtime, and notarizes it when the `APPLE_CERTIFICATE`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
+`APPLE_APP_PASSWORD`, and `APPLE_TEAM_ID` secrets are configured. Without
+them the artifact is unsigned.
+
+Unsigned release binaries are still the documented path. `curl` and Homebrew do
+not set the `com.apple.quarantine` attribute, so a binary installed by
+`install.sh` or the formula starts without a Gatekeeper override. A tarball
+downloaded through a browser is quarantined; remove the attribute explicitly
+only if you trust the checksum and the source:
+
+```sh
+xattr -d com.apple.quarantine "$(command -v tot)"
+```
+
+Contributors building from source with `cargo build --release` are not
+quarantined either. A bare CLI binary cannot carry a stapled ticket; the
+notarization ticket is held by Apple and checked online, so the signed binary
+does not need `stapler`.
 
 ## Docker
 
@@ -185,13 +251,15 @@ terminal (`-it`); use `--print` for one-shot headless runs.
 | Check | Where |
 |---|---|
 | Completion and man-page generation | `tests/completions.rs` |
-| Installer happy path and checksum refusal | `tests/installer.rs` (offline) |
-| Installer on real artifacts in a clean container | `verify-installer` in `release.yml` |
-| Static x86_64 and aarch64 builds | `build` matrix in `release.yml` |
+| Installer happy path and checksum refusal | `tests/installer.rs` (offline, Linux and macOS) |
+| Installer on real Linux artifacts in a clean container | `verify-installer` in `release.yml` |
+| Static x86_64 and aarch64 Linux builds | `build` matrix in `release.yml` |
+| Native arm64 and Intel macOS builds | `macos` jobs in `ci.yml`, `build` matrix in `release.yml` |
 | Docker image builds, runs, and has no shell | `docker` in `release.yml` |
 | Shell syntax and shellcheck | `packaging` job in `ci.yml` |
 | A real tag release and GitHub upload | Not run from this branch |
 | Pushing the Docker image to a registry | Not implemented; build locally |
 | AUR publish and `makepkg` build | Manual, not exercised |
 | Homebrew tap install | Manual, not exercised |
-| `nix build` and macOS source build | Not exercised; no Nix or macOS in CI |
+| Notarized macOS artifact | Requires Apple Developer secrets; steps are skipped otherwise |
+| `nix build` | Not exercised; no Nix in CI |

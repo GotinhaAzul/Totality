@@ -1108,12 +1108,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sed_in_place_edit_is_snapshotted_and_undone() {
+    async fn an_in_place_edit_is_snapshotted_and_undone() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         std::fs::write(dir.path().join("a.rs"), "one\n").unwrap();
+        // BSD sed needs an argument after -i; Perl has the same syntax on
+        // Linux and macOS and is recognized as an in-place editor.
         let result = crate::tools::bash::BashTool
-            .call(&ctx, json!({"command": "sed -i 's/one/two/' a.rs"}))
+            .call(&ctx, json!({"command": "perl -pi -e 's/one/two/' a.rs"}))
             .await;
         assert!(!result.is_error, "{}", result.content);
         assert!(

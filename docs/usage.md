@@ -279,7 +279,7 @@ Repository files and tool output are tagged with their source. A cheap detector 
 - **Surface.** `surface` parses nmap/HTTP/TLS output into one inventory; `attack_path` queries the graph derived from surface, findings, and evidence.
 - **Findings.** `finding add` auto-links the last evidence entry. A finding can carry bounded `poc_steps`; `finding verify` replays them locally and stores `reproduced`/`confirmed`, `not_reproduced`/`rejected`, or `error|skipped`/`inconclusive`.
 - **Detection.** `detect` validates and runs a Sigma subset against local JSONL logs or plain-text samples.
-- **Boundaries.** `--sandbox` runs `bash` and `bg` in an OS sandbox with bubblewrap or Landlock. `--path-jail` restricts file tools to the working directory. `--no-sandbox` is the explicit opt-out. `[permissions]` rules allow, ask, or deny calls by tool, path, command, or network before they run.
+- **Boundaries.** On Linux, `--sandbox` runs `bash` and `bg` in an OS sandbox with bubblewrap or Landlock; on macOS it fails closed and requires `--no-sandbox`. `--path-jail` restricts file tools to the working directory. `--no-sandbox` is the explicit opt-out. `[permissions]` rules allow, ask, or deny calls by tool, path, command, or network before they run.
 
 Read [security.md](security.md) before using it on client work.
 
