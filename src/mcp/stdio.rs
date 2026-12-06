@@ -48,7 +48,13 @@ pub struct StdioSpec {
 
 impl StdioTransport {
     pub fn spawn(spec: StdioSpec) -> Result<Self, McpError> {
-        let mut command = crate::platform::program::tokio_command(&spec.command, &spec.args);
+        // Look the command up on the server's own `PATH` override, so a
+        // configured virtualenv or Node install wins over the harness's.
+        let mut command = crate::platform::program::tokio_command_in(
+            &spec.command,
+            &spec.args,
+            crate::platform::program::path_override(&spec.env),
+        );
         // Windows environment names are case-insensitive. The standard
         // library's environment keys compare that way, so an `env` entry
         // spelled `Path` replaces the inherited `PATH` instead of adding a

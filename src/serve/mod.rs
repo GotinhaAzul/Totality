@@ -150,7 +150,10 @@ fn write_token_file(path: &Path, token: &str) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
+        // Only a directory created here is made private; an existing,
+        // user-chosen parent (such as /tmp) keeps its permissions.
         crate::platform::fs::create_private_dir(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
@@ -349,6 +352,20 @@ mod tests {
         // A regular file is replaced, and a different file is not truncated.
         write_token_file(&path, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_file_leaves_an_existing_parent_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("token");
+        write_token_file(&path, "secret").unwrap();
+        let parent = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(parent & 0o777, 0o755);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
