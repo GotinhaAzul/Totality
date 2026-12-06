@@ -563,6 +563,17 @@ mod tests {
         assert_eq!(store.read_all(&a.id).unwrap(), "secret");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn disk_artifacts_get_a_private_dacl_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new("s1", Some(dir.path().join("s1"))).unwrap();
+        let a = store.write("secret").unwrap();
+        let path = store.root().unwrap().join(format!("{}.txt", a.id));
+        crate::platform::testkit::assert_private(&path, false);
+        assert_eq!(store.read_all(&a.id).unwrap(), "secret");
+    }
+
     #[test]
     fn artifacts_are_redacted_on_disk_but_read_back_raw_in_this_process() {
         const KEY: &str = "AKIAIOSFODNN7EXAMPLE";

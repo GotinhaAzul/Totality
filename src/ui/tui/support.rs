@@ -366,6 +366,10 @@ mod theme_tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "the private config stays private");
         }
+        #[cfg(windows)]
+        {
+            crate::platform::testkit::assert_private(&path, false);
+        }
     }
 }
 

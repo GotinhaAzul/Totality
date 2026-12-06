@@ -230,7 +230,9 @@ fn build_invocation(
                         path.parent().unwrap_or(cwd)
                     };
                     let relative = dir.strip_prefix(cwd).unwrap_or(Path::new("."));
-                    let relative = relative.display().to_string();
+                    // Go accepts `/` on every platform; normalize the native
+                    // separator so a Windows rerun line is pasteable.
+                    let relative = relative.to_string_lossy().replace('\\', "/");
                     if relative.is_empty() || relative == "." {
                         ".".to_string()
                     } else {
@@ -294,7 +296,22 @@ fn argument_path(cwd: &Path, path: &Path) -> String {
 
 fn quote(arg: &str) -> String {
     if arg.is_empty() {
-        return "''".to_string();
+        return if cfg!(windows) {
+            "\"\"".to_string()
+        } else {
+            "''".to_string()
+        };
+    }
+    if cfg!(windows) {
+        // The `rerun:` line is meant to be pasted into cmd.exe or
+        // PowerShell; quote only when the argument would otherwise split.
+        if arg
+            .chars()
+            .any(|character| character.is_whitespace() || "\"&|<>^()".contains(character))
+        {
+            return format!("\"{}\"", arg.replace('"', "\"\""));
+        }
+        return arg.to_string();
     }
     let safe = arg
         .chars()

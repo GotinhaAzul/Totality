@@ -207,7 +207,17 @@ pub fn plan(session: &Session, target: &str) -> Result<RewindPlan> {
         if post.is_empty() {
             continue;
         }
-        let path = resolve_path(&cwd, display);
+        let path = if crate::paths::foreign_absolute(display) {
+            unrestorable.push(Unrestorable {
+                display: display.clone(),
+                reason: "the recorded path is absolute in another platform's spelling, so it \
+                         cannot be resolved on this machine"
+                    .into(),
+            });
+            continue;
+        } else {
+            resolve_path(&cwd, display)
+        };
         let newest = post.last().expect("non-empty");
         let Some(expected) = newest.payload.get("after_sha256").and_then(Value::as_str) else {
             unrestorable.push(Unrestorable {

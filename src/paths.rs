@@ -250,6 +250,50 @@ pub fn project_id(cwd: &Path) -> String {
     out
 }
 
+/// Whether `text` is an absolute path in another platform's spelling.
+///
+/// A session created on Unix and resumed on Windows (or the reverse) records
+/// its cwd as, say, `/home/me/repo` or `C:\work\repo`. `Path::is_absolute`
+/// rejects that spelling on the other platform, so a caller that silently
+/// joins it to the current directory resolves the wrong files. Callers use
+/// this to warn instead.
+pub fn foreign_absolute(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        windows_absolute(text)
+    }
+    #[cfg(windows)]
+    {
+        unix_absolute(text)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// `C:\...`, `C:/...`, or a UNC path. A drive-relative `C:foo` is not
+/// absolute and deliberately not matched.
+#[cfg(unix)]
+fn windows_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive || text.starts_with(r"\\")
+}
+
+#[cfg(windows)]
+fn unix_absolute(text: &str) -> bool {
+    // `//server/share` is a UNC spelling, not a Unix path.
+    text.starts_with('/') && !text.starts_with("//")
+}
+
 /// `YYYYMMDD-HHMMSS-<pid>` session id.
 pub fn new_session_id() -> String {
     chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string() + &format!("-{}", std::process::id())
@@ -275,6 +319,28 @@ mod tests {
             id.len(),
             8 + 1 + 6 + 1 + std::process::id().to_string().len()
         );
+    }
+
+    #[test]
+    fn foreign_absolute_paths_are_recognized_per_platform() {
+        #[cfg(unix)]
+        {
+            assert!(foreign_absolute(r"C:\work\repo"));
+            assert!(foreign_absolute("C:/work/repo"));
+            assert!(foreign_absolute(r"\\server\share\repo"));
+            assert!(!foreign_absolute("/home/me/repo"));
+            assert!(!foreign_absolute("relative/dir"));
+            assert!(!foreign_absolute("C:relative"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(foreign_absolute("/home/me/repo"));
+            assert!(!foreign_absolute(r"C:\work\repo"));
+            assert!(!foreign_absolute("C:/work/repo"));
+            assert!(!foreign_absolute("C:relative"));
+            assert!(!foreign_absolute("relative/dir"));
+        }
+        assert!(!foreign_absolute(""));
     }
 }
 

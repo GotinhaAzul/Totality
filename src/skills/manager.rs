@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use chrono::SecondsFormat;
@@ -616,28 +615,47 @@ fn parse_source(paths: &Paths, raw: &str) -> Result<SourceSpec> {
 }
 
 fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
-        .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let mut command = crate::platform::program::std_command(
+        "git",
+        ["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"],
+    );
+    command.output().is_ok_and(|output| output.status.success())
 }
 
 fn looks_like_git(location: &str) -> bool {
-    location.starts_with("http://")
+    if location.starts_with("http://")
         || location.starts_with("https://")
         || location.starts_with("ssh://")
         || location.starts_with("git://")
         || location.starts_with("file://")
         || location.starts_with("git@")
         || location.ends_with(".git")
-        || (location.contains(':') && !location.starts_with('/'))
+    {
+        return true;
+    }
+    // `host:path` is scp-like git syntax. A Windows drive (`C:\repo` or
+    // `C:repo`) also has a colon but is a local path, and must not be cloned.
+    if is_windows_drive(location) {
+        return false;
+    }
+    location.contains(':') && !location.starts_with('/')
+}
+
+fn is_windows_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn expand_path(paths: &Paths, raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = &paths.home_dir
-    {
-        return home.join(rest);
+    if let Some(home) = &paths.home_dir {
+        if raw == "~" {
+            return home.clone();
+        }
+        for prefix in ["~/", "~\\"] {
+            if let Some(rest) = raw.strip_prefix(prefix) {
+                return home.join(rest);
+            }
+        }
     }
     let path = PathBuf::from(raw);
     if path.is_absolute() {
@@ -700,8 +718,7 @@ fn resolve_source(paths: &Paths, spec: &SourceSpec) -> Result<ResolvedSource> {
 }
 
 fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let mut command = Command::new("git");
-    command.args(args);
+    let mut command = crate::platform::program::std_command("git", args.iter().copied());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -1144,5 +1161,37 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drive_paths_are_not_git_urls() {
+        assert!(!looks_like_git(r"C:\work\skills"));
+        assert!(!looks_like_git("C:/work/skills"));
+        assert!(!looks_like_git("C:relative"));
+        assert!(looks_like_git("git@github.com:org/repo.git"));
+        assert!(looks_like_git("https://example.com/a.git"));
+        assert!(looks_like_git("ssh://git@example.com/repo"));
+        assert!(looks_like_git("example.com:repo"));
+        assert!(!looks_like_git("relative/path"));
+    }
+
+    #[test]
+    fn home_expansion_accepts_both_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::discover(dir.path()).unwrap();
+        let home = dir.path().join("home");
+        paths.home_dir = Some(home.clone());
+        assert_eq!(expand_path(&paths, "~"), home);
+        assert_eq!(expand_path(&paths, "~/skills"), home.join("skills"));
+        assert_eq!(expand_path(&paths, "~\\skills"), home.join("skills"));
+        assert_eq!(
+            expand_path(&paths, "relative/skills"),
+            paths.cwd.join("relative/skills")
+        );
     }
 }

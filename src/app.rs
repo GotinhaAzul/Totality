@@ -237,6 +237,19 @@ struct SessionSetup<'a> {
     window_notice: Option<String>,
 }
 
+/// A warning when a resumed session's recorded cwd cannot mean anything on
+/// this platform, so the user knows relative file paths will resolve from the
+/// current directory instead.
+fn foreign_cwd_warning(header_cwd: &str, current_cwd: &std::path::Path) -> Option<String> {
+    if !crate::paths::foreign_absolute(header_cwd) {
+        return None;
+    }
+    Some(format!(
+        "resumed session was recorded in {header_cwd}, an absolute path from another platform; this run resolves relative paths from {} and a rewind may not find the files it recorded",
+        current_cwd.display()
+    ))
+}
+
 /// Open the resume target or a new session, record this run's permissions,
 /// redaction mode, sandbox, and window facts, and return the shared sandbox.
 fn prepare_session(
@@ -270,6 +283,10 @@ fn prepare_session(
                         "resumed session used model {}; now using {}",
                         header.model, setup.model
                     );
+                    tracing::warn!("{warning}");
+                    session.warnings.push(warning);
+                }
+                if let Some(warning) = foreign_cwd_warning(&header.cwd, &setup.paths.cwd) {
                     tracing::warn!("{warning}");
                     session.warnings.push(warning);
                 }
@@ -2418,5 +2435,21 @@ mod tests {
             !with_schemas.contains("## Tool arguments"),
             "the request already carries the schemas; do not repeat them"
         );
+    }
+
+    #[test]
+    fn a_resumed_session_with_a_foreign_cwd_is_reported() {
+        let foreign = if cfg!(windows) {
+            "/home/me/repo"
+        } else {
+            r"C:\Users\me\repo"
+        };
+        let local = if cfg!(windows) { r"C:\work" } else { "/work" };
+        let warning = foreign_cwd_warning(foreign, std::path::Path::new(local))
+            .expect("a foreign cwd needs a warning");
+        assert!(warning.contains(foreign), "{warning}");
+        assert!(warning.contains(local), "{warning}");
+        assert!(foreign_cwd_warning(local, std::path::Path::new(local)).is_none());
+        assert!(foreign_cwd_warning("", std::path::Path::new(local)).is_none());
     }
 }

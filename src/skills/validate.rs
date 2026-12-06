@@ -415,8 +415,12 @@ fn secret_shape(text: &str) -> Option<String> {
     })
 }
 
-static HOME_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/(?:home|Users)/[A-Za-z0-9._-]+").expect("home path regex"));
+static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:/(?:home|Users)/|[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/])[A-Za-z0-9._-]+",
+    )
+    .expect("home path regex")
+});
 
 fn home_path(text: &str) -> Option<String> {
     HOME_PATH.find(text).map(|found| found.as_str().to_string())
@@ -460,5 +464,24 @@ mod tests {
             named_references(body),
             ["references/a.md", "references/b.txt"]
         );
+    }
+
+    #[test]
+    fn home_paths_from_unix_and_windows_are_recognized() {
+        assert_eq!(home_path("/home/alice/work"), Some("/home/alice".into()));
+        assert_eq!(home_path("/Users/alice/work"), Some("/Users/alice".into()));
+        assert_eq!(
+            home_path(r"C:\Users\alice\work"),
+            Some(r"C:\Users\alice".into())
+        );
+        assert_eq!(
+            home_path("D:/Users/alice/work"),
+            Some("D:/Users/alice".into())
+        );
+        assert_eq!(
+            home_path(r"C:\Documents and Settings\alice\work"),
+            Some(r"C:\Documents and Settings\alice".into())
+        );
+        assert_eq!(home_path("home/alice/work"), None);
     }
 }

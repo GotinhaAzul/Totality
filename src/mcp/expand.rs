@@ -10,7 +10,9 @@ static VAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid pattern"));
 
 /// Replace every `${NAME}` with the environment value. An unset variable is
-/// an error that names it; nothing else is interpreted.
+/// an error that names it; nothing else is interpreted. Lookup goes through
+/// [`std::env::var`], which is case-insensitive on Windows, so `${PATH}` and
+/// the inherited `Path` name the same variable.
 pub fn expand(text: &str) -> Result<String, String> {
     expand_with(text, |name| std::env::var(name).ok())
 }
