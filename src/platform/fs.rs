@@ -73,7 +73,7 @@ pub fn private_options() -> OpenOptions {
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
-        return win::create_private(path);
+        win::create_private(path)
     }
     #[cfg(not(windows))]
     {
@@ -150,7 +150,7 @@ pub fn contains(parent: &Path, child: &Path) -> bool {
 pub fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        return win::move_replace(from, to);
+        win::move_replace(from, to)
     }
     #[cfg(not(windows))]
     {
@@ -435,7 +435,7 @@ mod win {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut attributes = SECURITY_ATTRIBUTES {
+        let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd_ptr,
             bInheritHandle: 0,
@@ -446,7 +446,7 @@ mod win {
                 path.as_ptr(),
                 GENERIC_WRITE,
                 0,
-                &mut attributes,
+                &attributes,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 ptr::null_mut(),

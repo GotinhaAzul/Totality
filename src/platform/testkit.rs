@@ -55,7 +55,8 @@ pub fn assert_private(path: &Path, directory: bool) {
             .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
             .permissions()
             .mode();
-        let forbidden = if directory { 0o077 } else { 0o077 };
+        let _ = directory;
+        let forbidden = 0o077;
         assert_eq!(
             mode & forbidden,
             0,
@@ -125,6 +126,12 @@ fn is_private_windows(path: &Path) -> bool {
 /// also makes cleanup automatic.
 pub struct Env {
     pub root: tempfile::TempDir,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Env {

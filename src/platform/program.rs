@@ -235,7 +235,6 @@ pub fn quiet_stdin(command: &mut tokio::process::Command) {
     command.stdin(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
