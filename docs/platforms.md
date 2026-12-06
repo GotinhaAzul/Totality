@@ -102,6 +102,11 @@ Windows paths are shown to the model with `/` separators and without the
 case-insensitive and junction-aware. A path is still stored internally as a
 Windows path for file operations.
 
+`write` keeps an existing file's newline convention: a CRLF file stays CRLF
+even though the model writes LF text, and a new file is written with LF. `edit`
+and `patch` follow the same rule. A repository with `core.autocrlf=true` is
+therefore not silently rewritten to LF.
+
 ## Privacy and DACLs
 
 Unix uses `0700` directories and `0600` files. Windows has no mode bits, so the
