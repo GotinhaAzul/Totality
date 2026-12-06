@@ -1153,6 +1153,7 @@ async fn reasoning_repeated_across_model_calls_is_cut_and_nudged() {
 
 #[tokio::test]
 async fn a_replan_after_a_file_change_is_not_cut_as_repetition() {
+    require_bash!();
     // The same plan before every write is legitimate: each write changes the
     // workspace, which resets the repetition streak.
     let dir = tempfile::tempdir().unwrap();
@@ -4632,19 +4633,34 @@ async fn session_start_retries_a_blocked_hook_and_stop_runs_for_the_blocked_turn
         "z-block".into(),
         hook_config(HookEvent::SessionStart, "block_exit2.sh", 0),
     );
+    // Append the hook payload (stdin) to the marker on the platform's shell.
+    let stop_command = if cfg!(windows) {
+        // A generated `.cmd` avoids re-parsing a long inline command line;
+        // `%~dp0` is the directory holding stop.log. `findstr` copies piped
+        // stdin on Wine, where `more` drops it.
+        let script = dir.path().join("stop-hook.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nfindstr /r /c:\"^\" >> \"%~dp0stop.log\"\r\necho. >> \"%~dp0stop.log\"\r\n",
+        )
+        .unwrap();
+        vec![script.display().to_string()]
+    } else {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "tee -a '{}' >/dev/null; echo >> '{}'",
+                stop_marker.display(),
+                stop_marker.display()
+            ),
+        ]
+    };
     config.hooks.entries.insert(
         "stop".into(),
         HookConfig {
             event: HookEvent::Stop,
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "tee -a '{}' >/dev/null; echo >> '{}'",
-                    stop_marker.display(),
-                    stop_marker.display()
-                ),
-            ],
+            command: stop_command,
             timeout_secs: 0,
             on_error: None,
         },
@@ -5093,6 +5109,7 @@ async fn session_start_hook_runs_once_and_its_context_reaches_the_model() {
 
 #[tokio::test]
 async fn failed_pre_tool_hook_with_warn_is_visible_but_does_not_block() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
     config.profiles.get_mut("test").unwrap().tools = vec!["bash".into()];

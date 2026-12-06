@@ -37,7 +37,7 @@ pub enum Signal {
 pub(crate) fn agent_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(unix)]
     {
-        return unix_command(program);
+        unix_command(program)
     }
     #[cfg(windows)]
     {
@@ -48,12 +48,11 @@ pub(crate) fn agent_command(program: impl AsRef<OsStr>) -> Command {
         cmd.stdin(Stdio::null());
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
-        return cmd;
+        cmd
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -180,9 +179,3 @@ pub(crate) fn kill_group(pid: u32, signal: Signal) {
         let _ = (pid, signal);
     }
 }
-
-/// Windows only: a job-object based spawn hook is the hardening step. This
-/// marker keeps the intent visible without pretending `kill_on_drop` kills
-/// grandchildren.
-#[cfg(windows)]
-pub(crate) const TREE_KILL: &str = "taskkill /T /F";

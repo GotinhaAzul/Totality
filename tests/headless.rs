@@ -842,14 +842,20 @@ async fn hooks_test_runs_one_named_hook_with_a_sample_payload() {
     std::fs::write(
         env.config_dir.join("config.toml"),
         format!(
-            "[hooks.allow]\nevent = \"pre_tool\"\ncommand = [\"{allow}\"]\n\n[hooks.guard]\nevent = \"pre_tool\"\ncommand = [\"{guard}\"]\n\n[hooks.warn]\nevent = \"pre_tool\"\ncommand = [\"{warn}\"]\non_error = \"warn\"\n"
+            // Single-quoted TOML literals keep Windows backslashes literal.
+            "[hooks.allow]\nevent = \"pre_tool\"\ncommand = ['{allow}']\n\n[hooks.guard]\nevent = \"pre_tool\"\ncommand = ['{guard}']\n\n[hooks.warn]\nevent = \"pre_tool\"\ncommand = ['{warn}']\non_error = \"warn\"\n"
         ),
     )
     .unwrap();
 
     let output = run_lh_no_model(&env, "http://127.0.0.1:9", &["hooks", "test", "allow"]).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(stdout.contains("hook allow (pre_tool): ok"), "{stdout}");
     assert!(stdout.contains("context: 13 chars"), "{stdout}");
 
@@ -1178,11 +1184,12 @@ fn files_with_suffix(root: &std::path::Path, suffix: &str) -> Vec<std::path::Pat
     out
 }
 
-// The fixture asserts a persisted artifact archive; that disk write is
-// Unix-only until the artifact temporary handle is closed before the rename.
-#[cfg(unix)]
 #[tokio::test]
 async fn print_persists_only_redacted_secrets_in_session_and_artifacts() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let key = fake_aws_key();
     let (base, fake) = spawn_secret_server(&key).await;
     let env = env();
@@ -1221,11 +1228,12 @@ async fn print_persists_only_redacted_secrets_in_session_and_artifacts() {
     assert!(redacted_artifact, "no artifact held the redacted form");
 }
 
-// The fixture asserts a persisted artifact archive; that disk write is
-// Unix-only until the artifact temporary handle is closed before the rename.
-#[cfg(unix)]
 #[tokio::test]
 async fn no_redact_keeps_raw_output_and_is_recorded_in_the_header() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let key = fake_aws_key();
     let (base, _fake) = spawn_secret_server(&key).await;
     let env = env();

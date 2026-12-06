@@ -794,7 +794,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_powershell_hook_runs_through_the_launcher() {
-        if !crate::platform::testkit::program_available("powershell") {
+        if !crate::platform::testkit::powershell_available() {
             eprintln!("SKIP: powershell.exe is not installed");
             return;
         }
@@ -802,7 +802,14 @@ mod tests {
         let script = dir.path().join("context.ps1");
         std::fs::write(
             &script,
-            "$null = [Console]::In.ReadToEnd()\r\n'{\"decision\":\"allow\",\"context\":\"from powershell\"}'\r\n",
+            concat!(
+                "$null = [Console]::In.ReadToEnd()\r\n",
+                "$json = '{\"decision\":\"allow\",\"context\":\"from powershell\"}'\r\n",
+                "$bytes = [Text.Encoding]::UTF8.GetBytes($json)\r\n",
+                "$out = [Console]::OpenStandardOutput()\r\n",
+                "$out.Write($bytes, 0, $bytes.Length)\r\n",
+                "$out.Flush()\r\n"
+            ),
         )
         .unwrap();
         let mut config = HooksConfig::default();

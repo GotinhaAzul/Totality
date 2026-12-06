@@ -523,7 +523,8 @@ fn group_other(root: &Path, files: &[OtherFile]) -> Vec<(String, Vec<String>)> {
             .strip_prefix(root)
             .unwrap_or(&file.path)
             .to_string_lossy()
-            .into_owned();
+            // Model-facing paths are `/` on every platform.
+            .replace('\\', "/");
         let (dir, name) = match relative.rsplit_once('/') {
             Some((dir, name)) => (format!("{dir}/"), name.to_string()),
             None => ("./".to_string(), relative),
@@ -1095,12 +1096,6 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
-    /// The outline prints native separators on Windows; the assertions below
-    /// use the `/` spelling the prompt examples show.
-    fn slashed(text: String) -> String {
-        text.replace('\\', "/")
-    }
-
     #[test]
     fn extracts_rust_declarations_and_impl_methods() {
         let dir = tempfile::tempdir().unwrap();
@@ -1177,7 +1172,7 @@ mod tests {
                 );
             }
         }
-        let map = slashed(RepoIndex::new().map(dir.path(), None, 3000));
+        let map = RepoIndex::new().map(dir.path(), None, 3000);
         assert!(
             map.contains("inbox/ (25 files:"),
             "expected a counted directory line: {map}"
@@ -1220,7 +1215,7 @@ mod tests {
                 &format!("pub fn function_{index}() {{}}\n"),
             );
         }
-        let map = slashed(RepoIndex::new().map(dir.path(), None, 600));
+        let map = RepoIndex::new().map(dir.path(), None, 600);
         assert!(map.chars().count() <= 600, "{} chars", map.chars().count());
         // Files without room for an outline are still counted by directory.
         assert!(map.contains("src/ ("), "{map}");
@@ -1233,7 +1228,7 @@ mod tests {
                 &format!("pub fn function_{index}() {{}}\n"),
             );
         }
-        let map = slashed(RepoIndex::new().map(dir.path(), None, 600));
+        let map = RepoIndex::new().map(dir.path(), None, 600);
         assert!(map.chars().count() <= 600, "{} chars", map.chars().count());
         assert!(map.contains("more file(s) not shown; use glob or repo_map"));
     }
@@ -1305,7 +1300,7 @@ mod tests {
             );
         }
 
-        let brief = slashed(RepoIndex::new().brief(dir.path(), BRIEF_BUDGET));
+        let brief = RepoIndex::new().brief(dir.path(), BRIEF_BUDGET);
         assert!(
             brief.chars().count() <= BRIEF_BUDGET,
             "{} chars",
@@ -1380,7 +1375,7 @@ mod tests {
         for index in 0..12 {
             write(dir.path(), &format!("data/file{index}.csv"), "a,b\n");
         }
-        let map = slashed(RepoIndex::new().map(dir.path(), None, 2200));
+        let map = RepoIndex::new().map(dir.path(), None, 2200);
         assert!(map.contains("data/ (12 file(s):"), "{map}");
         assert!(map.contains("file11.csv"), "{map}");
     }

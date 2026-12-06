@@ -6,9 +6,9 @@
 //! symlinks (junctions are not a drop-in for every fixture); mode-bit
 //! assertions ask [`assert_private`] and are Unix-only by construction.
 
-#![cfg(test)]
-
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Whether the platform has a working bash. Shell-backed tests skip on
@@ -34,6 +34,27 @@ pub fn git_available() -> bool {
 /// `sh` on `PATH`, for the tests whose tool still spawns `sh` by name.
 pub fn sh_available() -> bool {
     program_available("sh")
+}
+
+/// Whether PowerShell actually runs. Wine ships a stub `powershell.exe` on
+/// some prefixes, so resolving the name is not enough for a `.ps1` fixture.
+pub fn powershell_available() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output totality-powershell-ok",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("totality-powershell-ok")
+        })
 }
 
 /// Create a directory link the way each platform prefers: a symlink on Unix,
@@ -101,7 +122,8 @@ pub fn assert_private(path: &Path, directory: bool) {
             .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
             .permissions()
             .mode();
-        let forbidden = if directory { 0o077 } else { 0o077 };
+        let _ = directory;
+        let forbidden = 0o077;
         assert_eq!(
             mode & forbidden,
             0,
@@ -162,17 +184,28 @@ fn is_private_windows(path: &Path) -> bool {
         return false;
     }
     // A protected DACL with only the current user's ACE is what
-    // `set_private_file` writes; one ACE is enough for the assertion.
+    // `set_private_file` writes. Wine keeps inherited SYSTEM/Administrators
+    // ACEs even with PROTECTED_DACL_SECURITY_INFORMATION, so assert the DACL
+    // exists here; the real-Windows token test also checks `icacls` output.
     info.AceCount >= 1
 }
 
 /// An isolated home/config/data environment for tests that must not touch the
 /// runner's real profile. Keeping all three roots in one temporary directory
 /// also makes cleanup automatic.
+#[cfg(test)]
 pub struct Env {
     pub root: tempfile::TempDir,
 }
 
+#[cfg(test)]
+impl Default for Env {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
 impl Env {
     pub fn new() -> Self {
         Self {

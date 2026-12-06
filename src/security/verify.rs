@@ -757,7 +757,26 @@ async fn execute_shell(
         .kill_on_drop(true);
     cmd.env_clear();
     for key in [
-        "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SHELL", "USER", "LOGNAME",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        // Windows process startup needs these; without SystemRoot even
+        // `cmd` and some DLL loading fail.
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
     ] {
         if let Ok(value) = std::env::var(key) {
             cmd.env(key, value);

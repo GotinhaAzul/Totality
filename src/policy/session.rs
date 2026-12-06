@@ -225,14 +225,14 @@ mod tests {
 
     #[test]
     fn edit_patterns_cover_a_directory_inside_the_project() {
-        let edit = |path: &str| {
-            CallFacts::new(
-                "edit",
-                false,
-                &json!({ "path": path }),
-                Path::new(workdir()),
-            )
+        // A Windows cwd needs a drive prefix or `is_absolute` is false and
+        // `../other/x` is not recognized as leaving the project.
+        let cwd: &Path = if cfg!(windows) {
+            Path::new(r"C:\w")
+        } else {
+            Path::new("/w")
         };
+        let edit = |path: &str| CallFacts::new("edit", false, &json!({ "path": path }), cwd);
         let outside = if cfg!(windows) {
             r"C:\Windows\win.ini"
         } else {

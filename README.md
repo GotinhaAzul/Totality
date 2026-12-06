@@ -46,10 +46,20 @@ A smaller local model, kept honest, gets real work done.
 
 ## Install
 
+Linux and macOS:
+
 ```sh
 curl -fsSLO https://github.com/GotinhaAzul/Totality/releases/latest/download/install.sh
 less install.sh   # read it first
 sh install.sh     # checksum-verified binary into ~/.local/bin, no sudo
+```
+
+Windows (PowerShell 5.1 or 7):
+
+```powershell
+Invoke-WebRequest https://github.com/GotinhaAzul/Totality/releases/latest/download/install.ps1 -OutFile install.ps1
+Get-Content install.ps1   # read it first
+.\install.ps1             # checksum-verified zip into %LOCALAPPDATA%\Programs\Totality
 ```
 
 <details>
@@ -57,18 +67,24 @@ sh install.sh     # checksum-verified binary into ~/.local/bin, no sudo
 
 | Channel | Command |
 |---|---|
+| Windows | `install.ps1` in PowerShell: a `x86_64-pc-windows-msvc` zip, verified against `SHA256SUMS` |
 | From source | `cargo install --git https://github.com/GotinhaAzul/Totality --locked` (Rust 1.88+) |
 | Nix | `nix profile install github:GotinhaAzul/Totality` |
 | Docker | `docker build -f packaging/docker/Dockerfile -t totality .` then `docker run --rm -it -v "$PWD:/workspace" totality` |
 | AUR | `totality` and `totality-bin` recipes in [`packaging/aur/`](packaging/aur/) (publish pending) |
 | Homebrew | Formula in [`packaging/homebrew/`](packaging/homebrew/) for Linux and macOS (not in a tap yet) |
 
-The installer verifies the release `SHA256SUMS` and refuses to install on a
+Both installers verify the release `SHA256SUMS` and refuse to install on a
 mismatch. `TOT_VERSION` pins a release and `TOT_INSTALL_DIR` changes the prefix;
-completions and the man page go under `$XDG_DATA_HOME`. Prebuilt binaries cover
-Linux x86_64/aarch64 (static musl) and macOS Apple silicon/Intel. On macOS the
-core loop runs natively; `--sandbox` is Linux-only and fails closed unless
-`--no-sandbox` is passed. See [packaging](docs/packaging.md).
+on Unix, completions and the man page go under `$XDG_DATA_HOME`. Prebuilt
+binaries cover Linux x86_64/aarch64 (static musl), macOS Apple silicon/Intel,
+and Windows x86_64. `install.ps1` installs `tot.exe` and `totality.exe`,
+installs the PowerShell completion `tot.ps1`, and changes the user PATH only
+with `-AddToPath`. On macOS the core loop runs natively; `--sandbox` fails
+closed unless `--no-sandbox` is passed. On Windows, the shell tools need Git for
+Windows or MSYS2 bash, and `--sandbox` selects the AppContainer backend, which
+is not verified on hardware yet. See [platforms](docs/platforms.md) and
+[packaging](docs/packaging.md).
 
 </details>
 
@@ -171,6 +187,7 @@ TOML. See [themes](docs/themes.md).
 | [Skills and workflows](docs/skills-workflows.md) | Skill format, bundled playbooks, workflow steps |
 | [MCP servers](docs/mcp.md) · [Hooks](docs/hooks.md) · [External tools](docs/external-tools.md) · [Bonk rules](docs/bonk.md) | Extending Totality |
 | [Editors (ACP)](docs/acp.md) · [HTTP API](docs/serve.md) | Running it from other programs |
+| [Platforms](docs/platforms.md) | Linux, macOS, Windows: paths, shell, sandbox, known gaps |
 | [Security](docs/security.md) · [Images](docs/images.md) · [Themes](docs/themes.md) | Everything else |
 | [Architecture](ARCHITECTURE.md) | Implementation specification and design decisions |
 

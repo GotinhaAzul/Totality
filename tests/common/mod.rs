@@ -10,38 +10,17 @@
 //! This file is a module, not a test target; `mod common;` from each test
 //! crate keeps the helpers private to that crate.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
 
-/// The POSIX shell the `bash`, `bg`, verify, and hook tools use.
-pub fn bash_available() -> bool {
-    totality::platform::shell::available()
-}
-
-/// `sh` on `PATH`. Some tools (the PoC verifier, the Homebrew renderer) still
-/// spawn `sh` by name on every platform.
-pub fn sh_available() -> bool {
-    program_available("sh")
-}
-
-/// A program Cargo or the test can launch directly, honoring `PATHEXT` on
-/// Windows (`git.cmd`, `npm.cmd`, `python.exe`, ...).
-pub fn program_available(program: &str) -> bool {
-    totality::platform::program::resolve(program).is_some()
-}
-
-pub fn git_available() -> bool {
-    program_available("git")
-}
-
-/// The Windows launcher for `.ps1` fixtures. Tests that use one skip on a
-/// host without PowerShell (including most Wine prefixes).
-pub fn powershell_available() -> bool {
-    program_available("powershell")
-}
+// The library exposes its test kit so integration tests share the exact
+// discovery and DACL code the unit tests use.
+pub use totality::platform::testkit::{
+    bash_available, git_available, powershell_available, program_available, sh_available,
+};
 
 /// Print a skip reason in a form that shows up with `cargo test -- --nocapture`.
 pub fn skip(reason: &str) {
@@ -87,9 +66,16 @@ pub fn dir_link_or_skip(target: &Path, link: &Path) -> bool {
 /// `.sh`.
 pub fn hook_fixture(name: &str) -> PathBuf {
     let extension = if cfg!(windows) { "cmd" } else { "sh" };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/hooks")
-        .join(format!("{name}.{extension}"))
+        .join(format!("{name}.{extension}"));
+    // Under Wine `CARGO_MANIFEST_DIR` is a Unix path and `cmd.exe` cannot
+    // launch it; canonicalizing turns it into the `Z:\...` spelling a child
+    // process understands. On a native Windows or Unix host this is the same
+    // absolute path.
+    let path = path.canonicalize().unwrap_or(path);
+    let text = path.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
 }
 
 /// Normalize Windows separators in a model-facing string so assertions can

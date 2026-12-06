@@ -109,11 +109,25 @@ need those guarantees. The bubblewrap executable can be overridden with
 `--path-jail` is a separate file-tool boundary; it does not change how `bash`
 runs.
 
-The OS sandbox is Linux-only. On macOS and other Unix hosts, `--sandbox`
+### Platform backends
+
+Linux uses bubblewrap, then Landlock. macOS has no backend, so `--sandbox`
 fails closed with an error naming Linux and the `--no-sandbox` escape, even if
 a binary named `bwrap` is on `PATH`; no command runs unsandboxed by accident.
+
+Windows uses an AppContainer backend with the same modes and the same
+fail-closed rule. If the AppContainer cannot be created or applied, the command
+returns `SANDBOX_UNAVAILABLE` and nothing runs unsandboxed; if the backend
+cannot be set up at startup, `tot` refuses to run with the sandbox enabled and
+names `--no-sandbox` as the explicit opt-out. **The Windows backend has not been
+verified on Windows hardware in this branch.** Treat it as unverified until the
+Windows CI job and a manual hardware run exist; until then, `--no-sandbox` is
+the honest choice on Windows when you need to run commands.
+
 The default `sandbox = "off"` path is unchanged. macOS file-tool restrictions
-still come from `--path-jail` and the permission rules above.
+still come from `--path-jail` and the permission rules above; on Windows the
+path jail is case-insensitive and resolves junctions before containment
+checks.
 
 ## Network fetch
 
@@ -178,8 +192,9 @@ there. `--sandbox` remains the process boundary.
 
 Findings are engagement-global and stored in
 `<data dir>/engagements/<engagement>/findings.jsonl`
-(directory `0700`, file `0600`), where the data directory is the one `tot`
-resolved (see [configuration](configuration.md#paths)). Each finding records
+(directory `0700`, file `0600`; on Windows a current-user-only DACL), where the
+data directory is the one `tot` resolved (see
+[configuration](configuration.md#paths)). Each finding records
 id, title, severity, status, target, evidence, impact, remediation, timestamps,
 and the session and entry that produced it.
 
@@ -424,9 +439,9 @@ in the system prompt. This reduces, but does not eliminate, prompt injection.
 - `--no-session` writes neither a session nor artifacts. An explicitly created
   engagement file is separate, user-owned data. Engagement evidence artifacts,
   findings, and the surface inventory remain on disk after the session.
-- Evidence artifacts are `0600`; credentials extracted into the surface map are
-  stored as SHA-256 references, never plaintext. URL userinfo is stripped from
-  stored URLs.
+- Evidence artifacts are `0600` (a current-user-only DACL on Windows);
+  credentials extracted into the surface map are stored as SHA-256 references,
+  never plaintext. URL userinfo is stripped from stored URLs.
 - Live `bg` logs are streamed by the process supervisor. The log file is not
   redacted while the process runs, and `bg log` shows the model the raw tail;
   the session entry and evidence for that result are redacted when written.
@@ -441,5 +456,6 @@ in the system prompt. This reduces, but does not eliminate, prompt injection.
 - `--sandbox` restricts `bash` and `bg` at the OS level: bubblewrap namespaces
   with a read-only root, private `/tmp`, hidden `$HOME`, no network, and a
   read-only `.git` in `workspace-write` mode; the Landlock fallback has fewer
-  guarantees. It fails closed, and `--no-sandbox` is the explicit opt-out.
-  `--path-jail` restricts only the file tools.
+  guarantees. Windows uses AppContainer, which is not verified on hardware yet.
+  It fails closed, and `--no-sandbox` is the explicit opt-out. `--path-jail`
+  restricts only the file tools.

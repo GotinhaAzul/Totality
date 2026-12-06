@@ -23,7 +23,7 @@ pub fn resolve(program: impl AsRef<OsStr>) -> Option<PathBuf> {
         let extensions = pathext();
         for dir in std::env::split_paths(&search) {
             let bare = dir.join(program);
-            if bare.is_file() {
+            if crate::platform::fs::is_executable(&bare) {
                 return Some(bare);
             }
             for extension in &extensions {
@@ -235,7 +235,6 @@ pub fn quiet_stdin(command: &mut tokio::process::Command) {
     command.stdin(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }

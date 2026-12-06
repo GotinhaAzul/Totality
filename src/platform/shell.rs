@@ -92,10 +92,8 @@ fn discover() -> Result<PathBuf, String> {
                 return Ok(path);
             }
         }
-        if let Some(path) = on_path("bash") {
-            if validate(&path) {
-                return Ok(path);
-            }
+        if let Some(path) = on_path("bash").filter(|path| validate(path)) {
+            return Ok(path);
         }
     }
     Err(required())

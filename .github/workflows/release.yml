@@ -1,9 +1,9 @@
 name: Release
 
-# Tag push publishes Linux (static musl) and macOS binaries, checksums,
-# completions, the man page, packaging files, and the installer, then proves the
-# installer works on Linux in a clean container and on both macOS architectures
-# without a Rust toolchain.
+# Tag push publishes Linux (static musl), macOS, and Windows x86_64 binaries,
+# checksums, completions, the man page, packaging files, and the installers,
+# then proves install.sh works on Linux in a clean container and on both macOS
+# architectures, and install.ps1 works on Windows, without a Rust toolchain.
 #
 # This workflow has never run against a real tag in this branch. The build,
 # packaging, and installer steps are exercised by hand and by tests/packaging.rs
@@ -40,19 +40,27 @@ jobs:
       - name: Generate completions and the man page
         run: |
           set -eu
-          mkdir -p dist/completions dist/man
+          mkdir -p dist/completions dist/man dist-win/completions dist-win/man
           ./target/release/tot completions bash > dist/completions/tot.bash
           ./target/release/tot completions zsh > dist/completions/tot.zsh
           ./target/release/tot completions fish > dist/completions/tot.fish
           ./target/release/tot man > dist/man/tot.1
+          ./target/release/tot completions powershell > dist-win/completions/tot.ps1
+          cp dist/man/tot.1 dist-win/man/tot.1
           test -s dist/completions/tot.bash
           test -s dist/completions/tot.zsh
           test -s dist/completions/tot.fish
           test -s dist/man/tot.1
+          test -s dist-win/completions/tot.ps1
+          test -s dist-win/man/tot.1
       - uses: actions/upload-artifact@v7
         with:
           name: cli-assets
           path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-assets-windows
+          path: dist-win
 
   build:
     name: build ${{ matrix.target }}
@@ -77,6 +85,9 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             builder: cargo
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            builder: cargo
     env:
       # Optional Developer ID signing and notarization. All five secrets must
       # be set for a signed release; without them the artifact is unsigned.
@@ -100,6 +111,11 @@ jobs:
         with:
           name: cli-assets
           path: dist
+      - uses: actions/download-artifact@v8
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        with:
+          name: cli-assets-windows
+          path: dist-win
       - name: Build the binary
         run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
       - name: Import the Developer ID certificate
@@ -137,6 +153,7 @@ jobs:
             --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" --wait
       - name: Package the release tarball
+        if: matrix.target != 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           set -eu
@@ -154,12 +171,44 @@ jobs:
           else
             shasum -a 256 "$artifact" > "${artifact}.sha256"
           fi
+      - name: Package the Windows zip
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^[vV]', ''
+          $binary = "target/${{ matrix.target }}/release/tot.exe"
+          if (-not (Test-Path -LiteralPath $binary)) { throw "missing $binary" }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'tot-zip'
+          if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path (Join-Path $stage 'completions') | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stage 'man') | Out-Null
+          Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'tot.exe')
+          Copy-Item -LiteralPath 'dist-win/completions/tot.ps1' `
+            -Destination (Join-Path $stage 'completions/tot.ps1')
+          Copy-Item -LiteralPath 'dist-win/man/tot.1' `
+            -Destination (Join-Path $stage 'man/tot.1')
+          Copy-Item -LiteralPath 'README.md' -Destination $stage
+          Copy-Item -LiteralPath 'LICENSE-MIT' -Destination $stage
+          Copy-Item -LiteralPath 'LICENSE-APACHE' -Destination $stage
+          Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination $stage
+
+          $artifact = "tot-v$version-${{ matrix.target }}.zip"
+          Compress-Archive -Path (Join-Path $stage '*') `
+            -DestinationPath $artifact -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $artifact" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ASCII
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
             tot-v*.tar.gz
             tot-v*.tar.gz.sha256
+            tot-v*.zip
+            tot-v*.zip.sha256
 
   verify-installer-macos:
     name: installer on macOS ${{ matrix.target }}
@@ -197,9 +246,46 @@ jobs:
           test -s "$RUNNER_TEMP/share/man/man1/tot.1"
           test -s "$RUNNER_TEMP/share/zsh/site-functions/_tot"
 
+  verify-installer-windows:
+    name: installer on Windows x86_64
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: dist
+      - name: Install the native artifact with install.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^[vV]', ''
+          $artifact = "dist/tot-v$version-x86_64-pc-windows-msvc.zip"
+          if (-not (Test-Path -LiteralPath $artifact)) { throw "missing $artifact" }
+          $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  tot-v$version-x86_64-pc-windows-msvc.zip" |
+            Set-Content -LiteralPath 'dist/SHA256SUMS' -Encoding ASCII
+
+          $dest = Join-Path $env:RUNNER_TEMP 'tot-bin'
+          $installer = Join-Path $PWD 'install.ps1'
+          & $installer -Version $version -SourceDir (Resolve-Path 'dist').Path `
+            -InstallDir $dest
+          if (-not (Test-Path -LiteralPath (Join-Path $dest 'tot.exe'))) {
+            throw 'install.ps1 did not install tot.exe'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $dest 'totality.exe'))) {
+            throw 'install.ps1 did not install totality.exe'
+          }
+          & (Join-Path $dest 'tot.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'tot.exe --version failed' }
+          & (Join-Path $dest 'tot.exe') man | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw 'tot.exe man failed' }
+
   publish:
     name: publish release
-    needs: [build, verify-installer-macos]
+    needs: [build, verify-installer-macos, verify-installer-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -213,8 +299,10 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           mkdir -p release
           find downloaded -name 'tot-v*.tar.gz' -exec cp {} release/ \;
-          (cd release && sha256sum -- *.tar.gz > SHA256SUMS)
+          find downloaded -name 'tot-v*.zip' -exec cp {} release/ \;
+          (cd release && sha256sum -- *.tar.gz *.zip > SHA256SUMS)
           cp install.sh release/install.sh
+          cp install.ps1 release/install.ps1
 
           for target in \
             x86_64-unknown-linux-musl \
@@ -224,6 +312,7 @@ jobs:
           do
             test -f "release/tot-v${version}-${target}.tar.gz"
           done
+          test -f "release/tot-v${version}-x86_64-pc-windows-msvc.zip"
 
           # Checksums for the mutable AUR and Homebrew files are filled here so
           # a maintainer can copy the attached file into the tap/AUR verbatim.

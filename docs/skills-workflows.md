@@ -54,6 +54,9 @@ Lowest to highest:
 | Agents project | `.agents/skills/<name>/SKILL.md` | `--trust` |
 | Native project | `.harness/skills/<name>/SKILL.md` | `--trust` |
 
+On Windows, `~/.config/totality` is `%APPDATA%\totality`, and the Claude and
+Agents roots sit under `%USERPROFILE%`. The precedence is unchanged.
+
 Native directories beat the ecosystem directories at the same level, and a
 project skill beats a global one. Resolution is deterministic; every collision
 is recorded as a shadow and `tot skill lint --all` reports it. An intentional
@@ -115,6 +118,10 @@ guard. Project skills load only in trusted sessions, for the tool and for
 
 A skill may ship `scripts/` alongside its instructions. The harness copies those
 files but **never runs them**: not at discovery, install, update, lint, or eval.
+On Windows, a skill script with a `#!/bin/sh` line needs Git for Windows or
+MSYS2 bash on `PATH`; the same is true of workflow `bash` steps. Skills that
+only provide instructions need no shell.
+
 A `bash` or `bg` call whose command names a script inside a skill directory
 requires per-execution approval with the exact command shown. A frontend with
 an approval channel (ACP) asks; one without it refuses with
@@ -390,7 +397,7 @@ contain `.`/`..`, and must still resolve inside the working directory after
 symlinks.
 
 **Resume** is stored in `<data>/sessions/<project>/workflows/<name>.json` with
-`0600` permissions in a `0700` directory. Every step transition is written
+`0600` permissions in a `0700` directory (a current-user-only DACL on Windows). Every step transition is written
 atomically. Each record carries a hash of the step definition: a step whose
 prompt, condition, requirement, retry, or artifacts changed is rerun instead of
 being skipped by id. `tot workflow run <name> --resume` skips unchanged steps

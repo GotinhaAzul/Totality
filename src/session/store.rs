@@ -145,6 +145,14 @@ fn lock_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Whether a failed `try_lock_exclusive` means another process holds the
+/// lock. Windows reports `ERROR_LOCK_VIOLATION` (33), which does not always
+/// map to `WouldBlock`; Unix reports `EWOULDBLOCK`.
+fn lock_conflict(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && error.raw_os_error() == Some(33))
+}
+
 fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError> {
     match lock.try_lock_exclusive() {
         Ok(()) => {
@@ -159,7 +167,7 @@ fn acquire(lock: &File, path: &Path, lock_path: &Path) -> Result<(), StoreError>
             let _ = lock_path;
             Ok(())
         }
-        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+        Err(source) if lock_conflict(&source) => {
             let mut holder = String::new();
             if let Ok(mut file) = File::open(lock_path) {
                 let _ = file.read_to_string(&mut holder);
@@ -273,19 +281,8 @@ mod tests {
         let _first = SessionStore::create(&path).unwrap();
         let err = SessionStore::open(&path).unwrap_err();
         let msg = err.to_string();
-        // `fs2` maps a held lock to `WouldBlock` on Unix; Windows reports a
-        // sharing/lock violation as an IO error. Both refuse the second
-        // writer, which is the contract this test guards.
-        #[cfg(unix)]
-        {
-            assert!(msg.contains("locked by"), "{msg}");
-            assert!(msg.contains(&std::process::id().to_string()), "{msg}");
-        }
-        #[cfg(windows)]
-        assert!(
-            msg.contains("cannot open session store"),
-            "the second writer must be refused: {msg}"
-        );
+        assert!(msg.contains("locked by"), "{msg}");
+        assert!(msg.contains(&std::process::id().to_string()), "{msg}");
     }
 
     #[cfg(windows)]

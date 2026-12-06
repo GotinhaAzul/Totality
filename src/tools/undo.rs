@@ -599,7 +599,7 @@ fn program_and_args(words: &[String]) -> (Option<&str>, &[String]) {
     let Some(program) = words.get(index) else {
         return (None, &[]);
     };
-    let program = program.rsplit('/').next().unwrap_or(program);
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
     (Some(program), &words[index + 1..])
 }
 
@@ -872,10 +872,6 @@ mod tests {
     /// Snapshots go to a persisted artifact store, where they are redacted.
     /// Undo in the same process must still restore the exact bytes, and after
     /// a restart (only the redacted file left) it must refuse.
-    // Persisted artifact snapshots still rename over an open temporary file,
-    // which Windows refuses (a production issue tracked outside the tests).
-    // The ephemeral-store undo tests below cover the Windows path.
-    #[cfg(unix)]
     #[tokio::test]
     async fn undo_restores_redacted_snapshots_exactly_and_refuses_after_restart() {
         let dir = tempfile::tempdir().unwrap();

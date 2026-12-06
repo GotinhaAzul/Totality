@@ -7,7 +7,7 @@
         "additionalProperties": false,
         "properties": {
           "command": {
-            "description": "Shell command run with bash -lc",
+            "description": "Shell command run with bash -c",
             "type": "string"
           },
           "cwd": {
