@@ -2285,6 +2285,8 @@ thinking_control = { chat_template_kwargs = { enable_thinking = false } }
                 "config with an API key must be private"
             );
         }
+        #[cfg(windows)]
+        crate::platform::testkit::assert_private(&path, false);
     }
 
     #[test]
@@ -2298,6 +2300,11 @@ thinking_control = { chat_template_kwargs = { enable_thinking = false } }
         };
         model.save_connection(&path).unwrap();
         assert!(path.is_file());
+        #[cfg(windows)]
+        {
+            crate::platform::testkit::assert_private(&path, false);
+            crate::platform::testkit::assert_private(path.parent().unwrap(), true);
+        }
     }
 
     #[test]

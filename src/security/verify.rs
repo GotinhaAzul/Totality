@@ -1477,7 +1477,10 @@ mod tests {
                 .contains("no expect")
         );
 
-        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some("/tmp"))];
+        // The validator must reject an absolute cwd on every platform; `/tmp`
+        // is not absolute on Windows, so use a native one there.
+        let absolute_dir = if cfg!(windows) { r"C:\Windows" } else { "/tmp" };
+        let absolute = vec![step("a", Some(PocExpect::ExitZero), Some(absolute_dir))];
         assert!(validate_steps(&absolute).unwrap_err().contains("absolute"));
 
         let escape = vec![step(
@@ -1512,6 +1515,10 @@ mod tests {
 
     #[tokio::test]
     async fn shell_replay_reproduces_and_rejects() {
+        if !crate::platform::testkit::sh_available() {
+            eprintln!("SKIP: the PoC runner spawns sh, which is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let opts = ReplayOptions {
             run_dir: dir.path().join("run"),
@@ -1606,6 +1613,10 @@ mod tests {
 
     #[tokio::test]
     async fn minimization_keeps_reproducing_steps() {
+        if !crate::platform::testkit::sh_available() {
+            eprintln!("SKIP: the PoC runner spawns sh, which is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let steps = vec![
             PocStep {

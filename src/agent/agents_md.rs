@@ -567,6 +567,10 @@ mod tests {
 
     #[test]
     fn loads_the_chain_from_repo_root_to_cwd_with_headers() {
+        if !crate::platform::testkit::git_available() {
+            eprintln!("SKIP: git is not installed");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git_init(root);

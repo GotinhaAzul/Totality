@@ -1,5 +1,10 @@
 //! The Homebrew formula renderer: every release checksum must be present, and
 //! no template placeholder may survive.
+//!
+//! Homebrew is the macOS/Linux package. Windows installs from `install.ps1`,
+//! so this renderer and its `sh` script are Unix-only by design.
+
+#![cfg(unix)]
 
 use std::fs;
 use std::path::Path;

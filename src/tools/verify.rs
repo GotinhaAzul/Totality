@@ -470,6 +470,16 @@ mod tests {
 
     use serde_json::json;
 
+    /// `verify` steps in these tests are POSIX shell scripts.
+    macro_rules! require_sh {
+        () => {
+            if !crate::platform::testkit::sh_available() {
+                eprintln!("SKIP: the verify step runs `sh -c`, and sh is not installed");
+                return;
+            }
+        };
+    }
+
     fn test_ctx(steps: Vec<VerifyStep>) -> (tempfile::TempDir, ToolContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut ctx = crate::tools::test_session_context(dir.path().to_path_buf());
@@ -491,6 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_a_passing_step() {
+        require_sh!();
         let (_dir, ctx) = test_ctx(vec![step("ok", "echo fine; exit 0")]);
         let result = VerifyTool.call(&ctx, json!({})).await;
         assert!(!result.is_error, "{}", result.content);
@@ -505,6 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn stops_at_the_first_failing_step() {
+        require_sh!();
         let (_dir, ctx) = test_ctx(vec![
             step("ok", "exit 0"),
             step("bad", "echo boom >&2; exit 7"),
@@ -528,6 +540,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_attaches_the_location_it_names_and_records_the_read() {
+        require_sh!();
         let (dir, ctx) = test_ctx(vec![step(
             "check",
             "printf 'error[E0308]: mismatched types\\n  --> src/lib.rs:5:3\\n'; exit 101",
@@ -579,6 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn detected_steps_run_and_say_where_they_came_from() {
+        require_sh!();
         let (_dir, mut ctx) = test_ctx(vec![step("test", "exit 0")]);
         ctx.policy.verify.detected_from = vec!["Cargo.toml".into()];
         let result = VerifyTool.call(&ctx, json!({})).await;
@@ -594,6 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_filter_runs_only_the_named_step() {
+        require_sh!();
         let (_dir, ctx) = test_ctx(vec![step("unit", "exit 0"), step("lint", "exit 0")]);
         let result = VerifyTool.call(&ctx, json!({"step":"lint"})).await;
         assert!(!result.is_error, "{}", result.content);

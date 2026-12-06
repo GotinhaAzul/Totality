@@ -321,6 +321,15 @@ fn walk(root: &Path) -> BTreeMap<PathBuf, Stat> {
 mod tests {
     use super::*;
 
+    macro_rules! require_git {
+        () => {
+            if !crate::platform::testkit::git_available() {
+                eprintln!("SKIP: git is not installed");
+                return;
+            }
+        };
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let run = crate::tools::git::git(dir, args);
         assert!(run.ok, "git {args:?}: {}", run.stderr);
@@ -353,6 +362,7 @@ mod tests {
 
     #[test]
     fn a_repository_reports_edits_creations_and_deletions() {
+        require_git!();
         let dir = repo();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let watch = WorkspaceWatch::capture(&root).unwrap();
@@ -373,6 +383,7 @@ mod tests {
 
     #[test]
     fn a_commit_is_not_a_change_but_a_checkout_is() {
+        require_git!();
         let dir = repo();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("a.rs"), "edited\n").unwrap();
@@ -393,6 +404,7 @@ mod tests {
 
     #[test]
     fn a_reset_that_rewrites_files_reports_them() {
+        require_git!();
         let dir = repo();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("a.rs"), "second\n").unwrap();

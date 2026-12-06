@@ -1310,6 +1310,7 @@ mod tests {
     fn a_drive_colon_is_not_a_line_range() {
         assert_eq!(strip_line_range("c:10"), "c:10", "drive-relative path");
         assert_eq!(strip_line_range(r"c:\src\a.rs:10"), r"c:\src\a.rs");
+        assert_eq!(strip_line_range(r"c:\src\a.rs:10-20"), r"c:\src\a.rs");
         assert_eq!(
             strip_line_range(r"\\server\share\a.rs:10-20"),
             r"\\server\share\a.rs"

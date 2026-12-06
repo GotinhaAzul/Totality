@@ -98,6 +98,46 @@ async fn stdio_server_handshake_listing_and_calls() {
     client.close().await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_cmd_server_launches_through_pathext() {
+    require_python!();
+    let dir = tempfile::tempdir().unwrap();
+    // npm and other Windows installers put `.cmd` shims on PATH; the MCP
+    // stdio client resolves and launches them through `cmd /c`.
+    let wrapper = dir.path().join("mcp-fixture.cmd");
+    std::fs::write(
+        &wrapper,
+        format!("@echo off\r\npython3 \"{}\" %*\r\n", fixture().display()),
+    )
+    .unwrap();
+    let config = McpServerConfig {
+        command: wrapper.display().to_string(),
+        args: Vec::new(),
+        timeout_secs: 2,
+        startup_timeout_secs: 10,
+        ..Default::default()
+    };
+    let client = McpClient::new("cmd", config, dir.path());
+    let info = client
+        .connect()
+        .await
+        .expect("handshake through a .cmd shim");
+    assert_eq!(info.name, "fixture");
+    let tools = client.list_tools().await.unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "echo"));
+    let echo = client
+        .call_tool(
+            "echo",
+            json!({"text": "from-cmd"}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(text_of(&echo).contains("from-cmd"));
+    client.close().await;
+}
+
 #[tokio::test]
 async fn stdio_timeout_and_cancel_return_promptly() {
     require_python!();

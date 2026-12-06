@@ -15,6 +15,8 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
+
+mod common;
 use bytes::Bytes;
 use futures_util::stream;
 use serde_json::{Value, json};
@@ -324,6 +326,10 @@ async fn write_back_turn(env: &Env) -> (Fake, String, String) {
 
 #[tokio::test]
 async fn source_code_reaches_the_model_and_the_file_byte_for_byte() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let env = env();
     let (fake, aws, password) = write_back_turn(&env).await;
     let bodies = fake.bodies.lock().unwrap().clone();
@@ -373,6 +379,10 @@ async fn source_code_reaches_the_model_and_the_file_byte_for_byte() {
 
 #[tokio::test]
 async fn a_resumed_placeholder_is_annotated_and_never_written() {
+    if !common::bash_available() {
+        common::skip("bash (Git for Windows) is not installed");
+        return;
+    }
     let env = env();
     let (_fake, aws, _password) = write_back_turn(&env).await;
 

@@ -272,6 +272,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn the_evidence_directory_and_ledger_get_a_private_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let engagement = dir.path().join("engagement");
+        let mut ledger = EvidenceLedger::open(&engagement).unwrap();
+        ledger.add(new_evidence("tool output")).unwrap();
+        crate::platform::testkit::assert_private(&engagement.join("evidence"), true);
+        crate::platform::testkit::assert_private(&engagement.join("evidence.jsonl"), false);
+        crate::platform::testkit::assert_private(
+            &engagement.join("evidence").join("e1.txt"),
+            false,
+        );
+    }
+
     fn new_evidence(output: &str) -> NewEvidence {
         let now = Utc::now();
         NewEvidence {

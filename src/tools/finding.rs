@@ -889,6 +889,15 @@ mod tests {
 
     use serde_json::json;
 
+    macro_rules! require_sh {
+        () => {
+            if !crate::platform::testkit::sh_available() {
+                eprintln!("SKIP: finding verification runs `sh -c`, and sh is not installed");
+                return;
+            }
+        };
+    }
+
     fn context(dir: &FsPath) -> ToolContext {
         crate::tools::security_test_context(dir)
     }
@@ -1161,6 +1170,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_replays_shell_steps_and_records_confidence() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;
@@ -1238,6 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_replay_rejects_without_closing_the_finding() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;
@@ -1314,6 +1325,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_minimizes_a_reproducing_step_graph() {
+        require_sh!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let tool = FindingTool;

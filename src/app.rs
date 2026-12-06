@@ -2211,6 +2211,7 @@ mod tests {
     #[tokio::test]
     async fn failed_start_command_is_reported_without_the_retry_window() {
         if !crate::platform::testkit::bash_available() {
+            eprintln!("SKIP: model.start_command runs through bash");
             return;
         }
         let mut config = Config::builtin();
@@ -2289,6 +2290,7 @@ mod tests {
     #[tokio::test]
     async fn background_start_failure_becomes_a_session_warning() {
         if !crate::platform::testkit::bash_available() {
+            eprintln!("SKIP: model.start_command runs through bash");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

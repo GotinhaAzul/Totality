@@ -830,6 +830,15 @@ mod tests {
     use super::*;
     use crate::tools::bash::test_context;
 
+    macro_rules! require_git {
+        () => {
+            if !crate::platform::testkit::git_available() {
+                eprintln!("SKIP: git is not installed");
+                return;
+            }
+        };
+    }
+
     fn repo(dir: &Path) {
         crate::tools::git::init_repo(dir);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -904,6 +913,7 @@ mod tests {
 
     #[test]
     fn draft_refuses_the_default_branch_dirty_trees_and_missing_verification() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let origin = tempfile::tempdir().unwrap();
@@ -984,6 +994,7 @@ mod tests {
 
     #[test]
     fn verification_tracks_the_last_verify_against_file_changes() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let cwd = dir.path();
@@ -1020,6 +1031,7 @@ mod tests {
 
     #[test]
     fn a_pass_covers_only_the_content_it_checked() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let cwd = dir.path();
@@ -1048,6 +1060,7 @@ mod tests {
 
     #[test]
     fn an_approved_draft_pushes_only_its_branch() {
+        require_git!();
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         let cwd = dir.path();

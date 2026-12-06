@@ -1212,6 +1212,35 @@ mod tests {
         assert!(error.content.contains("path_jail"), "{}", error.content);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn path_jail_blocks_junction_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+            && link.exists();
+        if !made {
+            eprintln!("SKIP: this host cannot create a junction");
+            return;
+        }
+        let mut ctx = crate::tools::write::test_context(dir.path());
+        ctx.path_jail = true;
+        let error = ctx.resolve("link/secret.txt").unwrap_err();
+        assert!(error.content.contains("path_jail"), "{}", error.content);
+        ctx.path_jail = false;
+        assert!(ctx.resolve("link/secret.txt").is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn path_jail_blocks_symlink_escape() {
