@@ -550,7 +550,7 @@ fn config_rejects_ambiguous_servers() {
 #[test]
 fn cli_refuses_a_disabled_server_before_connecting() {
     let home = tempfile::tempdir().unwrap();
-    let config_dir = home.path().join("config/totality");
+    let config_dir = home.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
@@ -559,8 +559,8 @@ fn cli_refuses_a_disabled_server_before_connecting() {
     .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_tot"))
         .args(["mcp", "call", "off", "echo", "{}"])
-        .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env("TOT_CONFIG_DIR", &config_dir)
+        .env("TOT_DATA_DIR", home.path().join("data"))
         .env("HOME", home.path())
         .current_dir(home.path())
         .output()
@@ -580,7 +580,7 @@ fn cli_lists_and_calls_tools() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let config_dir = home.path().join("config/totality");
+    let config_dir = home.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
@@ -593,8 +593,8 @@ fn cli_lists_and_calls_tools() {
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_tot"))
             .args(args)
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("TOT_CONFIG_DIR", &config_dir)
+            .env("TOT_DATA_DIR", home.path().join("data"))
             .env("HOME", home.path())
             .current_dir(home.path())
             .output()
