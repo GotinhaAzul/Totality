@@ -46,7 +46,10 @@ curl -s "${auth[@]}" -X POST $BASE/v1/sessions/$ID/cancel
 
 `jq` parses the line; without it, `sed -n 's/.*"token_file":"\([^"]*\)".*/\1/p'`
 extracts the same path. Do not hard-code either directory name: `--token-file`
-puts the file wherever you want, and the server removes it when it stops.
+puts the file wherever you want, and the server removes it when it stops. On
+Windows the JSON line carries a Windows path under `%LOCALAPPDATA%\totality`,
+and the token file is protected by a current-user-only DACL instead of mode
+`0600`.
 
 ## Flags
 
@@ -54,7 +57,7 @@ puts the file wherever you want, and the server removes it when it stops.
 | --- | --- | --- |
 | `--bind IP:PORT` | `127.0.0.1:0` | Listen address. Port `0` picks a free port. `localhost:PORT` means `127.0.0.1`. Host names are refused so the loopback check cannot be fooled by DNS. |
 | `--allow-non-loopback` | off | Required for any address that is not loopback (`0.0.0.0`, a LAN IP). Prints a warning: anyone who can reach the port and read the token drives the harness, and plain HTTP carries the token unencrypted. Prefer an SSH tunnel. |
-| `--token-file PATH` | `<data dir>/serve/token-<port>` | Where the token is written, created with mode `0600` (its directory `0700`). A stale regular file is replaced; a symlink is refused. The file is removed when the server stops. |
+| `--token-file PATH` | `<data dir>/serve/token-<port>` | Where the token is written, created with mode `0600` (its directory `0700`); on Windows the equivalent is a current-user-only DACL. A stale regular file is replaced; a symlink is refused. The file is removed when the server stops. |
 | `--allow-skip-ask` | off | Lets a session request `"permission_mode": "skip-ask"`. |
 | `--allow-yolo` | off | Lets a session request `"permission_mode": "yolo"` (and `"skip-ask"`). |
 

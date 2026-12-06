@@ -39,7 +39,7 @@ tot --endpoint http://127.0.0.1:8000 --model Qwen/Qwen3-35B-A3B
 /login http://host:8000 model sk-...     remote endpoint with a bearer token
 ```
 
-`/login` validates `GET /v1/models` and saves `endpoint`, `model`, and `api_key` to the global config with `0600` permissions. `/model` opens a filterable picker over every model the endpoint exposes, including gateways such as LiteLLM or OpenRouter. Headless `--print` requires a selected model.
+`/login` validates `GET /v1/models` and saves `endpoint`, `model`, and `api_key` to the global config with `0600` permissions (a private DACL on Windows). `/model` opens a filterable picker over every model the endpoint exposes, including gateways such as LiteLLM or OpenRouter. Headless `--print` requires a selected model.
 
 Point at another endpoint with `--endpoint` or `TOT_ENDPOINT` (default `http://127.0.0.1:8080`). Both `http://host:8080` and `http://host:8080/v1` work, so you can paste the base URL an engine prints. A non-local endpoint is allowed but warned about; see [model-setup.md](model-setup.md) for a tailnet example.
 
@@ -246,7 +246,7 @@ tot serve                       # prints {"listening":"http://127.0.0.1:PORT","t
 curl -H "Authorization: Bearer $(cat <token_file>)" -X POST http://127.0.0.1:PORT/v1/sessions -d '{}'
 ```
 
-The bearer token is written to a `0600` file. Only its path is printed. SSE event names are the `--json` event names. A session runs one turn at a time, and a second turn gets a typed `409`. A non-loopback bind needs `--allow-non-loopback`. HTTP sessions cannot answer a permission prompt, so commands and edits are denied unless the session is created with `"permission_mode": "accept-edits"`, or with `"yolo"` on a server started with `--allow-yolo`. Sessions stay resumable after the server stops. See [serve.md](serve.md).
+The bearer token is written to a `0600` file (a private DACL on Windows). Only its path is printed. SSE event names are the `--json` event names. A session runs one turn at a time, and a second turn gets a typed `409`. A non-loopback bind needs `--allow-non-loopback`. HTTP sessions cannot answer a permission prompt, so commands and edits are denied unless the session is created with `"permission_mode": "accept-edits"`, or with `"yolo"` on a server started with `--allow-yolo`. Sessions stay resumable after the server stops. See [serve.md](serve.md).
 
 ### Editors
 
@@ -279,7 +279,7 @@ Repository files and tool output are tagged with their source. A cheap detector 
 - **Surface.** `surface` parses nmap/HTTP/TLS output into one inventory; `attack_path` queries the graph derived from surface, findings, and evidence.
 - **Findings.** `finding add` auto-links the last evidence entry. A finding can carry bounded `poc_steps`; `finding verify` replays them locally and stores `reproduced`/`confirmed`, `not_reproduced`/`rejected`, or `error|skipped`/`inconclusive`.
 - **Detection.** `detect` validates and runs a Sigma subset against local JSONL logs or plain-text samples.
-- **Boundaries.** On Linux, `--sandbox` runs `bash` and `bg` in an OS sandbox with bubblewrap or Landlock; on macOS it fails closed and requires `--no-sandbox`. `--path-jail` restricts file tools to the working directory. `--no-sandbox` is the explicit opt-out. `[permissions]` rules allow, ask, or deny calls by tool, path, command, or network before they run.
+- **Boundaries.** On Linux, `--sandbox` runs `bash` and `bg` in an OS sandbox with bubblewrap or Landlock; on macOS it fails closed and requires `--no-sandbox`. On Windows it selects the AppContainer backend, which fails closed with `SANDBOX_UNAVAILABLE` if setup fails and is not yet verified on hardware. `--path-jail` restricts file tools to the working directory. `--no-sandbox` is the explicit opt-out. `[permissions]` rules allow, ask, or deny calls by tool, path, command, or network before they run.
 
 Read [security.md](security.md) before using it on client work.
 
@@ -312,7 +312,7 @@ Loop behavior is not scriptable. Fork the crate.
 
 ## Configuration at a glance
 
-Global config: `~/.config/totality/config.toml`. A trusted project `.harness/` overrides it. Precedence: CLI flags > trusted project config > global config > built-in defaults.
+Global config: `~/.config/totality/config.toml` (`%APPDATA%\totality\config.toml` on Windows). A trusted project `.harness/` overrides it. Precedence: CLI flags > trusted project config > global config > built-in defaults.
 
 | Environment | Meaning |
 |---|---|
