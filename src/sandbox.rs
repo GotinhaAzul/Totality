@@ -320,19 +320,19 @@ fn detect_backend() -> Result<(SandboxBackend, Option<PathBuf>), String> {
     {
         // Even a `bwrap` binary on PATH is not a working backend here: it
         // needs Linux namespaces. Fail closed instead of selecting it.
-        return Err(no_backend_error());
+        Err(no_backend_error())
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(path) = bwrap_path() {
-            return Ok((SandboxBackend::Bubblewrap, Some(path)));
-        }
-        match landlock_abi() {
-            Some(abi) if abi >= MIN_LANDLOCK_ABI => Ok((SandboxBackend::Landlock, None)),
-            Some(abi) => Err(format!(
-                "sandbox requested but no backend is available: bubblewrap (bwrap) is missing and Landlock ABI {abi} cannot restrict TCP network access (ABI {MIN_LANDLOCK_ABI} or newer is required); install bubblewrap (bwrap) or rerun with --no-sandbox to run unsandboxed"
-            )),
-            None => Err(no_backend_error()),
+        match bwrap_path() {
+            Some(path) => Ok((SandboxBackend::Bubblewrap, Some(path))),
+            None => match landlock_abi() {
+                Some(abi) if abi >= MIN_LANDLOCK_ABI => Ok((SandboxBackend::Landlock, None)),
+                Some(abi) => Err(format!(
+                    "sandbox requested but no backend is available: bubblewrap (bwrap) is missing and Landlock ABI {abi} cannot restrict TCP network access (ABI {MIN_LANDLOCK_ABI} or newer is required); install bubblewrap (bwrap) or rerun with --no-sandbox to run unsandboxed"
+                )),
+                None => Err(no_backend_error()),
+            },
         }
     }
 }
