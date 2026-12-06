@@ -1647,7 +1647,9 @@ pub fn validate_artifact(name: &str) -> Result<(), String> {
         return Err("artifact name is empty".into());
     }
     let path = Path::new(name);
-    if path.is_absolute() {
+    // `has_root` catches `/etc/passwd` and `\Windows\...` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if path.is_absolute() || path.has_root() {
         return Err(format!(
             "artifact {name:?} must be relative to the working directory"
         ));

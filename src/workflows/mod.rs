@@ -214,7 +214,9 @@ pub fn load_file(path: &Path) -> Result<WorkflowSpec, String> {
 /// rejected, so a workflow cannot pull arbitrary files into a prompt.
 fn read_prompt(base: &Path, reference: &str, what: &str) -> Result<String, String> {
     let relative = Path::new(reference);
-    if relative.is_absolute() {
+    // `has_root` catches `/etc/passwd` and `\Windows\...` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if relative.is_absolute() || relative.has_root() {
         return Err(format!(
             "{what} {reference:?} must be relative to the workflow file"
         ));
