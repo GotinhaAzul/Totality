@@ -713,7 +713,7 @@ fn resolve_dir(dir_part: &str, sources: &Sources, mention: bool) -> Option<PathB
         {
             return Some(sources.home.as_ref()?.join(&dir_part[2..]));
         }
-        if Path::new(dir_part).is_absolute() {
+        if Path::new(dir_part).is_absolute() || Path::new(dir_part).has_root() {
             return Some(PathBuf::from(dir_part));
         }
     }

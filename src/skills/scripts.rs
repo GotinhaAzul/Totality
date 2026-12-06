@@ -38,7 +38,7 @@ pub fn bundled_script_in_command(
             if let Some(next) = tokens.get(index + 1).map(|next| trim(next))
                 && !next.is_empty()
             {
-                base = if Path::new(next).is_absolute() {
+                base = if Path::new(next).is_absolute() || Path::new(next).has_root() {
                     PathBuf::from(next)
                 } else {
                     base.join(next)
@@ -52,7 +52,7 @@ pub fn bundled_script_in_command(
         ) {
             continue;
         }
-        let candidate = if Path::new(token).is_absolute() {
+        let candidate = if Path::new(token).is_absolute() || Path::new(token).has_root() {
             PathBuf::from(token)
         } else {
             base.join(token)

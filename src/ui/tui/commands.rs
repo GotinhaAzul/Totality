@@ -2105,7 +2105,7 @@ impl App {
             cwd.join(format!("totality-{id}.md"))
         } else {
             let requested = PathBuf::from(argument);
-            if requested.is_absolute() {
+            if requested.is_absolute() || requested.has_root() {
                 requested
             } else {
                 cwd.join(requested)

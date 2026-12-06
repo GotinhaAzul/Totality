@@ -979,7 +979,7 @@ pub fn preview(tool: &str, args: &Value, cwd: &Path, max_lines: usize) -> Option
         ),
         "write" => {
             let path = str_arg("path")?;
-            let full = if Path::new(path).is_absolute() {
+            let full = if Path::new(path).is_absolute() || Path::new(path).has_root() {
                 Path::new(path).to_path_buf()
             } else {
                 cwd.join(path)

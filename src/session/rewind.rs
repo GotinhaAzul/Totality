@@ -541,7 +541,9 @@ fn resolve_target(session: &Session, entries: &[&Entry], target: &str) -> Result
 
 fn resolve_path(cwd: &Path, display: &str) -> PathBuf {
     let path = PathBuf::from(display);
-    if path.is_absolute() {
+    // A POSIX-rooted path in a session resumed on Windows is foreign, not a
+    // child of the current drive. Keep it rooted so the failure is explicit.
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         cwd.join(path)

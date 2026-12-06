@@ -256,7 +256,7 @@ impl ToolContext {
                 "path is empty; pass the file path, for example {\"path\":\"src/main.rs\"}",
             ));
         }
-        let joined = if PathBuf::from(path).is_absolute() {
+        let joined = if PathBuf::from(path).is_absolute() || PathBuf::from(path).has_root() {
             PathBuf::from(path)
         } else {
             self.cwd.join(path)

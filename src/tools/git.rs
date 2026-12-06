@@ -1627,7 +1627,7 @@ fn worktree_remove(ctx: &ToolContext, args: &Value) -> ToolResult {
             "worktree remove needs path; list them with {\"action\":\"worktree\",\"op\":\"list\"}",
         );
     };
-    let path = if Path::new(&raw).is_absolute() {
+    let path = if Path::new(&raw).is_absolute() || Path::new(&raw).has_root() {
         PathBuf::from(&raw)
     } else {
         ctx.cwd.join(&raw)

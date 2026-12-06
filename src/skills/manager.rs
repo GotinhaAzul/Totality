@@ -640,7 +640,7 @@ fn expand_path(paths: &Paths, raw: &str) -> PathBuf {
         return home.join(rest);
     }
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         path
     } else {
         paths.cwd.join(path)

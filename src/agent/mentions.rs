@@ -147,11 +147,12 @@ pub async fn resolve_with(
     let mut resolved = Resolved::default();
     let mut used = 0usize;
     for raw in parse(text) {
-        let candidate = if std::path::Path::new(&raw).is_absolute() {
-            std::path::PathBuf::from(&raw)
-        } else {
-            ctx.cwd.join(&raw)
-        };
+        let candidate =
+            if std::path::Path::new(&raw).is_absolute() || std::path::Path::new(&raw).has_root() {
+                std::path::PathBuf::from(&raw)
+            } else {
+                ctx.cwd.join(&raw)
+            };
         if !candidate.is_file() {
             continue;
         }

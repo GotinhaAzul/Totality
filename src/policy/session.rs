@@ -132,6 +132,7 @@ impl SessionRule {
 fn parent(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
     if path.is_absolute()
+        || path.has_root()
         || path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))

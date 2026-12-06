@@ -195,7 +195,7 @@ fn requested_paths(args: &Value) -> Result<Vec<String>, String> {
             return Err(format!("{raw:?} contains a control character"));
         }
         let path = Path::new(raw);
-        if path.is_absolute() {
+        if path.is_absolute() || path.has_root() {
             return Err(format!(
                 "{raw:?} is absolute; give it relative to the repository root"
             ));
