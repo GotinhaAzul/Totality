@@ -36,6 +36,27 @@ pub fn sh_available() -> bool {
     program_available("sh")
 }
 
+/// Whether PowerShell actually runs. Wine ships a stub `powershell.exe` on
+/// some prefixes, so resolving the name is not enough for a `.ps1` fixture.
+pub fn powershell_available() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output totality-powershell-ok",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("totality-powershell-ok")
+        })
+}
+
 /// Create a directory link the way each platform prefers: a symlink on Unix,
 /// a junction on Windows (no Developer Mode or elevation needed). Returns
 /// false when the host refuses, so the caller can skip.
@@ -163,7 +184,9 @@ fn is_private_windows(path: &Path) -> bool {
         return false;
     }
     // A protected DACL with only the current user's ACE is what
-    // `set_private_file` writes; one ACE is enough for the assertion.
+    // `set_private_file` writes. Wine keeps inherited SYSTEM/Administrators
+    // ACEs even with PROTECTED_DACL_SECURITY_INFORMATION, so assert the DACL
+    // exists here; the real-Windows token test also checks `icacls` output.
     info.AceCount >= 1
 }
 

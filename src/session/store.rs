@@ -281,19 +281,8 @@ mod tests {
         let _first = SessionStore::create(&path).unwrap();
         let err = SessionStore::open(&path).unwrap_err();
         let msg = err.to_string();
-        // `fs2` maps a held lock to `WouldBlock` on Unix; Windows reports a
-        // sharing/lock violation as an IO error. Both refuse the second
-        // writer, which is the contract this test guards.
-        #[cfg(unix)]
-        {
-            assert!(msg.contains("locked by"), "{msg}");
-            assert!(msg.contains(&std::process::id().to_string()), "{msg}");
-        }
-        #[cfg(windows)]
-        assert!(
-            msg.contains("cannot open session store"),
-            "the second writer must be refused: {msg}"
-        );
+        assert!(msg.contains("locked by"), "{msg}");
+        assert!(msg.contains(&std::process::id().to_string()), "{msg}");
     }
 
     #[cfg(windows)]

@@ -2628,9 +2628,6 @@ mod tests {
         );
     }
 
-    // The fixture writes a persisted artifact snapshot; that disk write is
-    // Unix-only until the artifact temp handle is closed before the rename.
-    #[cfg(unix)]
     #[test]
     fn run_rewind_restores_files_and_reports_the_target() {
         use crate::session::{CustomData, EntryKind, UserData};

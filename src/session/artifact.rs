@@ -511,11 +511,6 @@ mod tests {
         assert!(slice.truncated);
     }
 
-    // Persisted artifacts rename a temporary over the target while the
-    // temporary handle is still open. Windows refuses that (sharing
-    // violation), so disk-backed artifact tests stay Unix-only until the
-    // write path drops the handle first; the memory store still runs below.
-    #[cfg(unix)]
     #[test]
     fn images_roundtrip_on_disk_and_in_memory() {
         let memory = ArtifactStore::ephemeral();
@@ -544,11 +539,6 @@ mod tests {
         assert!(store.read_all("nope").is_err());
     }
 
-    // Persisted artifacts rename a temporary over the target while the
-    // temporary handle is still open. Windows refuses that (sharing
-    // violation), so disk-backed artifact tests stay Unix-only until the
-    // write path drops the handle first; the memory store still runs below.
-    #[cfg(unix)]
     #[test]
     fn resumed_store_does_not_reuse_artifact_ids() {
         let dir = tempfile::tempdir().unwrap();
