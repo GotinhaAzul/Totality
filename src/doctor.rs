@@ -73,7 +73,7 @@ impl PlatformStatus {
             }
             #[cfg(target_os = "windows")]
             {
-                "appcontainer".to_string()
+                "unavailable in this build; --sandbox fails closed".to_string()
             }
             #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
             {
