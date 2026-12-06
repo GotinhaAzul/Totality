@@ -484,6 +484,9 @@ pub(crate) fn atomic_restore(path: &Path, bytes: &[u8], mode: u32) -> std::io::R
         file.write_all(bytes)?;
         file.sync_all()?;
         crate::platform::fs::set_file_mode(&temp, mode)?;
+        // Windows refuses to replace a file that is still open unless the
+        // handle shares delete access; drop ours before the rename.
+        drop(file);
         crate::platform::fs::atomic_replace(&temp, path)
     })();
 

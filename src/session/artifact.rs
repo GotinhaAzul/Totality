@@ -204,6 +204,7 @@ impl ArtifactStore {
                 let mut file = crate::platform::fs::create_private_file(&tmp)?;
                 file.write_all(content.as_bytes())?;
                 file.sync_all()?;
+                drop(file);
                 crate::platform::fs::atomic_replace(&tmp, &path)?;
             }
             None => {
@@ -228,6 +229,7 @@ impl ArtifactStore {
             let mut file = crate::platform::fs::create_private_file(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
+            drop(file);
             crate::platform::fs::atomic_replace(&tmp, &root.join(&id))?;
         }
         self.images
