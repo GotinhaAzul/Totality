@@ -126,13 +126,26 @@ impl ExternalTool {
         let substituted = substitute_args(&self.manifest, args)?;
         let (program, argv) = if self.manifest.shell {
             // Keep argument boundaries: `<command> "$@"` runs the manifest
-            // command with the substituted arguments, under `sh -c`.
+            // command with the substituted arguments, under a POSIX shell.
             let mut argv = Vec::with_capacity(substituted.len() + 3);
             argv.push("-c".to_string());
             argv.push(format!("{} \"$@\"", self.manifest.command));
             argv.push("totality-external".to_string());
             argv.extend(substituted);
-            ("/bin/sh".to_string(), argv)
+            // Unix has `/bin/sh` everywhere. Windows has no POSIX shell in
+            // the box; a `shell = true` manifest keeps its POSIX meaning when
+            // Git for Windows (or TOT_BASH) provides bash, and fails with the
+            // shell's install hint instead of changing the command language.
+            #[cfg(windows)]
+            let program = crate::platform::shell::bash()
+                .map_err(|message| {
+                    format!("external tool `{}` sets shell = true; {message}", self.name)
+                })?
+                .to_string_lossy()
+                .into_owned();
+            #[cfg(not(windows))]
+            let program = "/bin/sh".to_string();
+            (program, argv)
         } else {
             (self.manifest.command.clone(), substituted)
         };
@@ -690,7 +703,6 @@ mod tests {
 
     const TARGET_SCHEMA: &str =
         r#"{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"#;
-    #[cfg(unix)]
     const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{}}"#;
 
     fn base_manifest(name: &str) -> Manifest {
@@ -804,26 +816,30 @@ mod tests {
         validate_args("demo", &args, &schema).unwrap();
     }
 
-    #[cfg(unix)]
-    fn write_script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = dir.join("tool.sh");
-        std::fs::write(&path, body).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        path
+    /// A manifest that runs a POSIX script through the platform's bash, or
+    /// `None` when no bash is installed (Windows without Git for Windows).
+    fn shell_tool(dir: &Path, name: &str, script: &str, schema: &str) -> Option<ExternalTool> {
+        let shell = crate::platform::shell::bash()
+            .ok()?
+            .to_string_lossy()
+            .into_owned();
+        let mut manifest = base_manifest(name);
+        manifest.command = shell;
+        manifest.args = vec!["-c".to_string(), script.to_string()];
+        Some(ExternalTool::new(loaded(dir, manifest, schema)))
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn non_json_stdout_is_plain_text() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_script(dir.path(), "#!/bin/sh\nprintf 'plain findings\\n'\n");
-        let mut manifest = base_manifest("emit");
-        manifest.command = script.display().to_string();
-        let tool = ExternalTool::new(loaded(dir.path(), manifest, EMPTY_SCHEMA));
+        let Some(tool) = shell_tool(
+            dir.path(),
+            "emit",
+            "printf 'plain findings\\n'",
+            EMPTY_SCHEMA,
+        ) else {
+            return;
+        };
         let ctx = context(dir.path(), SecurityState::default());
 
         let result = tool.call(&ctx, json!({})).await;
@@ -831,17 +847,17 @@ mod tests {
         assert_eq!(result.content.trim(), "plain findings");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn json_protocol_result_is_used() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_script(
+        let Some(tool) = shell_tool(
             dir.path(),
-            "#!/bin/sh\nprintf '{\"content\":\"ok\",\"is_error\":false,\"details\":{\"n\":1}}'\n",
-        );
-        let mut manifest = base_manifest("emit");
-        manifest.command = script.display().to_string();
-        let tool = ExternalTool::new(loaded(dir.path(), manifest, EMPTY_SCHEMA));
+            "emit",
+            "printf '{\"content\":\"ok\",\"is_error\":false,\"details\":{\"n\":1}}'",
+            EMPTY_SCHEMA,
+        ) else {
+            return;
+        };
         let ctx = context(dir.path(), SecurityState::default());
 
         let result = tool.call(&ctx, json!({})).await;
@@ -850,14 +866,13 @@ mod tests {
         assert_eq!(result.details.unwrap()["n"], json!(1));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn nonzero_exit_is_an_external_exit_error() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_script(dir.path(), "#!/bin/sh\necho boom >&2\nexit 3\n");
-        let mut manifest = base_manifest("fail");
-        manifest.command = script.display().to_string();
-        let tool = ExternalTool::new(loaded(dir.path(), manifest, EMPTY_SCHEMA));
+        let Some(tool) = shell_tool(dir.path(), "fail", "echo boom >&2\nexit 3", EMPTY_SCHEMA)
+        else {
+            return;
+        };
         let ctx = context(dir.path(), SecurityState::default());
 
         let result = tool.call(&ctx, json!({})).await;
@@ -870,15 +885,14 @@ mod tests {
         assert!(result.content.contains("boom"), "{}", result.content);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_is_reported_with_the_runner_code() {
         let dir = tempfile::tempdir().unwrap();
-        let mut manifest = base_manifest("slow");
-        manifest.command = "/bin/sh".to_string();
-        manifest.args = vec!["-c".to_string(), "sleep 5".to_string()];
-        manifest.timeout_secs = 1;
-        let tool = ExternalTool::new(loaded(dir.path(), manifest, EMPTY_SCHEMA));
+        let Some(tool) = shell_tool(dir.path(), "slow", "sleep 5", EMPTY_SCHEMA) else {
+            return;
+        };
+        let mut tool = tool;
+        tool.manifest.timeout_secs = 1;
         let ctx = context(dir.path(), SecurityState::default());
 
         let result = tool.call(&ctx, json!({})).await;

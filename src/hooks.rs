@@ -757,6 +757,9 @@ mod tests {
 
     #[tokio::test]
     async fn exit_two_blocks_with_stderr_reason() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("block.sh");
         std::fs::write(
@@ -764,15 +767,15 @@ mod tests {
             "#!/bin/sh\ncat >/dev/null\necho 'no writes on main' >&2\nexit 2\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let bash = crate::platform::shell::bash()
+            .expect("bash is available")
+            .to_string_lossy()
+            .into_owned();
+        let script_display = script.to_string_lossy().into_owned();
         let mut config = HooksConfig::default();
         config.entries.insert(
             "guard".into(),
-            hook(HookEvent::PreTool, &[script.to_str().unwrap()], None),
+            hook(HookEvent::PreTool, &[&bash, &script_display], None),
         );
         let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({"command": "rm"})).await;
         assert_eq!(
@@ -821,14 +824,21 @@ mod tests {
 
     #[tokio::test]
     async fn hook_timeout_blocks_without_hanging() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
+        let bash = crate::platform::shell::bash()
+            .expect("bash is available")
+            .to_string_lossy()
+            .into_owned();
         let mut config = HooksConfig {
             timeout_secs: 1,
             ..HooksConfig::default()
         };
         config.entries.insert(
             "slow".into(),
-            hook(HookEvent::PreTool, &["sleep", "5"], None),
+            hook(HookEvent::PreTool, &[&bash, "-c", "sleep 5"], None),
         );
         let started = Instant::now();
         let outcome = pre_tool(&env(&config, dir.path()), "bash", &json!({})).await;

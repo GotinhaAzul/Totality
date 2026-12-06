@@ -49,6 +49,10 @@ pub struct StdioSpec {
 impl StdioTransport {
     pub fn spawn(spec: StdioSpec) -> Result<Self, McpError> {
         let mut command = crate::platform::program::tokio_command(&spec.command, &spec.args);
+        // Windows environment names are case-insensitive. The standard
+        // library's environment keys compare that way, so an `env` entry
+        // spelled `Path` replaces the inherited `PATH` instead of adding a
+        // second variable the child might pick unpredictably.
         command
             .envs(&spec.env)
             .current_dir(&spec.cwd)

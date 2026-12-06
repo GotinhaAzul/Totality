@@ -968,6 +968,9 @@ impl Tool for LspTool {
 // Server discovery
 // ---------------------------------------------------------------------------
 
+/// The executable and install hint for one language. On Windows the install
+/// commands are the same, but npm and pip place `.cmd` shims, so the binary is
+/// resolved through `PATHEXT` rather than assumed to be a bare executable.
 #[derive(Debug, Clone, Copy)]
 struct ServerSpec {
     binary: &'static str,
@@ -1024,13 +1027,13 @@ fn server_spec_for_ext(extension: &str) -> Option<ServerSpec> {
             binary: "clangd",
             args: &[],
             language_id: "c",
-            install: "install clangd (clang-tools package)",
+            install: "install clangd (LLVM release or your package manager)",
         },
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => ServerSpec {
             binary: "clangd",
             args: &[],
             language_id: "cpp",
-            install: "install clangd (clang-tools package)",
+            install: "install clangd (LLVM release or your package manager)",
         },
         _ => return None,
     };
@@ -1090,22 +1093,10 @@ fn project_root_marker(file: &Path, markers: &[&str], fallback: &Path) -> Option
 }
 
 fn find_binary(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let path = PathBuf::from(name);
-        return is_executable(&path).then_some(path);
-    }
-    let search = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&search) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable(path: &Path) -> bool {
-    crate::platform::fs::is_executable(path)
+    // The platform resolver knows `PATHEXT` and the launcher rules, so a
+    // `rust-analyzer.exe`, an npm `typescript-language-server.cmd`, and a
+    // `pyright-langserver` shell script all resolve the same way.
+    crate::platform::program::resolve(name)
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
@@ -1117,7 +1108,9 @@ fn is_binary(bytes: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// `file:///C:/...` on Windows, `file:///tmp/...` on Unix, with percent
-/// encoding and UNC handled by the `url` crate.
+/// encoding and UNC handled by the `url` crate. [`uri_to_path`] is the
+/// inverse: it percent-decodes and restores the drive or UNC prefix, so the
+/// document URI a server returns round-trips to the same `Path`.
 fn file_url(path: &Path) -> String {
     match url::Url::from_file_path(path) {
         Ok(url) => url.to_string(),
@@ -1901,6 +1894,73 @@ mod tests {
         let path = Path::new("/tmp/a b/c.rs");
         let uri = file_url(path);
         assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+        assert_eq!(
+            uri_to_path("file:///tmp/a%20b/c.rs").as_deref(),
+            Some(Path::new("/tmp/a b/c.rs"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_file_urls_decode_and_round_trip() {
+        let path = Path::new(r"C:\work\a b\c.rs");
+        assert_eq!(file_url(path), "file:///C:/work/a%20b/c.rs");
+        assert_eq!(
+            uri_to_path("file:///C:/work/a%20b/c.rs").as_deref(),
+            Some(path)
+        );
+        let uri = file_url(path);
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_file_urls_decode_and_round_trip() {
+        let path = Path::new(r"\\server\share\a b\c.rs");
+        let uri = file_url(path);
+        assert_eq!(uri, "file://server/share/a%20b/c.rs");
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn find_binary_resolves_a_path_with_a_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "tool.exe" } else { "tool" };
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find_binary(&path.to_string_lossy()), Some(path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_binary_finds_a_cmd_shim_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("fake-language-server.cmd");
+        std::fs::write(&shim, "@echo off\r\n").unwrap();
+        let old_path = std::env::var_os("PATH");
+        let mut search = std::ffi::OsString::from(dir.path().as_os_str());
+        if let Some(old) = &old_path {
+            search.push(";");
+            search.push(old);
+        }
+        // SAFETY: the test process is single-threaded for PATH reads here and
+        // restores the value before returning.
+        unsafe {
+            std::env::set_var("PATH", &search);
+        }
+        let resolved = find_binary("fake-language-server");
+        unsafe {
+            match &old_path {
+                Some(old) => std::env::set_var("PATH", old),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        assert_eq!(resolved, Some(shim));
     }
 
     #[test]
@@ -2166,6 +2226,11 @@ done
 
     #[tokio::test]
     async fn warn_appends_only_a_new_error_after_a_warm_edit() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         let (dir, file) = rust_file("pub fn value() -> u32 { 1 }\n");
         let ctx = lsp_context(
             dir.path(),
@@ -2200,6 +2265,11 @@ done
 
     #[tokio::test]
     async fn block_rolls_back_a_rust_type_error() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let original = "pub fn value() -> u32 { 1 }\n";
@@ -2245,6 +2315,11 @@ done
 
     #[tokio::test]
     async fn block_rolls_back_a_python_type_error() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2267,6 +2342,11 @@ done
 
     #[tokio::test]
     async fn hash_patch_rolls_back_through_the_block_gate() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::{EditMode, LspGate};
         use crate::tools::read::{line_hash, snapshot_hash};
 
@@ -2300,6 +2380,11 @@ done
 
     #[tokio::test]
     async fn clean_edit_adds_no_diagnostic_text() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         let (dir, _) = rust_file("pub fn value() -> u32 { 1 }\n");
         let ctx = lsp_context(dir.path(), "rust-analyzer", None);
         warm(&ctx, "src/lib.rs").await;
@@ -2326,6 +2411,11 @@ done
 
     #[tokio::test]
     async fn pre_existing_errors_are_not_repeated_or_blocking() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let (dir, _) = rust_file("pub fn value() -> u32 { TOT_BAD }\n");
@@ -2354,6 +2444,11 @@ done
 
     #[tokio::test]
     async fn cold_and_non_project_files_are_unaffected() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         // Cold server in a real project: no snapshot, no block.
@@ -2399,6 +2494,11 @@ done
 
     #[tokio::test]
     async fn warm_gate_stays_under_the_latency_target() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use std::time::Instant;
 
         let (dir, _) = rust_file("pub fn value() -> u32 { 0 }\n");
