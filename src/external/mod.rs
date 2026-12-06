@@ -703,7 +703,6 @@ mod tests {
 
     const TARGET_SCHEMA: &str =
         r#"{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"#;
-    #[cfg(unix)]
     const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{}}"#;
 
     fn base_manifest(name: &str) -> Manifest {

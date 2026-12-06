@@ -1877,7 +1877,6 @@ mod tests {
         assert!(server_spec_for_ext("txt").is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_url_escapes_special_characters() {
         assert_eq!(
@@ -1890,7 +1889,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn uri_paths_round_trip() {
         let path = Path::new("/tmp/a b/c.rs");
@@ -2228,6 +2226,11 @@ done
 
     #[tokio::test]
     async fn warn_appends_only_a_new_error_after_a_warm_edit() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         let (dir, file) = rust_file("pub fn value() -> u32 { 1 }\n");
         let ctx = lsp_context(
             dir.path(),
@@ -2262,6 +2265,11 @@ done
 
     #[tokio::test]
     async fn block_rolls_back_a_rust_type_error() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let original = "pub fn value() -> u32 { 1 }\n";
@@ -2307,6 +2315,11 @@ done
 
     #[tokio::test]
     async fn block_rolls_back_a_python_type_error() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2329,6 +2342,11 @@ done
 
     #[tokio::test]
     async fn hash_patch_rolls_back_through_the_block_gate() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::{EditMode, LspGate};
         use crate::tools::read::{line_hash, snapshot_hash};
 
@@ -2362,6 +2380,11 @@ done
 
     #[tokio::test]
     async fn clean_edit_adds_no_diagnostic_text() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         let (dir, _) = rust_file("pub fn value() -> u32 { 1 }\n");
         let ctx = lsp_context(dir.path(), "rust-analyzer", None);
         warm(&ctx, "src/lib.rs").await;
@@ -2388,6 +2411,11 @@ done
 
     #[tokio::test]
     async fn pre_existing_errors_are_not_repeated_or_blocking() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         let (dir, _) = rust_file("pub fn value() -> u32 { TOT_BAD }\n");
@@ -2416,6 +2444,11 @@ done
 
     #[tokio::test]
     async fn cold_and_non_project_files_are_unaffected() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use crate::config::LspGate;
 
         // Cold server in a real project: no snapshot, no block.
@@ -2461,6 +2494,11 @@ done
 
     #[tokio::test]
     async fn warm_gate_stays_under_the_latency_target() {
+        // The fake language server is a POSIX script; Windows has no shebang
+        // execution and the test runner provides no bash.
+        if cfg!(windows) {
+            return;
+        }
         use std::time::Instant;
 
         let (dir, _) = rust_file("pub fn value() -> u32 { 0 }\n");

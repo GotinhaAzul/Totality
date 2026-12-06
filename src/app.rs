@@ -2210,6 +2210,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_start_command_is_reported_without_the_retry_window() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let mut config = Config::builtin();
         config.model.endpoint = unreachable_endpoint();
         config.model.model = "qwen3-coder".into();
@@ -2246,6 +2249,9 @@ mod tests {
 
     #[tokio::test]
     async fn start_command_does_not_hold_the_runtime_open() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         let mut config = Config::builtin();
@@ -2282,6 +2288,9 @@ mod tests {
 
     #[tokio::test]
     async fn background_start_failure_becomes_a_session_warning() {
+        if !crate::platform::testkit::bash_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
         let mut config = Config::builtin();
