@@ -449,7 +449,9 @@ fn validate_relative(value: &str) -> Result<(), String> {
         return Err("path contains NUL".into());
     }
     let path = Path::new(value);
-    if path.is_absolute() {
+    // `has_root` also catches `/tmp` and `\Windows` on Windows, where
+    // `is_absolute` is false without a drive prefix.
+    if path.is_absolute() || path.has_root() {
         return Err(format!(
             "{value:?} is absolute; use a path inside the PoC run directory"
         ));
