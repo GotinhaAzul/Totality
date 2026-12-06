@@ -2274,8 +2274,11 @@ mod tests {
         )
         .await
         .unwrap();
+        // Runtime setup can make unrelated local probes before opening the
+        // startup gate. Allow those to time out on slower runners, but not
+        // the 30-second startup command to finish.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
+            started.elapsed() < START_COMMAND_TIMEOUT / 2,
             "create_runtime waited for model.start_command"
         );
         let gate = runtime

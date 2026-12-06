@@ -109,11 +109,13 @@ impl WorkspaceWatch {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let root = root.as_path();
         let mode = if crate::tools::git::is_repo(root) {
-            let top = PathBuf::from(
-                crate::tools::git::git(root, &["rev-parse", "--show-toplevel"])
-                    .stdout
-                    .trim(),
-            );
+            let top = crate::tools::git::git(root, &["rev-parse", "--show-toplevel"]);
+            if !top.ok || top.stdout.trim().is_empty() {
+                return None;
+            }
+            // Git reports a regular path, while the canonical workspace
+            // uses a verbatim prefix on Windows. Compare like with like.
+            let top = std::fs::canonicalize(top.stdout.trim()).ok()?;
             Mode::Git {
                 head: head(root),
                 listed: git_listed(root, &top)?,

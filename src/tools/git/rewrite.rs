@@ -447,7 +447,10 @@ fn backup(
         })
         .collect();
     let bundle = real.join(format!("{session}-{stamp}.bundle"));
-    let target = bundle.to_string_lossy().to_string();
+    // Git for Windows cannot create the bundle's lock file from a Win32
+    // verbatim path. Keep the canonical path for filesystem operations.
+    let target = crate::platform::fs::strip_verbatim(&bundle);
+    let target = target.to_string_lossy();
     let mut args = vec!["bundle", "create", &target, "--all"];
     // Extra tips are packed but not advertised as refs; `git bundle
     // unbundle` still writes their objects back, which is how a reflog-only
