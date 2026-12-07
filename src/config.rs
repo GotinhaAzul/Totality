@@ -845,6 +845,8 @@ pub struct ModelConfig {
     pub request_timeout_secs: u64,
     pub connect_timeout_secs: u64,
     pub first_token_timeout_secs: u64,
+    /// Separate budget for waking a llama.cpp model reported as sleeping.
+    pub cold_start_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
     /// Times a model call that failed for a transient reason (connection,
     /// 5xx, 429, a dropped or stalled stream) is sent again within the turn.
@@ -878,6 +880,7 @@ impl Default for ModelConfig {
             request_timeout_secs: 900,
             connect_timeout_secs: 5,
             first_token_timeout_secs: 120,
+            cold_start_timeout_secs: 180,
             stream_idle_timeout_secs: 120,
             retries: 3,
             retry_deadline_secs: 120,
