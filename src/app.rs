@@ -441,6 +441,20 @@ async fn open_fresh_runtime(
     config.model.model = model.clone();
     let probe_provider = OpenAiCompatProvider::new(&config.model, model.clone())?;
 
+    // Startup tool and tokenizer probes can also wake llama.cpp. Give a
+    // sleeping model its own budget before either probe can time out.
+    if !deferred_start
+        && Engine::parse(&config.model.engine).is_none_or(|engine| engine == Engine::LlamaCpp)
+        && let Some(elapsed) = probe_provider
+            .wake_sleeping_model(&tokio_util::sync::CancellationToken::new())
+            .await?
+    {
+        startup_warnings.push(format!(
+            "llama.cpp model woke in {:.1}s",
+            elapsed.as_secs_f32()
+        ));
+    }
+
     let (_, profile) = config.model_profile();
     if let Some(warning) = profile.reasoning_field_warning() {
         tracing::warn!("{warning}");

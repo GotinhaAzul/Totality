@@ -7,7 +7,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use futures_util::stream;
@@ -331,6 +331,123 @@ async fn run_lh_no_model(env: &Env, base: &str, extra: &[&str]) -> std::process:
         .await
         .expect("tot timed out")
         .expect("cannot run tot")
+}
+
+/// Simulates a llama.cpp model that can only serve chat after loading.
+#[derive(Clone)]
+struct SleepingLlama {
+    fake: Fake,
+    sleeping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake_requests: std::sync::Arc<AtomicUsize>,
+}
+
+async fn spawn_sleeping_llama() -> (String, SleepingLlama) {
+    let llama = SleepingLlama {
+        fake: Fake::default(),
+        sleeping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        wake_requests: std::sync::Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(models))
+        .route(
+            "/props",
+            axum::routing::get(|State(llama): State<SleepingLlama>| async move {
+                axum::Json(serde_json::json!({
+                    "default_generation_settings": { "n_ctx": 8192 },
+                    "model_path": "test-model.gguf",
+                    "is_sleeping": llama.sleeping.load(Ordering::SeqCst),
+                }))
+            }),
+        )
+        .route(
+            "/tokenize",
+            post(
+                |State(llama): State<SleepingLlama>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    if body["content"] == "" && body["model"] == "test-model" {
+                        llama.wake_requests.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                        llama.sleeping.store(false, Ordering::SeqCst);
+                        return (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({"tokens": []})),
+                        );
+                    }
+                    // Do not give startup's ordinary token measurement the same
+                    // side effects as a dedicated wake in this fixture.
+                    (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({})))
+                },
+            ),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(llama): State<SleepingLlama>, body: String| async move {
+                    if llama.sleeping.load(Ordering::SeqCst) {
+                        llama.fake.requests.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::SERVICE_UNAVAILABLE, "model sleeping").into_response();
+                    }
+                    chat(State(llama.fake), body).await
+                },
+            ),
+        )
+        .with_state(llama.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), llama)
+}
+
+fn set_cold_start_timeout(env: &Env, seconds: u64) {
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        format!(
+            "[model]\nfirst_token_timeout_secs = 1\nrequest_timeout_secs = 1\ncold_start_timeout_secs = {seconds}\nretries = 0\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn first_turn_wakes_llama_cpp_with_a_separate_budget() {
+    let (base, llama) = spawn_sleeping_llama().await;
+    let env = env();
+    set_cold_start_timeout(&env, 5);
+
+    let output = run_tot(
+        &env,
+        &base,
+        &["--profile", "minimal", "--print", "say hello"],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from fake"));
+    assert_eq!(llama.wake_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(llama.fake.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn expired_cold_start_never_sends_a_completion() {
+    let (base, llama) = spawn_sleeping_llama().await;
+    let env = env();
+    set_cold_start_timeout(&env, 1);
+
+    let output = run_tot(&env, &base, &["--print", "say hello"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("did not wake within 1 s"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(llama.wake_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(llama.fake.requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

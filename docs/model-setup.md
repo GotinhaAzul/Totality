@@ -396,6 +396,11 @@ the server reported nothing; the harness falls back to the configured
 
 - **`tools` rejected (400)**: enable native tool calling (`--jinja`, vLLM flags).
 - **`stream_options` rejected**: the harness retries once without it.
+- **llama.cpp did not wake**: when `/props` reports `is_sleeping`, Totality
+  wakes the selected model with an empty `/tokenize` request. This runs no
+  inference and has a separate `[model] cold_start_timeout_secs` budget
+  (180 seconds by default). First-token and stream timeouts still apply
+  to the completion after wake. Other engines are unchanged.
 - **no first token**: the server may be loading the model. Raise
   `first_token_timeout_secs` or retry.
 - **context too small**: raise the engine context or set
