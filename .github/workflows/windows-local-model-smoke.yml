@@ -58,7 +58,8 @@ jobs:
             $reply = & $tot --endpoint $endpoint --model win-smoke --no-session --print 'Answer in one short sentence: what is the capital of France? Do not use tools.'
             if ($LASTEXITCODE -ne 0) { throw "tot completion failed (exit $LASTEXITCODE)" }
             if ([string]::IsNullOrWhiteSpace(($reply -join ' '))) { throw 'Totality returned no answer' }
-            if (!(Select-String -Path $serverLog -SimpleMatch '/v1/chat/completions' -Quiet)) { throw 'The local llama.cpp server did not log a completion request' }
+            if (($reply -join ' ') -notmatch '\bParis\b') { throw ('Unexpected model response: ' + ($reply -join ' ')) }
+          if (!(Select-String -Path $serverLog -Pattern '(?<!prompt )eval time\s*=\s*[\d.]+ ms /\s+[1-9][0-9]* tokens' -Quiet)) { throw 'Local llama.cpp did not record generated tokens' }
             Write-Host ("Totality response: " + ($reply -join ' '))
             Write-Host ("Native Windows and local llama.cpp inference verified: " + [Environment]::OSVersion.VersionString)
           } finally {
