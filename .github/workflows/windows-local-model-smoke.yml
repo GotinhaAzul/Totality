@@ -1,0 +1,67 @@
+name: Windows local model smoke
+
+on:
+  push:
+    branches: [verify/windows-llama-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-local-model:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the native executable
+        run: cargo build --locked --bin tot
+      - name: Run Totality against a local llama.cpp process
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'totality-llama-smoke'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $env:TOT_CONFIG_DIR = Join-Path $root 'config'
+          $env:TOT_DATA_DIR = Join-Path $root 'data'
+          $env:NO_PROXY = 'localhost,127.0.0.1'
+          $zip = Join-Path $root 'llama.zip'
+          $model = Join-Path $root 'tiny.gguf'
+          Invoke-WebRequest -Uri 'https://github.com/ggml-org/llama.cpp/releases/download/b13046/llama-b13046-bin-win-cpu-x64.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne 'ed75d80972259820bd87374c14636e2efd0097310e67b917c8706dd1309f4fa1') { throw 'llama.cpp checksum mismatch' }
+          Expand-Archive $zip -DestinationPath (Join-Path $root 'llama')
+          Invoke-WebRequest -Uri 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf' -OutFile $model
+          if ((Get-Item $model).Length -ne 105454432) { throw 'Model size mismatch' }
+          $llama = Get-ChildItem (Join-Path $root 'llama') -Filter 'llama-server.exe' -Recurse | Select-Object -First 1
+          if (!$llama) { throw 'Could not find llama-server.exe' }
+          $tot = Join-Path (Get-Location) 'target/debug/tot.exe'
+          & $tot --version
+          if ($LASTEXITCODE -ne 0) { throw 'tot --version failed' }
+          $port = 18327
+          $endpoint = "http://127.0.0.1:$port"
+          $argsLine = "-m `"$model`" --alias win-smoke --host 127.0.0.1 --port $port -c 8192 -t 4 -ngl 0 --jinja"
+          $serverLog = Join-Path $root 'llama.stderr'
+          $proc = Start-Process -FilePath $llama.FullName -WorkingDirectory $llama.DirectoryName -ArgumentList $argsLine -RedirectStandardError $serverLog -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 75; $i++) {
+              if ($proc.HasExited) { throw 'llama-server exited before ready' }
+              try {
+                if ((Invoke-RestMethod "$endpoint/health" -TimeoutSec 2).status -eq 'ok') { $ready=$true; break }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready) { throw 'llama-server readiness timed out' }
+            $reply = & $tot --endpoint $endpoint --model win-smoke --no-session --print 'Answer in one short sentence: what is the capital of France? Do not use tools.'
+            if ($LASTEXITCODE -ne 0) { throw "tot completion failed (exit $LASTEXITCODE)" }
+            if ([string]::IsNullOrWhiteSpace(($reply -join ' '))) { throw 'Totality returned no answer' }
+            if (!(Select-String -Path $serverLog -SimpleMatch '/v1/chat/completions' -Quiet)) { throw 'The local llama.cpp server did not log a completion request' }
+            Write-Host ("Totality response: " + ($reply -join ' '))
+            Write-Host ("Native Windows and local llama.cpp inference verified: " + [Environment]::OSVersion.VersionString)
+          } finally {
+            if (Test-Path $serverLog) { Get-Content $serverLog -Tail 24 }
+            if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
