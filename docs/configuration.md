@@ -130,6 +130,7 @@ max_output_tokens = 4096
 request_timeout_secs = 900
 connect_timeout_secs = 5
 first_token_timeout_secs = 120
+cold_start_timeout_secs = 180   # separate budget for a sleeping llama.cpp model
 stream_idle_timeout_secs = 120
 
 [ui]

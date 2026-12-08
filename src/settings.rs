@@ -365,6 +365,12 @@ pub const SETTINGS: &[Setting] = &[
         "longest wait for the first streamed token",
     ),
     s(
+        "model.cold_start_timeout_secs",
+        SECS,
+        Rebuild,
+        "longest wait to wake a sleeping llama.cpp model",
+    ),
+    s(
         "model.stream_idle_timeout_secs",
         SECS,
         Rebuild,

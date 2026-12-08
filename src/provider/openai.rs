@@ -15,12 +15,13 @@ use super::sse::{SseFrame, SseParser};
 use super::types::{
     ChatMessage, ChatRequest, ErrorClass, ProviderError, StreamEvent, StreamItem, Usage,
 };
-use super::{EndpointUrls, Provider, endpoint_urls};
+use super::{EndpointUrls, Engine, Provider, endpoint_urls, probe};
 
 #[derive(Debug, Clone)]
 struct Timeouts {
     total: Duration,
     first_token: Duration,
+    cold_start: Duration,
     idle: Duration,
 }
 
@@ -47,6 +48,7 @@ impl OpenAiCompatProvider {
             timeouts: Timeouts {
                 total: config.total_timeout(),
                 first_token: config.first_token_timeout(),
+                cold_start: Duration::from_secs(config.cold_start_timeout_secs.max(1)),
                 idle: config.stream_idle_timeout(),
             },
         })
@@ -62,6 +64,67 @@ impl OpenAiCompatProvider {
 
     fn scrub(&self, message: impl Into<String>) -> String {
         super::redact(message.into(), &[&self.api_key])
+    }
+
+    /// /props is passive even in sleep mode. /tokenize waits until llama.cpp
+    /// has reloaded the model, but does not run a completion or spend tokens.
+    pub(crate) async fn wake_sleeping_model(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Duration>, ProviderError> {
+        if self.model.is_empty() {
+            return Ok(None);
+        }
+        let cancelled = || ProviderError::new(ErrorClass::Cancelled, "generation cancelled");
+        let mut props =
+            reqwest::Url::parse(&format!("{}/props", self.urls.root)).map_err(|err| {
+                ProviderError::new(ErrorClass::Connection, self.scrub(err.to_string()))
+            })?;
+        props.query_pairs_mut().append_pair("model", &self.model);
+        let props = tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = probe::get_json_with_timeout(self, props.as_str(), Duration::from_secs(1)) => result,
+        };
+        if props.ok().and_then(|value| value["is_sleeping"].as_bool()) != Some(true) {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        tracing::debug!("waking sleeping llama.cpp model");
+        let mut wake = self
+            .client
+            .post(format!("{}/tokenize", self.urls.root))
+            .json(&json!({"content": "", "add_special": false, "model": &self.model}))
+            .timeout(self.timeouts.cold_start);
+        if !self.api_key.is_empty() {
+            wake = wake.bearer_auth(&self.api_key);
+        }
+        // Require a successful tokenizer response, not just an HTTP 200 from
+        // a proxy. No chat request is sent until the wake has completed.
+        #[derive(Deserialize)]
+        struct WakeResponse {
+            #[serde(rename = "tokens")]
+            _tokens: Vec<u32>,
+        }
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = async { wake.send().await?.error_for_status()?.json::<WakeResponse>().await } => result,
+        };
+        if let Err(error) = result {
+            let message = if error.is_timeout() {
+                format!(
+                    "llama.cpp did not wake within {} s; raise model.cold_start_timeout_secs or check the server log.",
+                    self.timeouts.cold_start.as_secs()
+                )
+            } else {
+                self.scrub(format!("could not wake sleeping llama.cpp model: {error}"))
+            };
+            let mut error = ProviderError::new(ErrorClass::Connection, message);
+            error.no_retry = true;
+            return Err(error);
+        }
+        let elapsed = start.elapsed();
+        tracing::debug!(seconds = elapsed.as_secs_f32(), "llama.cpp model woke");
+        Ok(Some(elapsed))
     }
 
     async fn run_attempt(
@@ -435,6 +498,12 @@ impl Provider for OpenAiCompatProvider {
         tx: UnboundedSender<StreamItem>,
         cancel: CancellationToken,
     ) {
+        if req.engine == Engine::LlamaCpp
+            && let Err(error) = self.wake_sleeping_model(&cancel).await
+        {
+            let _ = tx.send(Err(error));
+            return;
+        }
         let mut include_usage = req.include_usage;
         let mut connection_retries = 0;
         let mut yielded = false;
