@@ -396,6 +396,12 @@ pub const SETTINGS: &[Setting] = &[
     ),
     // Run budgets.
     s(
+        "budgets.keep_work_going",
+        Kind::Bool,
+        Rebuild,
+        "Keep work going: compact and resume after a model cut-off or loop",
+    ),
+    s(
         "budgets.max_tool_calls",
         COUNT,
         Rebuild,

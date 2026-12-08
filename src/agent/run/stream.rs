@@ -20,6 +20,7 @@ use super::support::{
 use super::truncation::{
     SignalKind, TruncationVerdict, UsageCheck, detect_truncation, judge_truncation,
 };
+use super::turn::CompactionTrigger;
 use super::{AgentEvent, Core, Step, TurnOutcome, TurnStatus};
 use crate::agent::calls::CallLedger;
 use crate::agent::limits::RunProgress;
@@ -136,7 +137,7 @@ impl super::turn::TurnState<'_> {
                     tracing::warn!(%error, "cannot persist partial assistant output");
                 }
                 self.progress.context_retry_used = true;
-                self.pending_compaction = true;
+                self.pending_compaction = Some(CompactionTrigger::ContextError);
                 // llama.cpp names its real window in the rejection.
                 if let Some(window) = crate::provider::probe::window_from_overflow(&err.message)
                     && window < self.budget.context_window
@@ -176,6 +177,10 @@ impl super::turn::TurnState<'_> {
                 });
                 if let Err(error) = append_assistant(&core.session, cut) {
                     tracing::warn!(%error, "cannot persist partial assistant output");
+                }
+                if self.queue_work_recovery("the output limit cut off a tool call") {
+                    self.raise_for_recovery();
+                    return Step::Restart;
                 }
                 let code = err.class.code().to_string();
                 if self.progress.output_recoveries == 0 && !self.progress.output_raised {
@@ -361,6 +366,9 @@ impl super::turn::TurnState<'_> {
                 "limit": signal.limit,
             }),
         );
+        if self.queue_work_recovery("the provider truncated the prompt") {
+            return Step::Restart;
+        }
         append_error(&core.session, "context_truncated", &message, false);
         let _ = tx.send(AgentEvent::Guard {
             code: "context_truncated".into(),
@@ -442,6 +450,21 @@ impl super::turn::TurnState<'_> {
             );
             report_error(core.as_ref(), tx, "structured_output", &message, true);
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+        }
+        if (recovery.degenerate || recovery.length_stop)
+            && self.queue_work_recovery(if recovery.degenerate {
+                "the model began repeating itself"
+            } else {
+                "the model reached its output limit"
+            })
+        {
+            if recovery.length_stop {
+                self.raise_for_recovery();
+            }
+            if let Err(err) = append_assistant(&core.session, assistant.clone()) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            return Step::Restart;
         }
         // Before repeating the same nudge, change something. A cut reply
         // usually means the reservation was too small, so the first length
@@ -533,6 +556,20 @@ impl super::turn::TurnState<'_> {
             return Step::Done(TurnOutcome::budget(code, message));
         }
         Step::Next(())
+    }
+
+    fn raise_for_recovery(&mut self) {
+        if !self.progress.output_raised {
+            let target = self.budget.max_output_tokens.saturating_mul(2);
+            apply_output_raise(
+                self.core.as_ref(),
+                &mut self.budget,
+                &mut self.progress,
+                &self.static_prompt,
+                target,
+                self.tx,
+            );
+        }
     }
 
     /// Report usage and append the assistant entry. The bool says whether the
