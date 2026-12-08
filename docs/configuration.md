@@ -164,6 +164,11 @@ artifact_retention_days = 30
 # output, a `bg logs` poll with growing output) is never idle, so it keeps
 # running; the same command re-run between new probes still stalls.
 idle_budget = 8                 # `stall_calls` is accepted as an alias
+# Keep work going: compact and resume on a model cut-off or loop instead of
+# immediately retrying with the same transcript. The existing tool loop
+# guard stays active and the turn gets at most two recovery compactions.
+# It won't resume a user cancellation, rejected hook, or exhausted budget.
+keep_work_going = false
 # Checkpoints, not hard caps: one renews when the ledger saw a change, a
 # passing verify, or a new result since the last one (a new error alone does
 # not). A checkpoint with no progress pivots once like a stall, then ends the
@@ -304,6 +309,7 @@ and `/profile`. Secrets are never shown, only `(set)` or `(empty)`.
 /settings review               a value picker (or the value and how to set it)
 /settings review auto          set and save
 /settings budgets.idle_budget -   restore the built-in default (removes the key)
+/settings budgets.keep_work_going true  compact and resume after a model cut-off or loop
 /settings where                config files, directories, and collections
 ```
 

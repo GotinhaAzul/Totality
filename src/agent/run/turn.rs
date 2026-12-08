@@ -26,6 +26,16 @@ use crate::agent::calls::CallLedger;
 use crate::agent::gates::{self, LoopGuard};
 use crate::agent::limits::{BudgetCheck, RunProgress, StopReason};
 
+/// Recovery compactions get their own small per-turn allowance, independent
+/// of (and without resetting) the normal tool permissions and limits.
+const MAX_KEEP_WORK_RECOVERIES: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub(super) enum CompactionTrigger {
+    ContextError,
+    Resume(&'static str),
+}
+
 /// One turn's threaded state: the budget and prompt resolved before the loop,
 /// the progress ledgers, and the flags each phase reads and writes.
 pub(super) struct TurnState<'a> {
@@ -42,9 +52,9 @@ pub(super) struct TurnState<'a> {
     pub(super) verify_configured: bool,
     pub(super) gate_tools: gates::GateTools,
     pub(super) read_available: bool,
-    /// The next assembly must compact, even under the threshold: a provider
-    /// rejected the prompt or the exact count did not fit.
-    pub(super) pending_compaction: bool,
+    /// Force a tail-less compaction on the next request.
+    pub(super) pending_compaction: Option<CompactionTrigger>,
+    keep_work_recoveries: u8,
     pub(super) cache_watch: CacheWatch,
     pub(super) call_ledger: CallLedger,
     pub(super) compacted_since_model_call: bool,
@@ -115,7 +125,8 @@ impl<'a> TurnState<'a> {
                 core.surface.tools.iter().map(|tool| tool.name()),
             ),
             read_available: core.surface.tools.iter().any(|tool| tool.name() == "read"),
-            pending_compaction: false,
+            pending_compaction: None,
+            keep_work_recoveries: 0,
             cache_watch: CacheWatch::default(),
             call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
             compacted_since_model_call: false,
@@ -125,6 +136,24 @@ impl<'a> TurnState<'a> {
             window_probe_pending,
             request_prefix: None,
         })
+    }
+
+    /// Ask the normal prompt assembly path to compact rather than bypassing
+    /// pre-compaction hooks, context limits, or the turn's cancel token.
+    pub(super) fn queue_work_recovery(&mut self, cause: &'static str) -> bool {
+        if !self.core.config.budgets.keep_work_going
+            || self.keep_work_recoveries >= MAX_KEEP_WORK_RECOVERIES
+            || self.cancel.is_cancelled()
+        {
+            return false;
+        }
+        self.keep_work_recoveries += 1;
+        self.pending_compaction = Some(CompactionTrigger::Resume(cause));
+        let _ = self.tx.send(AgentEvent::Notice(format!(
+            "Keep work going: {cause}; compacting before resuming ({}/{MAX_KEEP_WORK_RECOVERIES}).",
+            self.keep_work_recoveries
+        )));
+        true
     }
 
     /// Cancellation, the model-call budget checkpoint, and the stall check.
@@ -178,6 +207,11 @@ impl<'a> TurnState<'a> {
         let core = self.core;
         let tx = self.tx;
         if self.progress.stalled() && self.progress.try_pivot() {
+            // Keep the existing one-pivot allowance and the tool loop guard's
+            // call history. A repeated call stays blocked after compaction.
+            if self.queue_work_recovery("the agent stopped making progress") {
+                return Step::Restart;
+            }
             if let Err(err) = request_pivot(core.as_ref(), tx, &self.progress, StopReason::Stalled)
             {
                 return Step::Done(TurnOutcome::error("session_write", err.to_string()));
@@ -215,9 +249,8 @@ impl<'a> TurnState<'a> {
             self.tool_specs_cost,
         );
 
-        let force_compact = self.pending_compaction;
-        self.pending_compaction = false;
-        if !force_compact
+        let trigger = self.pending_compaction.take();
+        if trigger.is_none()
             && !self
                 .budget
                 .exceeds_compaction_threshold(assembled.estimated_tokens)
@@ -225,7 +258,7 @@ impl<'a> TurnState<'a> {
             return Step::Next(assembled);
         }
         match self
-            .compact_prompt(&mut assembled, findings.as_ref(), force_compact)
+            .compact_prompt(&mut assembled, findings.as_ref(), trigger)
             .await
         {
             Step::Next(()) => Step::Next(assembled),
@@ -241,15 +274,14 @@ impl<'a> TurnState<'a> {
         &mut self,
         assembled: &mut crate::context::AssembledContext,
         findings: Option<&FindingSummary>,
-        force_compact: bool,
+        trigger: Option<CompactionTrigger>,
     ) -> Step {
         let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
-        // A provider rejection or an exact over-count means the estimate was
-        // wrong: keep no tail there, only on a routine compaction.
-        let reason = if force_compact {
-            "context_error"
-        } else {
-            "auto"
+        // A failed or looping exchange should not be replayed verbatim.
+        let reason = match trigger {
+            Some(CompactionTrigger::ContextError) => "context_error",
+            Some(CompactionTrigger::Resume(_)) => "keep_work_going",
+            None => "auto",
         };
         // Lifecycle hook: pre_compact may add context or veto the compaction.
         // It cannot change the budget.
@@ -265,13 +297,16 @@ impl<'a> TurnState<'a> {
             report_error(self.core.as_ref(), self.tx, "hook_block", &message, true);
             return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
         }
+        if trigger.is_some() && self.cancel.is_cancelled() {
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+        }
         let system_before_compaction = leading_system(assembled).to_string();
         let mut result = compact_session(
             &self.core.session,
             findings,
             reason,
             &self.budget,
-            !force_compact,
+            trigger.is_none(),
         );
         if let Ok(compacted) = &result {
             // A tail-less compaction starts the context path at the new
@@ -283,6 +318,14 @@ impl<'a> TurnState<'a> {
                     crate::config::HookEvent::PreCompact,
                     &compact_hooks,
                 );
+            }
+            if let Some(CompactionTrigger::Resume(cause)) = trigger {
+                let nudge = format!(
+                    "[totality] the previous attempt stopped because {cause}. The transcript was compacted. Continue the user's original task from the saved state. Do not repeat the stalled approach or redo completed work. Take a concrete next step, or give a complete answer if the task is done. If genuinely blocked, say what is missing."
+                );
+                if let Err(err) = append_user(&self.core.session, &nudge) {
+                    return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+                }
             }
             *assembled = assemble_context(
                 self.core.as_ref(),
@@ -373,6 +416,9 @@ impl<'a> TurnState<'a> {
             Err(err) => {
                 let message = format!("compaction failed: {err}");
                 report_error(self.core.as_ref(), self.tx, "compaction", &message, true);
+                if matches!(trigger, Some(CompactionTrigger::Resume(_))) {
+                    return Step::Done(TurnOutcome::error("compaction", message));
+                }
             }
         }
         Step::Next(())
@@ -407,7 +453,7 @@ impl<'a> TurnState<'a> {
             {
                 if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
                     self.progress.presend_compaction_used = true;
-                    self.pending_compaction = true;
+                    self.pending_compaction = Some(CompactionTrigger::ContextError);
                     let _ = self.tx.send(AgentEvent::Notice(format!(
                         "the exact tokenizer count is {exact} tokens, but only {} fit the {} token window; compacting before sending.",
                         self.budget.usable_prompt(),

@@ -1378,6 +1378,127 @@ async fn endless_repetition_stops_the_turn() {
     );
 }
 
+fn keep_work_config(tools: &[&str]) -> Config {
+    let mut config = base_config();
+    // Exercise the same TOML key as /settings, not an internal run flag.
+    config.budgets = toml::from_str("keep_work_going = true").unwrap();
+    config.profiles.get_mut("test").unwrap().tools =
+        tools.iter().map(|tool| (*tool).to_owned()).collect();
+    config
+}
+
+fn recovery_compactions(session: &SessionHandle) -> Vec<CompactionData> {
+    session
+        .lock()
+        .unwrap()
+        .branch_entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Compaction(data) if data.reason == "keep_work_going" => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn keep_work_going_compacts_both_a_loop_and_an_output_cut_in_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let repeat = "the loop has no useful progress. ".repeat(100);
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            finish_script(&[&repeat], "stop"),
+            finish_script(&["partial reply to drop"], "length"),
+            bare_text_script("Task complete."),
+        ],
+        keep_work_config(&[]),
+    );
+    let task = "Verify the weekly totals and report the result.";
+    let (outcome, events) = run(&harness, task).await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert_eq!(last_assistant(&harness.session), "Task complete.");
+    let compactions = recovery_compactions(&harness.session);
+    assert_eq!(compactions.len(), 2);
+    for entry in compactions {
+        assert!(entry.keep_from.is_none());
+        assert!(entry.summary.contains(task));
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Compacted { .. }))
+            .count(),
+        2
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter().skip(1) {
+        assert!(request.messages.iter().any(|msg| matches!(msg,
+            ChatMessage::System { content } if content.contains(task)
+        )));
+        assert!(request.messages.iter().any(|msg| matches!(msg,
+            ChatMessage::User { content, .. } if content.contains("Continue the user's original task")
+        )));
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|msg| matches!(msg, ChatMessage::Assistant { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn keep_work_going_does_not_reopen_a_blocked_tool_loop() {
+    require_bash!();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture\n").unwrap();
+    let mut scripts: Vec<_> = (0..5)
+        .map(|i| {
+            call_script(
+                &format!("call_{i}"),
+                "bash",
+                json!({"command":"sed -n 1p a.txt"}),
+            )
+        })
+        .collect();
+    scripts.push(bare_text_script("The guard stopped the repeated check."));
+    let harness = harness_config(dir.path(), scripts, keep_work_config(&["bash"]));
+    let (outcome, _) = run(&harness, "Check the fixture.").await;
+    assert_eq!(outcome.status, TurnStatus::Stalled);
+    assert_eq!(recovery_compactions(&harness.session).len(), 1);
+    let results: Vec<_> = harness
+        .session
+        .lock()
+        .unwrap()
+        .branch_entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::ToolResult(result) => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 5);
+    assert!(
+        results[3..]
+            .iter()
+            .all(|result| result.contains("loop_guard")),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn keep_work_going_is_bounded_when_the_model_keeps_repeating() {
+    let dir = tempfile::tempdir().unwrap();
+    let repeat = "the loop has no useful progress. ".repeat(100);
+    let scripts = (0..8).map(|_| finish_script(&[&repeat], "stop")).collect();
+    let harness = harness_config(dir.path(), scripts, keep_work_config(&[]));
+    let (outcome, _) = run(&harness, "Try the task.").await;
+    assert_eq!(outcome.status, TurnStatus::Stalled);
+    assert_eq!(recovery_compactions(&harness.session).len(), 2);
+    assert_eq!(harness.provider.requests.lock().unwrap().len(), 6);
+}
+
 #[tokio::test]
 async fn output_limit_cut_tool_call_is_nudged_and_the_turn_continues() {
     let dir = tempfile::tempdir().unwrap();
@@ -3675,12 +3796,12 @@ async fn git_status_through_the_tool_points_at_the_bash_command() {
 #[tokio::test]
 async fn cancellation_mid_stream_keeps_partial_text() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = harness(
+    let harness = harness_config(
         dir.path(),
         vec![Script::EventsThenWait(vec![StreamEvent::Delta(
             "half an answer".into(),
         )])],
-        &["read"],
+        keep_work_config(&["read"]),
     );
     let cancel = CancellationToken::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3700,6 +3821,8 @@ async fn cancellation_mid_stream_keeps_partial_text() {
     cancel.cancel();
     let outcome = task.await.unwrap();
     assert_eq!(outcome.status, TurnStatus::Cancelled);
+    assert!(recovery_compactions(&harness.session).is_empty());
+    assert_eq!(harness.provider.requests.lock().unwrap().len(), 1);
     let session = harness.session.lock().unwrap();
     let assistant = session
         .branch_entries()

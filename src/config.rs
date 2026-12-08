@@ -1179,6 +1179,8 @@ impl HookOnError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BudgetConfig {
+    /// Compact and resume after a model cut-off or a detected loop.
+    pub keep_work_going: bool,
     /// Tool-call checkpoint interval. A checkpoint renews when the run made
     /// progress since the last one (a file change, a passing verify, or a
     /// new result).
@@ -1206,6 +1208,7 @@ pub struct BudgetConfig {
 impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
+            keep_work_going: false,
             max_tool_calls: 120,
             max_model_calls: 40,
             max_wall_minutes: 30,
