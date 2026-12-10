@@ -1,81 +1,81 @@
 {
   "specs": [
     {
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
       "name": "read",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
+          "path": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer"
+          },
           "end": {
             "type": "integer"
           },
           "limit": {
             "type": "integer"
-          },
-          "path": {
-            "type": "string"
-          },
-          "paths": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "start": {
-            "type": "integer"
-          },
-          "symbol": {
-            "type": "string"
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Create or replace a file atomically.",
       "name": "write",
+      "description": "Create or replace a file atomically.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "allow_empty": {
-            "type": "boolean"
+          "path": {
+            "type": "string"
           },
           "content": {
             "type": "string"
           },
-          "overwrite": {
+          "allow_empty": {
             "type": "boolean"
           },
-          "path": {
-            "type": "string"
+          "overwrite": {
+            "type": "boolean"
           }
         },
         "required": [
           "path",
           "content"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Replace exact text in an existing file (read it first).",
       "name": "edit",
+      "description": "Replace exact text in an existing file (read it first).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "new": {
+          "path": {
             "type": "string"
-          },
-          "occurrence": {
-            "minimum": 1,
-            "type": "integer"
           },
           "old": {
             "type": "string"
           },
-          "path": {
+          "new": {
             "type": "string"
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 1
           },
           "replace_all": {
             "type": "boolean"
@@ -86,14 +86,14 @@
           "old",
           "new"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to st….",
       "name": "undo",
+      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to st….",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "path": {
             "type": "string"
@@ -102,122 +102,122 @@
         "required": [
           "path"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "name": "bash",
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "command": {
             "type": "string"
           },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600
+          },
           "cwd": {
             "type": "string"
-          },
-          "timeout": {
-            "maximum": 600,
-            "minimum": 1,
-            "type": "integer"
           }
         },
         "required": [
           "command"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "name": "grep",
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "case_sensitive": {
-            "type": "boolean"
+          "pattern": {
+            "type": "string"
           },
-          "context": {
-            "type": "integer"
+          "path": {
+            "type": "string"
           },
           "glob": {
             "type": "string"
           },
+          "context": {
+            "type": "integer"
+          },
           "max_matches": {
             "type": "integer"
           },
-          "path": {
-            "type": "string"
-          },
-          "pattern": {
-            "type": "string"
+          "case_sensitive": {
+            "type": "boolean"
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "name": "glob",
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "path": {
+          "pattern": {
             "type": "string"
           },
-          "pattern": {
+          "path": {
             "type": "string"
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Plan and track tasks.",
       "name": "todo",
+      "description": "Plan and track tasks.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "plan",
               "start",
               "done",
               "list"
-            ],
-            "type": "string"
+            ]
           },
-          "note": {
-            "type": "string"
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "task": {
             "type": "string"
           },
-          "tasks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "note": {
+            "type": "string"
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt).",
       "name": "skill",
+      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "name": {
             "type": "string"
@@ -226,101 +226,101 @@
             "type": "string"
           }
         },
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Run configured verification steps, or one test file/test with path or test.",
       "name": "verify",
+      "description": "Run configured verification steps, or one test file/test with path or test.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "path": {
+          "step": {
             "type": "string"
           },
-          "step": {
+          "path": {
             "type": "string"
           },
           "test": {
             "type": "string"
           },
           "timeout": {
-            "maximum": 600,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 600
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Read an archived tool-output range.",
       "name": "recall",
+      "description": "Read an archived tool-output range.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "artifact": {
             "type": "string"
           },
-          "end": {
+          "start": {
             "type": "integer"
           },
-          "start": {
+          "end": {
             "type": "integer"
           }
         },
         "required": [
           "artifact"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Split, note, close, or inspect the active thread.",
       "name": "thread",
+      "description": "Split, note, close, or inspect the active thread.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "split",
               "note",
               "close",
               "status"
-            ],
-            "type": "string"
+            ]
           },
-          "note": {
+          "title": {
             "type": "string"
           },
           "objective": {
             "type": "string"
           },
-          "title": {
+          "note": {
             "type": "string"
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
       "name": "bg",
+      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "start",
               "status",
               "logs",
               "stop"
-            ],
-            "type": "string"
+            ]
           },
           "command": {
             "type": "string"
@@ -329,62 +329,62 @@
             "type": "string"
           },
           "lines": {
-            "maximum": 200,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 200
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first.",
       "name": "repo_map",
+      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "budget": {
-            "maximum": 8000,
-            "minimum": 600,
-            "type": "integer"
-          },
           "path": {
             "type": "string"
+          },
+          "budget": {
+            "type": "integer",
+            "minimum": 600,
+            "maximum": 8000
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Language-server outline, definitions, references, diagnostics, hover.",
       "name": "lsp",
+      "description": "Language-server outline, definitions, references, diagnostics, hover.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "outline",
               "definition",
               "references",
               "diagnostics",
               "hover"
-            ],
-            "type": "string"
-          },
-          "column": {
-            "minimum": 1,
-            "type": "integer"
-          },
-          "line": {
-            "minimum": 1,
-            "type": "integer"
+            ]
           },
           "path": {
             "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "column": {
+            "type": "integer",
+            "minimum": 1
           },
           "symbol": {
             "type": "string"
@@ -394,35 +394,36 @@
           "action",
           "path"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Review working-tree changes and risks.",
       "name": "review",
+      "description": "Review working-tree changes and risks.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "lines": {
-            "maximum": 400,
-            "minimum": 1,
-            "type": "integer"
-          },
           "staged": {
             "type": "boolean"
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 400
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch,….",
       "name": "git",
+      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch,….",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "stage",
               "unstage",
@@ -432,39 +433,38 @@
               "worktree",
               "undo",
               "rewrite_history"
-            ],
-            "type": "string"
+            ]
           },
-          "base": {
-            "type": "string"
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
-          "branch": {
+          "path": {
             "type": "string"
           },
           "message": {
             "type": "string"
           },
-          "name": {
-            "type": "string"
-          },
           "op": {
+            "type": "string",
             "enum": [
               "create",
               "switch",
               "list",
               "add",
               "remove"
-            ],
+            ]
+          },
+          "name": {
             "type": "string"
           },
-          "path": {
+          "branch": {
             "type": "string"
           },
-          "paths": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "base": {
+            "type": "string"
           },
           "stash": {
             "type": "boolean"
@@ -473,65 +473,65 @@
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), check….",
       "name": "pr",
+      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), check….",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "draft",
               "checks",
               "review",
               "comment"
-            ],
-            "type": "string"
+            ]
           },
-          "base": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          },
-          "issue": {
-            "type": "string"
-          },
-          "number": {
-            "minimum": 1,
-            "type": "integer"
-          },
-          "override_verify": {
+          "title": {
             "type": "string"
           },
           "summary": {
             "type": "string"
           },
-          "title": {
+          "issue": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "override_verify": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "body": {
             "type": "string"
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Read the engagement attack surface: hosts, ports, services, URLs, and technologies.",
       "name": "surface",
+      "description": "Read the engagement attack surface: hosts, ports, services, URLs, and technologies.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "list",
               "show"
-            ],
-            "type": "string"
+            ]
           },
           "host": {
             "type": "string"
@@ -540,138 +540,155 @@
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Inspect the engagement evidence chain: list, show, or verify SHA-256.",
       "name": "evidence",
+      "description": "Inspect the engagement evidence chain: list, show, or verify SHA-256.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "list",
               "show",
               "verify"
-            ],
-            "type": "string"
+            ]
           },
           "id": {
             "type": "string"
           },
           "limit": {
-            "maximum": 500,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 500
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Validate and run Sigma-subset detection rules against local logs or samples.",
       "name": "detect",
+      "description": "Validate and run Sigma-subset detection rules against local logs or samples.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "validate",
               "run"
-            ],
-            "type": "string"
-          },
-          "finding": {
-            "type": "boolean"
-          },
-          "limit": {
-            "maximum": 500,
-            "minimum": 1,
-            "type": "integer"
+            ]
           },
           "rules": {
             "type": "string"
           },
           "target": {
             "type": "string"
+          },
+          "finding": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Query the attack-path graph: summary, ranked paths, choke points, node detail.",
       "name": "attack_path",
+      "description": "Query the attack-path graph: summary, ranked paths, choke points, node detail.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "summary",
               "paths",
               "choke",
               "asset"
-            ],
-            "type": "string"
-          },
-          "depth": {
-            "maximum": 10,
-            "minimum": 1,
-            "type": "integer"
+            ]
           },
           "from": {
             "type": "string"
           },
-          "limit": {
-            "maximum": 20,
-            "minimum": 1,
-            "type": "integer"
+          "to": {
+            "type": "string"
           },
           "name": {
             "type": "string"
           },
-          "to": {
-            "type": "string"
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Engagement findings ledger: add, update, list, report, verify.",
       "name": "finding",
+      "description": "Engagement findings ledger: add, update, list, report, verify.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "add",
               "update",
               "list",
               "report",
               "verify"
-            ],
+            ]
+          },
+          "id": {
             "type": "string"
           },
-          "artifact": {
+          "title": {
             "type": "string"
           },
-          "confidence": {
-            "maximum": 1,
-            "minimum": 0,
-            "type": "number"
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low",
+              "info"
+            ]
           },
-          "entry": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "fixed",
+              "accepted",
+              "false-positive"
+            ]
+          },
+          "target": {
             "type": "string"
           },
           "evidence": {
@@ -680,58 +697,77 @@
           "evidence_id": {
             "type": "string"
           },
-          "id": {
-            "type": "string"
-          },
           "impact": {
             "type": "string"
           },
-          "max_oracle_calls": {
-            "maximum": 50,
-            "minimum": 1,
-            "type": "integer"
+          "remediation": {
+            "type": "string"
           },
-          "minimize": {
-            "type": "boolean"
+          "session": {
+            "type": "string"
+          },
+          "entry": {
+            "type": "string"
+          },
+          "artifact": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
           },
           "poc_steps": {
+            "type": "array",
+            "maxItems": 50,
             "items": {
-              "additionalProperties": false,
+              "type": "object",
               "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "setup",
+                    "auth",
+                    "prerequisite",
+                    "exploit",
+                    "verify"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
                 "action": {
                   "oneOf": [
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
+                        "type": {
+                          "const": "shell"
+                        },
                         "cmd": {
                           "type": "string"
                         },
                         "cwd": {
                           "type": "string"
-                        },
-                        "type": {
-                          "const": "shell"
                         }
                       },
                       "required": [
                         "type",
                         "cmd"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
-                        "body": {
-                          "type": "string"
-                        },
-                        "headers": {
-                          "additionalProperties": {
-                            "type": "string"
-                          },
-                          "type": "object"
+                        "type": {
+                          "const": "http"
                         },
                         "method": {
+                          "type": "string",
                           "enum": [
                             "GET",
                             "POST",
@@ -740,13 +776,18 @@
                             "DELETE",
                             "HEAD",
                             "OPTIONS"
-                          ],
-                          "type": "string"
-                        },
-                        "type": {
-                          "const": "http"
+                          ]
                         },
                         "url": {
+                          "type": "string"
+                        },
+                        "headers": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "string"
+                          }
+                        },
+                        "body": {
                           "type": "string"
                         }
                       },
@@ -755,30 +796,30 @@
                         "method",
                         "url"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
-                        "text": {
-                          "type": "string"
-                        },
                         "type": {
                           "const": "note"
+                        },
+                        "text": {
+                          "type": "string"
                         }
                       },
                       "required": [
                         "type",
                         "text"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     }
                   ]
                 },
                 "expect": {
                   "oneOf": [
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
                         "type": {
                           "const": "exit-zero"
@@ -787,182 +828,141 @@
                       "required": [
                         "type"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
+                        "type": {
+                          "const": "http-status"
+                        },
                         "status": {
                           "oneOf": [
                             {
                               "type": "integer"
                             },
                             {
+                              "type": "array",
                               "items": {
                                 "type": "integer"
-                              },
-                              "type": "array"
+                              }
                             }
                           ]
-                        },
-                        "type": {
-                          "const": "http-status"
                         }
                       },
                       "required": [
                         "type",
                         "status"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
-                        "text": {
-                          "type": "string"
-                        },
                         "type": {
                           "const": "body-contains"
+                        },
+                        "text": {
+                          "type": "string"
                         }
                       },
                       "required": [
                         "type",
                         "text"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
-                        "pattern": {
-                          "type": "string"
-                        },
                         "type": {
                           "const": "body-matches"
+                        },
+                        "pattern": {
+                          "type": "string"
                         }
                       },
                       "required": [
                         "type",
                         "pattern"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     },
                     {
-                      "additionalProperties": false,
+                      "type": "object",
                       "properties": {
-                        "path": {
-                          "type": "string"
-                        },
                         "type": {
                           "const": "file-exists"
+                        },
+                        "path": {
+                          "type": "string"
                         }
                       },
                       "required": [
                         "type",
                         "path"
                       ],
-                      "type": "object"
+                      "additionalProperties": false
                     }
                   ]
-                },
-                "id": {
-                  "type": "string"
-                },
-                "kind": {
-                  "enum": [
-                    "setup",
-                    "auth",
-                    "prerequisite",
-                    "exploit",
-                    "verify"
-                  ],
-                  "type": "string"
-                },
-                "summary": {
-                  "type": "string"
                 }
               },
               "required": [
                 "id",
                 "action"
               ],
-              "type": "object"
-            },
-            "maxItems": 50,
-            "type": "array"
+              "additionalProperties": false
+            }
           },
-          "remediation": {
-            "type": "string"
+          "minimize": {
+            "type": "boolean"
           },
-          "runner": {
-            "enum": [
-              "local"
-            ],
-            "type": "string"
-          },
-          "session": {
-            "type": "string"
-          },
-          "severity": {
-            "enum": [
-              "critical",
-              "high",
-              "medium",
-              "low",
-              "info"
-            ],
-            "type": "string"
-          },
-          "status": {
-            "enum": [
-              "open",
-              "fixed",
-              "accepted",
-              "false-positive"
-            ],
-            "type": "string"
-          },
-          "target": {
-            "type": "string"
+          "max_oracle_calls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
           },
           "timeout_secs": {
-            "maximum": 300,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 300
           },
-          "title": {
-            "type": "string"
+          "runner": {
+            "type": "string",
+            "enum": [
+              "local"
+            ]
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Extract and defang indicators of compromise.",
       "name": "iocs",
+      "description": "Extract and defang indicators of compromise.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "defang": {
-            "type": "boolean"
-          },
-          "max": {
-            "maximum": 100,
-            "minimum": 1,
-            "type": "integer"
+          "text": {
+            "type": "string"
           },
           "path": {
             "type": "string"
           },
-          "text": {
-            "type": "string"
+          "defang": {
+            "type": "boolean"
+          },
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     }
   ]

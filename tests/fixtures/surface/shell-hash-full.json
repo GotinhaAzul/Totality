@@ -1,30 +1,30 @@
 {
   "specs": [
     {
-      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "name": "bash",
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "command": {
-            "description": "Shell command run with bash -c",
-            "type": "string"
-          },
-          "cwd": {
-            "description": "Working directory, relative to the session cwd",
-            "type": "string"
+            "type": "string",
+            "description": "Shell command run with bash -c"
           },
           "timeout": {
-            "description": "Seconds (default 120). Use bg for servers and watchers.",
-            "maximum": 600,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 600,
+            "description": "Seconds (default 120). Use bg for servers and watchers."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory, relative to the session cwd"
           }
         },
         "required": [
           "command"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     }
   ]
