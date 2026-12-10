@@ -1962,6 +1962,42 @@ async fn two_cold_model_calls_raise_a_cache_alarm() {
 }
 
 #[tokio::test]
+async fn small_observed_completions_keep_a_large_prompt_and_clip_the_output_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.model.context_window = Some(32_768);
+    config.model.max_output_tokens = 8192;
+    let harness = harness_config(dir.path(), vec![bare_text_script("done")], config);
+    {
+        let mut session = harness.session.lock().unwrap();
+        for _ in 0..4 {
+            session
+                .append(EntryKind::Assistant(totality::session::AssistantData {
+                    content: Some("ok".into()),
+                    usage: Some(Usage::new(100, 80)),
+                    stop_reason: Some("stop".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+    }
+    let (outcome, events) = run(&harness, &"abcdef ".repeat(12_600)).await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. }))
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        (1..8192).contains(&requests[0].max_tokens),
+        "wire max_tokens: {}",
+        requests[0].max_tokens
+    );
+}
+
+#[tokio::test]
 async fn compaction_logs_a_cache_boundary_and_reuses_the_base_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = harness(dir.path(), vec![text_script("after compaction")], &["read"]);
