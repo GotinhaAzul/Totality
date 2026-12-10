@@ -168,7 +168,7 @@ pub fn build_summary_keeping(
     let current = &branch[task_start..];
     let thread = thread_info(session, current);
     let summarized_task = summarized.get(task_start..).unwrap_or_default();
-    let reads = recent_reads(session, summarized_task);
+    let (reads, read_sources) = recent_reads(session, summarized_task);
     let observation = summarized_task
         .iter()
         .rev()
@@ -179,7 +179,7 @@ pub fn build_summary_keeping(
         .map(|text| one_line(text.trim(), 280));
     let changed = changed_files(&branch);
     let verify = verify_status(&branch);
-    let (actions, sources) = last_actions(session, summarized);
+    let (actions, mut sources) = last_actions(session, summarized);
     // The latest instruction, unless the kept range already shows it.
     let instruction = last_instruction(&branch)
         .filter(|_| kept_at.is_none_or(|kept| last_instruction(&branch[kept..]).is_none()));
@@ -351,6 +351,19 @@ pub fn build_summary_keeping(
         summary = one_line(&summary, budget.max_chars);
     }
 
+    if summary
+        .lines()
+        .any(|line| line.starts_with("read (tool ranges): "))
+    {
+        for source in read_sources {
+            if !sources
+                .iter()
+                .any(|other| other.entry == source.entry && other.path == source.path)
+            {
+                sources.push(source);
+            }
+        }
+    }
     CompactionSummary {
         summary,
         tokens_before,
@@ -462,8 +475,10 @@ fn last_instruction(branch: &[&Entry]) -> Option<String> {
 
 /// Completed reads from this task, using the lines actually returned, not
 /// the requested limits. Never copy file contents into the system summary.
-fn recent_reads(session: &Session, entries: &[&Entry]) -> Vec<String> {
+fn recent_reads(session: &Session, entries: &[&Entry]) -> (Vec<String>, Vec<CompactionSource>) {
     let mut reads = Vec::new();
+    let mut sources = Vec::new();
+    let cwd = session.header().map(|h| std::path::PathBuf::from(&h.cwd));
     for entry in entries.iter().rev() {
         let EntryKind::ToolResult(result) = &entry.kind else {
             continue;
@@ -502,14 +517,32 @@ fn recent_reads(session: &Session, entries: &[&Entry]) -> Vec<String> {
                 let range = format!("{}:{start}-{end}", one_line(path, 160));
                 if !reads.contains(&range) {
                     reads.push(range);
+                    // All paths in a batched read share the receipt, but each
+                    // needs a separate baseline for stale-source detection.
+                    if let Some(cwd) = &cwd
+                        && std::path::Path::new(path).components().all(|p| {
+                            matches!(
+                                p,
+                                std::path::Component::Normal(_) | std::path::Component::CurDir
+                            )
+                        })
+                    {
+                        sources.push(CompactionSource {
+                            entry: entry.id.clone(),
+                            call_id: result.call_id.clone(),
+                            tool: "read".into(),
+                            path: Some(path.to_owned()),
+                            sha256: file_digest(&cwd.join(path)),
+                        });
+                    }
                 }
                 if reads.len() >= 8 {
-                    return reads;
+                    return (reads, sources);
                 }
             }
         }
     }
-    reads
+    (reads, sources)
 }
 
 /// The latest tool actions, newest first, each ending with the entry it
@@ -582,9 +615,11 @@ fn last_actions(session: &Session, branch: &[&Entry]) -> (Vec<String>, Vec<Compa
 /// SHA-256 of a file's bytes; `None` when it cannot be read.
 fn file_digest(path: &std::path::Path) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
     Some(
-        Sha256::digest(&bytes)
+        hash.finalize()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect(),
