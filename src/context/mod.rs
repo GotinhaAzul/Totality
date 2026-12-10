@@ -387,7 +387,22 @@ impl std::error::Error for ToolPairError {}
 /// mismatch is a typed, pre-request failure rather than another call's output
 /// silently appearing in a tool message.
 pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
+    if let Some((id, name, seq)) = interrupted_calls(session)?.first() {
+        return Err(ToolPairError::new(
+            "tool_result_missing",
+            format!("tool call {id:?} ({name:?}, entry {seq}) has no recorded result"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the entire active replay path before repairing anything. Never
+/// run a missing call again: its side effects may already have happened.
+pub(crate) fn interrupted_calls(
+    session: &Session,
+) -> Result<Vec<(String, String, u64)>, ToolPairError> {
     let path = session.context_path();
+    let mut order = Vec::new();
     let mut calls: HashMap<&str, (&str, u64)> = HashMap::new();
     let mut results: HashMap<&str, u64> = HashMap::new();
     for entry in &path {
@@ -412,6 +427,7 @@ pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
                             ),
                         ));
                     }
+                    order.push((call.id.as_str(), call.name.as_str(), entry.seq));
                     calls.insert(call.id.as_str(), (call.name.as_str(), entry.seq));
                 }
             }
@@ -448,18 +464,11 @@ pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
             _ => {}
         }
     }
-    for (id, (name, seq)) in &calls {
-        if !results.contains_key(id) {
-            return Err(ToolPairError::new(
-                "tool_result_missing",
-                format!(
-                    "tool call {:?} ({:?}, entry {}) has no result on this branch; the request would replay an unanswered call. Start a new branch with /new, or /compact to summarize the inconsistent history.",
-                    id, name, seq
-                ),
-            ));
-        }
-    }
-    Ok(())
+    Ok(order
+        .into_iter()
+        .filter(|(id, _, _)| !results.contains_key(id))
+        .map(|(id, name, seq)| (id.to_owned(), name.to_owned(), seq))
+        .collect())
 }
 
 /// Image bytes for a stored reference, or a note when they are gone (for
