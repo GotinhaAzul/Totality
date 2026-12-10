@@ -48,7 +48,8 @@ impl ResultCaps {
     /// the caps do not move inside a session.
     pub fn for_usable_prompt(tokens: u32) -> Self {
         let chars = f64::from(tokens) * crate::context::budget::DEFAULT_CHARS_PER_TOKEN;
-        let result = ((chars * 0.04) as usize).clamp(RESULT_CAP_CHARS, RESULT_CAP_MAX_CHARS);
+        let share = if tokens >= 16_384 { 0.06 } else { 0.04 };
+        let result = ((chars * share) as usize).clamp(RESULT_CAP_CHARS, RESULT_CAP_MAX_CHARS);
         let batch = ((chars * 0.12) as usize).clamp(BATCH_CAP_CHARS, BATCH_CAP_MAX_CHARS);
         Self { result, batch }
     }
@@ -329,7 +330,7 @@ mod tests {
             assert_eq!(ResultCaps::for_usable_prompt(usable), ResultCaps::default());
         }
         let caps = ResultCaps::for_usable_prompt(TokenBudget::new(65_536, 8192).usable_prompt());
-        assert!(caps.result > 7_000 && caps.result < 8_000, "{caps:?}");
+        assert!(caps.result > 11_000 && caps.result < 12_000, "{caps:?}");
         assert!(caps.batch > 21_000 && caps.batch < 24_000, "{caps:?}");
         // Very large windows stop at the clamp.
         let huge = ResultCaps::for_usable_prompt(1_000_000);

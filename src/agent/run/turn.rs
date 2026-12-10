@@ -65,6 +65,7 @@ pub(super) struct TurnState<'a> {
     /// length stop showed reasoning is eating the output budget. It is turned
     /// back off as soon as that request is sent.
     pub(super) force_thinking_off: bool,
+    request_output: u32,
     /// Probe the served window once per turn while it is still a guess.
     pub(super) window_probe_pending: bool,
     /// The prompt prefix of the request in flight, for the cache watch.
@@ -134,6 +135,7 @@ impl<'a> TurnState<'a> {
             invalid_tool_calls: 0,
             one_call_reminded: false,
             force_thinking_off: false,
+            request_output: 0,
             window_probe_pending,
             request_prefix: None,
         })
@@ -242,6 +244,20 @@ impl<'a> TurnState<'a> {
     /// prompt (or after a provider context error).
     pub(super) async fn assemble_prompt(&mut self) -> Step<crate::context::AssembledContext> {
         let _ = self.tx.send(AgentEvent::State(AgentState::AssembleContext));
+        {
+            let session = self.core.session.lock().expect("session lock");
+            let branch = session.branch_entries();
+            self.budget
+                .learn_completion_reserve(branch.iter().rev().filter_map(|entry| {
+                    let a = entry.assistant()?;
+                    // A length stop is censored: the demand was at least the
+                    // requested cap, even if partial usage was underreported.
+                    if matches!(a.stop_reason.as_deref(), Some("length" | "max_tokens")) {
+                        return Some(u32::MAX);
+                    }
+                    a.usage.as_ref().map(|usage| usage.completion_tokens)
+                }));
+        }
         let findings = self.core.findings_summary();
         let mut assembled = assemble_context(
             self.core.as_ref(),
@@ -389,7 +405,7 @@ impl<'a> TurnState<'a> {
                 // the compaction unable to converge.
                 if self.tokenize
                     && let Some(exact) = exact_prompt_tokens(self.core.as_ref(), assembled).await
-                    && exact > self.budget.usable_prompt()
+                    && exact > self.budget.prompt_limit()
                 {
                     return Step::Done(end_context_truncated(
                         self.core.as_ref(),
@@ -442,34 +458,34 @@ impl<'a> TurnState<'a> {
             report_error(core.as_ref(), self.tx, &code, &message, false);
             return Step::Done(TurnOutcome::error(&code, message));
         }
-        // The estimate is only a calibration guard; this is the hard gate that
-        // keeps a fitting request from being cut.
-        if self.tokenize
-            && self
-                .budget
-                .exceeds_compaction_threshold(assembled.estimated_tokens)
+        let estimated = assembled.estimated_tokens;
+        let count = if self.tokenize
+            && (estimated >= self.budget.usable_prompt()
+                || self.budget.exceeds_compaction_threshold(estimated))
         {
-            let exact = exact_prompt_tokens(core.as_ref(), assembled).await;
-            if let Some(exact) = exact
-                && exact > self.budget.usable_prompt()
-            {
-                if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
-                    self.progress.presend_compaction_used = true;
-                    self.pending_compaction = Some(CompactionTrigger::ContextError);
-                    let _ = self.tx.send(AgentEvent::Notice(format!(
-                        "the exact tokenizer count is {exact} tokens, but only {} fit the {} token window; compacting before sending.",
-                        self.budget.usable_prompt(),
-                        self.budget.context_window
-                    )));
-                    return Step::Restart;
-                }
-                return Step::Done(end_context_truncated(
-                    core.as_ref(),
-                    self.tx,
-                    &self.budget,
-                    exact,
-                ));
+            exact_prompt_tokens(core.as_ref(), assembled)
+                .await
+                .unwrap_or(estimated)
+        } else {
+            estimated
+        };
+        self.request_output = self.budget.output_for_prompt(count);
+        if count > self.budget.prompt_limit() || self.request_output == 0 {
+            if !self.progress.presend_compaction_used && !self.compacted_since_model_call {
+                self.progress.presend_compaction_used = true;
+                self.pending_compaction = Some(CompactionTrigger::ContextError);
+                let _ = self.tx.send(AgentEvent::Notice(format!(
+                    "pre-send prompt count {count} exceeds the available window; compacting before sending."
+                )));
+                return Step::Restart;
             }
+            return Step::Done(end_budget_context(
+                core.as_ref(),
+                self.tx,
+                &self.budget,
+                assembled,
+                self.static_prompt,
+            ));
         }
         Step::Next(())
     }
@@ -539,7 +555,7 @@ impl<'a> TurnState<'a> {
             response_schema: core.model.structured.clone(),
             // The budget's reservation, capped to the window: asking for more
             // than the window holds makes some servers reject the request.
-            max_tokens: self.budget.max_output_tokens,
+            max_tokens: self.request_output,
             stop: core.model.model_profile.stop.clone(),
             extra_body,
             include_usage: true,

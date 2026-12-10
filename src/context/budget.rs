@@ -142,6 +142,7 @@ pub struct TokenBudget {
     pub safety_margin: u32,
     pub chars_per_token: f64,
     pub last_prompt_tokens: Option<u32>,
+    typical_completion: Option<u32>,
     pub last_estimation_error: Option<i64>,
     /// Set when a usage report shows the server silently truncated the
     /// prompt; holds the server's apparent prompt limit. Taken by the loop.
@@ -163,6 +164,7 @@ impl TokenBudget {
             safety_margin: safety,
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
             last_prompt_tokens: None,
+            typical_completion: None,
             last_estimation_error: None,
             truncated_at: None,
         }
@@ -193,9 +195,50 @@ impl TokenBudget {
             .max(1)
     }
 
-    /// Compaction starts at 80% of the usable prompt.
+    /// Recent completed replies, including their reasoning tokens. Avoid
+    /// learning a small reserve from a single short answer or a length stop.
+    pub fn learn_completion_reserve(&mut self, samples: impl Iterator<Item = u32>) {
+        let mut values: Vec<_> = samples.filter(|v| *v > 0).take(20).collect();
+        values.sort_unstable();
+        self.typical_completion = (values.len() >= 4).then(|| {
+            if values.last() == Some(&u32::MAX) {
+                return self.max_output_tokens;
+            }
+            values[(95 * values.len()).div_ceil(100) - 1]
+                .max(512)
+                .min(self.max_output_tokens)
+        });
+    }
+
+    /// The hard request limit always preserves the safety margin. Without
+    /// completion evidence, keep the original full output reservation.
+    pub fn prompt_limit(&self) -> u32 {
+        self.context_window
+            .saturating_sub(self.safety_margin)
+            .saturating_sub(self.typical_completion.unwrap_or(self.max_output_tokens))
+            .max(1)
+    }
+
+    pub fn output_for_prompt(&self, prompt: u32) -> u32 {
+        self.max_output_tokens.min(
+            self.context_window
+                .saturating_sub(self.safety_margin)
+                .saturating_sub(prompt),
+        )
+    }
+
+    /// Keep conservative cold-start behavior; as usage establishes a
+    /// smaller working reserve, use more of the window before compacting.
     pub fn compaction_threshold(&self) -> u32 {
-        ((self.usable_prompt() as f64) * 0.8).round() as u32
+        let old = ((self.usable_prompt() as f64) * 0.8).round() as u32;
+        if self
+            .typical_completion
+            .is_some_and(|n| n < self.max_output_tokens)
+        {
+            (self.prompt_limit().saturating_mul(9) / 10).max(old)
+        } else {
+            old
+        }
     }
 
     pub fn chars_for(&self, tokens: u32) -> usize {
