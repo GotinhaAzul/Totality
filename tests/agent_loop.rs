@@ -3154,6 +3154,98 @@ async fn cancellation_appends_results_for_unanswered_calls() {
 }
 
 #[tokio::test]
+async fn capped_batch_keeps_a_short_preview_and_the_complete_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["read".into()];
+    config.budgets.result_cap_chars = Some(600);
+    config.budgets.batch_cap_chars = Some(600);
+    let mut events = Vec::new();
+    for i in 0..3 {
+        let path = format!("file{i}.txt");
+        std::fs::write(
+            dir.path().join(&path),
+            format!("PREVIEW-{i}\n{}\nEND-{i}\n", "x".repeat(300)),
+        )
+        .unwrap();
+        events.push(StreamEvent::ToolCallDelta {
+            index: i,
+            id: Some(format!("r{i}")),
+            name: Some("read".into()),
+            arguments: Some(json!({"path":path}).to_string()),
+        });
+    }
+    events.push(StreamEvent::Finish("tool_calls".into()));
+    let harness = harness_config(
+        dir.path(),
+        vec![Script::Events(events), text_script("done")],
+        config,
+    );
+    assert_eq!(
+        run(&harness, "Read the three files").await.0.status,
+        TurnStatus::Done
+    );
+    let session = harness.session.lock().unwrap();
+    let capped = session
+        .branch_entries()
+        .into_iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::ToolResult(r) if r.content.contains("(batch cap;") => Some(r),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!capped.is_empty());
+    for r in capped {
+        assert!(
+            r.content.contains("PREVIEW-") && !r.content.contains("END-"),
+            "{}",
+            r.content
+        );
+        let original = session
+            .artifacts
+            .read_all(r.artifact.as_deref().unwrap())
+            .unwrap();
+        assert!(original.contains(&"x".repeat(180)), "{original}");
+    }
+}
+
+#[tokio::test]
+async fn edit_reindents_a_unique_whole_block_through_a_real_read_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.py"),
+        "def demo():\n    if ready:\n        old()\n    done()\n",
+    )
+    .unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script("r", "read", json!({"path":"a.py"})),
+            call_script(
+                "e",
+                "edit",
+                json!({"path":"a.py", "old":"if ready:\n    old()", "new":"if ready:\n    new()\n    check()"}),
+            ),
+            text_script("done"),
+        ],
+        &["read", "edit"],
+    );
+    assert_eq!(
+        run(&harness, "Update demo").await.0.status,
+        TurnStatus::Done
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.py")).unwrap(),
+        "def demo():\n    if ready:\n        new()\n        check()\n    done()\n"
+    );
+    assert!(
+        tool_results(&harness.session)
+            .iter()
+            .any(|r| r.contains("uniform indentation offset"))
+    );
+}
+
+#[tokio::test]
 async fn read_then_edit_records_fs_change() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();

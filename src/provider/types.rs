@@ -25,7 +25,7 @@ pub struct ToolSpec {
 /// The `tools` array exactly as an OpenAI-compatible request carries it.
 /// Shared by the request body and the one-time startup tokenizer measurement.
 pub fn tools_payload(tools: &[ToolSpec]) -> Value {
-    Value::Array(
+    let mut payload = Value::Array(
         tools
             .iter()
             .map(|tool| {
@@ -39,7 +39,11 @@ pub fn tools_payload(tools: &[ToolSpec]) -> Value {
                 })
             })
             .collect(),
-    )
+    );
+    // Schemas are authored by the harness, unlike the model's tool-call
+    // arguments. Keep their previous canonical byte order in the prefix.
+    payload.sort_all_objects();
+    payload
 }
 
 /// Serialized [`tools_payload`] for `/tokenize` and character accounting.

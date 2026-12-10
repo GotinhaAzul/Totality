@@ -330,9 +330,10 @@ impl Batch<'_> {
         if self.state.batch_chars + capped.content.chars().count() > ctx.caps.batch {
             match ctx.artifacts.write(&text) {
                 Ok(artifact) => {
-                    capped.content = format!(
-                        "(batch cap; full result archived as {} · {} bytes · recall {} 1-120)",
-                        artifact.id, artifact.bytes, artifact.id
+                    capped.content = crate::context::archive::archived_batch_preview(
+                        &text,
+                        &artifact.id,
+                        artifact.bytes,
                     );
                     capped.artifact = Some(artifact.id);
                 }
