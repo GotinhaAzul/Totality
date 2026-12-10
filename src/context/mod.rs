@@ -98,7 +98,11 @@ pub(crate) fn assemble_for_turn(
     let replay_after = replay_after.map(|start| {
         path.iter()
             .filter_map(|entry| match &entry.kind {
-                EntryKind::User(u) if !compact::is_harness_message(&u.content) => Some(entry.seq),
+                EntryKind::User(_)
+                    if entry.provenance.as_deref() == Some(crate::provenance::USER) =>
+                {
+                    Some(entry.seq)
+                }
                 _ => None,
             })
             .max()

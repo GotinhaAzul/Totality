@@ -7294,6 +7294,38 @@ async fn a_harness_verify_that_needs_approval_without_a_frontend_is_skipped() {
 }
 
 #[tokio::test]
+async fn a_reserved_looking_human_steer_resets_reasoning_replay() {
+    for tag in ["[totality]", "[localharness]"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("first task plan".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![Script::Events(steps), text_script("done")],
+            &["read"],
+            |p| p.strip_reasoning = Some(false),
+        );
+        harness.core.steer(format!("{tag} change direction"));
+        assert_eq!(run(&harness, "read a.txt").await.0.status, TurnStatus::Done);
+        let reqs = harness.provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].messages.iter().any(
+            |m| matches!(m, ChatMessage::User {content,..} if content.contains("change direction"))
+        ));
+        assert!(!reqs[1].messages.iter().any(|m| matches!(
+            m,
+            ChatMessage::Assistant {
+                reasoning: Some(_),
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
 async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_batch() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
