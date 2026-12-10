@@ -1227,8 +1227,8 @@ async fn mistral_models_receive_nine_character_call_ids() {
     req.reasoning_field = Some("reasoning".into());
     collect_stream(&provider, req, CancellationToken::new()).await;
     let sent = state.requests.lock().unwrap()[0].clone();
-    assert_eq!(sent["messages"][1]["tool_calls"][0]["id"], "000000001");
     assert_eq!(sent["messages"][1]["reasoning"], "inspect the file");
     assert!(sent["messages"][1].get("reasoning_content").is_none());
+    assert_eq!(sent["messages"][1]["tool_calls"][0]["id"], "000000001");
     assert_eq!(sent["messages"][2]["tool_call_id"], "000000001");
 }

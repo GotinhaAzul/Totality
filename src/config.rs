@@ -537,6 +537,11 @@ impl Config {
     /// Resolve the model profile for `model`. `auto` matches by prefix declared
     /// in `match`; otherwise `default`.
     pub fn model_profile(&self) -> (String, ModelProfile) {
+        let (name, profile) = self.selected_model_profile();
+        (name, profile.for_checkpoint(&self.model.model))
+    }
+
+    fn selected_model_profile(&self) -> (String, ModelProfile) {
         let selected = self
             .model_profile_override
             .clone()
@@ -544,14 +549,14 @@ impl Config {
             .unwrap_or_else(|| "auto".into());
         if selected != "auto" {
             if let Some(profile) = self.model_profiles.get(&selected) {
-                return (selected, profile.for_checkpoint(&self.model.model));
+                return (selected, profile.clone());
             }
             let default = self
                 .model_profiles
                 .get("default")
                 .cloned()
                 .unwrap_or_default();
-            return (selected, default.for_checkpoint(&self.model.model));
+            return (selected, default);
         }
         let model = self.model.model.to_ascii_lowercase();
         // A user profile always beats a built-in sampler preset, even when
@@ -568,7 +573,7 @@ impl Config {
                     .iter()
                     .any(|m| !m.is_empty() && model.starts_with(&m.to_ascii_lowercase()))
                 {
-                    return (name.clone(), profile.for_checkpoint(&self.model.model));
+                    return (name.clone(), profile.clone());
                 }
             }
         }
@@ -577,7 +582,7 @@ impl Config {
             .get("default")
             .cloned()
             .unwrap_or_default();
-        ("default".into(), default.for_checkpoint(&self.model.model))
+        ("default".into(), default)
     }
 
     /// Context window: model profile, then explicit `[model]` value, then
