@@ -201,6 +201,9 @@ impl TokenBudget {
         let mut values: Vec<_> = samples.filter(|v| *v > 0).take(20).collect();
         values.sort_unstable();
         self.typical_completion = (values.len() >= 4).then(|| {
+            if values.last() == Some(&u32::MAX) {
+                return self.max_output_tokens;
+            }
             values[(95 * values.len()).div_ceil(100) - 1]
                 .max(512)
                 .min(self.max_output_tokens)

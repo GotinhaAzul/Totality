@@ -251,7 +251,7 @@ impl<'a> TurnState<'a> {
                     let a = entry.assistant()?;
                     // A length stop is censored: the demand was at least the
                     // requested cap, even if partial usage was underreported.
-                    if a.stop_reason.as_deref() == Some("length") {
+                    if matches!(a.stop_reason.as_deref(), Some("length" | "max_tokens")) {
                         return Some(u32::MAX);
                     }
                     a.usage.as_ref().map(|usage| usage.completion_tokens)

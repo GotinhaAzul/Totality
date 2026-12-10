@@ -1962,6 +1962,46 @@ async fn two_cold_model_calls_raise_a_cache_alarm() {
 }
 
 #[tokio::test]
+async fn censored_max_tokens_without_usage_restores_the_full_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.model.context_window = Some(32_768);
+    config.model.max_output_tokens = 8192;
+    let harness = harness_config(dir.path(), vec![bare_text_script("done")], config);
+    {
+        let mut session = harness.session.lock().unwrap();
+        for _ in 0..19 {
+            session
+                .append(EntryKind::Assistant(totality::session::AssistantData {
+                    content: Some("short answer".into()),
+                    usage: Some(Usage::new(100, 80)),
+                    stop_reason: Some("stop".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        session
+            .append(EntryKind::Assistant(totality::session::AssistantData {
+                content: Some("truncated".into()),
+                usage: None,
+                stop_reason: Some("max_tokens".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+    }
+    let (_, events) = run(&harness, &"abcdef ".repeat(12_600)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "{events:?}"
+    );
+    for request in harness.provider.requests.lock().unwrap().iter() {
+        assert_eq!(request.max_tokens, 8192);
+    }
+}
+
+#[tokio::test]
 async fn small_observed_completions_keep_a_large_prompt_and_clip_the_output_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = base_config();
