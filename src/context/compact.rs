@@ -164,7 +164,19 @@ pub fn build_summary_keeping(
     let branch = session.branch_entries();
     let kept_at = keep_from.and_then(|id| branch.iter().position(|entry| entry.id == id));
     let summarized = &branch[..kept_at.unwrap_or(branch.len())];
-    let thread = thread_info(session, &branch);
+    let task_start = branch.iter().rposition(|entry| matches!(&entry.kind, EntryKind::User(user) if !is_harness_message(&user.content))).unwrap_or(0);
+    let current = &branch[task_start..];
+    let thread = thread_info(session, current);
+    let summarized_task = summarized.get(task_start..).unwrap_or_default();
+    let reads = recent_reads(session, summarized_task);
+    let observation = summarized_task
+        .iter()
+        .rev()
+        .filter_map(|entry| entry.assistant())
+        .filter_map(|a| a.content.as_deref())
+        .map(crate::agent::output::strip_reasoning_markup)
+        .find(|text| !text.trim().is_empty())
+        .map(|text| one_line(text.trim(), 280));
     let changed = changed_files(&branch);
     let verify = verify_status(&branch);
     let (actions, sources) = last_actions(session, summarized);
@@ -185,7 +197,7 @@ pub fn build_summary_keeping(
     let objective = thread
         .objective
         .clone()
-        .or_else(|| first_instruction(&branch))
+        .or_else(|| last_instruction(&branch))
         .unwrap_or_else(|| session.title());
     let objective = one_line(objective.trim(), 400);
 
@@ -279,6 +291,16 @@ pub fn build_summary_keeping(
             }
             out.push('\n');
         }
+        if !minimal && actions_kept {
+            if !reads.is_empty() {
+                out.push_str(&format!("\nread (tool ranges): {}\n", reads.join(", ")));
+            }
+            if let Some(observation) = &observation {
+                out.push_str(&format!(
+                    "prior assistant observation (unverified): {observation}\n"
+                ));
+            }
+        }
         if !minimal && actions_kept && !actions.is_empty() {
             out.push_str("\n## Last actions\n");
             for action in actions.iter().take(5) {
@@ -336,7 +358,7 @@ pub fn build_summary_keeping(
     }
 }
 
-fn thread_info(session: &Session, _branch: &[&Entry]) -> ThreadInfo {
+fn thread_info(session: &Session, current_task: &[&Entry]) -> ThreadInfo {
     let mut info = ThreadInfo::default();
     if let Some(entry) = session.latest_custom_on_path("thread-state")
         && let EntryKind::Custom(custom) = &entry.kind
@@ -368,7 +390,10 @@ fn thread_info(session: &Session, _branch: &[&Entry]) -> ThreadInfo {
             info.open.push(open.to_string());
         }
     }
-    if let Some(entry) = session.latest_custom_on_path("todo-state")
+    if let Some(entry) = current_task
+        .iter()
+        .rev()
+        .find(|entry| matches!(&entry.kind, EntryKind::Custom(c) if c.kind == "todo-state"))
         && let EntryKind::Custom(custom) = &entry.kind
         && let Some(tasks) = custom.payload.get("tasks").and_then(|v| v.as_array())
     {
@@ -435,11 +460,56 @@ fn last_instruction(branch: &[&Entry]) -> Option<String> {
     user_instructions(branch).next_back().map(str::to_string)
 }
 
-/// The first line of the first user instruction on the branch.
-fn first_instruction(branch: &[&Entry]) -> Option<String> {
-    user_instructions(branch)
-        .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-        .map(str::to_string)
+/// Completed reads from this task, using the lines actually returned, not
+/// the requested limits. Never copy file contents into the system summary.
+fn recent_reads(session: &Session, entries: &[&Entry]) -> Vec<String> {
+    let mut reads = Vec::new();
+    for entry in entries.iter().rev() {
+        let EntryKind::ToolResult(result) = &entry.kind else {
+            continue;
+        };
+        if result.is_error {
+            continue;
+        }
+        let Some(details) = &result.details else {
+            continue;
+        };
+        let is_read = session
+            .tree
+            .owner_of_result(&entry.id)
+            .and_then(|id| session.tree.get(&id))
+            .and_then(|e| e.assistant())
+            .and_then(|a| a.tool_calls.as_deref())
+            .is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|c| c.id == result.call_id && c.name == "read")
+            });
+        if !is_read {
+            continue;
+        }
+        let files = details
+            .get("files")
+            .and_then(|f| f.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(details));
+        for file in files {
+            if let (Some(path), Some(start), Some(end)) = (
+                file["path"].as_str(),
+                file["start"].as_u64(),
+                file["end"].as_u64(),
+            ) {
+                let range = format!("{}:{start}-{end}", one_line(path, 160));
+                if !reads.contains(&range) {
+                    reads.push(range);
+                }
+                if reads.len() >= 8 {
+                    return reads;
+                }
+            }
+        }
+    }
+    reads
 }
 
 /// The latest tool actions, newest first, each ending with the entry it
