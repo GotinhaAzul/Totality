@@ -497,6 +497,7 @@ pub(super) fn assemble_context(
             .iter()
             .rev()
             .find(|entry| matches!(entry.kind, EntryKind::User(_) | EntryKind::ToolResult(_)))
+            .or_else(|| path.first().filter(|e| e.is_compaction()))
             .map(|entry| entry.id.clone());
         if !unchanged
             && let Some(anchor) = anchor

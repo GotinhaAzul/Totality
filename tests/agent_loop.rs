@@ -3090,6 +3090,12 @@ async fn context_error_triggers_compaction_and_one_retry() {
                 .any(|entry| matches!(&entry.kind, EntryKind::Compaction(data) if data.reason == "context_error"))
         );
     }
+    let requests = harness.provider.requests.lock().unwrap();
+    assert!(
+        matches!(requests[1].messages.last(), Some(ChatMessage::User { content, .. }) if content.contains("[totality] state")),
+        "{:?}",
+        requests[1].messages
+    );
     assert_eq!(last_assistant(&harness.session), "recovered");
 }
 

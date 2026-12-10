@@ -99,12 +99,23 @@ pub fn assemble(
                     custom.payload["anchor"].as_str(),
                     custom.payload["text"].as_str(),
                 ) && entry_ids.contains(anchor)
-                    && let Some(
+                {
+                    // A tail-less compaction synthesizes the first user role;
+                    // the compaction entry is its durable anchor.
+                    if session.tree.get(anchor).is_some_and(|e| e.is_compaction())
+                        && messages
+                            .iter()
+                            .all(|m| matches!(m, ChatMessage::System { .. }))
+                    {
+                        messages.push(ChatMessage::user(COMPACTED_CONTINUE));
+                    }
+                    if let Some(
                         ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. },
                     ) = messages.last_mut()
-                {
-                    content.push_str("\n\n");
-                    content.push_str(state);
+                    {
+                        content.push_str("\n\n");
+                        content.push_str(state);
+                    }
                 }
             }
             EntryKind::Custom(custom) if custom.kind == compact::SOURCE_RECHECK_ENTRY => {
