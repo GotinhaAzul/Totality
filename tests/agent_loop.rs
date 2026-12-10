@@ -1399,51 +1399,64 @@ fn recovery_compactions(session: &SessionHandle) -> Vec<CompactionData> {
 }
 
 #[tokio::test]
-async fn keep_work_going_compacts_both_a_loop_and_an_output_cut_in_the_same_turn() {
+async fn keep_work_going_keeps_reads_but_not_the_loop_and_does_not_compact_a_length_stop() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "read receipt").unwrap();
     let repeat = "the loop has no useful progress. ".repeat(100);
     let harness = harness_config(
         dir.path(),
         vec![
+            call_script("c1", "read", json!({"path":"fixture.txt"})),
             finish_script(&[&repeat], "stop"),
-            finish_script(&["partial reply to drop"], "length"),
+            finish_script(&["partial reply to keep"], "length"),
             bare_text_script("Task complete."),
+        ],
+        keep_work_config(&["read"]),
+    );
+    let task = "Verify the weekly totals and report the result.";
+    let (outcome, _) = run(&harness, task).await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    let compactions = recovery_compactions(&harness.session);
+    assert_eq!(compactions.len(), 1);
+    assert!(compactions[0].keep_from.is_some());
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[2..] {
+        assert!(request.messages.iter().any(|msg| matches!(msg,
+            ChatMessage::Tool {content,..} if content.contains("read receipt"))));
+        assert!(!request.messages.iter().any(|msg| matches!(msg,
+            ChatMessage::Assistant {content:Some(text),..} if text.contains("the loop has no useful progress"))));
+    }
+    assert!(requests[3].messages.iter().any(|msg| matches!(msg,
+        ChatMessage::Assistant {content:Some(text),..} if text.contains("partial reply to keep"))));
+}
+
+#[tokio::test]
+async fn recovery_after_a_retained_follow_up_keeps_user_roles_alternating() {
+    let dir = tempfile::tempdir().unwrap();
+    let repeat = "another repetition without progress. ".repeat(100);
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            bare_text_script("initial answer"),
+            finish_script(&[&repeat], "stop"),
+            bare_text_script("recovered"),
         ],
         keep_work_config(&[]),
     );
-    let task = "Verify the weekly totals and report the result.";
-    let (outcome, events) = run(&harness, task).await;
-    assert_eq!(outcome.status, TurnStatus::Done);
-    assert_eq!(last_assistant(&harness.session), "Task complete.");
-    let compactions = recovery_compactions(&harness.session);
-    assert_eq!(compactions.len(), 2);
-    for entry in compactions {
-        assert!(entry.keep_from.is_none());
-        assert!(entry.summary.contains(task));
-    }
+    assert_eq!(run(&harness, "first task").await.0.status, TurnStatus::Done);
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, AgentEvent::Compacted { .. }))
-            .count(),
-        2
+        run(&harness, "different follow-up task").await.0.status,
+        TurnStatus::Done
     );
-    let requests = harness.provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    for request in requests.iter().skip(1) {
-        assert!(request.messages.iter().any(|msg| matches!(msg,
-            ChatMessage::System { content } if content.contains(task)
-        )));
-        assert!(request.messages.iter().any(|msg| matches!(msg,
-            ChatMessage::User { content, .. } if content.contains("Continue the user's original task")
-        )));
-        assert!(
-            !request
-                .messages
-                .iter()
-                .any(|msg| matches!(msg, ChatMessage::Assistant { .. }))
-        );
-    }
+    let reqs = harness.provider.requests.lock().unwrap();
+    let last = &reqs.last().unwrap().messages;
+    assert!(last.iter().any(|m| matches!(m, ChatMessage::User{content,..} if content.contains("different follow-up task") && content.contains("Continue the user's original task"))), "{last:?}");
+    assert!(
+        !last
+            .windows(2)
+            .any(|p| p[0].role() == "user" && p[1].role() == "user")
+    );
 }
 
 #[tokio::test]
@@ -1501,7 +1514,7 @@ async fn keep_work_going_is_bounded_when_the_model_keeps_repeating() {
 async fn output_limit_cut_tool_call_is_nudged_and_the_turn_continues() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
-    let harness = harness(
+    let harness = harness_config(
         dir.path(),
         vec![
             Script::Events(vec![
@@ -1518,10 +1531,11 @@ async fn output_limit_cut_tool_call_is_nudged_and_the_turn_continues() {
             call_script("call_2", "read", json!({"path": "a.rs"})),
             text_script("Done."),
         ],
-        &["read", "write"],
+        keep_work_config(&["read", "write"]),
     );
     let (outcome, events) = run(&harness, "write big.rs").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert!(recovery_compactions(&harness.session).is_empty());
     assert!(!dir.path().join("big.rs").exists());
     assert_eq!(
         harness.provider.requests.lock().unwrap().len(),
@@ -1957,6 +1971,121 @@ async fn two_cold_model_calls_raise_a_cache_alarm() {
     assert_eq!(data.payload["cache_percent"], 10);
     assert_eq!(data.payload["prompt_tokens"], 100);
     assert_eq!(data.payload["cached_tokens"], 10);
+}
+
+#[tokio::test]
+async fn compacted_batch_read_receipts_warn_when_an_older_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(dir.path().join(name), "initial\n").unwrap();
+    }
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script("r", "read", json!({"paths":["a.txt","b.txt"]})),
+            text_script("read both"),
+        ],
+        &["read"],
+    );
+    assert_eq!(
+        run(&harness, "read both files").await.0.status,
+        TurnStatus::Done
+    );
+    let mut session = harness.session.lock().unwrap();
+    for i in 0..9 {
+        let id = format!("extra-{i}");
+        session
+            .append(EntryKind::Assistant(totality::session::AssistantData {
+                tool_calls: Some(vec![totality::session::ToolCall {
+                    id: id.clone(),
+                    name: "todo".into(),
+                    arguments: json!({}),
+                }]),
+                ..Default::default()
+            }))
+            .unwrap();
+        session
+            .append(EntryKind::ToolResult(totality::session::ToolResultData {
+                call_id: id,
+                content: "ok".into(),
+                is_error: false,
+                details: None,
+                artifact: None,
+            }))
+            .unwrap();
+    }
+    let summary = totality::context::compact::build_summary(&session, None, 4000);
+    for name in ["a.txt", "b.txt"] {
+        assert!(
+            summary
+                .sources
+                .iter()
+                .any(|s| s.tool == "read" && s.path.as_deref() == Some(name) && s.sha256.is_some()),
+            "{:?}",
+            summary.sources
+        );
+    }
+    session
+        .append(EntryKind::Compaction(CompactionData {
+            summary: summary.summary,
+            tokens_before: 1000,
+            reason: "test".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: summary.sources,
+        }))
+        .unwrap();
+    assert!(totality::context::compact::recheck_sources(&session, dir.path()).is_none());
+    std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
+    std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+    let evidence = totality::context::compact::recheck_sources(&session, dir.path()).unwrap();
+    let note = evidence.payload["text"].as_str().unwrap();
+    assert!(
+        note.contains("a.txt changed") && note.contains("b.txt is gone"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn next_task_compaction_keeps_current_read_ranges_and_no_prior_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "a\nb\nc\n").unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            text_script("previous answer"),
+            call_script("r", "read", json!({"path":"notes.txt", "start":2, "end":3})),
+            text_script("Lines two and three are the examples."),
+        ],
+        &["read"],
+    );
+    run(&harness, "fix the login bug").await;
+    harness
+        .session
+        .lock()
+        .unwrap()
+        .append(EntryKind::Custom(
+            totality::session::CustomData::new("todo-state").with(
+                "tasks",
+                json!([{"content":"obsolete login todo","status":"pending"}]),
+            ),
+        ))
+        .unwrap();
+    run(&harness, "now update the docs").await;
+    let session = harness.session.lock().unwrap();
+    let summary = totality::context::compact::build_summary(&session, None, 4000).summary;
+    assert!(
+        summary.contains("objective: now update the docs"),
+        "{summary}"
+    );
+    assert!(!summary.contains("obsolete login todo"), "{summary}");
+    assert!(summary.contains("notes.txt:2-3"), "{summary}");
+    assert!(
+        summary.contains(
+            "prior assistant observation (unverified): Lines two and three are the examples."
+        ),
+        "{summary}"
+    );
 }
 
 #[tokio::test]
@@ -3088,6 +3217,12 @@ async fn context_error_triggers_compaction_and_one_retry() {
                 .any(|entry| matches!(&entry.kind, EntryKind::Compaction(data) if data.reason == "context_error"))
         );
     }
+    let requests = harness.provider.requests.lock().unwrap();
+    assert!(
+        matches!(requests[1].messages.last(), Some(ChatMessage::User { content, .. }) if content.contains("[totality] state")),
+        "{:?}",
+        requests[1].messages
+    );
     assert_eq!(last_assistant(&harness.session), "recovered");
 }
 
@@ -5895,6 +6030,44 @@ async fn strip_reasoning_false_persists_and_replays_reasoning() {
     )));
 }
 
+#[tokio::test]
+async fn reasoning_only_reaches_requests_after_the_same_turns_tool_calls() {
+    for strip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "fixture").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("check the fixture".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![
+                Script::Events(steps),
+                text_script("done"),
+                text_script("new answer"),
+            ],
+            &["read"],
+            |p| p.strip_reasoning = Some(strip),
+        );
+        assert_eq!(
+            run(&harness, "read fixture").await.0.status,
+            TurnStatus::Done
+        );
+        // Even a real user prompt beginning with the harness prefix starts
+        // a new boundary; never infer the turn solely from the text.
+        assert_eq!(
+            run(&harness, "[totality] new task").await.0.status,
+            TurnStatus::Done
+        );
+        let reqs = harness.provider.requests.lock().unwrap();
+        let has_reasoning = |r: &ChatRequest| {
+            r.messages.iter().any(|msg| matches!(msg, ChatMessage::Assistant {reasoning: Some(r), ..} if r == "check the fixture"))
+        };
+        assert_eq!(has_reasoning(&reqs[1]), !strip);
+        assert!(!has_reasoning(&reqs[2]));
+    }
+}
+
 fn harness_profile_edit(
     dir: &std::path::Path,
     scripts: Vec<Script>,
@@ -7007,6 +7180,82 @@ async fn an_implausible_prompt_token_report_keeps_the_reply_and_warns_once() {
 }
 
 #[tokio::test]
+async fn censored_max_tokens_without_usage_restores_the_full_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.model.context_window = Some(32_768);
+    config.model.max_output_tokens = 8192;
+    let harness = harness_config(dir.path(), vec![bare_text_script("done")], config);
+    {
+        let mut session = harness.session.lock().unwrap();
+        for _ in 0..19 {
+            session
+                .append(EntryKind::Assistant(totality::session::AssistantData {
+                    content: Some("short answer".into()),
+                    usage: Some(Usage::new(100, 80)),
+                    stop_reason: Some("stop".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        session
+            .append(EntryKind::Assistant(totality::session::AssistantData {
+                content: Some("truncated".into()),
+                usage: None,
+                stop_reason: Some("max_tokens".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+    }
+    let (_, events) = run(&harness, &"abcdef ".repeat(12_600)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "{events:?}"
+    );
+    for request in harness.provider.requests.lock().unwrap().iter() {
+        assert_eq!(request.max_tokens, 8192);
+    }
+}
+
+#[tokio::test]
+async fn small_observed_completions_keep_a_large_prompt_and_clip_the_output_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.model.context_window = Some(32_768);
+    config.model.max_output_tokens = 8192;
+    let harness = harness_config(dir.path(), vec![bare_text_script("done")], config);
+    {
+        let mut session = harness.session.lock().unwrap();
+        for _ in 0..4 {
+            session
+                .append(EntryKind::Assistant(totality::session::AssistantData {
+                    content: Some("ok".into()),
+                    usage: Some(Usage::new(100, 80)),
+                    stop_reason: Some("stop".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+    }
+    let (outcome, events) = run(&harness, &"abcdef ".repeat(12_600)).await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. }))
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        (1..8192).contains(&requests[0].max_tokens),
+        "wire max_tokens: {}",
+        requests[0].max_tokens
+    );
+}
+
+#[tokio::test]
 async fn uncached_only_usage_reports_are_not_truncation() {
     let dir = tempfile::tempdir().unwrap();
     let mut usage = Usage::new(600, 4);
@@ -7346,6 +7595,38 @@ async fn a_harness_verify_that_needs_approval_without_a_frontend_is_skipped() {
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
     assert_eq!(custom_kinds(&harness.session, "verify-result"), 0);
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_reserved_looking_human_steer_resets_reasoning_replay() {
+    for tag in ["[totality]", "[localharness]"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("first task plan".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![Script::Events(steps), text_script("done")],
+            &["read"],
+            |p| p.strip_reasoning = Some(false),
+        );
+        harness.core.steer(format!("{tag} change direction"));
+        assert_eq!(run(&harness, "read a.txt").await.0.status, TurnStatus::Done);
+        let reqs = harness.provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].messages.iter().any(
+            |m| matches!(m, ChatMessage::User {content,..} if content.contains("change direction"))
+        ));
+        assert!(!reqs[1].messages.iter().any(|m| matches!(
+            m,
+            ChatMessage::Assistant {
+                reasoning: Some(_),
+                ..
+            }
+        )));
+    }
 }
 
 #[tokio::test]
@@ -7825,7 +8106,7 @@ fn message_text(message: &ChatMessage) -> String {
 }
 
 #[tokio::test]
-async fn every_request_ends_with_the_state_block_and_keeps_the_head() {
+async fn changed_state_appends_at_the_new_tail_without_rewriting_the_old_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -7853,10 +8134,58 @@ async fn every_request_ends_with_the_state_block_and_keeps_the_head() {
         message_text(&requests[0].messages[0]),
         message_text(&requests[1].messages[0])
     );
+    for (old, next) in requests[0].messages.iter().zip(&requests[1].messages) {
+        assert_eq!(
+            (old.role(), message_text(old)),
+            (next.role(), message_text(next))
+        );
+    }
     // The second request sees the plan the first call recorded.
     let last = message_text(requests[1].messages.last().unwrap());
     assert!(
         last.contains("todos open: look around (in progress); report"),
         "{last}"
     );
+}
+
+#[tokio::test]
+async fn a_post_compaction_read_keeps_the_previous_request_byte_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.txt"), "sample").unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script("r", "read", json!({"path":"sample.txt"})),
+            text_script("done"),
+        ],
+        &["read"],
+    );
+    harness
+        .session
+        .lock()
+        .unwrap()
+        .append(EntryKind::Compaction(CompactionData {
+            summary: "compacted".into(),
+            tokens_before: 1000,
+            reason: "manual".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: vec![],
+        }))
+        .unwrap();
+    assert_eq!(
+        run(&harness, "read sample").await.0.status,
+        TurnStatus::Done
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (old, next) in requests[0].messages.iter().zip(&requests[1].messages) {
+        assert_eq!(
+            (old.role(), message_text(old)),
+            (next.role(), message_text(next))
+        );
+    }
+    assert_eq!(custom_kinds(&harness.session, "prompt-state"), 1);
+    assert!(message_text(requests[0].messages.last().unwrap()).contains("[totality] state"));
+    assert!(!message_text(requests[1].messages.last().unwrap()).contains("[totality] state"));
 }

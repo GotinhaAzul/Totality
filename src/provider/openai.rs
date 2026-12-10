@@ -856,6 +856,7 @@ fn build_body(req: &ChatRequest, include_usage: bool) -> Result<Value, ProviderE
             }
             ChatMessage::Assistant {
                 content,
+                reasoning,
                 tool_calls,
             } => {
                 let mut object = serde_json::Map::new();
@@ -867,6 +868,10 @@ fn build_body(req: &ChatRequest, include_usage: bool) -> Result<Value, ProviderE
                     None => {
                         object.insert("content".into(), Value::Null);
                     }
+                }
+                if let Some(reasoning) = reasoning {
+                    let field = req.reasoning_field.as_deref().filter(|field| !field.is_empty() && !matches!(*field, "role" | "content" | "tool_calls" | "name" | "function_call")).unwrap_or("reasoning_content");
+                    object.insert(field.into(), json!(reasoning));
                 }
                 if !tool_calls.is_empty() {
                     let calls: Vec<Value> = tool_calls
@@ -1448,6 +1453,7 @@ mod tests {
                 content: "summary".into(),
             },
             ChatMessage::Assistant {
+                reasoning: None,
                 content: Some("ok".into()),
                 tool_calls: vec![],
             },
@@ -1475,6 +1481,7 @@ mod tests {
                 content: "sys".into(),
             },
             ChatMessage::Assistant {
+                reasoning: None,
                 content: None,
                 tool_calls: vec![super::super::types::ToolCall {
                     id: "call_1".into(),

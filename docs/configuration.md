@@ -331,6 +331,15 @@ when the model profile does not set one.
 optional model that describes images for text-only models. See
 [images.md](images.md).
 
+When `strip_reasoning = false`, Totality stores the provider's separate
+reasoning field in the session and sends it back only inside the same
+user turn (for example after a tool call). The next user turn does not send
+old reasoning. Qwen3.5/3.6, GLM-4.5/4.6/4.7, MiniMax-M2, Kimi-K2-Thinking
+and gpt-oss model IDs default to this behavior when the profile has not
+chosen a setting. Set `strip_reasoning = true` to avoid storing or replaying
+reasoning. `reasoning_field` overrides the default wire field
+`reasoning_content` for endpoints that name it differently.
+
 ### Sampler profiles
 
 Sampling is per model. Every field below is optional and overrides the same
