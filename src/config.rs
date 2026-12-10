@@ -341,17 +341,23 @@ impl Config {
                     "qwen3-coder".into(),
                     "qwen3.5-coder".into(),
                     "qwen2.5-coder".into(),
-                    "qwen3".into(),
                 ],
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                min_p: Some(0.05),
-                repeat_penalty: Some(1.05),
-                dry_multiplier: Some(0.8),
-                dry_base: Some(1.75),
-                xtc_probability: Some(0.0),
-                seed: Some(0),
+                temperature: Some(0.7),
+                top_p: Some(0.8),
+                top_k: Some(20),
+                min_p: Some(0.0),
                 tool_mode: ToolMode::Auto,
+                ..ModelProfile::default()
+            },
+        );
+        cfg.model_profiles.insert(
+            "qwen-thinking".into(),
+            ModelProfile {
+                match_: vec!["qwen3".into()],
+                temperature: Some(0.6),
+                top_p: Some(0.95),
+                top_k: Some(20),
+                min_p: Some(0.0),
                 ..ModelProfile::default()
             },
         );
@@ -532,7 +538,7 @@ impl Config {
     /// Sampler presets that `auto` may pick from the model id. They tune
     /// sampling only, so they are not a user's choice of tool surface.
     pub const SAMPLER_PRESETS: &'static [&'static str] =
-        &["qwen-coding", "gemma-chat", "glm-agent"];
+        &["qwen-coding", "qwen-thinking", "gemma-chat", "glm-agent"];
 
     /// Resolve the model profile for `model`. `auto` matches by prefix declared
     /// in `match`; otherwise `default`.
@@ -568,6 +574,14 @@ impl Config {
                     .iter()
                     .any(|m| !m.is_empty() && model.starts_with(&m.to_ascii_lowercase()))
                 {
+                    // Explicitly non-thinking checkpoints sometimes put the
+                    // mode after the parameter count (Qwen3-30B-A3B-Instruct-2507).
+                    if name == "qwen-thinking"
+                        && (model.contains("-instruct") || model.contains("-non-thinking"))
+                        && let Some(instruct) = self.model_profiles.get("qwen-coding")
+                    {
+                        return ("qwen-coding".into(), instruct.clone());
+                    }
                     return (name.clone(), profile.clone());
                 }
             }
@@ -832,6 +846,7 @@ pub struct ModelConfig {
     pub temperature: f32,
     pub top_p: f32,
     /// Global sampler defaults; a model profile overrides each field it sets.
+    pub top_k: Option<u32>,
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
     pub dry_multiplier: Option<f32>,
@@ -869,6 +884,7 @@ impl Default for ModelConfig {
             engine: String::new(),
             temperature: 0.2,
             top_p: 0.95,
+            top_k: None,
             min_p: None,
             repeat_penalty: None,
             dry_multiplier: None,
@@ -1442,6 +1458,7 @@ pub struct ModelProfile {
     /// and reported by `tot doctor`.
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
     pub dry_multiplier: Option<f32>,
@@ -1489,6 +1506,7 @@ impl Default for ModelProfile {
             extra_body: None,
             temperature: None,
             top_p: None,
+            top_k: None,
             min_p: None,
             repeat_penalty: None,
             dry_multiplier: None,
@@ -1937,7 +1955,9 @@ mod tests {
     fn sampler_presets_are_selectable_by_model_and_by_name() {
         let mut cfg = Config::builtin();
         for (model, preset, minimum) in [
-            ("qwen3-coder-30b-a3b", "qwen-coding", 0.05),
+            ("qwen3-coder-30b-a3b", "qwen-coding", 0.0),
+            ("qwen3.5-35b-a3b", "qwen-thinking", 0.0),
+            ("qwen3-30b-a3b-instruct-2507", "qwen-coding", 0.0),
             ("gemma-3-27b-it", "gemma-chat", 0.0),
             ("glm-4.6", "glm-agent", 0.02),
         ] {
@@ -1945,7 +1965,11 @@ mod tests {
             let (name, profile) = cfg.model_profile();
             assert_eq!(name, preset, "{model}");
             assert_eq!(profile.min_p, Some(minimum), "{model}");
-            assert_eq!(profile.seed, Some(0), "{model}");
+            assert_eq!(
+                profile.seed,
+                (!preset.starts_with("qwen")).then_some(0),
+                "{model}"
+            );
         }
         cfg.model.model = "gemma-3-27b-it".into();
         cfg.model_profile_override = Some("qwen-coding".into());

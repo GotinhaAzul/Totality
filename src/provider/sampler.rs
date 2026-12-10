@@ -21,6 +21,7 @@ use super::engine::Engine;
 pub enum SamplerField {
     Temperature,
     TopP,
+    TopK,
     MinP,
     RepeatPenalty,
     DryMultiplier,
@@ -34,6 +35,7 @@ impl SamplerField {
         match self {
             SamplerField::Temperature => "temperature",
             SamplerField::TopP => "top_p",
+            SamplerField::TopK => "top_k",
             SamplerField::MinP => "min_p",
             SamplerField::RepeatPenalty => "repeat_penalty",
             SamplerField::DryMultiplier => "dry_multiplier",
@@ -43,9 +45,10 @@ impl SamplerField {
         }
     }
 
-    pub const ALL: [SamplerField; 8] = [
+    pub const ALL: [SamplerField; 9] = [
         SamplerField::Temperature,
         SamplerField::TopP,
+        SamplerField::TopK,
         SamplerField::MinP,
         SamplerField::RepeatPenalty,
         SamplerField::DryMultiplier,
@@ -62,6 +65,7 @@ impl SamplerField {
 pub struct SamplerSettings {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
     pub dry_multiplier: Option<f32>,
@@ -76,6 +80,7 @@ impl SamplerSettings {
         Self {
             temperature: profile.temperature.or(Some(model.temperature)),
             top_p: profile.top_p.or(Some(model.top_p)),
+            top_k: profile.top_k.or(model.top_k),
             min_p: profile.min_p.or(model.min_p),
             repeat_penalty: profile.repeat_penalty.or(model.repeat_penalty),
             dry_multiplier: profile.dry_multiplier.or(model.dry_multiplier),
@@ -100,7 +105,7 @@ impl SamplerSettings {
             .all(|field| field_value(self, *field).is_none())
     }
 
-    const ALL_FIELDS: [SamplerField; 8] = SamplerField::ALL;
+    const ALL_FIELDS: [SamplerField; 9] = SamplerField::ALL;
 
     /// Fields set by this profile, in documented order.
     pub fn requested(&self) -> Vec<SamplerField> {
@@ -176,6 +181,7 @@ fn field_value(settings: &SamplerSettings, field: SamplerField) -> Option<Value>
     match field {
         SamplerField::Temperature => settings.temperature.map(float),
         SamplerField::TopP => settings.top_p.map(float),
+        SamplerField::TopK => settings.top_k.map(|v| json!(v)),
         SamplerField::MinP => settings.min_p.map(float),
         SamplerField::RepeatPenalty => settings.repeat_penalty.map(float),
         SamplerField::DryMultiplier => settings.dry_multiplier.map(float),
@@ -188,6 +194,7 @@ fn field_value(settings: &SamplerSettings, field: SamplerField) -> Option<Value>
 fn set_field(settings: &mut SamplerSettings, field: SamplerField, value: Value) {
     match field {
         SamplerField::Temperature => settings.temperature = value.as_f64().map(|v| v as f32),
+        SamplerField::TopK => settings.top_k = value.as_u64().and_then(|v| u32::try_from(v).ok()),
         SamplerField::TopP => settings.top_p = value.as_f64().map(|v| v as f32),
         SamplerField::MinP => settings.min_p = value.as_f64().map(|v| v as f32),
         SamplerField::RepeatPenalty => {
