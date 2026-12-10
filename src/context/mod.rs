@@ -84,6 +84,7 @@ pub fn assemble(
     let mut had_compaction = false;
     let path = session.context_path();
     let results = ToolResults::index(&path);
+    let entry_ids: std::collections::HashSet<&str> = path.iter().map(|e| e.id.as_str()).collect();
     // Hook context waiting for the user or tool message it attaches to, and
     // the first message index it may attach to.
     let mut pending_hooks: Vec<String> = Vec::new();
@@ -93,6 +94,30 @@ pub fn assemble(
         attach_pending_hooks(&mut messages, &mut pending_hooks, pending_from);
         match &entry.kind {
             EntryKind::Session(_) | EntryKind::Checkout(_) | EntryKind::Error(_) => {}
+            EntryKind::Custom(custom) if custom.kind == "prompt-state" => {
+                if let (Some(anchor), Some(state)) = (
+                    custom.payload["anchor"].as_str(),
+                    custom.payload["text"].as_str(),
+                ) && entry_ids.contains(anchor)
+                {
+                    // A tail-less compaction synthesizes the first user role;
+                    // the compaction entry is its durable anchor.
+                    if session.tree.get(anchor).is_some_and(|e| e.is_compaction())
+                        && messages
+                            .iter()
+                            .all(|m| matches!(m, ChatMessage::System { .. }))
+                    {
+                        messages.push(ChatMessage::user(COMPACTED_CONTINUE));
+                    }
+                    if let Some(
+                        ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. },
+                    ) = messages.last_mut()
+                    {
+                        content.push_str("\n\n");
+                        content.push_str(state);
+                    }
+                }
+            }
             EntryKind::Custom(custom) if custom.kind == compact::SOURCE_RECHECK_ENTRY => {
                 // A stale-source report rides on the prompt it was made for,
                 // in place, like hook context that fires during the session.
@@ -245,8 +270,8 @@ fn attach_pending_hooks(messages: &mut [ChatMessage], pending: &mut Vec<String>,
 /// The block changes as the session goes on (changed files, verify status,
 /// the budget band). At the tail a change costs only the bytes after it; in
 /// the leading system message it made the engine re-evaluate the whole
-/// conversation on every call. Nothing is stored: the next assembly attaches
-/// it to the new last message instead.
+/// conversation on every call. The runtime records this attachment so the
+/// next assembly replays it at the original location.
 pub fn attach_state(assembled: &mut AssembledContext, state: &str, budget: &TokenBudget) {
     if state.trim().is_empty() {
         return;

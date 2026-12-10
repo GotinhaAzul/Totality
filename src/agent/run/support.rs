@@ -480,7 +480,41 @@ pub(super) fn assemble_context(
             budget.percent(assembled.estimated_tokens),
             &live,
         );
-        context::attach_state(&mut assembled, &state, budget);
+        // A snapshot belongs to the original user/tool turn. Only add one
+        // when its rendered content changes (and the anchor survives).
+        let path = session.context_path();
+        let last = path.iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Custom(c) if c.kind == "prompt-state" => Some(c),
+            _ => None,
+        });
+        let unchanged = last.is_some_and(|c| {
+            c.payload["text"].as_str() == Some(state.as_str())
+                && c.payload["anchor"]
+                    .as_str()
+                    .is_some_and(|id| path.iter().any(|entry| entry.id == id))
+        });
+        let anchor = path
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::User(_) | EntryKind::ToolResult(_)))
+            .or_else(|| path.first().filter(|e| e.is_compaction()))
+            .map(|entry| entry.id.clone());
+        if !unchanged
+            && let Some(anchor) = anchor
+            && matches!(
+                assembled.messages.last(),
+                Some(ChatMessage::User { .. } | ChatMessage::Tool { .. })
+            )
+        {
+            let marker = CustomData::new("prompt-state")
+                .with("anchor", anchor)
+                .with("text", state.as_str());
+            let mut writable = session;
+            if let Err(error) = writable.append(EntryKind::Custom(marker)) {
+                tracing::warn!(%error, "could not retain prompt-state anchor");
+            }
+            context::attach_state(&mut assembled, &state, budget);
+        }
     }
     assembled
 }
