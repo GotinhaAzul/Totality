@@ -95,7 +95,8 @@ impl ReviewTool {
             .unwrap_or(DEFAULT_DIFF_LINES as u64)
             .clamp(1, MAX_DIFF_LINES as u64) as usize;
 
-        let snapshot = collect_snapshot(&ctx.cwd, staged).await?;
+        let snapshot =
+            collect_snapshot(&ctx.cwd, staged, ctx.policy.review_paths.as_deref()).await?;
         let findings = scan(&snapshot, &ctx.cwd);
         let content = render(&snapshot, &findings, lines);
         let (added, removed) = snapshot.totals();
@@ -175,51 +176,54 @@ struct FileStat {
     binary: bool,
 }
 
-async fn collect_snapshot(cwd: &Path, staged: bool) -> Result<Snapshot, ToolResult> {
+async fn collect_snapshot(
+    cwd: &Path,
+    staged: bool,
+    paths: Option<&[String]>,
+) -> Result<Snapshot, ToolResult> {
     ensure_repo(cwd).await?;
     // The session root, not the enclosing repository, is the scope. A root
     // without a `.git` of its own must not report a parent's changes.
     let prefix = repo_prefix(cwd).await?;
 
-    let status_raw = git(
-        cwd,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    )
-    .await?;
-    let numstat_args: &[&str] = if staged {
-        &["diff", "--cached", "--numstat", "--relative", "--", "."]
-    } else {
-        &["diff", "--numstat", "--relative", "--", "."]
+    let paths: Vec<&str> = match paths {
+        None => vec!["."],
+        Some(paths) => paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.is_empty() && *p != "." && !escapes_root(p))
+            .collect(),
     };
-    let numstat_raw = git(cwd, numstat_args).await?;
-    let diff_args: &[&str] = if staged {
-        &[
-            "diff",
-            "--cached",
-            "--relative",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--",
-            ".",
-        ]
-    } else {
-        &[
-            "diff",
-            "--relative",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--",
-            ".",
-        ]
-    };
-    let diff = git(cwd, diff_args).await?;
+    // Never let an empty allowlist become an unrestricted git command.
+    if paths.is_empty() {
+        return Ok(Snapshot {
+            staged,
+            status: vec![],
+            file_stats: vec![],
+            diff: String::new(),
+        });
+    }
+    let mut status = vec![
+        "--literal-pathspecs",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ];
+    status.extend_from_slice(&paths);
+    let status_raw = git(cwd, &status).await?;
+    let mut diff_args = vec!["--literal-pathspecs", "diff", "--relative"];
+    if staged {
+        diff_args.push("--cached");
+    }
+    let mut stats = diff_args.clone();
+    stats.extend(["--numstat", "--"]);
+    stats.extend_from_slice(&paths);
+    let numstat_raw = git(cwd, &stats).await?;
+    diff_args.extend(["--src-prefix=a/", "--dst-prefix=b/", "--"]);
+    diff_args.extend_from_slice(&paths);
+    let diff = git(cwd, &diff_args).await?;
 
     Ok(Snapshot {
         staged,
@@ -1050,7 +1054,9 @@ fn run() { println!(\"debug\"); }\n\
         std::fs::write(dir.path().join("Cargo.lock"), "# lock v1\n# dep added\n")
             .expect("modify lockfile");
 
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         assert_eq!(snapshot.changed_paths().len(), 2);
         let findings = scan(&snapshot, dir.path());
         let joined: Vec<String> = findings
@@ -1086,16 +1092,24 @@ fn run() { println!(\"debug\"); }\n\
         )
         .expect("modify");
 
-        let unstaged = collect_snapshot(dir.path(), false).await.expect("unstaged");
+        let unstaged = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("unstaged");
         assert!(!unstaged.diff.is_empty());
-        let staged_before = collect_snapshot(dir.path(), true).await.expect("staged");
+        let staged_before = collect_snapshot(dir.path(), true, None)
+            .await
+            .expect("staged");
         assert!(staged_before.diff.is_empty());
 
         run_git(dir.path(), &["add", "src/app.py"]);
-        let staged = collect_snapshot(dir.path(), true).await.expect("staged");
+        let staged = collect_snapshot(dir.path(), true, None)
+            .await
+            .expect("staged");
         assert!(staged.diff.contains("hunter2secret"));
         assert!(unstaged.diff.contains("hunter2secret"));
-        let empty = collect_snapshot(dir.path(), false).await.expect("clean");
+        let empty = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("clean");
         assert!(empty.diff.is_empty());
     }
 
@@ -1107,7 +1121,9 @@ fn run() { println!(\"debug\"); }\n\
         let long_file: String = (0..40).map(|index| format!("line {index}\n")).collect();
         let dir = init_repo(&[("src/big.rs", &long_file)]);
         std::fs::write(dir.path().join("src/big.rs"), "line 0\n").expect("truncate");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(
             findings
@@ -1120,7 +1136,7 @@ fn run() { println!(\"debug\"); }\n\
     #[tokio::test]
     async fn outside_a_repo_is_an_error() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let error = collect_snapshot(dir.path(), false)
+        let error = collect_snapshot(dir.path(), false, None)
             .await
             .expect_err("not a repo");
         assert!(error.content.starts_with("[NOT_A_REPO]"));
@@ -1132,7 +1148,9 @@ fn run() { println!(\"debug\"); }\n\
             return;
         }
         let dir = init_repo(&[("README.md", "hello\n")]);
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(findings.is_empty());
         assert_eq!(
@@ -1253,7 +1271,9 @@ fn run() { println!(\"debug\"); }\n\
             "def values(n):\n    return n + 1\n",
         )
         .expect("modify source");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(!has_missing_test_finding(&findings), "unexpected finding");
     }
@@ -1272,7 +1292,9 @@ fn run() { println!(\"debug\"); }\n\
             "def add(a, b):\n    return a + b + 0\n",
         )
         .expect("modify source");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(!has_missing_test_finding(&findings), "unexpected finding");
     }
@@ -1290,7 +1312,9 @@ fn run() { println!(\"debug\"); }\n\
             base.replace("a + b", "b + a"),
         )
         .expect("modify source");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(!has_missing_test_finding(&findings), "unexpected finding");
     }
@@ -1303,7 +1327,9 @@ fn run() { println!(\"debug\"); }\n\
         let dir = init_repo(&[("pkg/app.py", "print('base')\n")]);
         std::fs::write(dir.path().join("pkg/__init__.py"), "").expect("marker");
         std::fs::write(dir.path().join("notes.py"), "").expect("empty module");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         assert_eq!(snapshot.changed_paths().len(), 2);
         let findings = scan(&snapshot, dir.path());
         assert!(!has_missing_test_finding(&findings), "unexpected finding");
@@ -1317,7 +1343,9 @@ fn run() { println!(\"debug\"); }\n\
         let dir = init_repo(&[("README.md", "hello\n")]);
         std::fs::write(dir.path().join("newmod.py"), "def run():\n    return 1\n")
             .expect("new module");
-        let snapshot = collect_snapshot(dir.path(), false).await.expect("snapshot");
+        let snapshot = collect_snapshot(dir.path(), false, None)
+            .await
+            .expect("snapshot");
         let findings = scan(&snapshot, dir.path());
         assert!(has_missing_test_finding(&findings), "expected the finding");
     }

@@ -7048,6 +7048,9 @@ async fn auto_settle_runs_verify_and_review_without_extra_model_calls() {
         ],
         "true",
     );
+    // Unrelated, untracked user work (a lockfile triggers a finding in an
+    // explicit whole-tree review) must not cause another model request.
+    std::fs::write(dir.path().join("Cargo.lock"), "user-owned lockfile").unwrap();
     let (outcome, events) = run(&harness, "change a.txt").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
     // The edit, then the final answer: no relay calls for verify or review.

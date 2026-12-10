@@ -116,6 +116,8 @@ impl LoopGuard {
 pub struct TurnFacts {
     pub mutations: usize,
     pub files: Vec<String>,
+    /// All recorded changes, including shell snapshots (which do not count toward planning).
+    pub review_paths: Vec<String>,
     pub todo_plan_present: bool,
     /// The turn's latest plan was derived by the harness, not written by the
     /// model (`source: "harness"`).
@@ -186,6 +188,11 @@ pub fn analyze_turn_since(
                     // that needs a plan.
                     let from_bash =
                         custom.payload.get("bash").and_then(|value| value.as_bool()) == Some(true);
+                    if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str())
+                        && !facts.review_paths.iter().any(|p| p == path)
+                    {
+                        facts.review_paths.push(path.to_owned());
+                    }
                     if !from_bash
                         && let Some(path) = custom.payload.get("path").and_then(|v| v.as_str())
                         && !facts.files.iter().any(|f| f == path)
