@@ -461,7 +461,7 @@ pub(super) fn assemble_context(
         }
         Err(_) => context::LiveState::default(),
     };
-    let mut session = core.session.lock().expect("session lock");
+    let session = core.session.lock().expect("session lock");
     let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
     account_tools(tool_specs_cost, &mut assembled);
     let wanted = match core.config.prompt.state_block {
@@ -509,7 +509,8 @@ pub(super) fn assemble_context(
             let marker = CustomData::new("prompt-state")
                 .with("anchor", anchor)
                 .with("text", state.as_str());
-            if let Err(error) = session.append(EntryKind::Custom(marker)) {
+            let mut writable = session;
+            if let Err(error) = writable.append(EntryKind::Custom(marker)) {
                 tracing::warn!(%error, "could not retain prompt-state anchor");
             }
             context::attach_state(&mut assembled, &state, budget);
