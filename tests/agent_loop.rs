@@ -1434,6 +1434,34 @@ async fn keep_work_going_keeps_reads_but_not_the_loop_and_does_not_compact_a_len
 }
 
 #[tokio::test]
+async fn recovery_after_a_retained_follow_up_keeps_user_roles_alternating() {
+    let dir = tempfile::tempdir().unwrap();
+    let repeat = "another repetition without progress. ".repeat(100);
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            bare_text_script("initial answer"),
+            finish_script(&[&repeat], "stop"),
+            bare_text_script("recovered"),
+        ],
+        keep_work_config(&[]),
+    );
+    assert_eq!(run(&harness, "first task").await.0.status, TurnStatus::Done);
+    assert_eq!(
+        run(&harness, "different follow-up task").await.0.status,
+        TurnStatus::Done
+    );
+    let reqs = harness.provider.requests.lock().unwrap();
+    let last = &reqs.last().unwrap().messages;
+    assert!(last.iter().any(|m| matches!(m, ChatMessage::User{content,..} if content.contains("different follow-up task") && content.contains("Continue the user's original task"))), "{last:?}");
+    assert!(
+        !last
+            .windows(2)
+            .any(|p| p[0].role() == "user" && p[1].role() == "user")
+    );
+}
+
+#[tokio::test]
 async fn keep_work_going_does_not_reopen_a_blocked_tool_loop() {
     require_bash!();
     let dir = tempfile::tempdir().unwrap();
