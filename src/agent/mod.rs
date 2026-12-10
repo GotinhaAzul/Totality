@@ -359,6 +359,7 @@ impl Core {
             services: self.services.clone(),
             policy: crate::tools::ToolPolicy {
                 trust: self.config.trust,
+                review_paths: None,
                 verify: self.config.verify.clone(),
                 edit_mode: self.model.model_profile.edit_mode,
                 format_on_edit: self.config.format.on_edit,

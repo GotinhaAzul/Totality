@@ -190,6 +190,8 @@ pub struct Services {
 #[derive(Clone, Default)]
 pub struct ToolPolicy {
     pub trust: bool,
+    /// Literal session-relative paths for a harness-owned review. Explicit reviews have no filter.
+    pub review_paths: Option<Vec<String>>,
     pub verify: VerifyConfig,
     /// The active model profile's edit format. `read` annotates and `patch`
     /// accepts anchors only in [`crate::config::EditMode::Hash`].
