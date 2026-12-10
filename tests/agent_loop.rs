@@ -5805,6 +5805,44 @@ async fn strip_reasoning_false_persists_and_replays_reasoning() {
     )));
 }
 
+#[tokio::test]
+async fn reasoning_only_reaches_requests_after_the_same_turns_tool_calls() {
+    for strip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "fixture").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("check the fixture".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![
+                Script::Events(steps),
+                text_script("done"),
+                text_script("new answer"),
+            ],
+            &["read"],
+            |p| p.strip_reasoning = Some(strip),
+        );
+        assert_eq!(
+            run(&harness, "read fixture").await.0.status,
+            TurnStatus::Done
+        );
+        // Even a real user prompt beginning with the harness prefix starts
+        // a new boundary; never infer the turn solely from the text.
+        assert_eq!(
+            run(&harness, "[totality] new task").await.0.status,
+            TurnStatus::Done
+        );
+        let reqs = harness.provider.requests.lock().unwrap();
+        let has_reasoning = |r: &ChatRequest| {
+            r.messages.iter().any(|msg| matches!(msg, ChatMessage::Assistant {reasoning: Some(r), ..} if r == "check the fixture"))
+        };
+        assert_eq!(has_reasoning(&reqs[1]), !strip);
+        assert!(!has_reasoning(&reqs[2]));
+    }
+}
+
 fn harness_profile_edit(
     dir: &std::path::Path,
     scripts: Vec<Script>,

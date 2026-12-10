@@ -416,8 +416,13 @@ pub(super) fn tokenize_text(messages: &[ChatMessage], tools_json: &str) -> Strin
             }
             ChatMessage::Assistant {
                 content,
+                reasoning,
                 tool_calls,
             } => {
+                if let Some(reasoning) = reasoning {
+                    out.push_str(reasoning);
+                    out.push('\n');
+                }
                 if let Some(content) = content {
                     out.push_str(content);
                 }
@@ -450,6 +455,7 @@ pub(super) fn assemble_context(
     budget: &TokenBudget,
     findings: Option<&FindingSummary>,
     tool_specs_cost: ToolSpecCost,
+    turn_start: Option<&str>,
 ) -> crate::context::AssembledContext {
     // Read the registry before the session: never hold both locks.
     let live = match core.services.bg.lock() {
@@ -462,7 +468,12 @@ pub(super) fn assemble_context(
         Err(_) => context::LiveState::default(),
     };
     let session = core.session.lock().expect("session lock");
-    let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
+    let replay_after = turn_start
+        .filter(|_| !core.model.model_profile.strip_reasoning())
+        .and_then(|id| session.tree.get(id))
+        .map(|entry| entry.seq);
+    let mut assembled =
+        context::assemble_for_turn(&core.system_prompt, &session, None, budget, replay_after);
     account_tools(tool_specs_cost, &mut assembled);
     let wanted = match core.config.prompt.state_block {
         crate::config::StateBlockMode::Always => true,
@@ -704,7 +715,7 @@ pub(super) async fn finish_with_summary(
         return;
     }
     let findings = core.findings_summary();
-    let assembled = assemble_context(core, budget, findings.as_ref(), tool_specs_cost);
+    let assembled = assemble_context(core, budget, findings.as_ref(), tool_specs_cost, None);
     // Keep the profile's extra_body even when it has no thinking control: a
     // template flag or sampler there may be required by the engine.
     let thinking_off = core.model.model_profile.request_extra_body_thinking_off();

@@ -70,9 +70,14 @@ fn message_bytes(assembled: &AssembledContext) -> Vec<u8> {
             }
             ChatMessage::Assistant {
                 content,
+                reasoning,
                 tool_calls,
             } => {
                 out.extend_from_slice(b"assistant\0");
+                if let Some(reasoning) = reasoning {
+                    out.extend_from_slice(b"reasoning\0");
+                    out.extend_from_slice(reasoning.as_bytes());
+                }
                 out.extend_from_slice(content.as_deref().unwrap_or("").as_bytes());
                 for call in tool_calls {
                     out.extend_from_slice(b"\0call\0");

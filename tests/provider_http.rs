@@ -1212,6 +1212,7 @@ async fn mistral_models_receive_nine_character_call_ids() {
     let mut req = request();
     req.model = "mistral-small-3.2".into();
     req.messages.push(ChatMessage::Assistant {
+        reasoning: Some("inspect the file".into()),
         content: None,
         tool_calls: vec![ToolCall {
             id: "call_0001".into(),
@@ -1223,8 +1224,11 @@ async fn mistral_models_receive_nine_character_call_ids() {
         call_id: "call_0001".into(),
         content: "ok".into(),
     });
+    req.reasoning_field = Some("reasoning".into());
     collect_stream(&provider, req, CancellationToken::new()).await;
     let sent = state.requests.lock().unwrap()[0].clone();
     assert_eq!(sent["messages"][1]["tool_calls"][0]["id"], "000000001");
+    assert_eq!(sent["messages"][1]["reasoning"], "inspect the file");
+    assert!(sent["messages"][1].get("reasoning_content").is_none());
     assert_eq!(sent["messages"][2]["tool_call_id"], "000000001");
 }
