@@ -926,35 +926,58 @@ async fn internal_call_ids_increase_across_turns() {
 }
 
 #[tokio::test]
-async fn a_missing_tool_result_fails_before_the_request() {
+async fn a_missing_tool_result_is_recovered_once_without_reexecuting_it() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = harness(dir.path(), vec![text_script("unused")], &["read"]);
-    harness
-        .session
-        .lock()
-        .unwrap()
-        .append(EntryKind::Assistant(totality::session::AssistantData {
-            tool_calls: Some(vec![totality::session::ToolCall {
-                id: "call_0001".into(),
-                name: "read".into(),
-                arguments: json!({"path":"a.rs"}),
-            }]),
-            ..Default::default()
-        }))
-        .unwrap();
-    let (outcome, events) = run(&harness, "continue").await;
-    assert_eq!(outcome.status, TurnStatus::Error);
-    let (code, message) = outcome.error.expect("typed pair error");
-    assert_eq!(code, "tool_result_missing");
-    assert!(message.contains("call_0001"), "{message}");
-    assert_eq!(
-        harness.provider.requests.lock().unwrap().len(),
-        0,
-        "the request must not be sent with an unanswered call"
+    let harness = harness(
+        dir.path(),
+        vec![text_script("continued"), text_script("done")],
+        &["read"],
     );
-    assert!(events.iter().any(
-        |event| matches!(event, AgentEvent::Error { code, .. } if code == "tool_result_missing")
-    ));
+    {
+        let mut session = harness.session.lock().unwrap();
+        session
+            .append(EntryKind::Assistant(totality::session::AssistantData {
+                tool_calls: Some(
+                    ["call_0001", "call_0002"]
+                        .into_iter()
+                        .map(|id| totality::session::ToolCall {
+                            id: id.into(),
+                            name: "read".into(),
+                            arguments: json!({"path":"a.rs"}),
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }))
+            .unwrap();
+        session
+            .append(EntryKind::ToolResult(totality::session::ToolResultData {
+                call_id: "call_0001".into(),
+                content: "already done".into(),
+                is_error: false,
+                details: None,
+                artifact: None,
+            }))
+            .unwrap();
+    }
+    for prompt in ["continue", "one more turn"] {
+        assert_eq!(run(&harness, prompt).await.0.status, TurnStatus::Done);
+    }
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert!(request.messages.iter().any(|msg| matches!(msg, totality::provider::ChatMessage::Tool {call_id, content} if call_id == "call_0002" && content.contains("[cancelled]"))));
+    }
+    let session = harness.session.lock().unwrap();
+    assert_eq!(session.context_path().iter().filter(|e| matches!(&e.kind, EntryKind::ToolResult(r) if r.call_id == "call_0002" && r.is_error)).count(), 1);
+    assert_eq!(
+        session
+            .context_path()
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::ToolResult(_)))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
