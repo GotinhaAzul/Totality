@@ -264,6 +264,7 @@ impl<'a> TurnState<'a> {
             &self.budget,
             findings.as_ref(),
             self.tool_specs_cost,
+            self.turn_start.as_deref(),
         );
 
         let trigger = self.pending_compaction.take();
@@ -350,6 +351,7 @@ impl<'a> TurnState<'a> {
                 &self.budget,
                 findings,
                 self.tool_specs_cost,
+                self.turn_start.as_deref(),
             );
             // The kept exchange is optional; drop it before declaring that
             // compaction cannot converge.
@@ -370,6 +372,7 @@ impl<'a> TurnState<'a> {
                         &self.budget,
                         findings,
                         self.tool_specs_cost,
+                        self.turn_start.as_deref(),
                     );
                 }
             }

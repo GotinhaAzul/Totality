@@ -78,11 +78,36 @@ pub fn assemble(
     state_block: Option<&str>,
     budget: &TokenBudget,
 ) -> AssembledContext {
+    assemble_for_turn(base_system, session, state_block, budget, None)
+}
+
+/// The true turn boundary is supplied by the agent loop; an unknown boundary
+/// disables replay rather than exposing an earlier turn's reasoning.
+pub(crate) fn assemble_for_turn(
+    base_system: &str,
+    session: &Session,
+    state_block: Option<&str>,
+    budget: &TokenBudget,
+    replay_after: Option<u64>,
+) -> AssembledContext {
     let mut messages = vec![ChatMessage::System {
         content: base_system.to_string(),
     }];
     let mut had_compaction = false;
     let path = session.context_path();
+    let replay_after = replay_after.map(|start| {
+        path.iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::User(_)
+                    if entry.provenance.as_deref() == Some(crate::provenance::USER) =>
+                {
+                    Some(entry.seq)
+                }
+                _ => None,
+            })
+            .max()
+            .map_or(start, |seq| start.max(seq))
+    });
     let results = ToolResults::index(&path);
     let entry_ids: std::collections::HashSet<&str> = path.iter().map(|e| e.id.as_str()).collect();
     // Hook context waiting for the user or tool message it attaches to, and
@@ -225,6 +250,7 @@ pub fn assemble(
                     entry.seq,
                     &results,
                     &session.artifacts,
+                    replay_after.is_some_and(|start| entry.seq > start),
                 );
             }
             EntryKind::ToolResult(_) => {
@@ -544,6 +570,7 @@ fn push_assistant(
     seq: u64,
     results: &ToolResults<'_>,
     artifacts: &ArtifactStore,
+    replay_reasoning: bool,
 ) {
     let tool_calls: Vec<ToolCall> = assistant
         .tool_calls
@@ -559,14 +586,18 @@ fn push_assistant(
                 .collect()
         })
         .unwrap_or_default();
-    // Reasoning is never replayed, even from entries written before the
-    // stream split it out of content.
+    // Only replay a dedicated reasoning field, never old markup as answer text.
     let content = assistant
         .content
         .as_deref()
         .map(crate::agent::output::strip_reasoning_markup);
     messages.push(ChatMessage::Assistant {
         content,
+        reasoning: if replay_reasoning {
+            assistant.reasoning.clone()
+        } else {
+            None
+        },
         tool_calls: tool_calls.clone(),
     });
     // Chat APIs carry images only in user messages, so images returned by

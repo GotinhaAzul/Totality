@@ -285,7 +285,7 @@ impl Config {
                 // `DEFAULT_CONTEXT_WINDOW` is the fallback.
                 context_window: None,
                 tool_mode: ToolMode::Repair,
-                strip_reasoning: Some(true),
+                strip_reasoning: None,
                 ..ModelProfile::default()
             },
         );
@@ -543,6 +543,11 @@ impl Config {
     /// Resolve the model profile for `model`. `auto` matches by prefix declared
     /// in `match`; otherwise `default`.
     pub fn model_profile(&self) -> (String, ModelProfile) {
+        let (name, profile) = self.selected_model_profile();
+        (name, profile.for_checkpoint(&self.model.model))
+    }
+
+    fn selected_model_profile(&self) -> (String, ModelProfile) {
         let selected = self
             .model_profile_override
             .clone()
@@ -1494,7 +1499,7 @@ impl Default for ModelProfile {
         Self {
             match_: vec![],
             context_window: None,
-            strip_reasoning: Some(true),
+            strip_reasoning: None,
             reasoning_field: None,
             tool_mode: ToolMode::Auto,
             parallel_tool_calls: None,
@@ -1539,6 +1544,34 @@ fn merge_json(base: &mut serde_json::Value, patch: serde_json::Value) {
 pub const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
 
 impl ModelProfile {
+    /// Keep explicit privacy settings. Only opt in automatically for named
+    /// interleaved-thinking checkpoint families, not for every Qwen or GLM.
+    fn for_checkpoint(&self, model: &str) -> Self {
+        let mut profile = self.clone();
+        let id = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        if profile.strip_reasoning.is_none()
+            && [
+                "qwen3.5-",
+                "qwen3.6-",
+                "glm-4.5",
+                "glm-4.6",
+                "glm-4.7",
+                "minimax-m2",
+                "kimi-k2-thinking",
+                "gpt-oss-",
+            ]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+        {
+            profile.strip_reasoning = Some(false);
+        }
+        profile
+    }
+
     pub fn strip_reasoning(&self) -> bool {
         self.strip_reasoning.unwrap_or(true)
     }

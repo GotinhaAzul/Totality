@@ -96,6 +96,7 @@ pub enum ChatMessage {
     },
     Assistant {
         content: Option<String>,
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     Tool {
@@ -150,9 +151,11 @@ impl ChatMessage {
             }
             ChatMessage::Assistant {
                 content,
+                reasoning,
                 tool_calls,
             } => {
-                content.as_ref().map(|c| c.len()).unwrap_or(0)
+                reasoning.as_deref().map_or(0, str::len)
+                    + content.as_ref().map(|c| c.len()).unwrap_or(0)
                     + tool_calls
                         .iter()
                         .map(|c| c.name.len() + c.arguments.to_string().len() + 24)

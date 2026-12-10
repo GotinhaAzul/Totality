@@ -5938,6 +5938,44 @@ async fn strip_reasoning_false_persists_and_replays_reasoning() {
     )));
 }
 
+#[tokio::test]
+async fn reasoning_only_reaches_requests_after_the_same_turns_tool_calls() {
+    for strip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "fixture").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("check the fixture".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![
+                Script::Events(steps),
+                text_script("done"),
+                text_script("new answer"),
+            ],
+            &["read"],
+            |p| p.strip_reasoning = Some(strip),
+        );
+        assert_eq!(
+            run(&harness, "read fixture").await.0.status,
+            TurnStatus::Done
+        );
+        // Even a real user prompt beginning with the harness prefix starts
+        // a new boundary; never infer the turn solely from the text.
+        assert_eq!(
+            run(&harness, "[totality] new task").await.0.status,
+            TurnStatus::Done
+        );
+        let reqs = harness.provider.requests.lock().unwrap();
+        let has_reasoning = |r: &ChatRequest| {
+            r.messages.iter().any(|msg| matches!(msg, ChatMessage::Assistant {reasoning: Some(r), ..} if r == "check the fixture"))
+        };
+        assert_eq!(has_reasoning(&reqs[1]), !strip);
+        assert!(!has_reasoning(&reqs[2]));
+    }
+}
+
 fn harness_profile_edit(
     dir: &std::path::Path,
     scripts: Vec<Script>,
@@ -7465,6 +7503,38 @@ async fn a_harness_verify_that_needs_approval_without_a_frontend_is_skipped() {
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
     assert_eq!(custom_kinds(&harness.session, "verify-result"), 0);
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_reserved_looking_human_steer_resets_reasoning_replay() {
+    for tag in ["[totality]", "[localharness]"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let Script::Events(mut steps) = call_script("r", "read", json!({"path":"a.txt"})) else {
+            unreachable!()
+        };
+        steps.insert(0, StreamEvent::ReasoningDelta("first task plan".into()));
+        let harness = harness_profile_edit(
+            dir.path(),
+            vec![Script::Events(steps), text_script("done")],
+            &["read"],
+            |p| p.strip_reasoning = Some(false),
+        );
+        harness.core.steer(format!("{tag} change direction"));
+        assert_eq!(run(&harness, "read a.txt").await.0.status, TurnStatus::Done);
+        let reqs = harness.provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].messages.iter().any(
+            |m| matches!(m, ChatMessage::User {content,..} if content.contains("change direction"))
+        ));
+        assert!(!reqs[1].messages.iter().any(|m| matches!(
+            m,
+            ChatMessage::Assistant {
+                reasoning: Some(_),
+                ..
+            }
+        )));
+    }
 }
 
 #[tokio::test]
