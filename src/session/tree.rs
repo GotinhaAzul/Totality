@@ -160,7 +160,12 @@ impl SessionTree {
             && let Some(start) = path[..pos].iter().position(|e| e.id == keep)
             && !path[start..pos].iter().any(|e| e.is_compaction())
         {
-            context.extend_from_slice(&path[start..pos]);
+            context.extend(
+                path[start..pos]
+                    .iter()
+                    .copied()
+                    .filter(|e| e.replay_in_compacted_tail()),
+            );
         }
         context.extend_from_slice(&path[pos + 1..]);
         context

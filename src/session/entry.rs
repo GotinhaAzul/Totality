@@ -45,6 +45,15 @@ impl Entry {
         matches!(&self.kind, EntryKind::Assistant(a) if a.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
     }
 
+    /// Keep interrupted output in the ledger, but never copy a stopped,
+    /// call-free repetition into a post-compaction model prompt.
+    pub(crate) fn replay_in_compacted_tail(&self) -> bool {
+        !self.assistant().is_some_and(|a| {
+            a.stop_reason.as_deref() == Some("repetition")
+                && a.tool_calls.as_deref().is_none_or(|calls| calls.is_empty())
+        })
+    }
+
     pub fn assistant(&self) -> Option<&AssistantData> {
         match &self.kind {
             EntryKind::Assistant(a) => Some(a),

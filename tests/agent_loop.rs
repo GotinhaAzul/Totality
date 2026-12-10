@@ -1401,51 +1401,36 @@ fn recovery_compactions(session: &SessionHandle) -> Vec<CompactionData> {
 }
 
 #[tokio::test]
-async fn keep_work_going_compacts_both_a_loop_and_an_output_cut_in_the_same_turn() {
+async fn keep_work_going_keeps_reads_but_not_the_loop_and_does_not_compact_a_length_stop() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "read receipt").unwrap();
     let repeat = "the loop has no useful progress. ".repeat(100);
     let harness = harness_config(
         dir.path(),
         vec![
+            call_script("c1", "read", json!({"path":"fixture.txt"})),
             finish_script(&[&repeat], "stop"),
-            finish_script(&["partial reply to drop"], "length"),
+            finish_script(&["partial reply to keep"], "length"),
             bare_text_script("Task complete."),
         ],
-        keep_work_config(&[]),
+        keep_work_config(&["read"]),
     );
     let task = "Verify the weekly totals and report the result.";
-    let (outcome, events) = run(&harness, task).await;
-    assert_eq!(outcome.status, TurnStatus::Done);
-    assert_eq!(last_assistant(&harness.session), "Task complete.");
+    let (outcome, _) = run(&harness, task).await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
     let compactions = recovery_compactions(&harness.session);
-    assert_eq!(compactions.len(), 2);
-    for entry in compactions {
-        assert!(entry.keep_from.is_none());
-        assert!(entry.summary.contains(task));
-    }
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, AgentEvent::Compacted { .. }))
-            .count(),
-        2
-    );
+    assert_eq!(compactions.len(), 1);
+    assert!(compactions[0].keep_from.is_some());
     let requests = harness.provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    for request in requests.iter().skip(1) {
+    assert_eq!(requests.len(), 4);
+    for request in &requests[2..] {
         assert!(request.messages.iter().any(|msg| matches!(msg,
-            ChatMessage::System { content } if content.contains(task)
-        )));
-        assert!(request.messages.iter().any(|msg| matches!(msg,
-            ChatMessage::User { content, .. } if content.contains("Continue the user's original task")
-        )));
-        assert!(
-            !request
-                .messages
-                .iter()
-                .any(|msg| matches!(msg, ChatMessage::Assistant { .. }))
-        );
+            ChatMessage::Tool {content,..} if content.contains("read receipt"))));
+        assert!(!request.messages.iter().any(|msg| matches!(msg,
+            ChatMessage::Assistant {content:Some(text),..} if text.contains("the loop has no useful progress"))));
     }
+    assert!(requests[3].messages.iter().any(|msg| matches!(msg,
+        ChatMessage::Assistant {content:Some(text),..} if text.contains("partial reply to keep"))));
 }
 
 #[tokio::test]
@@ -1503,7 +1488,7 @@ async fn keep_work_going_is_bounded_when_the_model_keeps_repeating() {
 async fn output_limit_cut_tool_call_is_nudged_and_the_turn_continues() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
-    let harness = harness(
+    let harness = harness_config(
         dir.path(),
         vec![
             Script::Events(vec![
@@ -1520,10 +1505,11 @@ async fn output_limit_cut_tool_call_is_nudged_and_the_turn_continues() {
             call_script("call_2", "read", json!({"path": "a.rs"})),
             text_script("Done."),
         ],
-        &["read", "write"],
+        keep_work_config(&["read", "write"]),
     );
     let (outcome, events) = run(&harness, "write big.rs").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert!(recovery_compactions(&harness.session).is_empty());
     assert!(!dir.path().join("big.rs").exists());
     assert_eq!(
         harness.provider.requests.lock().unwrap().len(),
