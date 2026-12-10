@@ -215,8 +215,8 @@ pub(crate) struct Located {
 /// Local models cannot reproduce text they never saw (`read` strips `\r`),
 /// and often paste `read`'s line-number gutter or drop trailing spaces. Each
 /// fallback runs only when the exact text is absent, and the trailing-space
-/// fallback only when exactly one whole-line window fits. Indentation is never
-/// normalized: it is meaningful in Python, YAML, and Makefiles.
+/// fallback only when exactly one whole-line window fits. An indentation
+/// repair may change one common prefix, never relative nesting.
 pub(crate) fn locate(content: &str, needle: &str, replacement: &str) -> Option<Located> {
     let found = |needle: &str| !needle.is_empty() && content.contains(needle);
     if found(needle) {
@@ -253,7 +253,9 @@ pub(crate) fn locate(content: &str, needle: &str, replacement: &str) -> Option<L
             });
         }
     }
-    let window = unique_trailing_space_window(content, needle)?;
+    let Some(window) = unique_trailing_space_window(content, needle) else {
+        return unique_indent_window(content, needle, replacement);
+    };
     Some(Located {
         needle: window,
         replacement: if crlf {
@@ -291,6 +293,78 @@ fn strip_gutter(text: &str) -> Option<String> {
         prefixed += 1;
     }
     (prefixed > 0).then(|| out.join("\n"))
+}
+
+/// Replace just the common whitespace prefix for a unique multiline block.
+fn unique_indent_window(content: &str, old: &str, new: &str) -> Option<Located> {
+    fn indent(s: &str) -> &str {
+        &s[..s.len() - s.trim_start_matches([' ', '\t']).len()]
+    }
+    fn common<'a>(lines: &[&'a str]) -> Option<&'a str> {
+        let mut nonblank = lines.iter().filter(|s| !s.trim().is_empty());
+        let mut prefix = indent(nonblank.next()?);
+        for line in nonblank {
+            let keep = prefix
+                .bytes()
+                .zip(indent(line).bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            prefix = &prefix[..keep];
+        }
+        Some(prefix)
+    }
+    let wanted: Vec<_> = old.lines().collect();
+    if wanted.iter().filter(|s| !s.trim().is_empty()).count() < 2 {
+        return None;
+    }
+    let old_indent = common(&wanted)?;
+    let raw: Vec<_> = content.split_inclusive('\n').collect();
+    let mut hit = None;
+    for window in raw.windows(wanted.len()) {
+        let actual: Vec<_> = window
+            .iter()
+            .map(|s| s.trim_end_matches(['\n', '\r']))
+            .collect();
+        let Some(file_indent) = common(&actual) else {
+            continue;
+        };
+        if old_indent == file_indent
+            || !wanted.iter().zip(&actual).all(|(a, b)| {
+                (a.trim().is_empty() && b.trim().is_empty())
+                    || a.strip_prefix(old_indent) == b.strip_prefix(file_indent)
+            })
+        {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        let mut exact = window.concat();
+        if !old.ends_with('\n') {
+            exact.truncate(exact.trim_end_matches(['\n', '\r']).len());
+        }
+        if content.match_indices(&exact).count() != 1 {
+            return None;
+        }
+        let normalized = new.replace("\r\n", "\n");
+        let mut replacement = String::new();
+        for line in normalized.split_inclusive('\n') {
+            let text = line.trim_end_matches('\n');
+            if !text.trim().is_empty() {
+                replacement.push_str(file_indent);
+                replacement.push_str(text.strip_prefix(old_indent)?);
+            }
+            if line.ends_with('\n') {
+                replacement.push_str(if exact.contains("\r\n") { "\r\n" } else { "\n" });
+            }
+        }
+        hit = Some(Located {
+            needle: exact,
+            replacement,
+            how: Some("matched a unique block with a uniform indentation offset"),
+        });
+    }
+    hit
 }
 
 /// The single run of whole file lines equal to `needle`'s lines once trailing

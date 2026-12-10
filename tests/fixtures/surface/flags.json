@@ -1,262 +1,262 @@
 [
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
     "name": "read",
-    "opt_in": false,
     "pack": "Core",
-    "preview_tail": false,
     "read_only": true,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
     "name": "write",
-    "opt_in": false,
     "pack": "Core",
-    "preview_tail": false,
     "read_only": false,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
     "name": "edit",
-    "opt_in": false,
     "pack": "Core",
-    "preview_tail": false,
     "read_only": false,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
     "name": "patch",
-    "opt_in": false,
     "pack": "Core",
-    "preview_tail": false,
     "read_only": false,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
     "name": "undo",
-    "opt_in": false,
     "pack": "Core",
-    "preview_tail": false,
     "read_only": false,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": true,
     "name": "bash",
-    "opt_in": false,
     "pack": "Core",
+    "read_only": false,
+    "result_cap": null,
     "preview_tail": true,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "grep",
     "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "glob",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "todo",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "skill",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": 24000
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "verify",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": true,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "recall",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "thread",
-    "opt_in": false,
-    "pack": "Core",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
     "evidence_enabled": true,
-    "name": "bg",
-    "opt_in": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "grep",
     "pack": "Core",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "glob",
+    "pack": "Core",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "todo",
+    "pack": "Core",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "skill",
+    "pack": "Core",
+    "read_only": true,
+    "result_cap": 24000,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "verify",
+    "pack": "Core",
+    "read_only": false,
+    "result_cap": null,
     "preview_tail": true,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "repo_map",
     "opt_in": false,
-    "pack": "Coding",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   },
   {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "lsp",
-    "opt_in": false,
-    "pack": "Coding",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "review",
-    "opt_in": false,
-    "pack": "Coding",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "git",
-    "opt_in": false,
-    "pack": "Coding",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "pr",
-    "opt_in": false,
-    "pack": "Coding",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "surface",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "evidence",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "detect",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "attack_path",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "finding",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": false,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "iocs",
-    "opt_in": false,
-    "pack": "Security",
-    "preview_tail": false,
-    "read_only": true,
-    "result_cap": null
-  },
-  {
-    "evidence_command": "probe",
-    "evidence_enabled": false,
-    "name": "fetch",
-    "opt_in": true,
+    "name": "recall",
     "pack": "Core",
-    "preview_tail": false,
     "read_only": true,
-    "result_cap": null
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "thread",
+    "pack": "Core",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "bg",
+    "pack": "Core",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": true,
+    "opt_in": false,
+    "evidence_enabled": true,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "repo_map",
+    "pack": "Coding",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "lsp",
+    "pack": "Coding",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "review",
+    "pack": "Coding",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "git",
+    "pack": "Coding",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "pr",
+    "pack": "Coding",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "surface",
+    "pack": "Security",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "evidence",
+    "pack": "Security",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "detect",
+    "pack": "Security",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "attack_path",
+    "pack": "Security",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "finding",
+    "pack": "Security",
+    "read_only": false,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "iocs",
+    "pack": "Security",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": false,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
+  },
+  {
+    "name": "fetch",
+    "pack": "Core",
+    "read_only": true,
+    "result_cap": null,
+    "preview_tail": false,
+    "opt_in": true,
+    "evidence_enabled": false,
+    "evidence_command": "probe"
   }
 ]

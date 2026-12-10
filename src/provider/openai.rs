@@ -32,6 +32,8 @@ pub struct OpenAiCompatProvider {
     api_key: String,
     model: String,
     timeouts: Timeouts,
+    /// Last measured microseconds per uncached prompt token; no prompt data is retained.
+    prefill_us: std::sync::atomic::AtomicU64,
 }
 
 impl OpenAiCompatProvider {
@@ -45,6 +47,7 @@ impl OpenAiCompatProvider {
             urls: endpoint_urls(&config.endpoint),
             api_key: config.api_key.clone(),
             model: model.into(),
+            prefill_us: std::sync::atomic::AtomicU64::new(0),
             timeouts: Timeouts {
                 total: config.total_timeout(),
                 first_token: config.first_token_timeout(),
@@ -127,6 +130,47 @@ impl OpenAiCompatProvider {
         Ok(Some(elapsed))
     }
 
+    fn observe_prefill(&self, usage: &Usage) {
+        let uncached = usage
+            .prompt_tokens
+            .saturating_sub(usage.cached_tokens.unwrap_or(0));
+        if uncached >= 32
+            && let Some(ms) = usage.prompt_ms.filter(|ms| *ms > 0)
+        {
+            self.prefill_us.store(
+                (u64::from(ms) * 1000 / u64::from(uncached)).max(1),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn first_token_budget(&self, estimated_cold_tokens: u64) -> Duration {
+        let micros = self.prefill_us.load(std::sync::atomic::Ordering::Relaxed);
+        // A previous cache hit is no promise about this request. Assume a
+        // cold prompt, with a 25% timing cushion; never exceed total timeout.
+        let predicted = Duration::from_micros(
+            estimated_cold_tokens
+                .saturating_mul(micros)
+                .saturating_mul(5)
+                / 4,
+        );
+        self.timeouts
+            .first_token
+            .max(predicted)
+            .min(self.timeouts.total)
+    }
+
+    fn first_token_error(&self, tokens: u64, timeout: Duration) -> ProviderError {
+        let mut err = ProviderError::new(
+            ErrorClass::Connection,
+            format!(
+                "no first token within {} s; the model may still be loading. Check the endpoint or raise model.first_token_timeout_secs.",
+                timeout.as_secs()
+            ),
+        );
+        err.no_retry = tokens >= 4096 || timeout >= self.timeouts.total;
+        err
+    }
     async fn run_attempt(
         &self,
         req: &ChatRequest,
@@ -144,7 +188,30 @@ impl OpenAiCompatProvider {
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let response = match request.send().await {
+        let estimated_cold_tokens = (req
+            .messages
+            .iter()
+            .map(ChatMessage::char_len)
+            .sum::<usize>()
+            + super::tools_json(&req.tools).len())
+        .div_ceil(3) as u64;
+        let first_budget = self.first_token_budget(estimated_cold_tokens);
+        let start = Instant::now();
+        let total_deadline = start + self.timeouts.total;
+        let first_deadline = next_idle(start, first_budget, total_deadline);
+        let sent = tokio::select! {
+            _ = cancel.cancelled() => return Attempt::Failed(ProviderError::new(ErrorClass::Cancelled, "generation cancelled")),
+            result = tokio::time::timeout_at(first_deadline, request.send()) => result,
+        };
+        let response = match sent {
+            Err(_) => {
+                return Attempt::Failed(
+                    self.first_token_error(estimated_cold_tokens, first_budget),
+                );
+            }
+            Ok(result) => result,
+        };
+        let response = match response {
             Ok(response) => response,
             Err(err) => {
                 let msg = if err.is_connect() {
@@ -200,7 +267,9 @@ impl OpenAiCompatProvider {
                     )));
                     return Attempt::Finished;
                 }
-                result = tokio::time::timeout(self.timeouts.total, response.text()) => result,
+                // A JSON gateway has already returned headers but does not
+                // emit token frames: its whole answer has the total deadline.
+                result = tokio::time::timeout_at(total_deadline, response.text()) => result,
             };
             return match text {
                 Ok(Ok(text)) => match self.handle_full_body(&text, req, tx, yielded) {
@@ -213,23 +282,20 @@ impl OpenAiCompatProvider {
                         "reading the response failed: {err}. Retry; if it persists check the engine."
                     )),
                 )),
-                Err(_) => Attempt::Failed(ProviderError::new(
-                    ErrorClass::Connection,
-                    format!(
-                        "request exceeded {} s; raise model.request_timeout_secs or reduce context.",
-                        self.timeouts.total.as_secs()
-                    ),
-                )),
+                Err(_) => {
+                    let mut err = ProviderError::new(ErrorClass::Connection, format!(
+                        "request exceeded {} s while receiving a non-streaming completion; check the endpoint or raise model.request_timeout_secs.", self.timeouts.total.as_secs()));
+                    err.no_retry = true;
+                    Attempt::Failed(err)
+                }
             };
         }
 
         let mut parser = SseParser::new();
         let mut tool_index = ToolCallIndexer::default();
         let mut stream = response.bytes_stream();
-        let total_deadline = Instant::now() + self.timeouts.total;
-        let mut idle_until = next_idle(Instant::now(), self.timeouts.first_token, total_deadline);
+        let mut idle_until = first_deadline;
         let mut finish_sent = false;
-        let mut saw_event = false;
 
         loop {
             let chunk = tokio::select! {
@@ -254,15 +320,7 @@ impl OpenAiCompatProvider {
                             err.no_retry = true;
                             return Attempt::Failed(err);
                         }
-                        Err(_) if !saw_event => {
-                            return Attempt::Failed(ProviderError::new(
-                                ErrorClass::Connection,
-                                format!(
-                                    "no first token within {} s; the model may still be loading. Retry, or raise model.first_token_timeout_secs.",
-                                    self.timeouts.first_token.as_secs()
-                                ),
-                            ));
-                        }
+                        Err(_) if !*yielded => return Attempt::Failed(self.first_token_error(estimated_cold_tokens, first_budget)),
                         Err(_) => {
                             return Attempt::Failed(ProviderError::new(
                                 ErrorClass::Connection,
@@ -284,11 +342,7 @@ impl OpenAiCompatProvider {
                 }
             };
 
-            idle_until = next_idle(Instant::now(), self.timeouts.idle, total_deadline);
             let frames = parser.push(&chunk);
-            if !frames.is_empty() {
-                saw_event = true;
-            }
             for frame in frames {
                 match frame {
                     SseFrame::Done => {
@@ -306,6 +360,9 @@ impl OpenAiCompatProvider {
             }
             if finish_sent {
                 break;
+            }
+            if *yielded {
+                idle_until = next_idle(Instant::now(), self.timeouts.idle, total_deadline);
             }
         }
 
@@ -351,6 +408,7 @@ impl OpenAiCompatProvider {
         let truncated = chunk.truncated;
         let context_shift = chunk.context_shift;
         if let Some(usage) = usage_from(chunk.usage, chunk.timings, truncated, context_shift) {
+            self.observe_prefill(&usage);
             let _ = tx.send(Ok(StreamEvent::Usage(usage)));
         }
 
@@ -461,6 +519,7 @@ impl OpenAiCompatProvider {
         if let Some(usage) =
             usage_from(body.usage, body.timings, body.truncated, body.context_shift)
         {
+            self.observe_prefill(&usage);
             let _ = tx.send(Ok(StreamEvent::Usage(usage)));
         }
         Ok(())
@@ -527,7 +586,11 @@ impl Provider for OpenAiCompatProvider {
                     return;
                 }
                 Attempt::Failed(mut err) => {
-                    if err.class == ErrorClass::Connection && !yielded && connection_retries == 0 {
+                    if err.class == ErrorClass::Connection
+                        && !err.no_retry
+                        && !yielded
+                        && connection_retries == 0
+                    {
                         connection_retries += 1;
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         continue;

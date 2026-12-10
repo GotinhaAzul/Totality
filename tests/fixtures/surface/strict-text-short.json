@@ -1,105 +1,105 @@
 {
   "specs": [
     {
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
       "name": "read",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
+          "path": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer"
+          },
           "end": {
             "type": "integer"
           },
           "limit": {
             "type": "integer"
-          },
-          "path": {
-            "type": "string"
-          },
-          "paths": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "start": {
-            "type": "integer"
-          },
-          "symbol": {
-            "type": "string"
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "name": "grep",
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "case_sensitive": {
-            "type": "boolean"
+          "pattern": {
+            "type": "string"
           },
-          "context": {
-            "type": "integer"
+          "path": {
+            "type": "string"
           },
           "glob": {
             "type": "string"
           },
+          "context": {
+            "type": "integer"
+          },
           "max_matches": {
             "type": "integer"
           },
-          "path": {
-            "type": "string"
-          },
-          "pattern": {
-            "type": "string"
+          "case_sensitive": {
+            "type": "boolean"
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "name": "glob",
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "path": {
+          "pattern": {
             "type": "string"
           },
-          "pattern": {
+          "path": {
             "type": "string"
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Replace exact text in an existing file (read it first).",
       "name": "edit",
+      "description": "Replace exact text in an existing file (read it first).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "new": {
+          "path": {
             "type": "string"
-          },
-          "occurrence": {
-            "minimum": 1,
-            "type": "integer"
           },
           "old": {
             "type": "string"
           },
-          "path": {
+          "new": {
             "type": "string"
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 1
           },
           "replace_all": {
             "type": "boolean"
@@ -110,65 +110,65 @@
           "old",
           "new"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "name": "bash",
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "command": {
             "type": "string"
           },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600
+          },
           "cwd": {
             "type": "string"
-          },
-          "timeout": {
-            "maximum": 600,
-            "minimum": 1,
-            "type": "integer"
           }
         },
         "required": [
           "command"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Plan and track tasks.",
       "name": "todo",
+      "description": "Plan and track tasks.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "plan",
               "start",
               "done",
               "list"
-            ],
-            "type": "string"
+            ]
           },
-          "note": {
-            "type": "string"
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "task": {
             "type": "string"
           },
-          "tasks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "note": {
+            "type": "string"
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     }
   ]

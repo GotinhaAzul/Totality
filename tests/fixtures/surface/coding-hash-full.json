@@ -1,99 +1,99 @@
 {
   "specs": [
     {
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files at once). PNG, JPEG, and WebP images are shown to models with vision input.",
       "name": "read",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files at once). PNG, JPEG, and WebP images are shown to models with vision input.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "end": {
-            "description": "Last line to return, inclusive (up to 800 lines after start).",
-            "type": "integer"
-          },
-          "limit": {
-            "description": "Lines to return when end is absent (default 150, max 800).",
-            "type": "integer"
-          },
           "path": {
-            "description": "File to read, relative to the working directory.",
-            "type": "string"
+            "type": "string",
+            "description": "File to read, relative to the working directory."
           },
           "paths": {
-            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"].",
+            "type": "array",
             "items": {
               "type": "string"
             },
-            "type": "array"
-          },
-          "start": {
-            "description": "First line to return, 1-based.",
-            "type": "integer"
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"]."
           },
           "symbol": {
-            "description": "Instead of a range: a declaration name (fn, class, Type::method) whose whole extent to return.",
-            "type": "string"
+            "type": "string",
+            "description": "Instead of a range: a declaration name (fn, class, Type::method) whose whole extent to return."
+          },
+          "start": {
+            "type": "integer",
+            "description": "First line to return, 1-based."
+          },
+          "end": {
+            "type": "integer",
+            "description": "Last line to return, inclusive (up to 800 lines after start)."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Lines to return when end is absent (default 150, max 800)."
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Create or replace a file atomically. Replacing an existing file requires a full read of it, unless overwrite is true.",
       "name": "write",
+      "description": "Create or replace a file atomically. Replacing an existing file requires a full read of it, unless overwrite is true.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "allow_empty": {
-            "description": "Permit emptying an existing non-empty file. Not needed to create an empty file or to rewrite one that is already empty.",
-            "type": "boolean"
+          "path": {
+            "type": "string",
+            "description": "File to write, relative to the working directory."
           },
           "content": {
-            "description": "Full file content. May be empty when creating a file, such as __init__.py or .gitkeep.",
-            "type": "string"
+            "type": "string",
+            "description": "Full file content. May be empty when creating a file, such as __init__.py or .gitkeep."
+          },
+          "allow_empty": {
+            "type": "boolean",
+            "description": "Permit emptying an existing non-empty file. Not needed to create an empty file or to rewrite one that is already empty."
           },
           "overwrite": {
-            "description": "Replace a partially-read file anyway; the file must still be unchanged since the last read. Use only when the read intentionally covered part of the file.",
-            "type": "boolean"
-          },
-          "path": {
-            "description": "File to write, relative to the working directory.",
-            "type": "string"
+            "type": "boolean",
+            "description": "Replace a partially-read file anyway; the file must still be unchanged since the last read. Use only when the read intentionally covered part of the file."
           }
         },
         "required": [
           "path",
           "content"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Replace exact text in an existing file (read it first). `old` must match once unless replace_all or occurrence says which match.",
       "name": "edit",
+      "description": "Replace exact text in an existing file (read it first). `old` must match once unless replace_all or occurrence says which match.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "new": {
-            "description": "Replacement text; empty deletes the match.",
-            "type": "string"
-          },
-          "occurrence": {
-            "description": "Replace only the nth match, 1-based. Cannot be combined with replace_all.",
-            "minimum": 1,
-            "type": "integer"
+          "path": {
+            "type": "string",
+            "description": "File to edit, relative to the working directory."
           },
           "old": {
-            "description": "Exact text to replace; must appear verbatim.",
-            "type": "string"
+            "type": "string",
+            "description": "Exact text to replace; must appear verbatim."
           },
-          "path": {
-            "description": "File to edit, relative to the working directory.",
-            "type": "string"
+          "new": {
+            "type": "string",
+            "description": "Replacement text; empty deletes the match."
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Replace only the nth match, 1-based. Cannot be combined with replace_all."
           },
           "replace_all": {
-            "description": "Replace every occurrence of `old` (default false).",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Replace every occurrence of `old` (default false)."
           }
         },
         "required": [
@@ -101,60 +101,69 @@
           "old",
           "new"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead.",
       "name": "patch",
+      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operations instead.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
+          "path": {
+            "type": "string",
+            "description": "File to patch. In hash edit mode use PATH#SNAPSHOT from read."
+          },
           "anchor": {
-            "description": "Text mode: exact text to find; must appear verbatim.",
-            "type": "string"
+            "type": "string",
+            "description": "Text mode: exact text to find; must appear verbatim."
+          },
+          "replacement": {
+            "type": "string",
+            "description": "Text mode: text that replaces the anchor; empty deletes it."
           },
           "occurrence": {
-            "description": "Text mode: which match to replace, 1-based (default 1).",
-            "type": "integer"
+            "type": "integer",
+            "description": "Text mode: which match to replace, 1-based (default 1)."
           },
           "ops": {
+            "type": "array",
             "description": "Hash mode: operations against the snapshot and line hashes from read.",
             "items": {
-              "additionalProperties": false,
+              "type": "object",
               "properties": {
-                "count": {
-                  "description": "Lines in the block (default 1).",
-                  "type": "integer"
-                },
-                "hash": {
-                  "description": "8-hex line hash from read.",
-                  "type": "string"
-                },
-                "line": {
-                  "description": "1-based line anchor.",
-                  "type": "integer"
-                },
                 "op": {
+                  "type": "string",
                   "enum": [
                     "PUT",
                     "CUT",
                     "REM",
                     "MV"
-                  ],
-                  "type": "string"
+                  ]
+                },
+                "line": {
+                  "type": "integer",
+                  "description": "1-based line anchor."
+                },
+                "hash": {
+                  "type": "string",
+                  "description": "8-hex line hash from read."
+                },
+                "count": {
+                  "type": "integer",
+                  "description": "Lines in the block (default 1)."
                 },
                 "text": {
-                  "description": "PUT: replacement lines; empty deletes.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "PUT: replacement lines; empty deletes."
                 },
                 "to": {
-                  "description": "MV: move the block after this 1-based line.",
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "MV: move the block after this 1-based line."
                 },
                 "to_hash": {
-                  "description": "MV: 8-hex hash of the destination line.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "MV: 8-hex hash of the destination line."
                 }
               },
               "required": [
@@ -162,399 +171,391 @@
                 "line",
                 "hash"
               ],
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "path": {
-            "description": "File to patch. In hash edit mode use PATH#SNAPSHOT from read.",
-            "type": "string"
-          },
-          "replacement": {
-            "description": "Text mode: text that replaces the anchor; empty deletes it.",
-            "type": "string"
+              "additionalProperties": false
+            }
           }
         },
         "required": [
           "path"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to step further back.",
       "name": "undo",
+      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to step further back.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "path": {
-            "description": "File whose last harness change to revert.",
-            "type": "string"
+            "type": "string",
+            "description": "File whose last harness change to revert."
           }
         },
         "required": [
           "path"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "name": "bash",
+      "description": "Run a non-interactive shell command with a timeout (default 120s, max 600s).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "command": {
-            "description": "Shell command run with bash -c",
-            "type": "string"
-          },
-          "cwd": {
-            "description": "Working directory, relative to the session cwd",
-            "type": "string"
+            "type": "string",
+            "description": "Shell command run with bash -c"
           },
           "timeout": {
-            "description": "Seconds (default 120). Use bg for servers and watchers.",
-            "maximum": 600,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 600,
+            "description": "Seconds (default 120). Use bg for servers and watchers."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory, relative to the session cwd"
           }
         },
         "required": [
           "command"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "name": "grep",
+      "description": "Regex search with optional context and glob filter; gitignore-aware.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "case_sensitive": {
-            "description": "Match case exactly (default false).",
-            "type": "boolean"
+          "pattern": {
+            "type": "string",
+            "description": "Rust regex to search for."
           },
-          "context": {
-            "description": "Lines of context before and after each match (0-5).",
-            "type": "integer"
+          "path": {
+            "type": "string",
+            "description": "File or directory to search (default: working directory)."
           },
           "glob": {
-            "description": "Only search files matching this glob, e.g. \"**/*.rs\".",
-            "type": "string"
+            "type": "string",
+            "description": "Only search files matching this glob, e.g. \"**/*.rs\"."
+          },
+          "context": {
+            "type": "integer",
+            "description": "Lines of context before and after each match (0-5)."
           },
           "max_matches": {
-            "description": "Stop after this many matches (default 200).",
-            "type": "integer"
+            "type": "integer",
+            "description": "Stop after this many matches (default 200)."
           },
-          "path": {
-            "description": "File or directory to search (default: working directory).",
-            "type": "string"
-          },
-          "pattern": {
-            "description": "Rust regex to search for.",
-            "type": "string"
+          "case_sensitive": {
+            "type": "boolean",
+            "description": "Match case exactly (default false)."
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "name": "glob",
+      "description": "Find files by glob pattern, gitignore-aware, capped at 200 paths.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "path": {
-            "description": "Directory to search (default: working directory).",
-            "type": "string"
-          },
           "pattern": {
-            "description": "Glob to match, e.g. \"**/*.rs\".",
-            "type": "string"
+            "type": "string",
+            "description": "Glob to match, e.g. \"**/*.rs\"."
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory to search (default: working directory)."
           }
         },
         "required": [
           "pattern"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Plan and track tasks.",
       "name": "todo",
+      "description": "Plan and track tasks.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
-            "description": "plan replaces the list and starts task 1; start/done take task; list shows state.",
+            "type": "string",
             "enum": [
               "plan",
               "start",
               "done",
               "list"
             ],
-            "type": "string"
-          },
-          "note": {
-            "description": "done: what was finished and how it was checked.",
-            "type": "string"
-          },
-          "task": {
-            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task.",
-            "type": "string"
+            "description": "plan replaces the list and starts task 1; start/done take task; list shows state."
           },
           "tasks": {
-            "description": "plan: ordered task titles.",
+            "type": "array",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "description": "plan: ordered task titles."
+          },
+          "task": {
+            "type": "string",
+            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."
+          },
+          "note": {
+            "type": "string",
+            "description": "done: what was finished and how it was checked."
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt). No arguments lists skills; {\"name\"} loads one; {\"name\",\"reference\"} loads one of its reference documents.",
       "name": "skill",
+      "description": "Load a skill's instructions when the task matches it (see Skills in the system prompt). No arguments lists skills; {\"name\"} loads one; {\"name\",\"reference\"} loads one of its reference documents.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "name": {
-            "description": "Skill to load, e.g. security-blue. Omit to list skills.",
-            "type": "string"
+            "type": "string",
+            "description": "Skill to load, e.g. security-blue. Omit to list skills."
           },
           "reference": {
-            "description": "Optional reference document of that skill, e.g. references/hardening.md.",
-            "type": "string"
+            "type": "string",
+            "description": "Optional reference document of that skill, e.g. references/hardening.md."
           }
         },
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Run configured verification steps, or one test file/test with path or test.",
       "name": "verify",
+      "description": "Run configured verification steps, or one test file/test with path or test.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "path": {
-            "description": "Run the detected runner for this test file instead of the configured steps.",
-            "type": "string"
-          },
           "step": {
-            "description": "Run only this configured step (e.g. \"test\"); omit to run all.",
-            "type": "string"
+            "type": "string",
+            "description": "Run only this configured step (e.g. \"test\"); omit to run all."
+          },
+          "path": {
+            "type": "string",
+            "description": "Run the detected runner for this test file instead of the configured steps."
           },
           "test": {
-            "description": "Test name filter for a targeted run.",
-            "type": "string"
+            "type": "string",
+            "description": "Test name filter for a targeted run."
           },
           "timeout": {
-            "description": "Targeted run: seconds, default and maximum 600.",
-            "maximum": 600,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 600,
+            "description": "Targeted run: seconds, default and maximum 600."
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Read an archived tool-output range.",
       "name": "recall",
+      "description": "Read an archived tool-output range.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "artifact": {
-            "description": "Artifact id named in a truncated result, e.g. \"out-3\".",
-            "type": "string"
-          },
-          "end": {
-            "description": "Last line, inclusive (default 120).",
-            "type": "integer"
+            "type": "string",
+            "description": "Artifact id named in a truncated result, e.g. \"out-3\"."
           },
           "start": {
-            "description": "First line, 1-based (default 1).",
-            "type": "integer"
+            "type": "integer",
+            "description": "First line, 1-based (default 1)."
+          },
+          "end": {
+            "type": "integer",
+            "description": "Last line, inclusive (default 120)."
           }
         },
         "required": [
           "artifact"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Split, note, close, or inspect the active thread.",
       "name": "thread",
+      "description": "Split, note, close, or inspect the active thread.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
-            "description": "split starts a fresh thread and compacts context; note records a fact; close ends the thread.",
+            "type": "string",
             "enum": [
               "split",
               "note",
               "close",
               "status"
             ],
-            "type": "string"
-          },
-          "note": {
-            "description": "note: fact to keep; close: one-line outcome.",
-            "type": "string"
-          },
-          "objective": {
-            "description": "split: goal and first open step for the new thread.",
-            "type": "string"
+            "description": "split starts a fresh thread and compacts context; note records a fact; close ends the thread."
           },
           "title": {
-            "description": "split: short name for the new thread.",
-            "type": "string"
+            "type": "string",
+            "description": "split: short name for the new thread."
+          },
+          "objective": {
+            "type": "string",
+            "description": "split: goal and first open step for the new thread."
+          },
+          "note": {
+            "type": "string",
+            "description": "note: fact to keep; close: one-line outcome."
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
       "name": "bg",
+      "description": "Start and supervise background processes: start, status, logs, stop (max 4 live).",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "start",
               "status",
               "logs",
               "stop"
-            ],
-            "type": "string"
+            ]
           },
           "command": {
-            "description": "start: shell command to run in the background.",
-            "type": "string"
+            "type": "string",
+            "description": "start: shell command to run in the background."
           },
           "id": {
-            "description": "logs/stop: process id from start, e.g. bg-1; status lists all when omitted.",
-            "type": "string"
+            "type": "string",
+            "description": "logs/stop: process id from start, e.g. bg-1; status lists all when omitted."
           },
           "lines": {
-            "description": "logs: trailing lines to show.",
-            "maximum": 200,
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "maximum": 200,
+            "description": "logs: trailing lines to show."
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first. The system prompt carries only a short index; call this for the full view and narrow with a path.",
       "name": "repo_map",
+      "description": "Compact repository map: files, symbols, and line numbers, README and entry points first. The system prompt carries only a short index; call this for the full view and narrow with a path.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "budget": {
-            "description": "Character budget.",
-            "maximum": 8000,
-            "minimum": 600,
-            "type": "integer"
-          },
           "path": {
-            "description": "Optional file or directory to map.",
-            "type": "string"
+            "type": "string",
+            "description": "Optional file or directory to map."
+          },
+          "budget": {
+            "type": "integer",
+            "minimum": 600,
+            "maximum": 8000,
+            "description": "Character budget."
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Language-server outline, definitions, references, diagnostics, hover.",
       "name": "lsp",
+      "description": "Language-server outline, definitions, references, diagnostics, hover.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "outline",
               "definition",
               "references",
               "diagnostics",
               "hover"
-            ],
-            "type": "string"
-          },
-          "column": {
-            "description": "1-based column.",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "line": {
-            "description": "1-based line.",
-            "minimum": 1,
-            "type": "integer"
+            ]
           },
           "path": {
-            "description": "Source file to query.",
-            "type": "string"
+            "type": "string",
+            "description": "Source file to query."
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based line."
+          },
+          "column": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based column."
           },
           "symbol": {
-            "description": "Find the position by symbol name instead of line.",
-            "type": "string"
+            "type": "string",
+            "description": "Find the position by symbol name instead of line."
           }
         },
         "required": [
           "action",
           "path"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Review working-tree changes and risks.",
       "name": "review",
+      "description": "Review working-tree changes and risks.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "lines": {
-            "description": "Diff lines to show, default and maximum 400.",
-            "maximum": 400,
-            "minimum": 1,
-            "type": "integer"
-          },
           "staged": {
-            "description": "Review the index instead of the working tree.",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Review the index instead of the working tree."
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 400,
+            "description": "Diff lines to show, default and maximum 400."
           }
         },
         "required": [],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch, worktree, undo, rewrite_history (remove paths from every branch and tag, with backup and verification). Read status/diff/log/blame with bash.",
       "name": "git",
+      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch, worktree, undo, rewrite_history (remove paths from every branch and tag, with backup and verification). Read status/diff/log/blame with bash.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "stage",
               "unstage",
@@ -564,27 +565,25 @@
               "worktree",
               "undo",
               "rewrite_history"
-            ],
-            "type": "string"
+            ]
           },
-          "base": {
-            "description": "start point (default HEAD).",
-            "type": "string"
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "stage/unstage: workspace files. rewrite_history: files or directories to remove from all history."
           },
-          "branch": {
-            "description": "worktree add: branch (created if missing).",
-            "type": "string"
+          "path": {
+            "type": "string",
+            "description": "worktree add: directory."
           },
           "message": {
-            "description": "commit: subject, blank line, body saying why.",
-            "type": "string"
-          },
-          "name": {
-            "description": "branch name.",
-            "type": "string"
+            "type": "string",
+            "description": "commit: subject, blank line, body saying why."
           },
           "op": {
-            "description": "branch: create|switch|list; worktree: add|remove|list.",
+            "type": "string",
             "enum": [
               "create",
               "switch",
@@ -592,79 +591,80 @@
               "add",
               "remove"
             ],
-            "type": "string"
+            "description": "branch: create|switch|list; worktree: add|remove|list."
           },
-          "path": {
-            "description": "worktree add: directory.",
-            "type": "string"
+          "name": {
+            "type": "string",
+            "description": "branch name."
           },
-          "paths": {
-            "description": "stage/unstage: workspace files. rewrite_history: files or directories to remove from all history.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "branch": {
+            "type": "string",
+            "description": "worktree add: branch (created if missing)."
+          },
+          "base": {
+            "type": "string",
+            "description": "start point (default HEAD)."
           },
           "stash": {
-            "description": "switch: stash changes first.",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "switch: stash changes first."
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     },
     {
-      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), checks (fail/pending/pass), review (read-only), comment (user approves). Never merges.",
       "name": "pr",
+      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), checks (fail/pending/pass), review (read-only), comment (user approves). Never merges.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "action": {
+            "type": "string",
             "enum": [
               "draft",
               "checks",
               "review",
               "comment"
-            ],
-            "type": "string"
-          },
-          "base": {
-            "description": "draft: base (default branch).",
-            "type": "string"
-          },
-          "body": {
-            "description": "comment: text.",
-            "type": "string"
-          },
-          "issue": {
-            "description": "draft: issue number or URL.",
-            "type": "string"
-          },
-          "number": {
-            "description": "PR number (default: this branch).",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "override_verify": {
-            "description": "draft: reason to skip verify.",
-            "type": "string"
-          },
-          "summary": {
-            "description": "draft: what and why, risks.",
-            "type": "string"
+            ]
           },
           "title": {
-            "description": "draft: title.",
-            "type": "string"
+            "type": "string",
+            "description": "draft: title."
+          },
+          "summary": {
+            "type": "string",
+            "description": "draft: what and why, risks."
+          },
+          "issue": {
+            "type": "string",
+            "description": "draft: issue number or URL."
+          },
+          "base": {
+            "type": "string",
+            "description": "draft: base (default branch)."
+          },
+          "override_verify": {
+            "type": "string",
+            "description": "draft: reason to skip verify."
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "PR number (default: this branch)."
+          },
+          "body": {
+            "type": "string",
+            "description": "comment: text."
           }
         },
         "required": [
           "action"
         ],
-        "type": "object"
+        "additionalProperties": false
       }
     }
   ]

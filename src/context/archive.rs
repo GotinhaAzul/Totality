@@ -252,6 +252,14 @@ fn head_tail_preview(content: &str, id: &str, bytes: usize, preview_chars: usize
     out
 }
 
+/// Tiny Unicode-safe hint for an otherwise archived batch result. Bound both
+/// lines and characters independently of the size of the full artifact.
+pub(crate) fn archived_batch_preview(text: &str, id: &str, bytes: usize) -> String {
+    let prefix: String = text.chars().take(120).collect();
+    let head = prefix.lines().take(3).collect::<Vec<_>>().join("\n");
+    format!("{head}\n(batch cap; full result archived as {id} · {bytes} bytes · recall {id} 1-120)")
+}
+
 /// Apply the per-result cap and then enforce a combined batch cap. Results
 /// beyond the batch cap are archived whole so no output is lost.
 pub fn cap_batch(store: &ArtifactStore, results: &mut [CappedContent]) {
