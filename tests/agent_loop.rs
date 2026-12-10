@@ -1960,6 +1960,121 @@ async fn two_cold_model_calls_raise_a_cache_alarm() {
 }
 
 #[tokio::test]
+async fn compacted_batch_read_receipts_warn_when_an_older_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(dir.path().join(name), "initial\n").unwrap();
+    }
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script("r", "read", json!({"paths":["a.txt","b.txt"]})),
+            text_script("read both"),
+        ],
+        &["read"],
+    );
+    assert_eq!(
+        run(&harness, "read both files").await.0.status,
+        TurnStatus::Done
+    );
+    let mut session = harness.session.lock().unwrap();
+    for i in 0..9 {
+        let id = format!("extra-{i}");
+        session
+            .append(EntryKind::Assistant(totality::session::AssistantData {
+                tool_calls: Some(vec![totality::session::ToolCall {
+                    id: id.clone(),
+                    name: "todo".into(),
+                    arguments: json!({}),
+                }]),
+                ..Default::default()
+            }))
+            .unwrap();
+        session
+            .append(EntryKind::ToolResult(totality::session::ToolResultData {
+                call_id: id,
+                content: "ok".into(),
+                is_error: false,
+                details: None,
+                artifact: None,
+            }))
+            .unwrap();
+    }
+    let summary = totality::context::compact::build_summary(&session, None, 4000);
+    for name in ["a.txt", "b.txt"] {
+        assert!(
+            summary
+                .sources
+                .iter()
+                .any(|s| s.tool == "read" && s.path.as_deref() == Some(name) && s.sha256.is_some()),
+            "{:?}",
+            summary.sources
+        );
+    }
+    session
+        .append(EntryKind::Compaction(CompactionData {
+            summary: summary.summary,
+            tokens_before: 1000,
+            reason: "test".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: summary.sources,
+        }))
+        .unwrap();
+    assert!(totality::context::compact::recheck_sources(&session, dir.path()).is_none());
+    std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
+    std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+    let evidence = totality::context::compact::recheck_sources(&session, dir.path()).unwrap();
+    let note = evidence.payload["text"].as_str().unwrap();
+    assert!(
+        note.contains("a.txt changed") && note.contains("b.txt is gone"),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn next_task_compaction_keeps_current_read_ranges_and_no_prior_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "a\nb\nc\n").unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            text_script("previous answer"),
+            call_script("r", "read", json!({"path":"notes.txt", "start":2, "end":3})),
+            text_script("Lines two and three are the examples."),
+        ],
+        &["read"],
+    );
+    run(&harness, "fix the login bug").await;
+    harness
+        .session
+        .lock()
+        .unwrap()
+        .append(EntryKind::Custom(
+            totality::session::CustomData::new("todo-state").with(
+                "tasks",
+                json!([{"content":"obsolete login todo","status":"pending"}]),
+            ),
+        ))
+        .unwrap();
+    run(&harness, "now update the docs").await;
+    let session = harness.session.lock().unwrap();
+    let summary = totality::context::compact::build_summary(&session, None, 4000).summary;
+    assert!(
+        summary.contains("objective: now update the docs"),
+        "{summary}"
+    );
+    assert!(!summary.contains("obsolete login todo"), "{summary}");
+    assert!(summary.contains("notes.txt:2-3"), "{summary}");
+    assert!(
+        summary.contains(
+            "prior assistant observation (unverified): Lines two and three are the examples."
+        ),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
 async fn compaction_logs_a_cache_boundary_and_reuses_the_base_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = harness(dir.path(), vec![text_script("after compaction")], &["read"]);
