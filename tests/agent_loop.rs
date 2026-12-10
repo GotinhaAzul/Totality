@@ -63,14 +63,6 @@ enum Script {
     /// Stream some events, then fail (a connection that drops mid-reply).
     EventsThenError(Vec<StreamEvent>, ProviderError),
     Error(ProviderError),
-    /// Emit a deterministic loop when the resolved temperature is hot, and a
-    /// clean answer otherwise. Used to show a sampler preset preventing the
-    /// loop that the global sampling reproduces.
-    SamplerLoop {
-        hot: String,
-        reps: usize,
-        clean: String,
-    },
 }
 
 struct ScriptedProvider {
@@ -120,7 +112,6 @@ impl Provider for ScriptedProvider {
             )));
             return;
         }
-        let temperature = req.samplers.temperature;
         self.requests.lock().unwrap().push(req);
         let script = self.scripts.lock().unwrap().pop_front();
         match script {
@@ -143,15 +134,6 @@ impl Provider for ScriptedProvider {
                     let _ = tx.send(Ok(event));
                 }
                 let _ = tx.send(Err(err));
-            }
-            Some(Script::SamplerLoop { hot, reps, clean }) => {
-                let text = if temperature.unwrap_or(1.0) > 0.5 {
-                    hot.repeat(reps)
-                } else {
-                    clean
-                };
-                let _ = tx.send(Ok(StreamEvent::Delta(text)));
-                let _ = tx.send(Ok(StreamEvent::Finish("stop".into())));
             }
             None => {
                 let _ = tx.send(Err(ProviderError::new(
@@ -1331,57 +1313,50 @@ async fn structured_output_lets_recovered_text_calls_execute() {
 }
 
 #[tokio::test]
-async fn a_sampler_preset_prevents_the_loop_the_global_sampling_reproduces() {
-    // Deterministic fixture: with a hot request the scripted endpoint emits
-    // the same 16-byte phrase 80 times (1,280 bytes, above the repetition
-    // guard's 600-byte floor); with a cool request it emits a 5-byte answer.
-    // Global sampling: temperature 0.9 -> 4 calls, 1,280 bytes each, guard
-    // cuts every reply. qwen-coding: temperature 0.2 -> 1 call, 5 bytes.
-    let phrase = "loop loop loop.\n";
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut hot_config = base_config();
-    hot_config.model.model = "qwen3-coder-30b".into();
-    hot_config.model.temperature = 0.9;
-    let hot = harness_config(
-        dir.path(),
-        (0..4)
-            .map(|_| Script::SamplerLoop {
-                hot: phrase.into(),
-                reps: 80,
-                clean: "Done".into(),
-            })
-            .collect(),
-        hot_config,
-    );
-    let (hot_outcome, hot_events) = run(&hot, "go").await;
-    assert_eq!(hot_outcome.status, TurnStatus::Stalled);
-    assert_eq!(hot.provider.requests.lock().unwrap().len(), 4);
-    assert!(hot_events.iter().any(|event| matches!(
-        event,
-        AgentEvent::Guard { code, .. } if code == "repetition"
-    )));
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut cool_config = base_config();
-    cool_config.model.model = "qwen3-coder-30b".into();
-    cool_config.model.temperature = 0.9;
-    cool_config.model_profile_override = Some("qwen-coding".into());
-    let cool = harness_config(
-        dir.path(),
-        vec![Script::SamplerLoop {
-            hot: phrase.into(),
-            reps: 80,
-            clean: "Done".into(),
-        }],
-        cool_config,
-    );
-    let (cool_outcome, _) = run(&cool, "go").await;
-    assert_eq!(cool_outcome.status, TurnStatus::Done);
-    let requests = cool.provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].samplers.temperature, Some(0.2));
-    assert_eq!(requests[0].samplers.min_p, Some(0.05));
+async fn qwen_presets_reach_provider_without_penalizing_verbatim_edits() {
+    for (model, temperature, top_p) in [
+        ("qwen3-coder-30b", 0.7, 0.8),
+        ("qwen3.5-35b-a3b", 0.6, 0.95),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old line one\nold line two\n").unwrap();
+        let mut config = base_config();
+        config.model_profile_override = Some("auto".into());
+        config.model.model = model.into();
+        config.profiles.get_mut("test").unwrap().tools = vec!["read".into(), "edit".into()];
+        let harness = harness_config(
+            dir.path(),
+            vec![
+                call_script("r", "read", json!({"path":"a.txt"})),
+                call_script(
+                    "e",
+                    "edit",
+                    json!({"path":"a.txt","old":"old line one\nold line two","new":"new line"}),
+                ),
+                text_script("Done"),
+            ],
+            config,
+        );
+        assert_eq!(
+            run(&harness, "Edit the file").await.0.status,
+            TurnStatus::Done
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "new line\n"
+        );
+        for request in harness.provider.requests.lock().unwrap().iter() {
+            let s = &request.samplers;
+            assert_eq!(
+                (s.temperature, s.top_p, s.top_k, s.min_p),
+                (Some(temperature), Some(top_p), Some(20), Some(0.0))
+            );
+            assert_eq!(
+                (s.dry_multiplier, s.repeat_penalty, s.seed),
+                (None, None, None)
+            );
+        }
+    }
 }
 
 #[tokio::test]

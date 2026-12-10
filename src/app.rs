@@ -2018,7 +2018,7 @@ mod tests {
         assert_eq!(profile.parallel_tool_calls, Some(false));
         assert_eq!(
             profile.temperature,
-            Some(0.2),
+            Some(0.7),
             "the qwen sampler preset is kept"
         );
         assert!(

@@ -171,6 +171,7 @@ impl Engine {
         match field {
             F::Temperature => Some("temperature"),
             F::TopP => Some("top_p"),
+            F::TopK if matches!(self, LlamaCpp | Vllm | Sglang) => Some("top_k"),
             F::MinP if !matches!(self, Ollama | Mlx | Generic) => Some("min_p"),
             F::RepeatPenalty if matches!(self, Vllm | Sglang | TabbyApi) => {
                 Some("repetition_penalty")
