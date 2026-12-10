@@ -1235,9 +1235,14 @@ async fn mistral_models_receive_nine_character_call_ids() {
 
 #[tokio::test]
 async fn slow_prefill_learns_from_usage_and_large_unchanged_timeouts_are_not_retryable() {
-    async fn slow_or_train(body: String) -> Response {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn slow_or_train(
+        AxumState(posts): AxumState<Arc<AtomicUsize>>,
+        body: String,
+    ) -> Response {
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         if value["messages"][0]["content"].as_str().unwrap_or("").len() > 12000 {
+            posts.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
         }
         Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
@@ -1248,7 +1253,10 @@ async fn slow_prefill_learns_from_usage_and_large_unchanged_timeouts_are_not_ret
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let app = Router::new().route("/v1/chat/completions", post(slow_or_train));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(slow_or_train))
+        .with_state(posts.clone());
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1266,6 +1274,11 @@ async fn slow_prefill_learns_from_usage_and_large_unchanged_timeouts_are_not_ret
     large.messages = vec![ChatMessage::user("a ".repeat(7000))];
     let first = collect_stream(&p, large.clone(), CancellationToken::new()).await;
     assert!(first.iter().any(|e| matches!(e, Err(error) if !error.is_transient() && error.message.contains("first token"))), "{first:?}");
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "a timed-out large prompt must not be resent"
+    );
     let training = collect_stream(&p, request(), CancellationToken::new()).await;
     assert!(
         training
@@ -1279,5 +1292,42 @@ async fn slow_prefill_learns_from_usage_and_large_unchanged_timeouts_are_not_ret
             .iter()
             .any(|e| matches!(e, Ok(StreamEvent::Delta(t)) if t == "ok")),
         "{retry:?}"
+    );
+}
+
+#[tokio::test]
+async fn buffered_json_can_finish_after_the_streaming_first_token_deadline() {
+    async fn completion() -> Response {
+        let data = stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+            Ok::<_, Infallible>(Bytes::from_static(br#"{"choices":[{"message":{"role":"assistant","content":"buffered ok"},"finish_reason":"stop"}]}"#))
+        });
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(data))
+            .unwrap()
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(completion));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let p = OpenAiCompatProvider::new(
+        &ModelConfig {
+            endpoint: format!("http://{host}/v1"),
+            first_token_timeout_secs: 1,
+            request_timeout_secs: 5,
+            ..Default::default()
+        },
+        "test",
+    )
+    .unwrap();
+    let events = collect_stream(&p, request(), CancellationToken::new()).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,Ok(StreamEvent::Delta(t)) if t=="buffered ok")),
+        "{events:?}"
     );
 }

@@ -267,7 +267,9 @@ impl OpenAiCompatProvider {
                     )));
                     return Attempt::Finished;
                 }
-                result = tokio::time::timeout_at(first_deadline, response.text()) => result,
+                // A JSON gateway has already returned headers but does not
+                // emit token frames: its whole answer has the total deadline.
+                result = tokio::time::timeout_at(total_deadline, response.text()) => result,
             };
             return match text {
                 Ok(Ok(text)) => match self.handle_full_body(&text, req, tx, yielded) {
@@ -280,7 +282,12 @@ impl OpenAiCompatProvider {
                         "reading the response failed: {err}. Retry; if it persists check the engine."
                     )),
                 )),
-                Err(_) => Attempt::Failed(self.first_token_error(estimated_cold_tokens, first_budget)),
+                Err(_) => {
+                    let mut err = ProviderError::new(ErrorClass::Connection, format!(
+                        "request exceeded {} s while receiving a non-streaming completion; check the endpoint or raise model.request_timeout_secs.", self.timeouts.total.as_secs()));
+                    err.no_retry = true;
+                    Attempt::Failed(err)
+                }
             };
         }
 
@@ -579,7 +586,11 @@ impl Provider for OpenAiCompatProvider {
                     return;
                 }
                 Attempt::Failed(mut err) => {
-                    if err.class == ErrorClass::Connection && !yielded && connection_retries == 0 {
+                    if err.class == ErrorClass::Connection
+                        && !err.no_retry
+                        && !yielded
+                        && connection_retries == 0
+                    {
                         connection_retries += 1;
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         continue;
