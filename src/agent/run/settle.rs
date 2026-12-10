@@ -127,7 +127,16 @@ impl super::turn::TurnState<'_> {
                 core.config.budgets.result_cap_chars,
                 core.config.budgets.batch_cap_chars,
             );
-        let outcome = auto_settle(core, tx, self.cancel, &mut self.progress, checks, caps).await;
+        let outcome = auto_settle(
+            core,
+            tx,
+            self.cancel,
+            &mut self.progress,
+            checks,
+            caps,
+            &facts.review_paths,
+        )
+        .await;
         if self.cancel.is_cancelled() {
             append_error(&core.session, "cancelled", "settle checks cancelled", true);
             return Some(Step::Done(TurnOutcome::ok(TurnStatus::Cancelled)));
@@ -213,6 +222,7 @@ async fn auto_settle(
     progress: &mut RunProgress,
     checks: gates::AutoChecks,
     caps: context::ResultCaps,
+    review_paths: &[String],
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut clean: Vec<&str> = Vec::new();
@@ -220,7 +230,7 @@ async fn auto_settle(
     if checks.verify {
         progress.verify_attempts += 1;
         let SettleCheck { result, executed } =
-            run_settle_check(core, tx, cancel, "verify", caps).await?;
+            run_settle_check(core, tx, cancel, "verify", caps, None).await?;
         let passed = !result.is_error
             && result
                 .details
@@ -246,7 +256,8 @@ async fn auto_settle(
     }
     if checks.review && !failed {
         progress.review_nudged = true;
-        let SettleCheck { result, .. } = run_settle_check(core, tx, cancel, "review", caps).await?;
+        let SettleCheck { result, .. } =
+            run_settle_check(core, tx, cancel, "review", caps, Some(review_paths)).await?;
         let findings = result
             .details
             .as_ref()
@@ -297,6 +308,7 @@ async fn run_settle_check(
     cancel: &CancellationToken,
     name: &str,
     caps: context::ResultCaps,
+    review_paths: Option<&[String]>,
 ) -> Option<SettleCheck> {
     let tool = core
         .surface
@@ -349,7 +361,8 @@ async fn run_settle_check(
         result = denied;
     }
     if !result.is_error {
-        let ctx = core.tool_context_with(cancel.clone());
+        let mut ctx = core.tool_context_with(cancel.clone());
+        ctx.policy.review_paths = review_paths.map(<[String]>::to_vec);
         result = tokio::select! {
             _ = cancel.cancelled() => return None,
             result = tool.call(&ctx, args.clone()) => result,

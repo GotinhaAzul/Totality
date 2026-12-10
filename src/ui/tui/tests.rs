@@ -1048,7 +1048,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     assert_eq!(app.header.model, "beta");
     assert_eq!(
         app.core().expect("core").model.model_profile.min_p,
-        Some(0.05),
+        Some(0.0),
         "qwen-coding is applied to the switched session"
     );
     assert_eq!(

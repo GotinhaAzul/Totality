@@ -254,6 +254,46 @@ async fn run_turn_inner(
         let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
     }
 
+    // Recover interrupted batches before appending this turn's user message.
+    // Record a real error result; a write/command with no receipt is not safe
+    // to re-execute. Structural corruption remains a hard pre-request error.
+    {
+        let mut session = core.session.lock().expect("session lock");
+        let missing = match crate::context::interrupted_calls(&session) {
+            Ok(missing) => missing,
+            Err(error) => {
+                let _ = tx.send(AgentEvent::Error {
+                    code: error.code().into(),
+                    message: error.message.clone(),
+                    recoverable: false,
+                });
+                return TurnOutcome::error(error.code(), error.message.clone());
+            }
+        };
+        for (id, name, _) in missing {
+            let content = format!(
+                "[cancelled] no result was recorded for {name}; the step was interrupted. Check its effects before retrying."
+            );
+            if let Err(error) = session.append(crate::session::EntryKind::ToolResult(
+                crate::session::ToolResultData {
+                    call_id: id,
+                    content: content.clone(),
+                    is_error: true,
+                    details: Some(serde_json::json!({"code": "cancelled"})),
+                    artifact: None,
+                },
+            )) {
+                let _ = tx.send(AgentEvent::Error {
+                    code: "session_write".into(),
+                    message: error.to_string(),
+                    recoverable: false,
+                });
+                return TurnOutcome::error("session_write", error.to_string());
+            }
+            let _ = tx.send(AgentEvent::Notice(content));
+        }
+    }
+
     if let Err(err) = append_user_with(&core.session, &user_text, mentions.attachments) {
         let message = format!("cannot append user message: {err}");
         let _ = tx.send(AgentEvent::Error {

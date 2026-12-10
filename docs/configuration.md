@@ -338,18 +338,24 @@ global `[model]` value when set:
 
 ```toml
 [model_profile.qwen-coding]
-match = ["qwen3-coder", "qwen3.5-coder", "qwen2.5-coder", "qwen3"]
-temperature = 0.2
-top_p = 0.95
-min_p = 0.05
-repeat_penalty = 1.05
-dry_multiplier = 0.8
-dry_base = 1.75
-xtc_probability = 0.0
-seed = 0
+match = ["qwen3-coder", "qwen3.5-coder", "qwen2.5-coder"]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+min_p = 0.0
 ```
 
-Bundled presets are `qwen-coding`, `gemma-chat`, and `glm-agent`. With
+For the Qwen3 family, `qwen-thinking` uses temperature 0.6 and top-p 0.95
+for coding with thinking; `qwen-coding` is the non-thinking sampler.
+Neither presets DRY, repeat penalties, or a fixed seed. These profiles change
+sampling, not the server's thinking mode; pin the matching preset when
+switching modes on the same checkpoint. Top-k is sent only on supported
+engines. See the [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-8B)
+and [Qwen3.5 coding guidance](https://huggingface.co/Qwen/Qwen3.5-35B-A3B).
+The [Coder model card](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
+also suggests a repetition penalty; Totality leaves that opt-in for exact edits.
+
+Bundled presets are `qwen-coding`, `qwen-thinking`, `gemma-chat`, and `glm-agent`. With
 `model_profile = "auto"` (the default), selecting a matching model from
 `/model` applies its preset; `/model <name> <preset>` pins one explicitly, and
 `--model-profile qwen-coding` or a profile's `model_profile = "qwen-coding"`
