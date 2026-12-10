@@ -118,6 +118,9 @@ pub fn recent_tail_start(session: &Session, max_chars: usize) -> Option<String> 
     let mut used = 0usize;
     let mut start = None;
     for (index, entry) in body.iter().enumerate().rev() {
+        if !entry.replay_in_compacted_tail() {
+            continue;
+        }
         used += entry_char_len(entry);
         if used > max_chars {
             break;

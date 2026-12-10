@@ -29,6 +29,7 @@ use crate::agent::limits::{BudgetCheck, RunProgress, StopReason};
 /// Recovery compactions get their own small per-turn allowance, independent
 /// of (and without resetting) the normal tool permissions and limits.
 const MAX_KEEP_WORK_RECOVERIES: u8 = 2;
+pub(super) const REPETITION_CAUSE: &str = "the model began repeating itself";
 
 #[derive(Clone, Copy)]
 pub(super) enum CompactionTrigger {
@@ -306,7 +307,8 @@ impl<'a> TurnState<'a> {
             findings,
             reason,
             &self.budget,
-            trigger.is_none(),
+            trigger.is_none()
+                || matches!(trigger, Some(CompactionTrigger::Resume(REPETITION_CAUSE))),
         );
         if let Ok(compacted) = &result {
             // A tail-less compaction starts the context path at the new

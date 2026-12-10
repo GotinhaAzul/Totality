@@ -202,7 +202,21 @@ pub fn assemble(
                         }
                     }
                 }
-                messages.push(ChatMessage::User { content, images });
+                if entry.provenance.as_deref() == Some(crate::provenance::CONTINUATION)
+                    && let Some(ChatMessage::User {
+                        content: previous,
+                        images: attached,
+                    }) = messages.last_mut()
+                {
+                    // A removed repetition may leave a real user turn at the
+                    // tail. Add the nudge to it; strict templates reject
+                    // consecutive user roles. Both ledger entries stay intact.
+                    previous.push_str("\n\n");
+                    previous.push_str(&content);
+                    attached.extend(images);
+                } else {
+                    messages.push(ChatMessage::User { content, images });
+                }
             }
             EntryKind::Assistant(assistant) => {
                 push_assistant(
