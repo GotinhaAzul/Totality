@@ -7732,7 +7732,7 @@ fn message_text(message: &ChatMessage) -> String {
 }
 
 #[tokio::test]
-async fn every_request_ends_with_the_state_block_and_keeps_the_head() {
+async fn changed_state_appends_at_the_new_tail_without_rewriting_the_old_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
@@ -7760,10 +7760,58 @@ async fn every_request_ends_with_the_state_block_and_keeps_the_head() {
         message_text(&requests[0].messages[0]),
         message_text(&requests[1].messages[0])
     );
+    for (old, next) in requests[0].messages.iter().zip(&requests[1].messages) {
+        assert_eq!(
+            (old.role(), message_text(old)),
+            (next.role(), message_text(next))
+        );
+    }
     // The second request sees the plan the first call recorded.
     let last = message_text(requests[1].messages.last().unwrap());
     assert!(
         last.contains("todos open: look around (in progress); report"),
         "{last}"
     );
+}
+
+#[tokio::test]
+async fn a_post_compaction_read_keeps_the_previous_request_byte_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.txt"), "sample").unwrap();
+    let harness = harness(
+        dir.path(),
+        vec![
+            call_script("r", "read", json!({"path":"sample.txt"})),
+            text_script("done"),
+        ],
+        &["read"],
+    );
+    harness
+        .session
+        .lock()
+        .unwrap()
+        .append(EntryKind::Compaction(CompactionData {
+            summary: "compacted".into(),
+            tokens_before: 1000,
+            reason: "manual".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: vec![],
+        }))
+        .unwrap();
+    assert_eq!(
+        run(&harness, "read sample").await.0.status,
+        TurnStatus::Done
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (old, next) in requests[0].messages.iter().zip(&requests[1].messages) {
+        assert_eq!(
+            (old.role(), message_text(old)),
+            (next.role(), message_text(next))
+        );
+    }
+    assert_eq!(custom_kinds(&harness.session, "prompt-state"), 1);
+    assert!(message_text(requests[0].messages.last().unwrap()).contains("[totality] state"));
+    assert!(!message_text(requests[1].messages.last().unwrap()).contains("[totality] state"));
 }

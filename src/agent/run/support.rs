@@ -461,7 +461,7 @@ pub(super) fn assemble_context(
         }
         Err(_) => context::LiveState::default(),
     };
-    let session = core.session.lock().expect("session lock");
+    let mut session = core.session.lock().expect("session lock");
     let mut assembled = context::assemble(&core.system_prompt, &session, None, budget);
     account_tools(tool_specs_cost, &mut assembled);
     let wanted = match core.config.prompt.state_block {
@@ -480,7 +480,39 @@ pub(super) fn assemble_context(
             budget.percent(assembled.estimated_tokens),
             &live,
         );
-        context::attach_state(&mut assembled, &state, budget);
+        // A snapshot belongs to the original user/tool turn. Only add one
+        // when its rendered content changes (and the anchor survives).
+        let path = session.context_path();
+        let last = path.iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Custom(c) if c.kind == "prompt-state" => Some(c),
+            _ => None,
+        });
+        let unchanged = last.is_some_and(|c| {
+            c.payload["text"].as_str() == Some(state.as_str())
+                && c.payload["anchor"]
+                    .as_str()
+                    .is_some_and(|id| path.iter().any(|entry| entry.id == id))
+        });
+        let anchor = path
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::User(_) | EntryKind::ToolResult(_)))
+            .map(|entry| entry.id.clone());
+        if !unchanged
+            && let Some(anchor) = anchor
+            && matches!(
+                assembled.messages.last(),
+                Some(ChatMessage::User { .. } | ChatMessage::Tool { .. })
+            )
+        {
+            let marker = CustomData::new("prompt-state")
+                .with("anchor", anchor)
+                .with("text", state.as_str());
+            if let Err(error) = session.append(EntryKind::Custom(marker)) {
+                tracing::warn!(%error, "could not retain prompt-state anchor");
+            }
+            context::attach_state(&mut assembled, &state, budget);
+        }
     }
     assembled
 }
