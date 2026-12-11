@@ -174,7 +174,11 @@ pub fn build_summary_keeping(
     let current = &branch[task_start..];
     let thread = thread_info(session, current);
     let summarized_task = summarized.get(task_start..).unwrap_or_default();
-    let (reads, read_sources) = recent_reads(session, summarized_task);
+    // Hash a cited file once per summary, even when multiple ranges and
+    // action receipts point to it. Never carry these values to the next
+    // assembly: edits between turns must still invalidate the source.
+    let mut digests = SummaryDigests::default();
+    let (reads, read_sources) = recent_reads(session, summarized_task, &mut digests);
     let observation = summarized_task
         .iter()
         .rev()
@@ -185,7 +189,7 @@ pub fn build_summary_keeping(
         .map(|text| one_line(text.trim(), 280));
     let changed = changed_files(&branch);
     let verify = verify_status(&branch);
-    let (actions, mut sources) = last_actions(session, summarized);
+    let (actions, mut sources) = last_actions(session, summarized, &mut digests);
     // The latest instruction, unless the kept range already shows it.
     let instruction = latest
         .filter(|&index| kept_at.is_none_or(|kept| index < kept))
@@ -588,7 +592,11 @@ fn brief_excerpt(text: &str, limit: usize) -> String {
 
 /// Completed reads from this task, using the lines actually returned, not
 /// the requested limits. Never copy file contents into the system summary.
-fn recent_reads(session: &Session, entries: &[&Entry]) -> (Vec<String>, Vec<CompactionSource>) {
+fn recent_reads(
+    session: &Session,
+    entries: &[&Entry],
+    digests: &mut SummaryDigests,
+) -> (Vec<String>, Vec<CompactionSource>) {
     let mut reads = Vec::new();
     let mut sources = Vec::new();
     let cwd = session.header().map(|h| std::path::PathBuf::from(&h.cwd));
@@ -645,7 +653,7 @@ fn recent_reads(session: &Session, entries: &[&Entry]) -> (Vec<String>, Vec<Comp
                             call_id: result.call_id.clone(),
                             tool: "read".into(),
                             path: Some(path.to_owned()),
-                            sha256: file_digest(&cwd.join(path)),
+                            sha256: digests.get(cwd.join(path)),
                         });
                     }
                 }
@@ -660,7 +668,11 @@ fn recent_reads(session: &Session, entries: &[&Entry]) -> (Vec<String>, Vec<Comp
 
 /// The latest tool actions, newest first, each ending with the entry it
 /// came from, and the source record behind each line.
-fn last_actions(session: &Session, branch: &[&Entry]) -> (Vec<String>, Vec<CompactionSource>) {
+fn last_actions(
+    session: &Session,
+    branch: &[&Entry],
+    digests: &mut SummaryDigests,
+) -> (Vec<String>, Vec<CompactionSource>) {
     let mut actions = Vec::new();
     let mut sources = Vec::new();
     let cwd = session
@@ -711,9 +723,7 @@ fn last_actions(session: &Session, branch: &[&Entry]) -> (Vec<String>, Vec<Compa
             .and_then(|v| v.as_str())
             .filter(|path| !path.trim().is_empty())
             .map(str::to_string);
-        let sha256 = path
-            .as_deref()
-            .and_then(|path| file_digest(&cwd.join(path)));
+        let sha256 = path.as_deref().and_then(|path| digests.get(cwd.join(path)));
         sources.push(CompactionSource {
             entry: entry.id.clone(),
             call_id: result.call_id.clone(),
@@ -723,6 +733,18 @@ fn last_actions(session: &Session, branch: &[&Entry]) -> (Vec<String>, Vec<Compa
         });
     }
     (actions, sources)
+}
+
+#[derive(Default)]
+struct SummaryDigests(std::collections::HashMap<std::path::PathBuf, Option<String>>);
+
+impl SummaryDigests {
+    fn get(&mut self, path: std::path::PathBuf) -> Option<String> {
+        self.0
+            .entry(path)
+            .or_insert_with_key(|path| file_digest(path))
+            .clone()
+    }
 }
 
 /// SHA-256 of a file's bytes; `None` when it cannot be read.
@@ -903,6 +925,19 @@ mod tests {
                 artifact: None,
             }))
             .unwrap();
+    }
+
+    #[test]
+    fn duplicate_citations_share_one_snapshot_but_the_next_summary_rechecks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.txt");
+        std::fs::write(&path, "old").unwrap();
+        let mut digests = SummaryDigests::default();
+        let old = digests.get(path.clone()).unwrap();
+        std::fs::write(&path, "new").unwrap();
+        assert_eq!(digests.get(path.clone()).unwrap(), old);
+        assert_eq!(digests.0.len(), 1);
+        assert_ne!(SummaryDigests::default().get(path).unwrap(), old);
     }
 
     #[test]
