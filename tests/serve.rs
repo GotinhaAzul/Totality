@@ -37,6 +37,7 @@ enum Script {
     Text(String),
     Tool { name: String, args: Value },
     Slow,
+    ManyFrames,
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +80,17 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
             ],
             false,
         ),
+        Script::ManyFrames => {
+            let mut frames: Vec<String> = (0u32..520)
+                .map(|index| {
+                    // Distinct text per SSE frame, not a repeated model phrase.
+                    let word = format!("{:06x} ", index.wrapping_mul(0x91cb5) & 0xffffff);
+                    sse(json!({"choices":[{"delta":{"content":word}}]}))
+                })
+                .collect();
+            frames.push("data: [DONE]\n\n".to_string());
+            (frames, false)
+        }
         Script::Slow => {
             let mut frames: Vec<String> = (0..400)
                 .map(|index| {
@@ -641,6 +653,45 @@ async fn a_script_creates_a_session_streams_a_turn_and_cancels_it() {
 }
 
 #[tokio::test]
+async fn expired_event_cursor_returns_410_and_reports_the_replay_boundary() {
+    let (endpoint, _) = spawn_endpoint(vec![Script::ManyFrames; 9]).await;
+    let env = env();
+    let mut server = Server::start(&env, &endpoint, &["--no-session"], &[]).await;
+    let id = server.create(json!({})).await;
+    for _ in 0..9 {
+        let frames = server.turn(&id, "send unique chunks").await;
+        assert_eq!(done_status(&frames), "Done");
+    }
+
+    let path = format!("/v1/sessions/{id}/events");
+    let (status, body) = server.get(&format!("{path}?after=0")).await;
+    assert_eq!(status, 410, "{body}");
+    let error = &body["error"];
+    assert_eq!(error["code"], "event_cursor_expired");
+    assert_eq!(error["after"], 0);
+    let oldest = error["oldest_event"].as_u64().unwrap();
+    assert!(oldest > 1, "{body}");
+    assert_eq!(error["last_event"].as_u64().unwrap() - oldest + 1, 4096);
+
+    // Last-Event-ID behaves the same way as the query parameter.
+    let response = server
+        .http
+        .get(server.url(&path))
+        .bearer_auth(&server.token)
+        .header("Last-Event-ID", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_eq!(response.json::<Value>().await.unwrap(), body);
+
+    // The exact boundary is not expired: last seen N means request N + 1.
+    let first = server.events(&id, oldest - 1).await.next().await.unwrap();
+    assert_eq!(first.id, Some(oldest));
+    server.terminate().await;
+}
+
+#[tokio::test]
 async fn the_token_file_is_private_on_every_platform() {
     let (endpoint, _fake) = spawn_endpoint(vec![Script::Text("ok".into())]).await;
     let env = env();
@@ -1100,7 +1151,7 @@ async fn harness_gates_still_deny_over_http() {
     let preview = finished[0].data["preview"].as_str().unwrap();
     assert!(preview.contains("DENIED"), "{preview}");
     assert!(preview.contains("allow rule"), "{preview}");
-    assert!(preview.contains("accept-edits"), "{preview}");
+    assert!(!preview.contains("accept-edits"), "{preview}");
     assert!(!env.root.join("marker.txt").exists());
 
     // `yolo` cannot be selected unless the operator allowed it.

@@ -146,7 +146,7 @@ impl TurnFacts {
     pub fn needs_plan(&self) -> bool {
         self.multi_step()
             && !self.todo_plan_present
-            && !(self.last_verify_passed == Some(true) && !self.unverified_mutations)
+            && (self.last_verify_passed != Some(true) || self.unverified_mutations)
     }
 }
 
@@ -178,11 +178,37 @@ pub fn analyze_turn_since(
         ..TurnFacts::default()
     };
 
+    // A previous turn may have been interrupted between writing and
+    // verifying. Recover the obligation without importing its plan or files.
+    if verify_configured {
+        for entry in branch[..turn_start].iter().rev() {
+            let EntryKind::Custom(custom) = &entry.kind else {
+                continue;
+            };
+            if custom.kind == "verify-result" && Session::counts_as_project_verify(&custom.payload)
+            {
+                break;
+            }
+            if custom.kind == "fs-change"
+                && custom
+                    .payload
+                    .get("verify_required")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                facts.unverified_mutations = true;
+                break;
+            }
+        }
+    }
+
     for entry in turn {
         match &entry.kind {
             EntryKind::Custom(custom) => match custom.kind.as_str() {
                 "fs-change" => {
                     facts.mutations += 1;
+                    facts.unverified_mutations = true;
+                    facts.review_called = false;
                     // A pre-command snapshot from `bash` is recovery
                     // bookkeeping; it does not make the run a multi-file edit
                     // that needs a plan.
@@ -225,6 +251,7 @@ pub fn analyze_turn_since(
                 "verify-result" => {
                     facts.verify_called = true;
                     if crate::session::Session::counts_as_project_verify(&custom.payload) {
+                        facts.unverified_mutations = false;
                         facts.last_verify_passed =
                             custom.payload.get("passed").and_then(|v| v.as_bool());
                     }
@@ -237,42 +264,12 @@ pub fn analyze_turn_since(
                     if calls.iter().any(|c| c.name == "verify") {
                         facts.verify_called = true;
                     }
-                    if calls.iter().any(|c| c.name == "review") {
-                        facts.review_called = true;
-                    }
                 }
             }
             _ => {}
         }
     }
 
-    // A verify result is fresh when it appears after every fs-change.
-    let mut last_mutation: Option<usize> = None;
-    let mut last_verify: Option<(usize, bool)> = None;
-    for (index, entry) in turn.iter().enumerate() {
-        if let EntryKind::Custom(custom) = &entry.kind {
-            if custom.kind == "fs-change" {
-                last_mutation = Some(index);
-            }
-            if custom.kind == "verify-result"
-                && crate::session::Session::counts_as_project_verify(&custom.payload)
-            {
-                last_verify = Some((
-                    index,
-                    custom
-                        .payload
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                ));
-            }
-        }
-    }
-    facts.unverified_mutations = match (last_mutation, last_verify) {
-        (Some(mutation), Some((verify_index, _))) => verify_index < mutation,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
     facts
 }
 
@@ -306,7 +303,7 @@ pub enum SettleKind {
 pub enum SettleDecision {
     Done,
     Continue { kind: SettleKind, message: String },
-    Block { message: String },
+    Block { code: &'static str, message: String },
 }
 
 /// Which checks the harness should run itself when the model settles
@@ -320,14 +317,31 @@ pub struct AutoChecks {
 }
 
 pub fn auto_checks(facts: &TurnFacts, progress: &RunProgress, tools: GateTools) -> AutoChecks {
-    let verify = tools.verify
+    let pending = verification_pending(facts, tools);
+    // A correction after the last nudge still deserves a check. This final
+    // check never grants an additional model turn or repeats an unchanged red.
+    let limit = progress.limits.verify_attempts;
+    let last_correction = limit > 0
+        && progress.verify_attempts == limit
+        && facts.unverified_mutations
+        && facts.last_verify_passed.is_some();
+    let verify =
+        pending && !fresh_failure(facts) && (progress.verify_attempts < limit || last_correction);
+    let review =
+        tools.review && facts.mutations > 0 && !facts.review_called && (!pending || verify);
+    AutoChecks { verify, review }
+}
+
+fn fresh_failure(facts: &TurnFacts) -> bool {
+    !facts.unverified_mutations && facts.last_verify_passed == Some(false)
+}
+
+fn verification_pending(facts: &TurnFacts, tools: GateTools) -> bool {
+    tools.verify
         && facts.verify_configured
         && (facts.unverified_mutations
-            || (facts.todo_final_done && !facts.last_verify_passed.unwrap_or(false)))
-        && progress.verify_attempts < progress.limits.verify_attempts;
-    let review =
-        tools.review && facts.mutations > 0 && !facts.review_called && !progress.review_nudged;
-    AutoChecks { verify, review }
+            || fresh_failure(facts)
+            || (facts.todo_final_done && facts.last_verify_passed != Some(true)))
 }
 
 /// Decide whether the turn settles or continues with a gate instruction.
@@ -336,11 +350,13 @@ pub fn auto_checks(facts: &TurnFacts, progress: &RunProgress, tools: GateTools) 
 /// turn that reached settlement is finishing, and demanding a plan as the last
 /// action only produces a plan written after the work.
 pub fn settle(facts: &TurnFacts, progress: &mut RunProgress, tools: GateTools) -> SettleDecision {
-    let verify_needed = tools.verify
-        && facts.verify_configured
-        && (facts.unverified_mutations
-            || (facts.todo_final_done && !facts.last_verify_passed.unwrap_or(false)));
-    if verify_needed {
+    if verification_pending(facts, tools) {
+        if fresh_failure(facts) {
+            return SettleDecision::Block {
+                code: "verify_failed",
+                message: "Verification failed. Fix the failing step and run verify again.".into(),
+            };
+        }
         if progress.verify_attempts < progress.limits.verify_attempts
             && progress.can_continue_settle()
         {
@@ -351,9 +367,14 @@ pub fn settle(facts: &TurnFacts, progress: &mut RunProgress, tools: GateTools) -
                 message: "[totality] verify gate: files changed after the last passing verification. Run the verify tool now and fix any failure before settling.".into(),
             };
         }
-        tracing::warn!(
-            "verify still failing with attempts exhausted; allowing settle with unverified state"
-        );
+        return SettleDecision::Block {
+            code: if facts.last_verify_passed.is_some() {
+                "verify_stale"
+            } else {
+                "verify_missing"
+            },
+            message: "No current project verification. Run verify before finishing.".into(),
+        };
     }
 
     if tools.review && facts.mutations > 0 && !facts.review_called && !progress.review_nudged {
@@ -794,22 +815,10 @@ mod tests {
                     review: true
                 }
             ),
-            SettleDecision::Continue {
-                kind: SettleKind::Review,
+            SettleDecision::Block {
+                code: "verify_missing",
                 ..
             }
-        ));
-        assert!(matches!(
-            settle(
-                &facts,
-                &mut progress,
-                GateTools {
-                    todo: true,
-                    verify: true,
-                    review: true
-                }
-            ),
-            SettleDecision::Done
         ));
     }
 

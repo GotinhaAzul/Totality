@@ -1,8 +1,8 @@
 //! Workflow CLI end to end: approval gates, artifacts, and resume.
 //!
-//! These use approval-only workflows, so no model is needed. The engine's
-//! prompt-step behavior is covered by unit tests in `src/workflows/engine.rs`.
+//! Prompt steps use a loopback scripted provider; other cases need no model.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -16,12 +16,15 @@ use axum::response::Response;
 use axum::routing::post;
 use bytes::Bytes;
 use futures_util::stream;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+
+type ToolReply = Option<(&'static str, Value)>;
 
 #[derive(Clone, Default)]
 struct Fake {
     requests: Arc<Mutex<Vec<Value>>>,
+    tools: Arc<Mutex<VecDeque<ToolReply>>>,
 }
 
 async fn chat(State(fake): State<Fake>, body: String) -> Response {
@@ -29,10 +32,21 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
         .lock()
         .unwrap()
         .push(serde_json::from_str(&body).unwrap_or_default());
-    let frames = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n",
+    let next_tool = fake.tools.lock().unwrap().pop_front().flatten();
+    let (delta, reason) = if let Some((tool, args)) = next_tool {
+        let id = fake.requests.lock().unwrap().len();
+        (
+            json!({"tool_calls":[{"index":0, "id":format!("call_{id}"), "type":"function",
+                                "function": {"name":tool,"arguments":args.to_string()}}]}),
+            "tool_calls",
+        )
+    } else {
+        (json!({"content":"done"}), "stop")
+    };
+    let frames = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":delta}]}),
+        json!({"choices":[{"delta":{}, "finish_reason":reason}]}),
     );
     let chunks: Vec<Result<Bytes, Infallible>> = frames
         .as_bytes()
@@ -279,6 +293,173 @@ async fn a_completed_run_resumes_without_a_model() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("no model is selected"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_an_explicit_red_requirement_can_accept_a_failed_project_check() {
+    for expected_red in [false, true] {
+        let (base, fake) = spawn_endpoint().await;
+        let env = env();
+        std::fs::write(
+            env.config_dir.join("config.toml"),
+            r#"
+[[verify.steps]]
+name = "red"
+command = ["sh", "-c", "exit 7"]
+[[permissions.rules]]
+id = "test-verify"
+tool = "verify"
+action = "allow"
+"#,
+        )
+        .unwrap();
+        let require = if expected_red {
+            "require = { verify = \"fail\" }"
+        } else {
+            ""
+        };
+        write_workflow(
+            &env,
+            "red",
+            &format!(
+                r#"
+name = "red"
+[[step]]
+id = "reproduce"
+prompt = "Run verify."
+{require}
+[[step]]
+id = "summarize"
+prompt = "Summarize results."
+"#
+            ),
+        );
+        fake.tools
+            .lock()
+            .unwrap()
+            .extend([Some(("verify", json!({}))), None, None]);
+        let output = run(
+            &env,
+            &[
+                "--endpoint",
+                &base,
+                "--model",
+                "test-model",
+                "workflow",
+                "run",
+                "red",
+                "--json",
+            ],
+            "",
+        )
+        .await;
+        let events = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.success(),
+            expected_red,
+            "{events}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            events.contains("\"step\":\"summarize\""),
+            expected_red,
+            "{events}"
+        );
+        if !expected_red {
+            assert!(events.contains("verify_failed"), "{events}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_rebuilds_downstream_artifacts_without_reasking_an_unchanged_gate() {
+    let (base, fake) = spawn_endpoint().await;
+    let env = env();
+    let workflow = |number: &str| {
+        format!(
+            r#"
+name = "math"
+[[step]]
+id = "solve"
+prompt = "Write the number {number}."
+artifacts = ["answer.txt"]
+[[step]]
+id = "approve"
+run = "approval"
+message = "Proceed with generating the summary?"
+[[step]]
+id = "summarize"
+prompt = "Write the number from answer.txt into summary.txt."
+artifacts = ["summary.txt"]
+"#
+        )
+    };
+    let tool = |name, args| Some((name, args));
+    write_workflow(&env, "math", &workflow("41"));
+    fake.tools.lock().unwrap().extend([
+        tool("write", json!({"path":"answer.txt", "content":"41\n"})),
+        None,
+        tool("read", json!({"path":"answer.txt"})),
+        tool("write", json!({"path":"summary.txt", "content":"41\n"})),
+        None,
+    ]);
+    let args = [
+        "--mode",
+        "accept-edits",
+        "--endpoint",
+        &base,
+        "--model",
+        "test-model",
+        "workflow",
+        "run",
+        "math",
+    ];
+    let output = run(&env, &args, "y\n").await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.cwd.join("summary.txt")).unwrap(),
+        "41\n"
+    );
+
+    write_workflow(&env, "math", &workflow("42"));
+    fake.tools.lock().unwrap().extend([
+        tool("read", json!({"path":"answer.txt"})),
+        tool("write", json!({"path":"answer.txt", "content":"42\n"})),
+        None,
+        tool("read", json!({"path":"answer.txt"})),
+        tool("read", json!({"path":"summary.txt"})),
+        tool("write", json!({"path":"summary.txt", "content":"42\n"})),
+        None,
+    ]);
+    let mut resume = args.to_vec();
+    resume.push("--resume");
+    let output = run(&env, &resume, "").await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.cwd.join("answer.txt")).unwrap(),
+        "42\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.cwd.join("summary.txt")).unwrap(),
+        "42\n"
+    );
+    assert_eq!(
+        journal(&env, "math").unwrap()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(fake.tools.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

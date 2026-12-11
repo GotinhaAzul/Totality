@@ -742,9 +742,13 @@ pub fn state_block_with(
     }
 
     let mut changed: Vec<String> = Vec::new();
+    let mut expired = false;
     let mut verify: Option<bool> = None;
     for entry in session.branch_entries() {
         if let EntryKind::Custom(custom) = &entry.kind {
+            if custom.kind == "verify-stale" {
+                expired = true;
+            }
             if custom.kind == "fs-change"
                 && let Some(path) = custom.payload.get("path").and_then(|v| v.as_str())
                 && !changed.iter().any(|p| p == path)
@@ -761,6 +765,7 @@ pub fn state_block_with(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 );
+                expired = false;
                 // Only what changed after the latest verify is unverified.
                 changed.clear();
             }
@@ -777,6 +782,9 @@ pub fn state_block_with(
     rows.push((
         5,
         match verify {
+            Some(true) if expired || !changed.is_empty() => {
+                "verify: stale (workspace or checks changed; rerun verify)".to_string()
+            }
             Some(true) => "verify: passed".to_string(),
             Some(false) => "verify: failed".to_string(),
             None => "verify: not run".to_string(),

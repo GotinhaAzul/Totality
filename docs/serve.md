@@ -151,12 +151,18 @@ data: {"type":"text","text":"Hello"}
   sequences yourself before painting model text in a terminal.
 - **Ids and replay.** `id:` increases within a session. Connect with
   `?after=N` or a `Last-Event-ID: N` header to replay the buffered frames after
-  `N` (the last 4096 per session), then follow live. Without a cursor you get
-  live frames only. Use the `after` value returned by `POST /turns` so you never
-  miss the start of a turn, even if you connect after posting it.
+  `N` (up to 4096 frames or 8 MiB of JSON per session; the latest frame is always retained), then follow live. Without a cursor you get
+  live frames only. Use the `after` value returned by `POST /turns` to replay
+  the start of a turn even if you connect after posting it. If any requested
+  events have already been evicted, the server returns HTTP 410
+  `event_cursor_expired`, with `after`, `oldest_event`, and `last_event`.
+  Resync your client before reconnecting at `oldest_event - 1` (all retained
+  frames) or without a cursor (live only).
 - A reader that falls more than 1024 frames behind is disconnected. Reconnect
   with `Last-Event-ID` to replay what you missed. A `: keepalive` comment is
   sent every 15 seconds while idle.
+- The `usage` event includes `prompt_ms`, `first_token_ms`, and
+  `tokens_per_sec`; metrics that were not reported or measured are null.
 - `done.status` is the turn status: `Done`, `Cancelled`, `Budget`, `Stalled`,
   `ContextTruncated`, `Blocked`, or `Error`. These are the same statuses behind
   the exit codes of `--print`.
@@ -230,8 +236,10 @@ tot --resume <id> --print "continue"    # headless
 curl … -X POST $BASE/v1/sessions -d '{"resume":"<id>"}'   # a new tot serve
 ```
 
-With `--no-session`, nothing is persisted, ids look like `http-1`, and
-`resume` is refused.
+A server can hold up to 64 live sessions (including sessions still opening)
+until shutdown. At that limit, creating or resuming another session returns
+`503 session_limit`; existing sessions remain usable. With `--no-session`,
+nothing is persisted, ids look like `http-1`, and `resume` is refused.
 
 ## Errors
 
@@ -246,9 +254,10 @@ useful (`session_id`).
 | 404 | `unknown_session`, `not_found` |
 | 405 | `method_not_allowed` (with an `Allow` header) |
 | 409 | `session_busy`, `session_already_loaded` |
+| 410 | `event_cursor_expired` |
 | 413 | `body_too_large` |
 | 500 | `session_open_failed`, `internal_error` |
-| 503 | `no_model`, `shutting_down` |
+| 503 | `no_model`, `shutting_down`, `session_limit` |
 
 ## Limits
 

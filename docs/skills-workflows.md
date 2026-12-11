@@ -400,9 +400,12 @@ symlinks.
 `0600` permissions in a `0700` directory (a current-user-only DACL on Windows). Every step transition is written
 atomically. Each record carries a hash of the step definition: a step whose
 prompt, condition, requirement, retry, or artifacts changed is rerun instead of
-being skipped by id. `tot workflow run <name> --resume` skips unchanged steps
-already completed or skipped and starts at the first step that is pending or
-failed; it also reopens the recorded session so the model keeps its context.
+being skipped by id. On \`tot workflow run <name> --resume\`, a changed
+step, changed artifact, or pending or failed step reopens later prompt steps
+because they may depend on its output. Removing or moving a step likewise
+reopens the affected prompt steps. Unchanged approval gates already accepted
+are not asked again; their conditions are evaluated against the resumed run.
+Resume reopens the recorded session so the model keeps its context.
 If that session file is gone, the run warns and starts a new session. `--json`
 emits one JSON event per line, including each attempt and the terminal failure.
 `--no-session` keeps the journal in memory and writes nothing.

@@ -707,6 +707,17 @@ impl<'a> TurnState<'a> {
         if !batch.end_turn {
             return Step::Next(());
         }
+        // An explicit thread split must not bypass pending verification.
+        let facts = self.turn_facts();
+        if self.gate_tools.verify
+            && self.verify_configured
+            && (facts.unverified_mutations || facts.last_verify_passed == Some(false))
+        {
+            match self.settle().await {
+                Step::Done(outcome) if outcome.status == TurnStatus::Done => {}
+                other => return other,
+            }
+        }
         if let Some(request) = &batch.thread_split {
             let mut compacted = false;
             let findings = core.findings_summary();

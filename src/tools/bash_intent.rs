@@ -358,7 +358,7 @@ fn parse(command: &str) -> Option<Vec<Pipeline>> {
 fn program(words: &[String]) -> Option<(&str, &[String])> {
     let start = words
         .iter()
-        .position(|word| !(word.contains('=') && !word.starts_with('-')))?;
+        .position(|word| !word.contains('=') || word.starts_with('-'))?;
     let name = words[start].rsplit('/').next().unwrap_or(&words[start]);
     Some((name, &words[start + 1..]))
 }

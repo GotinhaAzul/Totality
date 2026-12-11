@@ -3962,7 +3962,11 @@ async fn a_targeted_verify_does_not_clear_the_project_verify_gate() {
         config,
     );
     let (outcome, _) = run(&harness, "change a file and run one test").await;
-    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(outcome.status, TurnStatus::Blocked, "{:?}", outcome.error);
+    assert_eq!(
+        outcome.error.as_ref().map(|e| e.0.as_str()),
+        Some("verify_missing")
+    );
     // The targeted run is not a project verify, so the settle gate asks again.
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 4);
     let session = harness.session.lock().unwrap();
@@ -5814,7 +5818,8 @@ async fn an_ask_with_no_frontend_is_denied_and_the_turn_continues() {
     let result = last_tool_result(&harness.session);
     assert!(result.contains("[DENIED]"), "{result}");
     assert!(result.contains("cannot ask"), "{result}");
-    assert!(result.contains("--yolo"), "{result}");
+    assert!(result.contains("scoped allow rule"), "{result}");
+    assert!(!result.contains("--yolo"), "{result}");
 }
 
 #[tokio::test]
@@ -7407,6 +7412,132 @@ async fn auto_settle_runs_verify_and_review_without_extra_model_calls() {
 }
 
 #[tokio::test]
+async fn a_change_after_a_pass_expires_the_proof_without_running_checks_on_read() {
+    require_git!();
+    let dir = tempfile::tempdir().unwrap();
+    let harness = auto_settle_harness(
+        dir.path(),
+        vec![
+            call_script("w", "write", json!({"path":"b.txt","content":"42\n"})),
+            text_script("done"),
+            text_script("same"),
+            text_script("stale"),
+        ],
+        "true",
+    );
+    assert_eq!(
+        run(&harness, "change a file").await.0.status,
+        TurnStatus::Done
+    );
+    run(&harness, "what changed?").await;
+    assert_eq!(custom_kinds(&harness.session, "verify-stale"), 0);
+    std::fs::write(dir.path().join("b.txt"), "changed externally\n").unwrap();
+    run(&harness, "is the result still valid?").await;
+    assert_eq!(custom_kinds(&harness.session, "verify-stale"), 1);
+    assert_eq!(custom_kinds(&harness.session, "verify-result"), 1);
+}
+
+#[tokio::test]
+async fn the_last_corrective_edit_still_gets_one_final_check() {
+    require_git!();
+    let dir = tempfile::tempdir().unwrap();
+    let harness = auto_settle_harness(
+        dir.path(),
+        vec![
+            call_script("w", "write", json!({"path":"b.txt","content":"41\n"})),
+            text_script("done"),
+            call_script("e1", "edit", json!({"path":"b.txt","old":"41","new":"40"})),
+            text_script("again"),
+            call_script("e2", "edit", json!({"path":"b.txt","old":"40","new":"42"})),
+            text_script("fixed"),
+        ],
+        "grep -q 42 b.txt",
+    );
+    let (outcome, _) = run(&harness, "write 42").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(custom_kinds(&harness.session, "verify-result"), 3);
+    assert_eq!(harness.provider.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn resume_checks_an_interrupted_write_without_repeating_it() {
+    require_git!();
+    let dir = tempfile::tempdir().unwrap();
+    let harness = auto_settle_harness(
+        dir.path(),
+        vec![
+            call_script("w", "write", json!({"path":"b.txt","content":"41\n"})),
+            Script::EventsThenWait(vec![StreamEvent::Delta("written".into())]),
+            text_script("done"),
+            text_script("still done"),
+        ],
+        "grep -q 42 b.txt",
+    );
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(run_turn(
+        harness.core.clone(),
+        "start".into(),
+        tx,
+        cancel.clone(),
+    ));
+    while let Some(event) = rx.recv().await {
+        if matches!(event, AgentEvent::TextDelta(_)) {
+            break;
+        }
+    }
+    cancel.cancel();
+    assert_eq!(task.await.unwrap().status, TurnStatus::Cancelled);
+    assert_eq!(custom_kinds(&harness.session, "verify-result"), 0);
+    let (outcome, _) = run(&harness, "continue").await;
+    assert_eq!(outcome.status, TurnStatus::Blocked);
+    assert_eq!(outcome.error.unwrap().0, "verify_failed");
+    assert_eq!(custom_kinds(&harness.session, "fs-change"), 1);
+    assert_eq!(custom_kinds(&harness.session, "verify-result"), 1);
+}
+
+#[tokio::test]
+async fn ignored_red_check_blocks_instead_of_repeating_or_claiming_success() {
+    require_git!();
+    let dir = tempfile::tempdir().unwrap();
+    let harness = auto_settle_harness(
+        dir.path(),
+        vec![
+            call_script("w", "write", json!({"path":"b.txt","content":"broken\n"})),
+            text_script("done"),
+            text_script("still done"),
+        ],
+        "false",
+    );
+    let (outcome, events) = run(&harness, "change a file").await;
+    assert_eq!(outcome.status, TurnStatus::Blocked);
+    assert_eq!(outcome.error.unwrap().0, "verify_failed");
+    assert_eq!(custom_kinds(&harness.session, "verify-result"), 1);
+    assert_eq!(custom_kinds(&harness.session, "review-result"), 0);
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::ToolFinished {name, is_error:true, ..} if name=="verify")
+    ));
+}
+
+#[tokio::test]
+async fn review_before_the_last_edit_cannot_clear_settlement() {
+    require_git!();
+    let dir = tempfile::tempdir().unwrap();
+    let harness = auto_settle_harness(
+        dir.path(),
+        vec![
+            call_script("r", "review", json!({})),
+            call_script("w", "write", json!({"path":"b.txt","content":"ok\n"})),
+            text_script("done"),
+        ],
+        "true",
+    );
+    let (outcome, _) = run(&harness, "review then edit").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(custom_kinds(&harness.session, "review-result"), 2);
+}
+
+#[tokio::test]
 async fn a_failing_harness_verify_continues_once_with_the_failure() {
     require_git!();
     let dir = tempfile::tempdir().unwrap();
@@ -7561,7 +7692,11 @@ async fn a_denied_harness_verify_is_skipped_not_reported_as_a_failure() {
         config,
     );
     let (outcome, events) = run(&harness, "change b.txt").await;
-    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(outcome.status, TurnStatus::Blocked, "{:?}", outcome.error);
+    assert_eq!(
+        outcome.error.as_ref().map(|e| e.0.as_str()),
+        Some("verify_missing")
+    );
     // The step would fail if it ran; it must not have run.
     assert_eq!(custom_kinds(&harness.session, "verify-result"), 0);
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 2);
@@ -7592,7 +7727,11 @@ async fn a_harness_verify_that_needs_approval_without_a_frontend_is_skipped() {
         PermissionMode::AcceptEdits,
     );
     let (outcome, _) = run(&harness, "change b.txt").await;
-    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(outcome.status, TurnStatus::Blocked, "{:?}", outcome.error);
+    assert_eq!(
+        outcome.error.as_ref().map(|e| e.0.as_str()),
+        Some("verify_missing")
+    );
     assert_eq!(custom_kinds(&harness.session, "verify-result"), 0);
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 2);
 }
@@ -8044,7 +8183,7 @@ async fn a_fix_bonk_rule_keeps_the_write_and_sends_the_model_back_to_fix_it() {
 }
 
 #[tokio::test]
-async fn an_unfixed_bonk_hit_settles_after_the_reminders_and_is_recorded() {
+async fn an_unfixed_bonk_hit_blocks_after_the_reminders_and_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let harness = bonk_rule_harness(
         dir.path(),
@@ -8057,7 +8196,8 @@ async fn an_unfixed_bonk_hit_settles_after_the_reminders_and_is_recorded() {
         ],
     );
     let (outcome, _) = run(&harness, "write hello.py").await;
-    assert_eq!(outcome.status, TurnStatus::Done);
+    assert_eq!(outcome.status, TurnStatus::Blocked);
+    assert_eq!(outcome.error.as_ref().unwrap().0, "bonk_unfixed");
     let reminders = user_messages(&harness.session)
         .into_iter()
         .filter(|text| text.contains("bonk rules"))

@@ -15,8 +15,8 @@ pub const LAST_INSTRUCTION_CHARS: usize = 600;
 /// the verbatim recent exchange.
 pub const TAIL_MAX_PERCENT: usize = 20;
 /// Prefix of every message the harness writes into the user role (gate
-/// continuations, output-recovery nudges). Such a message is never the
-/// user's instruction.
+/// continuations, output-recovery nudges). The prefix alone distinguishes
+/// these messages only in legacy sessions without provenance.
 pub const HARNESS_PREFIX: &str = "[totality]";
 /// The prefix harness messages carried before 0.3, still found in older
 /// sessions.
@@ -167,7 +167,10 @@ pub fn build_summary_keeping(
     let branch = session.branch_entries();
     let kept_at = keep_from.and_then(|id| branch.iter().position(|entry| entry.id == id));
     let summarized = &branch[..kept_at.unwrap_or(branch.len())];
-    let task_start = branch.iter().rposition(|entry| matches!(&entry.kind, EntryKind::User(user) if !is_harness_message(&user.content))).unwrap_or(0);
+    let latest = branch
+        .iter()
+        .rposition(|entry| user_instruction(entry).is_some());
+    let task_start = latest.unwrap_or(0);
     let current = &branch[task_start..];
     let thread = thread_info(session, current);
     let summarized_task = summarized.get(task_start..).unwrap_or_default();
@@ -184,12 +187,23 @@ pub fn build_summary_keeping(
     let verify = verify_status(&branch);
     let (actions, mut sources) = last_actions(session, summarized);
     // The latest instruction, unless the kept range already shows it.
-    let instruction = last_instruction(&branch)
-        .filter(|_| kept_at.is_none_or(|kept| last_instruction(&branch[kept..]).is_none()));
+    let instruction = latest
+        .filter(|&index| kept_at.is_none_or(|kept| index < kept))
+        .and_then(|index| user_instruction(branch[index]));
+    let earlier = latest
+        .map(|index| earlier_brief(&branch, index, kept_at))
+        .unwrap_or_default();
 
+    let latest_text = latest.and_then(|index| user_instruction(branch[index]));
+    let brief_title = earlier.first().copied().or(latest_text);
     let mut title = thread
         .title
         .clone()
+        .or_else(|| {
+            brief_title
+                .and_then(|text| text.trim().lines().next())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| session.title())
         .trim()
         .to_string();
@@ -200,7 +214,7 @@ pub fn build_summary_keeping(
     let objective = thread
         .objective
         .clone()
-        .or_else(|| last_instruction(&branch))
+        .or_else(|| latest_text.map(str::to_string))
         .unwrap_or_else(|| session.title());
     let objective = one_line(objective.trim(), 400);
 
@@ -213,13 +227,13 @@ pub fn build_summary_keeping(
         .sum::<usize>()
         .div_ceil(4) as u64;
 
-    let last_instruction = instruction.unwrap_or_default();
-    let last_instruction = last_instruction.trim();
+    let last_instruction = instruction.unwrap_or_default().trim();
 
     let compose = |actions_kept: bool,
                    facts_kept: bool,
                    list_limit: usize,
                    instruction_chars: usize,
+                   earlier_chars: usize,
                    minimal: bool| {
         let mut out = String::new();
         out.push_str("[totality] deterministic compaction\n\n");
@@ -283,6 +297,13 @@ pub fn build_summary_keeping(
             ));
             out.push('\n');
         }
+        if earlier_chars > 0 && !earlier.is_empty() {
+            out.push_str("\n## Earlier user brief (latest instruction takes precedence)\n");
+            for text in &earlier {
+                out.push_str(&brief_excerpt(text, earlier_chars));
+                out.push('\n');
+            }
+        }
         if !last_instruction.is_empty() {
             out.push_str("\n## Last instruction (verbatim)\n");
             // Whole and unflattened when it fits: it is the one thing the
@@ -322,20 +343,22 @@ pub fn build_summary_keeping(
     // lists, and only then the instruction itself.
     const WHOLE: usize = usize::MAX;
     let fitting = [
-        (true, true, usize::MAX, WHOLE),
-        (false, true, usize::MAX, WHOLE),
-        (false, false, usize::MAX, WHOLE),
-        (false, false, 3, WHOLE),
-        (false, false, 3, LAST_INSTRUCTION_CHARS),
-        (false, false, 3, 300),
+        (true, true, usize::MAX, WHOLE, WHOLE),
+        (false, true, usize::MAX, WHOLE, WHOLE),
+        (false, false, usize::MAX, WHOLE, WHOLE),
+        (false, false, 3, WHOLE, WHOLE),
+        (false, false, 3, WHOLE, LAST_INSTRUCTION_CHARS),
+        (false, false, 3, LAST_INSTRUCTION_CHARS, 300),
+        (false, false, 3, 300, 160),
     ];
     let mut summary = String::new();
-    for (actions_kept, facts_kept, list_limit, instruction_chars) in fitting {
+    for (actions_kept, facts_kept, list_limit, instruction_chars, earlier_chars) in fitting {
         summary = compose(
             actions_kept,
             facts_kept,
             list_limit,
             instruction_chars,
+            earlier_chars,
             false,
         );
         if summary.chars().count() <= budget.target_chars {
@@ -343,12 +366,22 @@ pub fn build_summary_keeping(
         }
     }
     // The hard postcondition: never let the summary take more than 40% of the
-    // usable prompt. Keep only the objective, open tasks, and last instruction.
-    for (list_limit, instruction_chars) in [(3, WHOLE), (3, 300), (1, 120)] {
+    // usable prompt. Drop the earlier brief before risking loss of the
+    // latest user instruction.
+    for (list_limit, instruction_chars, earlier_chars) in
+        [(3, WHOLE, 300), (3, 300, 160), (1, 120, 0)]
+    {
         if summary.chars().count() <= budget.max_chars {
             break;
         }
-        summary = compose(false, false, list_limit, instruction_chars, true);
+        summary = compose(
+            false,
+            false,
+            list_limit,
+            instruction_chars,
+            earlier_chars,
+            true,
+        );
     }
     if summary.chars().count() > budget.max_chars {
         summary = one_line(&summary, budget.max_chars);
@@ -448,10 +481,15 @@ fn changed_files(branch: &[&Entry]) -> Vec<String> {
 
 fn verify_status(branch: &[&Entry]) -> Option<(bool, usize)> {
     for (index, entry) in branch.iter().enumerate().rev() {
-        if let EntryKind::Custom(custom) = &entry.kind
-            && custom.kind == "verify-result"
-            && crate::session::Session::counts_as_project_verify(&custom.payload)
-        {
+        if let EntryKind::Custom(custom) = &entry.kind {
+            if matches!(custom.kind.as_str(), "fs-change" | "verify-stale") {
+                return None;
+            }
+            if custom.kind != "verify-result"
+                || !crate::session::Session::counts_as_project_verify(&custom.payload)
+            {
+                continue;
+            }
             let passed = custom
                 .payload
                 .get("passed")
@@ -463,17 +501,89 @@ fn verify_status(branch: &[&Entry]) -> Option<(bool, usize)> {
     None
 }
 
-/// User entries the user wrote, oldest first: harness continuations and
-/// nudges are stored in the user role but are not instructions.
-fn user_instructions<'a>(branch: &'a [&'a Entry]) -> impl DoubleEndedIterator<Item = &'a str> {
-    branch.iter().filter_map(|entry| match &entry.kind {
-        EntryKind::User(user) if !is_harness_message(&user.content) => Some(user.content.as_str()),
+/// Use recorded provenance when present; only pre-provenance sessions need
+/// the old prefix convention. A human may type either prefix literally.
+fn user_instruction(entry: &Entry) -> Option<&str> {
+    let EntryKind::User(user) = &entry.kind else {
+        return None;
+    };
+    match entry.provenance.as_deref() {
+        Some(crate::provenance::USER) => Some(&user.content),
+        None if !is_harness_message(&user.content) => Some(&user.content),
         _ => None,
-    })
+    }
 }
 
-fn last_instruction(branch: &[&Entry]) -> Option<String> {
-    user_instructions(branch).next_back().map(str::to_string)
+/// User entries have no task relationship; carry an earlier brief only
+/// when the latest message explicitly reads as an addendum. Unknown forms
+/// start a fresh task rather than reactivating older instructions.
+fn is_addendum(text: &str) -> bool {
+    let lower = text.trim_start().to_lowercase();
+    [
+        "also ",
+        "also, ",
+        "additionally ",
+        "additionally, ",
+        "and ",
+        "também ",
+        "também, ",
+        "além disso ",
+        "além disso, ",
+        "e também ",
+        "además ",
+        "además, ",
+        "y también ",
+        "en plus ",
+        "de plus ",
+        "de plus, ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Carry at most three linked instructions, stopping at a standalone brief,
+/// workflow step or explicit thread split. Do not widen the scope of todos,
+/// read ranges or observations.
+fn earlier_brief<'a>(branch: &[&'a Entry], latest: usize, kept_at: Option<usize>) -> Vec<&'a str> {
+    let mut carry = user_instruction(branch[latest]).is_some_and(is_addendum);
+    let mut earlier = Vec::new();
+    for (index, entry) in branch[..latest].iter().enumerate().rev() {
+        if !carry || earlier.len() == 3 {
+            break;
+        }
+        if matches!(&entry.kind, EntryKind::Custom(c) if c.kind == super::WORKFLOW_STEP_ENTRY)
+            || matches!(&entry.kind, EntryKind::Compaction(c) if c.reason == "thread_split")
+        {
+            break;
+        }
+        if let Some(text) = user_instruction(entry).map(str::trim) {
+            if text.is_empty() {
+                continue;
+            }
+            carry = is_addendum(text);
+            if kept_at.is_none_or(|kept| index < kept) {
+                earlier.push(text);
+            }
+        }
+    }
+    earlier.reverse();
+    earlier
+}
+
+/// Preserve both the opening objective and ending constraints when the full
+/// brief cannot fit; visibly mark the omitted middle.
+fn brief_excerpt(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    if limit < 5 {
+        return crate::text::clip(text, limit);
+    }
+    let head = (limit - 3) / 2;
+    let tail = limit - 3 - head;
+    let suffix_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    let prefix: String = text.chars().take(head).collect();
+    format!("{prefix} … {}", &text[suffix_start..])
 }
 
 /// Completed reads from this task, using the lines actually returned, not
@@ -976,10 +1086,15 @@ mod tests {
         let mut session = session(dir.path());
         user(&mut session, "Rename the config loader");
         step(&mut session, "call_1", "cargo test", "ok");
-        user(
-            &mut session,
-            "[totality] verify gate: files changed after the last passing verification.",
-        );
+        session
+            .append_tagged(
+                EntryKind::User(UserData {
+                    content: "verify gate without a textual prefix".into(),
+                    attachments: Vec::new(),
+                }),
+                Some(crate::provenance::CONTINUATION.into()),
+            )
+            .unwrap();
         let summary = build_summary(&session, None, 4000);
         assert!(
             summary
@@ -992,6 +1107,126 @@ mod tests {
             !summary.summary.contains("verify gate"),
             "{}",
             summary.summary
+        );
+    }
+
+    #[test]
+    fn provenance_beats_literal_harness_prefix_and_legacy_prefixes_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Explain WIREFRAME, please.");
+        for prefix in [HARNESS_PREFIX, LEGACY_HARNESS_PREFIX] {
+            let text = format!("{prefix} Keep ORCHID safe.");
+            let mut entry = session
+                .append(EntryKind::User(UserData {
+                    content: text.clone(),
+                    attachments: Vec::new(),
+                }))
+                .unwrap();
+            assert_eq!(user_instruction(&entry), Some(text.as_str()));
+            entry.provenance = None;
+            assert_eq!(user_instruction(&entry), None);
+            let summary = build_summary(&session, None, 4000).summary;
+            assert!(summary.contains(&format!("## Last instruction (verbatim)\n{text}")));
+            assert!(!summary.contains("WIREFRAME"), "{summary}");
+        }
+    }
+
+    #[test]
+    fn addenda_keep_the_active_brief_but_not_older_tasks_or_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Explain WIREFRAME, please.");
+        let brief = format!(
+            "Prepare the migration plan. {} \nPreserve LAVENDER and do not drop Windows.",
+            "additional context ".repeat(180)
+        );
+        user(&mut session, &brief);
+        session
+            .append(EntryKind::Custom(CustomData::new("todo-state").with(
+                "tasks",
+                json!([
+                    {"status": "pending", "content": "OLD_TODO"}
+                ]),
+            )))
+            .unwrap();
+        user(&mut session, "Also include operating costs.");
+        let latest = user(&mut session, "Além disso, inclua um cronograma.");
+        let limits = SummaryBudget {
+            target_chars: 1200,
+            max_chars: 1500,
+        };
+        let summary = build_summary(&session, None, limits).summary;
+        assert!(summary.chars().count() <= limits.max_chars, "{summary}");
+        for expected in [
+            "Prepare the migration plan.",
+            "Preserve LAVENDER and do not drop Windows.",
+            "Also include operating costs.",
+            "Além disso, inclua um cronograma.",
+        ] {
+            assert!(summary.contains(expected), "missing {expected}: {summary}");
+        }
+        assert!(!summary.contains("WIREFRAME"), "{summary}");
+        assert!(!summary.contains("OLD_TODO"), "{summary}");
+
+        let kept = build_summary_keeping(&session, None, 4500, Some(&latest)).summary;
+        assert!(!kept.contains("## Last instruction"), "{kept}");
+        assert!(kept.contains(&brief), "{kept}");
+        assert!(kept.contains("Also include operating costs."), "{kept}");
+
+        user(&mut session, "Summarize ORCHID.");
+        let standalone = build_summary(&session, None, 4000).summary;
+        assert!(!standalone.contains("LAVENDER"), "{standalone}");
+        assert!(!standalone.contains("OLD_TODO"), "{standalone}");
+    }
+
+    #[test]
+    fn addenda_do_not_cross_the_workflow_step_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Prepare a report about LAVENDER.");
+        session
+            .append(EntryKind::Custom(CustomData::new(
+                super::super::WORKFLOW_STEP_ENTRY,
+            )))
+            .unwrap();
+        user(&mut session, "Also include operating costs.");
+        let summary = build_summary(&session, None, 4000).summary;
+        assert!(!summary.contains("LAVENDER"), "{summary}");
+    }
+
+    #[test]
+    fn stale_verify_is_not_reported_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Verify the project.");
+        fs_change(&mut session, "main.rs");
+        let verify = CustomData::new("verify-result").with("passed", true);
+        session.append(EntryKind::Custom(verify.clone())).unwrap();
+        assert!(
+            build_summary(&session, None, 4000)
+                .summary
+                .contains("verify: passed")
+        );
+        fs_change(&mut session, "main.rs");
+        assert!(
+            !build_summary(&session, None, 4000)
+                .summary
+                .contains("verify: passed")
+        );
+        session.append(EntryKind::Custom(verify)).unwrap();
+        assert!(
+            build_summary(&session, None, 4000)
+                .summary
+                .contains("verify: passed")
+        );
+        session
+            .append(EntryKind::Custom(CustomData::new("verify-stale")))
+            .unwrap();
+        assert!(
+            !build_summary(&session, None, 4000)
+                .summary
+                .contains("verify: passed")
         );
     }
 

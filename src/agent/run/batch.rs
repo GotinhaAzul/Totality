@@ -351,7 +351,12 @@ impl<'a> Batch<'a> {
         }
 
         if let Ok(mut session) = self.env.core.session.lock() {
-            for custom in std::mem::take(&mut self.state.deferred) {
+            for mut custom in std::mem::take(&mut self.state.deferred) {
+                // A process can stop after a successful write but before settlement.
+                // Keep the obligation with the mutation, not the volatile turn.
+                if custom.kind == "fs-change" && self.plan_verify {
+                    custom.payload.insert("verify_required".into(), json!(true));
+                }
                 if let Err(err) = session.append(EntryKind::Custom(custom)) {
                     tracing::warn!(%err, "cannot append custom session entry");
                 }
@@ -1095,7 +1100,8 @@ impl<'a> Batch<'a> {
         let _ = self.env.tx.send(AgentEvent::ToolFinished {
             call_id: run.call.id.clone(),
             name: run.call.name.clone(),
-            is_error: tool_result.is_error,
+            is_error: tool_result.is_error
+                || (run.call.name == "verify" && crate::tools::verify::check_failed(&tool_result)),
             duration_ms,
             preview: preview_block(tool_body(&tool_result.content)),
             artifact: capped.artifact,

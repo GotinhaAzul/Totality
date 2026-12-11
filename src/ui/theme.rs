@@ -327,7 +327,7 @@ fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Color {
     };
     let hue = if hue < 0.0 { hue + 360.0 } else { hue };
     let base = match hue {
-        h if h < 25.0 || h >= 335.0 => Color::Red,
+        h if !(25.0..335.0).contains(&h) => Color::Red,
         h if h < 70.0 => Color::Yellow,
         h if h < 155.0 => Color::Green,
         h if h < 195.0 => Color::Cyan,

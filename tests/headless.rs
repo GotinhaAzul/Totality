@@ -21,10 +21,11 @@ struct Fake {
     bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     /// Force an implausibly small prompt count to exercise truncation.
     truncate_usage: bool,
+    replies: Vec<String>,
 }
 
 async fn chat(State(fake): State<Fake>, body: String) -> Response {
-    fake.requests.fetch_add(1, Ordering::SeqCst);
+    let index = fake.requests.fetch_add(1, Ordering::SeqCst);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     fake.bodies.lock().unwrap().push(value.clone());
     let prompt_tokens = if fake.truncate_usage {
@@ -54,11 +55,23 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
         let tools = value["tools"].to_string().len();
         (chars / 4 + tools * 10 / 26).max(1)
     };
+    if !fake.replies.is_empty() {
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(
+                fake.replies
+                    .get(index)
+                    .unwrap_or_else(|| fake.replies.last().unwrap())
+                    .clone(),
+            ))
+            .unwrap();
+    }
     let frames = format!(
         concat!(
             "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hello from fake\"}}}}]}}\n\n",
             "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n",
             "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":3,\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\n",
+            "data: {{\"choices\":[],\"timings\":{{\"prompt_ms\":27,\"predicted_per_second\":52.5}}}}\n\n",
             "data: [DONE]\n\n",
         ),
         prompt_tokens,
@@ -104,10 +117,14 @@ async fn spawn_truncating() -> (String, Fake) {
 }
 
 async fn spawn_with(truncate_usage: bool) -> (String, Fake) {
-    let fake = Fake {
+    spawn_fake(Fake {
         truncate_usage,
         ..Fake::default()
-    };
+    })
+    .await
+}
+
+async fn spawn_fake(fake: Fake) -> (String, Fake) {
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", axum::routing::get(models))
@@ -495,10 +512,131 @@ async fn print_json_emits_done_event() {
     assert!(usage.contains("\"cache_percent\":"), "{usage}");
     let value: serde_json::Value = serde_json::from_str(usage).unwrap();
     assert!(value["cached_tokens"].as_u64().unwrap() > 0, "{usage}");
+    assert_eq!(value["prompt_ms"], 27);
+    assert_eq!(value["tokens_per_sec"], 52.5);
+    assert!(value["first_token_ms"].as_u64().is_some(), "{usage}");
     assert_eq!(
         value["cache_percent"].as_u64().unwrap(),
         value["cached_tokens"].as_u64().unwrap() * 100 / value["prompt_tokens"].as_u64().unwrap()
     );
+}
+
+fn scripted_reply(text: &str, complete: bool) -> String {
+    let content = serde_json::json!({"choices":[{"delta":{"content":text}}]});
+    let usage = serde_json::json!({
+        "choices": [],
+        "timings": {"prompt_ms": 12},
+    });
+    let marker = if complete { "data: [DONE]\n\n" } else { "" };
+    format!("data: {content}\n\ndata: {usage}\n\n{marker}")
+}
+
+#[tokio::test]
+async fn piped_text_drops_partial_stream_even_when_usage_arrived() {
+    let (base, fake) = spawn_fake(Fake {
+        replies: vec![
+            scripted_reply("failed attémpt", false),
+            scripted_reply("complete reply", true),
+        ],
+        ..Fake::default()
+    })
+    .await;
+    let env = env();
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        "[model]\nretry_backoff_ms = 10\n",
+    )
+    .unwrap();
+
+    let output = run_tot(&env, &base, &["--print", "answer"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.stdout, b"complete reply\n");
+    assert_eq!(fake.requests.load(Ordering::SeqCst), 2);
+    assert!(stderr.contains("incomplete"), "{stderr}");
+}
+
+#[tokio::test]
+async fn piped_schema_emits_only_validated_json_or_nothing() {
+    for can_repair in [true, false] {
+        let mut replies = vec![scripted_reply(r#"{"count":"bad"}"#, true)];
+        if can_repair {
+            replies.push(scripted_reply(" ```json\n{\"count\":2}\n```", true));
+        }
+        let (base, fake) = spawn_fake(Fake {
+            replies,
+            ..Fake::default()
+        })
+        .await;
+        let env = env();
+        let schema = env.cwd.join("schema.json");
+        std::fs::write(
+            &schema,
+            r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"],"additionalProperties":false}"#,
+        ).unwrap();
+        let output = run_tot(
+            &env,
+            &base,
+            &[
+                "--json-schema",
+                schema.to_str().unwrap(),
+                "--print",
+                "count two",
+            ],
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(fake.requests.load(Ordering::SeqCst) > 1, "{stderr}");
+        if can_repair {
+            assert_eq!(output.status.code(), Some(0), "{stderr}");
+            let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(answer, serde_json::json!({"count":2}));
+        } else {
+            assert_ne!(output.status.code(), Some(0), "{stderr}");
+            assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_with_a_failed_step_is_not_reported_as_ok() {
+    let call = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index": 0,
+        "id": "check",
+        "function": {"name": "verify", "arguments": "{}"}
+    }]}, "finish_reason":"tool_calls"}]});
+    let (base, _) = spawn_fake(Fake {
+        replies: vec![
+            format!("data: {call}\n\ndata: [DONE]\n\n"),
+            scripted_reply("checks ran", true),
+        ],
+        ..Fake::default()
+    })
+    .await;
+    let env = env();
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        r#"
+[[verify.steps]]
+name = "good"
+command = ["sh", "-c", "exit 0"]
+[[verify.steps]]
+name = "bad"
+command = ["sh", "-c", "exit 7"]
+"#,
+    )
+    .unwrap();
+
+    let output = run_tot(&env, &base, &["--yolo", "--print", "run checks"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("verify_failed"), "{stderr}");
+    assert!(stderr.contains("[fail] verify"), "{stderr}");
+    assert!(stderr.contains("FAIL bad exit 7"), "{stderr}");
+    assert!(!stderr.contains("[ok] verify"), "{stderr}");
 }
 
 #[tokio::test]
@@ -1060,6 +1198,71 @@ async fn spawn_script(bodies: Vec<String>) -> (String, ScriptFake) {
         let _ = axum::serve(listener, app).await;
     });
     (format!("http://{address}"), fake)
+}
+
+/// Exercise the real executable and its shell-free verify runner on every OS.
+/// The loopback server scripts only the model's decisions; Git, the editor, and
+/// the command checking the result all run for real.
+#[tokio::test]
+async fn native_cli_edits_and_verifies_a_crlf_file() {
+    if !common::git_available() {
+        #[cfg(windows)]
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Git is required by the Windows CLI smoke test"
+        );
+        common::skip("git is not installed");
+        return;
+    }
+    let mut env = env();
+    env.cwd = env.cwd.join("projeto com espaços");
+    std::fs::create_dir(&env.cwd).unwrap();
+    git_in(&env.cwd, &["init", "-q"]);
+    let path = "configuração local.txt";
+    std::fs::write(env.cwd.join(path), b"answer=41\r\nmode=test\r\n").unwrap();
+    git_in(&env.cwd, &["add", "--", path]);
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    let config = format!(
+        r#"
+[gates]
+auto_settle = true
+[[verify.steps]]
+name = "check-edited-answer"
+command = ["git", "grep", "-q", "-F", "answer=42", "--", "{path}"]
+"#
+    );
+    std::fs::write(env.config_dir.join("config.toml"), config).unwrap();
+
+    let (base, fake) = spawn_script(vec![
+        tool_call_frames("read", serde_json::json!({"path": path})),
+        tool_call_frames(
+            "edit",
+            serde_json::json!({"path":path, "old":"answer=41\nmode=test", "new":"answer=42\nmode=test"}),
+        )
+        .replace("call_1", "call_edit"),
+        text_frames("Answer updated."),
+    ]).await;
+    let output = run_tot(
+        &env,
+        &base,
+        &[
+            "--profile",
+            "coding",
+            "--yolo",
+            "--print",
+            "Set the answer to 42 and verify.",
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.stdout, b"Answer updated.\n");
+    assert!(stderr.contains("[harness] verify passed"), "{stderr}");
+    assert_eq!(fake.requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        std::fs::read(env.cwd.join(path)).unwrap(),
+        b"answer=42\r\nmode=test\r\n"
+    );
 }
 
 fn session_lines(env: &Env) -> Vec<serde_json::Value> {

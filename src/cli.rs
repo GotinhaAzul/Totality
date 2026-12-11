@@ -2316,7 +2316,8 @@ async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) 
     let handle = tokio::spawn(async move { run_turn(core, prompt, tx, cancel_turn).await });
 
     let mut first_signal = false;
-    let mut text = HeadlessText::new();
+    let schema = runtime.core.model.structured.as_ref().filter(|_| !json);
+    let mut text = HeadlessText::new(schema.is_some());
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -2343,11 +2344,23 @@ async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) 
             }
         }
     }
-    text.flush()?;
     let outcome = handle.await.context("agent task panicked")?;
     let status = outcome.status;
+    if let Some(schema) = schema {
+        if status == TurnStatus::Done {
+            let value = schema.validate_response(&text.pending).map_err(|error| {
+                anyhow::anyhow!("no validated final structured answer: {error}")
+            })?;
+            // The validator also accepts a JSON code fence; stdout does not.
+            println!("{}", serde_json::to_string(&value)?);
+        }
+        // Structured stdout is a single document or empty, even in plan mode.
+    } else {
+        text.flush()?;
+    }
     if runtime.core.permissions.mode() == crate::policy::PermissionMode::Plan
         && status == TurnStatus::Done
+        && schema.is_none()
     {
         let plan = runtime
             .session
@@ -2375,18 +2388,20 @@ async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) 
 }
 
 /// Plain `tot -p` answer text. On a terminal it streams. Piped, it is held
-/// until the model call finishes, so a reply that fails partway and is
+/// until the turn finishes, so a reply that fails partway and is
 /// retried does not leave its partial text in front of the real answer.
 struct HeadlessText {
     stream: bool,
+    structured: bool,
     pending: String,
 }
 
 impl HeadlessText {
-    fn new() -> Self {
+    fn new(structured: bool) -> Self {
         use std::io::IsTerminal;
         Self {
-            stream: std::io::stdout().is_terminal(),
+            stream: !structured && std::io::stdout().is_terminal(),
+            structured,
             pending: String::new(),
         }
     }
@@ -2434,12 +2449,15 @@ fn render_event(
         return Ok(None);
     }
 
-    match &event {
-        AgentEvent::TextDelta(_) | AgentEvent::ReasoningDelta(_) | AgentEvent::Discard { .. } => {}
-        // Any other event ends the model call's text.
-        _ => text.flush()?,
-    }
     match event {
+        AgentEvent::State(
+            crate::agent::AgentState::StreamModel | crate::agent::AgentState::ToolBatch,
+        ) => {
+            // A tool, settle check or retry can reject an intermediate
+            // draft. Pipes get only the final answer; interactive terminals
+            // have already streamed earlier attempts.
+            text.pending.clear();
+        }
         AgentEvent::TextDelta(delta) => text.push(&delta)?,
         AgentEvent::Discard { chars } => text.discard(chars),
         AgentEvent::ReasoningDelta(_) => {}
@@ -2452,7 +2470,9 @@ fn render_event(
             preview,
             ..
         } => {
-            if is_error {
+            if is_error && name == "verify" {
+                eprintln!("[fail] {name}: {preview}");
+            } else if is_error {
                 eprintln!("[error] {name}: {preview}");
             } else {
                 eprintln!("[ok] {name}");
@@ -2490,7 +2510,10 @@ fn render_event(
             eprintln!("[compact] ~{tokens_before} tokens before compaction");
         }
         AgentEvent::TurnDone(outcome) => {
-            println!();
+            if !text.structured {
+                text.flush()?;
+                println!();
+            }
             return Ok(Some(outcome.status));
         }
         _ => {}
@@ -2529,6 +2552,7 @@ mod tests {
     fn piped_answers_drop_a_discarded_partial_reply() {
         let mut text = super::HeadlessText {
             stream: false,
+            structured: false,
             pending: String::new(),
         };
         text.push("half an ans").unwrap();

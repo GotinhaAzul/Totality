@@ -11,7 +11,7 @@ use super::support::{
     append_tool_result, arguments_raw, inside_workspace, preview_block, tool_body,
 };
 use super::{AgentEvent, hook_env};
-use crate::agent::limits::{ProgressEvent, ToolOutcome, tool_family};
+use crate::agent::limits::{FileChange, ProgressEvent, ToolOutcome, tool_family};
 
 /// The committed outcome of one hunk review, shared by every call it covered.
 pub(super) struct ReviewedSet {
@@ -30,6 +30,7 @@ struct ReviewedCall {
     result: ToolResult,
     changed: bool,
     final_hashes: Vec<String>,
+    workspace_changes: Vec<(std::path::PathBuf, Option<String>)>,
 }
 
 impl ReviewedSet {
@@ -45,6 +46,7 @@ impl ReviewedSet {
         let mut result = call.result.clone();
         let mut changed = false;
         let mut final_hashes: Vec<String> = Vec::new();
+        let mut workspace_changes = Vec::new();
         match &self.committed {
             Err(error) => {
                 result = ToolResult::err(
@@ -94,13 +96,19 @@ impl ReviewedSet {
                             changed |= inside_workspace(&ctx.cwd, &write.path);
                             self.applied += outcome.accepted;
                         }
-                        if let Some(final_content) = &outcome.final_content {
+                        let after = outcome.final_content.as_ref().map(|final_content| {
                             // Hash the bytes that land on disk, encoding
                             // included, so undo and rewind compare the file.
                             let bytes =
                                 crate::tools::encoding::encode(final_content, write.encoding)
                                     .unwrap_or_else(|| final_content.as_bytes().to_vec());
-                            final_hashes.push(crate::tools::undo::content_hash(&bytes));
+                            crate::tools::undo::content_hash(&bytes)
+                        });
+                        if let Some(hash) = &after {
+                            final_hashes.push(hash.clone());
+                        }
+                        if outcome.changed && inside_workspace(&ctx.cwd, &write.path) {
+                            workspace_changes.push((write.path.clone(), after));
                         }
                     }
                     if changed {
@@ -162,6 +170,7 @@ impl ReviewedSet {
             result,
             changed,
             final_hashes,
+            workspace_changes,
         }
     }
 }
@@ -283,6 +292,7 @@ impl Batch<'_> {
             mut result,
             changed,
             final_hashes,
+            workspace_changes,
         } = reviewed.apply_to(ctx, call, index);
 
         // The call ran against the capture and its hunks have now landed (or
@@ -385,6 +395,13 @@ impl Batch<'_> {
         }
         let raw = arguments_raw(&call.call.arguments);
         let family = tool_family(&call.call.name, &raw);
+        let changes: Vec<_> = workspace_changes
+            .iter()
+            .map(|(path, after)| FileChange {
+                path: path.clone(),
+                after: after.as_deref(),
+            })
+            .collect();
         let event = self.env.progress.record_tool_result(
             &ctx.cwd,
             ToolOutcome {
@@ -393,7 +410,8 @@ impl Batch<'_> {
                 result: &tool_result.content,
                 is_error: tool_result.is_error,
                 changed_file: changed,
-                verified_ok: false,
+                changes: &changes,
+                verification: None,
             },
         );
         if matches!(event, ProgressEvent::Changed | ProgressEvent::Verified) {
