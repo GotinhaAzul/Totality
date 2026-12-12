@@ -94,16 +94,26 @@ impl super::turn::TurnState<'_> {
         }
         let rules: Vec<&str> = unfixed.iter().map(|item| item.rule.as_str()).collect();
         let message = format!(
-            "settled with text the bonk rules flag still in place ({})",
+            "Required bonk fixes still pending ({}). Correct them before finishing.",
             rules.join(", ")
         );
+        Some(self.block_settle("bonk_unfixed", message))
+    }
+
+    fn block_settle(&self, code: &'static str, message: String) -> Step {
+        let core = self.core;
+        count_gate_error(core.as_ref(), code);
         append_custom(
             &core.session,
             "guard-trip",
-            json!({"code": "bonk_unfixed", "message": message}),
+            json!({"code":code,"message":message}),
         );
-        let _ = tx.send(AgentEvent::Notice(format!("[bonk] {message}")));
-        None
+        report_error(core.as_ref(), self.tx, code, &message, true);
+        Step::Done(TurnOutcome {
+            status: TurnStatus::Blocked,
+            error: Some((code.into(), message)),
+            gate_errors: Default::default(),
+        })
     }
 
     /// Auto-settle: run verify and review here instead of asking the model to
@@ -180,20 +190,6 @@ impl super::turn::TurnState<'_> {
                         tracing::warn!(%error, "cannot record the settled plan");
                     }
                 }
-                if self.gate_tools.verify
-                    && self.verify_configured
-                    && facts.unverified_mutations
-                    && self.progress.verify_attempts >= self.progress.limits.verify_attempts
-                {
-                    append_custom(
-                        &core.session,
-                        "guard-trip",
-                        json!({
-                            "code": "verify_unverified",
-                            "message": "settled with changes newer than the last passing verification",
-                        }),
-                    );
-                }
                 Step::Done(TurnOutcome::ok(TurnStatus::Done))
             }
             SettleDecision::Continue { message, .. } => {
@@ -203,11 +199,7 @@ impl super::turn::TurnState<'_> {
                 let _ = tx.send(AgentEvent::Notice(message));
                 Step::Restart
             }
-            SettleDecision::Block { message } => {
-                count_gate_error(core.as_ref(), "gate_block");
-                report_error(core.as_ref(), tx, "gate_block", &message, true);
-                Step::Done(TurnOutcome::ok(TurnStatus::Blocked))
-            }
+            SettleDecision::Block { code, message } => self.block_settle(code, message),
         }
     }
 }
@@ -245,7 +237,10 @@ async fn auto_settle(
             // to fix, and asking again would be refused again. Settle records
             // the run as unverified.
             progress.verify_attempts = progress.limits.verify_attempts;
-            clean.push("verify skipped (not permitted)");
+            let _ = tx.send(AgentEvent::Notice(
+                "[harness] verify skipped (not permitted)".into(),
+            ));
+            return None;
         } else {
             failed = true;
             parts.push(format!(
@@ -427,7 +422,7 @@ async fn run_settle_check(
             }
         }
     }
-    if name == "review" && executed {
+    if name == "review" && executed && !result.is_error {
         append_custom(
             &core.session,
             "review-result",
@@ -448,7 +443,8 @@ async fn run_settle_check(
     let _ = tx.send(AgentEvent::ToolFinished {
         call_id: call.id.clone(),
         name: name.to_string(),
-        is_error: result.is_error,
+        is_error: result.is_error
+            || (name == "verify" && crate::tools::verify::check_failed(&result)),
         duration_ms: started.elapsed().as_millis() as u64,
         preview: preview_block(tool_body(&result.content)),
         artifact: capped.artifact,

@@ -238,7 +238,9 @@ impl Facts {
         for entry in session.branch_entries() {
             match &entry.kind {
                 EntryKind::Custom(custom) => match custom.kind.as_str() {
+                    "verify-stale" => facts.last_verify = VerifyState::None,
                     "fs-change" => {
+                        facts.last_verify = VerifyState::None;
                         if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
                             files.insert(path.to_string());
                         }
@@ -302,6 +304,11 @@ impl Facts {
     pub fn verify_since(session: &Session, start: usize) -> VerifyState {
         let branch = session.branch_entries();
         for entry in branch.iter().skip(start).rev() {
+            if let EntryKind::Custom(custom) = &entry.kind
+                && matches!(custom.kind.as_str(), "fs-change" | "verify-stale")
+            {
+                return VerifyState::None;
+            }
             if let EntryKind::Custom(custom) = &entry.kind
                 && custom.kind == "verify-result"
                 && crate::session::Session::counts_as_project_verify(&custom.payload)
@@ -464,6 +471,10 @@ pub struct StepRecord {
     /// still hashes the same. Empty in journals written before this field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checked: BTreeMap<String, String>,
+    /// Non-derived facts recorded after a successful prompt. On resume they
+    /// must be restored in workflow order, not taken from a later step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_facts: Option<Facts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub started_at: String,
@@ -541,6 +552,7 @@ impl Journal {
                 attempts: 0,
                 fingerprint: String::new(),
                 checked: BTreeMap::new(),
+                result_facts: None,
                 detail: None,
                 started_at: now(),
                 finished_at: None,
@@ -674,8 +686,9 @@ pub struct RunReport {
     pub failure: Option<WorkflowFailure>,
 }
 
-/// Run every step in order, persisting after each change. Completed and
-/// skipped steps are not replayed when `resume` is set.
+/// Run every step in order, persisting after each change. Resume trusts the
+/// completed prefix and invalidates later prompt results if an earlier step
+/// is reopened.
 pub async fn execute(
     spec: &crate::workflows::WorkflowSpec,
     options: RunOptions,
@@ -691,8 +704,8 @@ pub async fn execute(
         return *report;
     }
 
-    for step in &spec.steps {
-        if let Err(report) = run.step(step, executor, on_event).await {
+    for (index, step) in spec.steps.iter().enumerate() {
+        if let Err(report) = run.step(index, step, executor, on_event).await {
             return *report;
         }
     }
@@ -713,6 +726,8 @@ struct RunCtx<'a> {
     redactor: &'a crate::security::redact::Redactor,
     journal: Journal,
     facts: Facts,
+    // Only processed steps contribute to the current condition fact.
+    through: usize,
     events: Vec<Event>,
 }
 
@@ -723,12 +738,22 @@ impl RunCtx<'_> {
 
     /// Refresh the derived facts after the journal changed.
     fn sync_facts(&mut self) {
-        self.facts.steps_completed = count_completed(&self.journal);
+        self.facts.steps_completed = self.spec.steps[..self.through]
+            .iter()
+            .filter(|step| {
+                self.journal
+                    .step(&step.id)
+                    .is_some_and(|record| record.status == StepState::Completed)
+            })
+            .count() as u64;
         self.journal.facts = self.facts.clone();
     }
 
     /// Persist the journal, turning a write error into a failed report.
     fn save(&mut self, on_event: &mut dyn FnMut(&Event)) -> Result<(), Stop> {
+        self.journal
+            .steps
+            .sort_by_key(|record| self.spec.steps.iter().position(|step| step.id == record.id));
         match save_state(&mut self.journal, self.options) {
             Ok(()) => Ok(()),
             Err(message) => Err(self.fail(state_failure(message), on_event)),
@@ -804,6 +829,7 @@ fn begin_run<'a>(
                     redactor,
                     journal: Journal::new(&spec.name),
                     facts: Facts::default(),
+                    through: 0,
                     events,
                 };
                 return Err(run.fail(
@@ -829,8 +855,34 @@ fn begin_run<'a>(
     if let Some(session_file) = &options.session_file {
         journal.session_file = Some(session_file.display().to_string());
     }
-    let mut facts = journal.facts.clone();
-    facts.steps_completed = count_completed(&journal);
+    // Journal entries normally appear in execution order. A removed or
+    // moved step also changes the inputs of subsequent prompt steps.
+    if options.resume {
+        let prefix = journal
+            .steps
+            .iter()
+            .zip(&spec.steps)
+            .take_while(|(record, step)| record.id == step.id)
+            .count();
+        if prefix < journal.steps.len() {
+            invalidate_from(&mut journal, spec, prefix);
+        }
+        journal
+            .steps
+            .retain(|record| spec.steps.iter().any(|step| step.id == record.id));
+    }
+    // Old journals do not have per-step facts, so keep their legacy
+    // fallback until a successful prompt provides a checkpoint.
+    let mut facts = if journal
+        .steps
+        .iter()
+        .any(|record| record.result_facts.is_some())
+    {
+        Facts::default()
+    } else {
+        journal.facts.clone()
+    };
+    facts.steps_completed = 0;
     journal.facts = facts.clone();
 
     let mut run = RunCtx {
@@ -839,6 +891,7 @@ fn begin_run<'a>(
         redactor,
         journal,
         facts,
+        through: 0,
         events,
     };
     run.emit(
@@ -857,10 +910,18 @@ impl RunCtx<'_> {
     /// prompt attempts. `Ok(())` means the workflow continues to the next step.
     async fn step(
         &mut self,
+        index: usize,
         step: &StepSpec,
         executor: &mut dyn StepExecutor,
         on_event: &mut dyn FnMut(&Event),
     ) -> Result<(), Stop> {
+        self.through = index;
+        self.sync_facts();
+        let condition_met = step
+            .when
+            .as_ref()
+            .is_none_or(|condition| condition.evaluate(&self.facts));
+        self.through = index + 1;
         let fingerprint = step_fingerprint(step);
         let prior = self.journal.step(&step.id).cloned();
         let unchanged = prior
@@ -884,10 +945,19 @@ impl RunCtx<'_> {
         if self.options.resume
             && unchanged
             && stale.is_empty()
-            && prior.as_ref().is_some_and(|record| {
-                matches!(record.status, StepState::Completed | StepState::Skipped)
+            && prior.as_ref().is_some_and(|record| match record.status {
+                StepState::Completed => !step.is_approval() || condition_met,
+                StepState::Skipped => !step.is_approval() || !condition_met,
+                _ => false,
             })
         {
+            if let Some(facts) = prior
+                .as_ref()
+                .and_then(|record| record.result_facts.as_ref())
+            {
+                self.facts = facts.clone();
+            }
+            self.sync_facts();
             self.emit(
                 on_event,
                 Event::StepSkipped {
@@ -901,23 +971,27 @@ impl RunCtx<'_> {
         // Everything that reaches this point is about to run. Mark it
         // Pending before any work so a crash during a fresh run cannot leave
         // a stale Completed record from an earlier invocation.
+        if self.options.resume {
+            // Persist this invalidation together with Pending, before the
+            // prompt can modify any inputs. A crash here cannot resurrect a
+            // stale downstream completion on the next resume.
+            invalidate_from(&mut self.journal, self.spec, index + 1);
+        }
         {
             let record = self.journal.ensure_step(&step.id);
             record.fingerprint = fingerprint.clone();
             record.status = StepState::Pending;
             record.checked.clear();
+            record.result_facts = None;
             record.detail = None;
+            record.finished_at = None;
             if !unchanged {
                 record.attempts = 0;
             }
         }
         self.save(on_event)?;
 
-        if step
-            .when
-            .as_ref()
-            .is_some_and(|condition| !condition.evaluate(&self.facts))
-        {
+        if !condition_met {
             let record = self.journal.ensure_step(&step.id);
             record.status = StepState::Skipped;
             record.detail = Some("condition was false".into());
@@ -1123,6 +1197,7 @@ impl RunCtx<'_> {
                     let record = self.journal.ensure_step(&step.id);
                     record.status = StepState::Completed;
                     record.checked = checked;
+                    record.result_facts = Some(self.facts.clone());
                     record.detail = report
                         .detail
                         .as_deref()
@@ -1308,26 +1383,46 @@ enum AttemptOutcome {
 
 fn attempt_outcome(step: &StepSpec, report: &StepReport, cwd: &Path) -> AttemptOutcome {
     match &report.status {
-        StepStatus::Cancelled => AttemptOutcome::Cancelled,
-        StepStatus::Failed { code, message } => AttemptOutcome::Unmet(format!("{code}: {message}")),
-        StepStatus::Succeeded => {
-            if let Some(reason) = requirement_failure(step, report, cwd) {
-                return AttemptOutcome::Unmet(reason);
-            }
-            match missing_artifacts(&step.artifacts, cwd) {
-                Some(reason) => AttemptOutcome::Unmet(reason),
-                None => AttemptOutcome::Succeeded,
+        StepStatus::Cancelled => return AttemptOutcome::Cancelled,
+        StepStatus::Failed { code, message } => {
+            // The shared turn gate correctly blocks a failed project check.
+            // A workflow can explicitly designate that red check as evidence
+            // for this stage (e.g. reproduce a regression before repairing it).
+            if !(code == "verify_failed"
+                && matches!(step.require, Requirement::Verify { passed: false })
+                && report.verify == VerifyState::Fail)
+            {
+                return AttemptOutcome::Unmet(format!("{code}: {message}"));
             }
         }
+        StepStatus::Succeeded => {}
+    }
+    if let Some(reason) = requirement_failure(step, report, cwd) {
+        return AttemptOutcome::Unmet(reason);
+    }
+    match missing_artifacts(&step.artifacts, cwd) {
+        Some(reason) => AttemptOutcome::Unmet(reason),
+        None => AttemptOutcome::Succeeded,
     }
 }
 
-fn count_completed(journal: &Journal) -> u64 {
-    journal
-        .steps
-        .iter()
-        .filter(|record| record.status == StepState::Completed)
-        .count() as u64
+/// Without explicit dependencies, every later prompt may consume an earlier
+/// step's output. Keep manual approval decisions for identical gates, but
+/// re-evaluate their conditions in the new execution order.
+fn invalidate_from(journal: &mut Journal, spec: &crate::workflows::WorkflowSpec, index: usize) {
+    let Some(suffix) = spec.steps.get(index..) else {
+        return;
+    };
+    for step in suffix.iter().filter(|step| !step.is_approval()) {
+        if let Some(record) = journal.step_mut(&step.id) {
+            record.status = StepState::Pending;
+            record.attempts = 0;
+            record.checked.clear();
+            record.result_facts = None;
+            record.detail = None;
+            record.finished_at = None;
+        }
+    }
 }
 
 /// Hash the fields that decide what a step does. A resumed step whose
@@ -2390,7 +2485,8 @@ mod tests {
                 .iter()
                 .map(|(id, _, _)| id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["one"]
+            // Recreating an input invalidates its consumers too.
+            vec!["one", "two"]
         );
         assert_eq!(Journal::load(&path).unwrap().status, RunState::Completed);
     }

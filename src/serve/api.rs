@@ -24,7 +24,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentEvent;
@@ -38,6 +38,11 @@ pub type Body = BoxBody<Bytes, Infallible>;
 const MAX_BODY: usize = 1 << 20;
 /// Frames kept per session for `Last-Event-ID` / `?after=` replay.
 const EVENT_BUFFER: usize = 4096;
+/// Limit retained JSON as well as frame count; a single large frame may
+/// exceed this budget so that a fresh terminal event is always replayable.
+const REPLAY_BYTES: usize = 8 << 20;
+/// Live sessions remain loaded until shutdown. Bound their resource use.
+const MAX_LIVE_SESSIONS: usize = 64;
 const BROADCAST_CAPACITY: usize = 1024;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -60,6 +65,7 @@ impl Frame {
 struct LogInner {
     next: u64,
     buffer: VecDeque<Arc<Frame>>,
+    retained_bytes: usize,
     tx: broadcast::Sender<Arc<Frame>>,
 }
 
@@ -77,6 +83,7 @@ impl EventLog {
             inner: Mutex::new(LogInner {
                 next: 1,
                 buffer: VecDeque::new(),
+                retained_bytes: 0,
                 tx,
             }),
         }
@@ -100,9 +107,15 @@ impl EventLog {
             data: value.to_string(),
         });
         inner.next += 1;
-        if inner.buffer.len() == EVENT_BUFFER {
-            inner.buffer.pop_front();
+        while inner.buffer.len() >= EVENT_BUFFER
+            || inner.retained_bytes + frame.data.len() > REPLAY_BYTES
+        {
+            let Some(removed) = inner.buffer.pop_front() else {
+                break;
+            };
+            inner.retained_bytes -= removed.data.len();
         }
+        inner.retained_bytes += frame.data.len();
         inner.buffer.push_back(frame.clone());
         let _ = inner.tx.send(frame);
     }
@@ -116,21 +129,49 @@ impl EventLog {
         self.lock().next - 1
     }
 
-    fn subscribe(&self, after: u64) -> (VecDeque<Arc<Frame>>, broadcast::Receiver<Arc<Frame>>) {
+    fn subscribe(&self, after: Option<u64>) -> Result<EventSubscription, ExpiredCursor> {
         let inner = self.lock();
+        let latest = inner.next - 1;
+        let after = after.unwrap_or(latest);
+        if let Some(oldest) = inner.buffer.front().map(|frame| frame.seq)
+            && after < oldest - 1
+        {
+            return Err(ExpiredCursor {
+                after,
+                oldest,
+                latest,
+            });
+        }
         let replay = inner
             .buffer
             .iter()
             .filter(|frame| frame.seq > after)
             .cloned()
             .collect();
-        (replay, inner.tx.subscribe())
+        Ok(EventSubscription {
+            replay,
+            rx: inner.tx.subscribe(),
+            after,
+        })
     }
+}
+
+struct EventSubscription {
+    replay: VecDeque<Arc<Frame>>,
+    rx: broadcast::Receiver<Arc<Frame>>,
+    after: u64,
+}
+
+struct ExpiredCursor {
+    after: u64,
+    oldest: u64,
+    latest: u64,
 }
 
 /// A session served over HTTP.
 struct Live {
     session: Arc<HostedSession>,
+    _slot: OwnedSemaphorePermit,
     mode: PermissionMode,
     trusted: bool,
     events: EventLog,
@@ -163,6 +204,7 @@ pub struct State {
     /// Set when shutdown starts; refuses new sessions and turns.
     stopping: std::sync::atomic::AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Live>>>,
+    session_slots: Arc<Semaphore>,
     ephemeral: AtomicU64,
 }
 
@@ -182,6 +224,7 @@ impl State {
             shutdown,
             stopping: std::sync::atomic::AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
+            session_slots: Arc::new(Semaphore::new(MAX_LIVE_SESSIONS)),
             ephemeral: AtomicU64::new(1),
         }
     }
@@ -509,6 +552,14 @@ async fn create_session(state: &Arc<State>, body: Value) -> Response<Body> {
         Some(_) => return bad_request("resume must be a session id string"),
     };
     let resumed = resume.is_some();
+    let Ok(slot) = state.session_slots.clone().try_acquire_owned() else {
+        return error_with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_limit",
+            "the server has reached its live session limit; reuse an existing session",
+            json!({"limit": MAX_LIVE_SESSIONS}),
+        );
+    };
 
     let opened = match state
         .host
@@ -547,6 +598,7 @@ async fn create_session(state: &Arc<State>, body: Value) -> Response<Body> {
     };
     let live = Arc::new(Live {
         session: Arc::new(HostedSession::new(id.clone(), root, opened.core)),
+        _slot: slot,
         mode,
         trusted: opened.trusted,
         events: EventLog::new(),
@@ -679,8 +731,21 @@ struct Sse {
 }
 
 fn events(state: &Arc<State>, live: &Arc<Live>, after: Option<u64>) -> Response<Body> {
-    let after = after.unwrap_or_else(|| live.events.last_seq());
-    let (replay, rx) = live.events.subscribe(after);
+    let EventSubscription { replay, rx, after } = match live.events.subscribe(after) {
+        Ok(subscription) => subscription,
+        Err(ExpiredCursor {
+            after,
+            oldest,
+            latest,
+        }) => {
+            return error_with(
+                StatusCode::GONE,
+                "event_cursor_expired",
+                "some requested events are no longer buffered; resync before following retained or live events",
+                json!({"after": after, "oldest_event": oldest, "last_event": latest}),
+            );
+        }
+    };
     let sse = Sse {
         replay,
         rx,
@@ -784,11 +849,24 @@ mod tests {
     }
 
     #[test]
+    fn large_frames_also_expire_old_cursors() {
+        let log = EventLog::new();
+        let text = Value::String("x".repeat(REPLAY_BYTES / 2));
+        log.publish("text", &text);
+        log.publish("text", &text);
+        assert!(log.subscribe(Some(0)).is_err());
+        let replay = log.subscribe(Some(1)).ok().unwrap().replay;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].seq, 2);
+        assert!(log.lock().retained_bytes <= REPLAY_BYTES);
+    }
+
+    #[test]
     fn replay_and_live_frames_never_overlap() {
         let log = EventLog::new();
         log.publish("text", &json!({"type": "text"}));
         log.publish("text", &json!({"type": "text"}));
-        let (replay, mut rx) = log.subscribe(1);
+        let EventSubscription { replay, mut rx, .. } = log.subscribe(Some(1)).ok().unwrap();
         assert_eq!(replay.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![2]);
         log.publish("done", &json!({"type": "done"}));
         let next = rx.try_recv().unwrap();

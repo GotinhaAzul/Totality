@@ -417,6 +417,40 @@ async fn a_call_split_across_many_chunks_reassembles() {
 }
 
 #[tokio::test]
+async fn clean_sse_eof_without_a_completion_marker_is_a_connection_error() {
+    let (base, state) = spawn().await;
+    state.script.lock().unwrap().push_back(Script {
+        status: 200,
+        body: "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into(),
+        chunked: true,
+    });
+    let events = collect_stream(&provider(&base), request(), CancellationToken::new()).await;
+    assert!(matches!(&events[0], Ok(StreamEvent::Delta(text)) if text == "partial"));
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(error.class, ErrorClass::Connection);
+    assert!(error.message.contains("incomplete"), "{error:?}");
+    assert_eq!(state.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn finish_reason_without_done_accepts_usage_at_clean_eof() {
+    let (base, state) = spawn().await;
+    state.script.lock().unwrap().push_back(Script {
+        status: 200,
+        body: concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}",
+        ).into(),
+        chunked: true,
+    });
+    let events = collect_stream(&provider(&base), request(), CancellationToken::new()).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert!(
+        matches!(events.last().unwrap(), Ok(StreamEvent::Usage(usage)) if usage.completion_tokens == 2)
+    );
+}
+
+#[tokio::test]
 async fn in_stream_error_aborts_with_the_server_message() {
     let (base, state) = spawn().await;
     state.script.lock().unwrap().push_back(Script {

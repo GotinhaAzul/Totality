@@ -1326,21 +1326,27 @@ pub(crate) fn window_notice(
     if let Some(configured) = configured
         && configured > truth.effective
     {
+        let limit = if truth.trained == Some(truth.effective) {
+            "the model's trained context limit"
+        } else if truth.per_slot == Some(truth.effective) {
+            "the server's context per slot"
+        } else {
+            "the server's allocated context"
+        };
         return Some(format!(
-            "the model profile asks for {configured} tokens but the server allocated {} ({}); the window is clamped to {}. {}",
+            "the model profile asks for {configured} tokens, but {limit} is {}; the window is clamped to {}. {}",
             truth.effective,
-            truth
-                .allocated_source
-                .as_deref()
-                .unwrap_or("no allocated value"),
             truth.effective,
-            context_fix(truth),
+            context_fix(truth, configured),
         ));
     }
-    if truth.allocated_source.as_deref() == Some("ollama default") {
+    if truth.allocated_source.as_deref() == Some("ollama default")
+        && truth.trained != Some(truth.effective)
+    {
         return Some(format!(
-            "Ollama is running at its default context of {} tokens; before the first turn set OLLAMA_CONTEXT_LENGTH=32768 (or add PARAMETER num_ctx 32768 to the Modelfile), then restart Ollama.",
-            truth.effective
+            "Ollama is running at its default context of {} tokens. {}",
+            truth.effective,
+            context_fix(truth, 32768),
         ));
     }
     None
@@ -1495,29 +1501,67 @@ async fn resolve_window_truth(
     }
 }
 
-/// Exact server-side fix for a too-small context, based on which probe
-/// reported the allocated value.
-fn context_fix(truth: &probe::WindowTruth) -> String {
+/// Suggest an allocation change only when allocation, rather than the
+/// model's trained maximum, is what prevents the requested window.
+fn context_fix(truth: &probe::WindowTruth, requested: u32) -> String {
+    if truth.trained == Some(truth.effective) {
+        return format!(
+            "Use a profile at or below {} tokens, or choose a model trained for a larger context.",
+            truth.effective,
+        );
+    }
+    let target = truth
+        .trained
+        .map_or(requested, |trained| requested.min(trained));
     let source = truth.allocated_source.as_deref().unwrap_or("");
-    if source.contains("ollama") {
+    let advice = if source.contains("ollama") {
         format!(
-            "Set OLLAMA_CONTEXT_LENGTH={} (or add PARAMETER num_ctx {} to the Modelfile), then restart Ollama.",
-            truth.effective.max(32768),
-            truth.effective.max(32768)
+            "Set OLLAMA_CONTEXT_LENGTH={target} (or add PARAMETER num_ctx {target} to the Modelfile), then restart Ollama."
         )
-    } else if source.contains("llama") {
-        format!(
-            "Restart llama.cpp with --ctx-size {} (or -c {}).",
-            truth.effective.max(32768),
-            truth.effective.max(32768)
-        )
+    } else if source.contains("llama")
+        || truth
+            .per_slot_source
+            .as_deref()
+            .is_some_and(|source| source.contains("llama"))
+    {
+        if let Some(slot) = truth
+            .per_slot
+            .filter(|&slot| slot > 0 && slot == truth.effective)
+        {
+            let slots = truth
+                .allocated
+                .filter(|&total| total >= slot && total % slot == 0)
+                .map(|total| total / slot);
+            match slots
+                .filter(|&slots| slots > 1)
+                .and_then(|slots| target.checked_mul(slots))
+            {
+                Some(total) => format!(
+                    "For {target} tokens per slot, restart llama.cpp with --ctx-size {total} (or -c {total}), or reduce --parallel to use fewer slots."
+                ),
+                None if slots == Some(1) => {
+                    format!("Restart llama.cpp with --ctx-size {target} (or -c {target}).")
+                }
+                None => format!(
+                    "Allocate at least {target} tokens per slot in llama.cpp, or reduce --parallel to use fewer slots."
+                ),
+            }
+        } else {
+            format!("Restart llama.cpp with --ctx-size {target} (or -c {target}).")
+        }
     } else if source.contains("vllm") {
+        format!("Restart vLLM with --max-model-len {target}.")
+    } else {
         format!(
-            "Restart vLLM with --max-model-len {}.",
-            truth.effective.max(32768)
+            "Raise the server's context to {target} tokens, or lower the profile context window."
+        )
+    };
+    if target < requested {
+        format!(
+            "{advice} Reaching {requested} tokens requires a model trained for a larger context."
         )
     } else {
-        "Raise the server's context size, or lower [model] max_output_tokens.".to_string()
+        advice
     }
 }
 
@@ -1996,6 +2040,26 @@ mod tests {
             message: String::new(),
             checked: String::new(),
         }
+    }
+
+    #[test]
+    fn clamp_notice_names_the_actual_context_bottleneck() {
+        let mut truth = probe::WindowTruth::resolve(Some(8192), Some(16384), None);
+        truth.allocated_source = Some("llama.cpp /props n_ctx".into());
+        let text = window_notice(Some(&truth), Some(32768)).unwrap();
+        assert!(text.contains("trained context limit is 8192"), "{text}");
+        assert!(!text.contains("--ctx-size"), "{text}");
+
+        let mut truth = probe::WindowTruth::resolve(Some(8192), Some(8192), Some(4096));
+        truth.allocated_source = Some("llama.cpp /slots n_ctx × slots".into());
+        truth.per_slot_source = Some("llama.cpp /slots n_ctx".into());
+        let text = window_notice(Some(&truth), Some(32768)).unwrap();
+        assert!(text.contains("context per slot is 4096"), "{text}");
+        assert!(text.contains("--ctx-size 16384"), "{text}");
+        assert!(
+            text.contains("requires a model trained for a larger context"),
+            "{text}"
+        );
     }
 
     #[test]

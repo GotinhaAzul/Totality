@@ -192,6 +192,7 @@ fn snapshot_of(session: &Session) -> Snapshot {
             continue;
         };
         match custom.kind.as_str() {
+            "verify-stale" => last_mutation = Some(index),
             "fs-change" => {
                 if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
                     if !snap.files.iter().any(|existing| existing == path) {

@@ -1780,9 +1780,16 @@ impl App {
                 // the generic status text below must not replace it.
                 let has_error = outcome.error.is_some();
                 if let Some((code, message)) = outcome.error {
-                    self.transcript
-                        .push_note("error", format!("{code}: {message}"), true);
-                    self.set_notice(format!("{code}: {message}"), Role::Error);
+                    let detail = format!("{code}: {message}");
+                    // A recoverable guard already emitted an Error event.
+                    if self
+                        .notice
+                        .as_ref()
+                        .is_none_or(|(text, _, _)| text != &detail)
+                    {
+                        self.transcript.push_note("error", detail.clone(), true);
+                    }
+                    self.set_notice(detail, Role::Error);
                 }
                 match outcome.status {
                     TurnStatus::Done => {}
@@ -1805,6 +1812,7 @@ impl App {
                             Role::Error,
                         );
                     }
+                    TurnStatus::Blocked if has_error => {}
                     TurnStatus::Blocked => {
                         self.set_notice("turn blocked by a guard", Role::Error);
                     }

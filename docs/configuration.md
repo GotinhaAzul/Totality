@@ -904,6 +904,16 @@ would help; today, repeated compactions in a small window suggest
 `state_block = "after_compaction"`. Each suggestion is shown
 at most once per session and is recorded in the session.
 
+The verification gate distinguishes a failed check (`verify_failed`), no
+permitted project check (`verify_missing`), and changes after the last check
+(`verify_stale`). Exhausting the reminder budget does not convert any of
+these to success. A correction after the final reminder can receive one
+final automatic check without another model turn. On a later turn, the
+state block marks a previous pass stale if the workspace fingerprint or
+configured steps changed. This is a best-effort freshness signal, not a
+content guarantee: it uses Git working state or a bounded metadata walk
+outside repositories. It never runs a command just to refresh the prompt.
+
 With no configured or accepted steps, `[gates] verify_detected` (default
 `true`) uses the steps detected from the project manifest (`Cargo.toml`,
 `package.json`, Python markers, `go.mod`) for the session, so the verify gate

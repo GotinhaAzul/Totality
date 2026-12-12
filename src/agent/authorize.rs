@@ -342,7 +342,7 @@ pub async fn confirm(
         return Err(ToolResult::err(
             "DENIED",
             format!(
-                "{} ({}) needs approval{} but this run cannot ask (mode {}, no interactive frontend). The call did not run. The user can add an allow rule under [permissions], or rerun with --mode accept-edits, --skip-ask, or --yolo.",
+                "{} ({}) needs approval{} but this run cannot ask (mode {}, no interactive frontend). The call did not run. Rerun with an interactive frontend to approve the call, or add a scoped allow rule under [permissions].",
                 request.tool,
                 request.subject,
                 request

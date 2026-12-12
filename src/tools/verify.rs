@@ -163,6 +163,7 @@ impl Tool for VerifyTool {
             .await
             .ok()
             .flatten();
+        let partial = steps.len() < ctx.policy.verify.steps.len();
         let mut runs: Vec<StepRun> = Vec::new();
         let mut failed: Option<(String, String, Vec<String>)> = None;
         for step in steps {
@@ -269,6 +270,11 @@ impl Tool for VerifyTool {
             .collect();
         let passed = failed.is_none();
         let failed_step = failed.as_ref().map(|(name, _, _)| name.clone());
+        let proof = if passed && !partial {
+            proof_state(&ctx.cwd, &ctx.policy.verify).await
+        } else {
+            None
+        };
         let details = json!({
             "session": [{
                 "kind": "verify-result",
@@ -276,12 +282,46 @@ impl Tool for VerifyTool {
                 "steps": steps,
                 "failed_step": failed_step,
                 "tree": tree,
+                "targeted": partial,
+                "proof_state": proof,
             }]
         });
         // A failing verify still ran successfully as a tool; keep it a success
         // result so the verify-result entry is persisted for the settle gate.
         ToolResult::ok(content).with_details(details)
     }
+}
+
+/// Cheap, read-only staleness signal for the next turn. Unlike the Git
+/// tree used for PR provenance this also works outside repositories. Include
+/// the commands, not just step names. This is not a content attestation.
+pub(crate) async fn proof_state(
+    cwd: &std::path::Path,
+    config: &crate::config::VerifyConfig,
+) -> Option<String> {
+    let cwd = cwd.to_owned();
+    let spec = serde_json::to_vec(&config.steps).ok()?;
+    tokio::task::spawn_blocking(move || {
+        let state = crate::agent::limits::workspace_state(&cwd)?;
+        Some(format!(
+            "{}:{}",
+            state,
+            crate::tools::undo::content_hash(&spec)
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Execution of verify can succeed while a check itself failed.
+pub(crate) fn check_failed(result: &ToolResult) -> bool {
+    result
+        .details
+        .as_ref()
+        .and_then(|d| d.pointer("/session/0/passed"))
+        .and_then(Value::as_bool)
+        == Some(false)
 }
 
 /// One test file or one test through the detected runner. The result carries a

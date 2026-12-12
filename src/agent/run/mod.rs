@@ -306,6 +306,46 @@ async fn run_turn_inner(
 
     let turn_start = core.session.lock().expect("session lock").active_leaf_id();
 
+    // Do not carry a green result across out-of-band edits, changed checks
+    // or older sessions without a workspace fingerprint. Never rerun commands
+    // merely to refresh the prompt.
+    let previous_proof = {
+        use crate::session::{EntryKind, Session};
+        let session = core.session.lock().expect("session lock");
+        let branch = session.branch_entries();
+        branch
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                let EntryKind::Custom(c) = &entry.kind else {
+                    return None;
+                };
+                match c.kind.as_str() {
+                    "fs-change" | "verify-stale" => Some(None),
+                    "verify-result" if Session::counts_as_project_verify(&c.payload) => {
+                        Some(c.payload.get("passed")?.as_bool()?.then(|| {
+                            c.payload
+                                .get("proof_state")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                        }))
+                    }
+                    _ => None,
+                }
+            })
+            .flatten()
+    };
+    if let Some(expected) = previous_proof
+        && (expected.is_none()
+            || expected
+                != crate::tools::verify::proof_state(&core.paths.cwd, &core.config.verify).await)
+    {
+        support::append_custom(&core.session, "verify-stale", serde_json::json!({}));
+        let _ = tx.send(AgentEvent::Notice(
+            "Previous verification is stale. Run verify to refresh it.".into(),
+        ));
+    }
+
     // Recheck what the compaction summary cites before the model relies on
     // it: a cited file that changed since is reported once, on this prompt.
     {

@@ -7,13 +7,32 @@ use crate::context;
 use crate::tools::{ToolResult, display_path};
 
 use crate::agent::gates;
-use crate::agent::limits::{ProgressEvent, ToolOutcome, tool_family};
+use crate::agent::limits::{FileChange, ProgressEvent, ToolOutcome, Verification, tool_family};
 use crate::session::CustomData;
 
 use super::batch::{Batch, CallRun, ThreadSplit};
 use super::support::{
     append_tool_result, credit_bash_reads, inside_workspace, note_gate_error, record_evidence,
 };
+
+fn workspace_file_change<'a>(
+    ctx: &crate::tools::ToolContext,
+    entry: &'a Value,
+    display: &str,
+) -> Option<FileChange<'a>> {
+    let path = ctx.resolve(display).ok()?;
+    if !inside_workspace(&ctx.cwd, &path) {
+        return None;
+    }
+    let deleted = entry.get("deleted").and_then(Value::as_bool) == Some(true)
+        || entry.get("removed").and_then(Value::as_bool) == Some(true);
+    let after = if deleted {
+        None
+    } else {
+        Some(entry.get("after_sha256").and_then(Value::as_str)?)
+    };
+    Some(FileChange { path, after })
+}
 
 impl Batch<'_> {
     /// Cap the result for the model, archive an over-budget batch entry, and
@@ -163,6 +182,17 @@ impl Batch<'_> {
         let mut verified_ok = false;
         let mut changed = false;
         if let Some(details) = &tool_result.details {
+            // A requested or denied review is not proof. Record the successful
+            // working-tree result in batch order, interleaved with fs-change.
+            if run.call.name == "review"
+                && !tool_result.is_error
+                && details.get("staged").and_then(Value::as_bool) == Some(false)
+                && let Some(findings) = details.get("findings").and_then(Value::as_u64)
+            {
+                self.state
+                    .deferred
+                    .push(CustomData::new("review-result").with("findings", findings));
+            }
             if let Some(entries) = details.get("session").and_then(|v| v.as_array()) {
                 for entry in entries {
                     let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -270,6 +300,51 @@ impl Batch<'_> {
         verified_ok: bool,
     ) {
         let family = tool_family(&run.call.name, &run.raw);
+        let details = tool_result.details.as_ref();
+        let entries: &[Value] = details
+            .and_then(|details| details.get("session"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut changes = Vec::new();
+        for entry in entries {
+            if entry.get("kind").and_then(Value::as_str) == Some("fs-change")
+                && let Some(path) = entry.get("path").and_then(Value::as_str)
+                && let Some(file) = workspace_file_change(ctx, entry, path)
+            {
+                changes.push(file);
+            }
+        }
+        if changed
+            && !tool_result.is_error
+            && matches!(run.call.name.as_str(), "write" | "edit" | "patch" | "undo")
+            && let Some(details) = details
+            && let Some(path) = details
+                .get("path")
+                .and_then(Value::as_str)
+                .or(run.args_path.as_deref())
+            && let Some(file) = workspace_file_change(ctx, details, path)
+        {
+            changes.push(file);
+        }
+        let verification = if verified_ok {
+            entries.iter().find_map(|entry| {
+                let payload = entry.as_object()?;
+                (entry.get("kind").and_then(Value::as_str) == Some("verify-result")
+                    && crate::session::Session::counts_as_project_verify(payload)
+                    && entry.get("passed").and_then(Value::as_bool) == Some(true))
+                .then(|| Verification {
+                    tree: entry.get("tree").and_then(Value::as_str),
+                    steps: entry
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                })
+            })
+        } else {
+            None
+        };
         // The uncapped result: a capped preview names a fresh `out-N` artifact
         // each time, which would make a repeated read look new.
         let event = self.env.progress.record_tool_result(
@@ -280,7 +355,8 @@ impl Batch<'_> {
                 result: &run.result.content,
                 is_error: tool_result.is_error,
                 changed_file: changed,
-                verified_ok,
+                changes: &changes,
+                verification,
             },
         );
         if let Some((_, reason)) = &self.state.guard_trip

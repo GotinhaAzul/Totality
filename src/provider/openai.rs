@@ -295,7 +295,7 @@ impl OpenAiCompatProvider {
         let mut tool_index = ToolCallIndexer::default();
         let mut stream = response.bytes_stream();
         let mut idle_until = first_deadline;
-        let mut finish_sent = false;
+        let mut saw_finish_reason = false;
 
         loop {
             let chunk = tokio::select! {
@@ -345,21 +345,14 @@ impl OpenAiCompatProvider {
             let frames = parser.push(&chunk);
             for frame in frames {
                 match frame {
-                    SseFrame::Done => {
-                        finish_sent = true;
-                        break;
-                    }
+                    SseFrame::Done => return Attempt::Finished,
                     SseFrame::Data(data) => {
-                        if let Err(event) =
-                            self.handle_data(&data, req, tx, yielded, &mut tool_index)
-                        {
-                            return Attempt::Failed(event);
+                        match self.handle_data(&data, req, tx, yielded, &mut tool_index) {
+                            Ok(finished) => saw_finish_reason |= finished,
+                            Err(error) => return Attempt::Failed(error),
                         }
                     }
                 }
-            }
-            if finish_sent {
-                break;
             }
             if *yielded {
                 idle_until = next_idle(Instant::now(), self.timeouts.idle, total_deadline);
@@ -368,15 +361,23 @@ impl OpenAiCompatProvider {
 
         for frame in parser.finish() {
             match frame {
-                SseFrame::Done => {}
+                SseFrame::Done => return Attempt::Finished,
                 SseFrame::Data(data) => {
-                    if let Err(event) = self.handle_data(&data, req, tx, yielded, &mut tool_index) {
-                        return Attempt::Failed(event);
+                    match self.handle_data(&data, req, tx, yielded, &mut tool_index) {
+                        Ok(finished) => saw_finish_reason |= finished,
+                        Err(error) => return Attempt::Failed(error),
                     }
                 }
             }
         }
-        Attempt::Finished
+        if saw_finish_reason {
+            Attempt::Finished
+        } else {
+            Attempt::Failed(ProviderError::new(
+                ErrorClass::Connection,
+                "stream closed before a completion marker ([DONE] or finish_reason); the reply was incomplete",
+            ))
+        }
     }
 
     fn handle_data(
@@ -386,10 +387,10 @@ impl OpenAiCompatProvider {
         tx: &UnboundedSender<StreamItem>,
         yielded: &mut bool,
         tool_index: &mut ToolCallIndexer,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<bool, ProviderError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let chunk: Chunk = serde_json::from_str(trimmed).map_err(|err| {
             ProviderError::new(
@@ -412,6 +413,7 @@ impl OpenAiCompatProvider {
             let _ = tx.send(Ok(StreamEvent::Usage(usage)));
         }
 
+        let mut finished = false;
         for choice in chunk.choices {
             let delta = choice.delta;
             if let Some(reasoning) = reasoning_text(&delta, req.reasoning_field.as_deref())
@@ -443,10 +445,11 @@ impl OpenAiCompatProvider {
                 }
             }
             if let Some(reason) = choice.finish_reason {
+                finished = true;
                 let _ = tx.send(Ok(StreamEvent::Finish(reason)));
             }
         }
-        Ok(())
+        Ok(finished)
     }
 
     fn api_error(&self, err: ApiError) -> ProviderError {

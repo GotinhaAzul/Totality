@@ -109,8 +109,8 @@ touch.
     front of the result, and the turn **does not finish while the flagged text
     is still in the file**: the model is sent back with each `file:line` to fix,
     up to two times per turn, the same budget the verify gate uses. If the text is
-    still there after that, the turn ends anyway and a `bonk_unfixed` guard trip
-    is recorded in the session, so you can see it. A mistake on one line never
+    still there after that, the turn ends as **Blocked** and a `bonk_unfixed`
+    guard trip is recorded in the session. Use `warn` for advisory rules. A mistake on one line never
     throws away the rest of a large write.
   - **Commands and other tools** are denied with code `bonk_rule`, because there
     is nothing to fix once a command has run, and a rerun loses nothing.

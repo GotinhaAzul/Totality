@@ -86,6 +86,8 @@ jobs:
       - run: cargo check --all-targets --locked
       - name: Run library unit tests
         run: cargo test --locked --lib
+      - name: Smoke-test the Windows CLI edit and verify flow
+        run: cargo test --locked --test headless native_cli_edits_and_verifies_a_crlf_file
       - run: cargo build --release --locked
 
   cross:

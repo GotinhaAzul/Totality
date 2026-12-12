@@ -863,7 +863,7 @@ impl ToolRegistry {
             for tool in &self.tools {
                 if tool.pack() == pack
                     && !tool.opt_in()
-                    && !(tool.name() == "patch" && edit_mode != EditMode::Hash)
+                    && (tool.name() != "patch" || edit_mode == EditMode::Hash)
                     && !selected.iter().any(|t| t.name() == tool.name())
                 {
                     selected.push(tool.clone());

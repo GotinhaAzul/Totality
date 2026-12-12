@@ -75,6 +75,9 @@ pub fn event_json(event: &AgentEvent) -> Value {
             "cached_tokens": usage.cached_tokens,
             "cache_percent": usage.cache_percent(),
             "reasoning_tokens": usage.reasoning_tokens,
+            "prompt_ms": usage.prompt_ms,
+            "first_token_ms": usage.first_token_ms,
+            "tokens_per_sec": usage.tokens_per_sec,
         }),
         AgentEvent::Context { used, window } => json!({"used": used, "window": window}),
         AgentEvent::WindowDetected { window, source } => {

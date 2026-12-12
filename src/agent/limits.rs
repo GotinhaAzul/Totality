@@ -2,9 +2,9 @@
 //!
 //! One [`ProgressLedger`] decides whether a run is still making progress.
 //! Every tool result is classified once: `changed` (a file changed or the
-//! workspace moved), `verified` (a verification passed), `learned` (a success
-//! whose output was not seen this turn), or `failed-new` (an error not seen
-//! this turn). Anything else is idle. `[budgets] idle_budget` idle calls
+//! workspace moved), `verified` (a verification first passed for this state),
+//! `learned` (a success whose output was not seen this turn), or `failed-new`
+//! (an error not seen this turn). Anything else is idle. `[budgets] idle_budget` idle calls
 //! within the last twice as many (since the last change or passing verify)
 //! is a stall: the first one pivots, the second ends the turn.
 //!
@@ -450,7 +450,86 @@ pub struct ToolOutcome<'a> {
     pub result: &'a str,
     pub is_error: bool,
     pub changed_file: bool,
-    pub verified_ok: bool,
+    /// Exact post-state of paths reported by mutations, including deletions.
+    pub changes: &'a [FileChange<'a>],
+    pub verification: Option<Verification<'a>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileChange<'a> {
+    pub path: PathBuf,
+    /// The hash of the bytes actually written; `None` means deleted.
+    pub after: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Verification<'a> {
+    /// Project verification already records the content tree it ran against.
+    pub tree: Option<&'a str>,
+    pub steps: &'a [Value],
+}
+
+/// Recent identities are bounded but survive both checkpoint renewal and
+/// pivots, so a short cycle cannot buy itself another reset.
+const RECENT_STATES: usize = 1_024;
+
+#[derive(Debug, Default)]
+struct RecentIdentities {
+    order: VecDeque<u64>,
+    seen: HashSet<u64>,
+}
+
+impl RecentIdentities {
+    fn insert(&mut self, id: u64) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > RECENT_STATES
+            && let Some(old) = self.order.pop_front()
+        {
+            self.seen.remove(&old);
+        }
+        true
+    }
+}
+
+/// An incremental identity of observed file contents, not a tree scan.
+/// Including each path keeps equal bytes in different files distinct.
+#[derive(Debug, Default)]
+struct FileStates {
+    slots: HashMap<PathBuf, u64>,
+    order: VecDeque<PathBuf>,
+    digest: u64,
+}
+
+impl FileStates {
+    fn apply(&mut self, changes: &[FileChange<'_>]) -> bool {
+        let before = self.digest;
+        for change in changes {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            change.path.hash(&mut hasher);
+            // A deleted file and a present-but-empty file are different.
+            change.after.hash(&mut hasher);
+            let id = hasher.finish();
+            let previous = self.slots.insert(change.path.clone(), id);
+            self.digest ^= id ^ previous.unwrap_or_default();
+            if previous.is_none() {
+                self.order.push_back(change.path.clone());
+            }
+        }
+        // Restrict the digest to the observed paths that are still tracked.
+        // A path untouched after eviction does not leave a stale hash behind
+        // when it is eventually reintroduced.
+        while self.order.len() > RECENT_STATES {
+            if let Some(old) = self.order.pop_front()
+                && let Some(id) = self.slots.remove(&old)
+            {
+                self.digest ^= id;
+            }
+        }
+        self.digest != before
+    }
 }
 
 /// Tools whose every call only reads. The list is the registry's read-only
@@ -559,6 +638,11 @@ pub struct ProgressLedger {
     /// checkpoint renewal (or pivot). A new error does not count.
     since_checkpoint: bool,
     workspace: WorkspaceMemo,
+    files: FileStates,
+    seen_file_states: RecentIdentities,
+    seen_verifications: RecentIdentities,
+    /// Only fallback changes, whose paths weren't reported by a tool.
+    fallback_revision: u64,
     /// How the workspace is identified. A field so a test can count reads.
     fingerprint: Fingerprint,
 }
@@ -576,16 +660,52 @@ impl ProgressLedger {
             checked: false,
             since_checkpoint: false,
             workspace: WorkspaceMemo::default(),
+            files: FileStates::default(),
+            seen_file_states: RecentIdentities::default(),
+            seen_verifications: RecentIdentities::default(),
+            fallback_revision: 0,
             fingerprint: workspace_state,
         }
     }
 
     pub fn observe(&mut self, cwd: &Path, outcome: ToolOutcome<'_>) -> ProgressEvent {
         self.workspace.begin_call();
-        let event = if outcome.changed_file {
+        let mut known_replay = false;
+        let event = if !outcome.changes.is_empty() {
+            // Without a pre-image, the first observed version of a path
+            // is new. Once observed, revisiting it does not re-earn credit.
+            self.seen_file_states.insert(self.files.digest);
+            if self.files.apply(outcome.changes) && self.seen_file_states.insert(self.files.digest)
+            {
+                ProgressEvent::Changed
+            } else {
+                known_replay = true;
+                ProgressEvent::Idle
+            }
+        } else if outcome.changed_file {
+            self.fallback_revision = self.fallback_revision.wrapping_add(1);
             ProgressEvent::Changed
-        } else if outcome.verified_ok {
-            ProgressEvent::Verified
+        } else if let Some(verification) = outcome.verification {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            cwd.hash(&mut hasher);
+            // Elapsed time and artifact ids are not new verification.
+            // Explicitly selecting the sole step equals running all steps.
+            for step in verification.steps {
+                step.get("name").and_then(Value::as_str).hash(&mut hasher);
+            }
+            if let Some(tree) = verification.tree {
+                tree.hash(&mut hasher);
+            } else {
+                // Outside Git, reuse the mutation ledger, not a tree walk.
+                self.files.digest.hash(&mut hasher);
+                self.fallback_revision.hash(&mut hasher);
+            }
+            if self.seen_verifications.insert(hasher.finish()) {
+                ProgressEvent::Verified
+            } else {
+                known_replay = true;
+                ProgressEvent::Idle
+            }
         } else if outcome.is_error {
             let key = error_digest(outcome.family, outcome.arguments, outcome.result);
             if self.seen_errors.insert(key) {
@@ -616,7 +736,13 @@ impl ProgressLedger {
             // finds new ways to fail is what the safety net is for.
             ProgressEvent::FailedNew => self.push(false, None),
             ProgressEvent::Idle => {
-                if self.idle() == 0 {
+                if known_replay {
+                    // The fallback sees mtimes. A replay can move one
+                    // without producing a new content state.
+                    self.workspace.invalidate();
+                    self.baseline = None;
+                    self.checked = false;
+                } else if self.baseline.is_none() {
                     self.baseline = self.workspace.baseline(cwd, self.fingerprint);
                 }
                 self.push(true, Some(coarse_family(outcome.family)));
@@ -652,11 +778,17 @@ impl ProgressLedger {
     }
 
     fn workspace_moved(&mut self, cwd: &Path) -> bool {
-        let now = self.workspace.fresh(cwd, self.fingerprint);
-        matches!(
-            (self.baseline.as_deref(), now.as_deref()),
-            (Some(before), Some(after)) if before != after
-        )
+        let Some(before) = self.baseline.as_deref() else {
+            return false;
+        };
+        let moved = self
+            .workspace
+            .fresh(cwd, self.fingerprint)
+            .is_some_and(|after| before != after);
+        if moved {
+            self.fallback_revision = self.fallback_revision.wrapping_add(1);
+        }
+        moved
     }
 
     /// A certain loop spends the idle budget at once.
@@ -1291,7 +1423,8 @@ mod tests {
             result,
             is_error: false,
             changed_file: false,
-            verified_ok: false,
+            changes: &[],
+            verification: None,
         }
     }
 
@@ -1328,7 +1461,10 @@ mod tests {
         let verified = progress.record_tool_result(
             cwd,
             ToolOutcome {
-                verified_ok: true,
+                verification: Some(Verification {
+                    tree: None,
+                    steps: &[],
+                }),
                 ..outcome("verify", "passed")
             },
         );
@@ -1354,6 +1490,79 @@ mod tests {
             fail(&mut progress, cwd, "bash rustc", "E0425"),
             ProgressEvent::FailedNew
         );
+    }
+
+    #[test]
+    fn repeating_a_passing_check_of_the_same_tree_cannot_renew_a_budget() {
+        let dir = empty_workspace();
+        let cwd = dir.path();
+        let mut progress = RunProgress::new(limits());
+        let verify = |progress: &mut RunProgress, tree: &str, duration_ms: u32| {
+            let steps = [serde_json::json!({
+                "name": "test", "duration_ms": duration_ms, "exit_code": 0
+            })];
+            progress.record_tool_result(
+                cwd,
+                ToolOutcome {
+                    verification: Some(Verification {
+                        tree: Some(tree),
+                        steps: &steps,
+                    }),
+                    ..outcome("verify", "passed")
+                },
+            )
+        };
+        assert_eq!(
+            verify(&mut progress, "original", 1),
+            ProgressEvent::Verified
+        );
+        assert!(progress.ledger.progressed_since_checkpoint());
+        progress.ledger.start_checkpoint();
+        // Elapsed time differs, but this check has provided the same proof.
+        assert_eq!(verify(&mut progress, "original", 12), ProgressEvent::Idle);
+        assert!(!progress.ledger.progressed_since_checkpoint());
+        assert_eq!(
+            verify(&mut progress, "updated", 12),
+            ProgressEvent::Verified
+        );
+        assert!(progress.ledger.progressed_since_checkpoint());
+        progress.ledger.start_checkpoint();
+        assert_eq!(verify(&mut progress, "original", 3), ProgressEvent::Idle);
+        assert!(!progress.ledger.progressed_since_checkpoint());
+    }
+
+    #[test]
+    fn alternating_file_contents_do_not_keep_renewing_the_budget() {
+        let dir = empty_workspace();
+        let cwd = dir.path();
+        let mut progress = RunProgress::new(limits());
+        let change = |progress: &mut RunProgress, bytes: &[u8]| {
+            let path = cwd.join("answer.txt");
+            std::fs::write(&path, bytes).unwrap();
+            let hash = crate::tools::undo::content_hash(bytes);
+            progress.record_tool_result(
+                cwd,
+                ToolOutcome {
+                    changed_file: true,
+                    changes: &[FileChange {
+                        path,
+                        after: Some(&hash),
+                    }],
+                    ..outcome("write", "wrote answer.txt")
+                },
+            )
+        };
+        for bytes in [b"A", b"B"] {
+            assert_eq!(change(&mut progress, bytes), ProgressEvent::Changed);
+        }
+        progress.ledger.start_checkpoint();
+        for bytes in [b"A", b"B", b"A", b"B"] {
+            assert_eq!(change(&mut progress, bytes), ProgressEvent::Idle);
+        }
+        assert!(!progress.ledger.progressed_since_checkpoint());
+        assert_eq!(change(&mut progress, b"C"), ProgressEvent::Changed);
+        assert!(progress.ledger.progressed_since_checkpoint());
+        assert_eq!(progress.ledger.idle(), 0);
     }
 
     #[test]

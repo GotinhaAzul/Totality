@@ -1,6 +1,7 @@
 //! `review` tool: working-tree stats, risk findings, and the capped diff.
 
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,6 +17,9 @@ const DEFAULT_DIFF_LINES: usize = 400;
 const MAX_DIFF_LINES: usize = 400;
 const MAX_FINDINGS: usize = 12;
 const MAX_GIT_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_UNTRACKED_BYTES: usize = 1024 * 1024;
+const MAX_UNTRACKED_FILE_BYTES: usize = 256 * 1024;
+const MAX_UNTRACKED_FILES: usize = 256;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SOURCE_EXTS: &[&str] = &[
@@ -225,15 +229,116 @@ async fn collect_snapshot(
     diff_args.extend_from_slice(&paths);
     let diff = git(cwd, &diff_args).await?;
 
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
         staged,
         status: parse_status(&status_raw)
             .into_iter()
+            .filter(|entry| !staged || entry.status != "??")
             .filter_map(|entry| scope_status(entry, &prefix))
             .collect(),
         file_stats: parse_numstat(&numstat_raw),
         diff,
-    })
+    };
+    if !staged {
+        add_untracked_files(cwd, &mut snapshot);
+    }
+    Ok(snapshot)
+}
+
+/// Resolve a regular file without accepting symlinks anywhere below root.
+fn regular_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut candidate = root.canonicalize().ok()?;
+    let mut parts = path.components().peekable();
+    while let Some(Component::Normal(part)) = parts.next() {
+        candidate.push(part);
+        let metadata = candidate.symlink_metadata().ok()?;
+        if parts.peek().is_none() {
+            return metadata.is_file().then_some(candidate);
+        }
+        if !metadata.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+fn add_untracked_files(cwd: &Path, snapshot: &mut Snapshot) {
+    let mut budget = MAX_UNTRACKED_BYTES;
+    for entry in snapshot
+        .status
+        .iter()
+        .filter(|entry| entry.status == "??")
+        .take(MAX_UNTRACKED_FILES)
+    {
+        if budget == 0 {
+            break;
+        }
+        // Do not read a lossy Git pathname or inject control characters in
+        // diff headers. Unsupported paths remain visible in the file count.
+        let path = &entry.path;
+        if path.chars().any(|c| c.is_control() || c == '\u{fffd}') {
+            continue;
+        }
+        let Some(file_path) = regular_file(cwd, Path::new(path)) else {
+            continue;
+        };
+        let cap = budget.min(MAX_UNTRACKED_FILE_BYTES);
+        // Avoid reading large files and keep the bound even if a file grows.
+        if file_path
+            .metadata()
+            .map_or(true, |meta| meta.len() > cap as u64)
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&file_path) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file())
+            || regular_file(cwd, Path::new(path)).as_ref() != Some(&file_path)
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take((cap + 1) as u64).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        budget = budget.saturating_sub(bytes.len());
+        if bytes.len() > cap {
+            continue;
+        }
+        let text = std::str::from_utf8(&bytes).ok().filter(|text| {
+            !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        });
+        let lines = text.map(|text| text.lines().count() as u64);
+        snapshot.file_stats.push(FileStat {
+            path: path.clone(),
+            added: lines,
+            removed: lines.map(|_| 0),
+            binary: text.is_none(),
+        });
+        let (Some(text), Some(lines)) = (text, lines) else {
+            continue;
+        };
+        if !snapshot.diff.is_empty() && !snapshot.diff.ends_with('\n') {
+            snapshot.diff.push('\n');
+        }
+        use std::fmt::Write;
+        let _ = writeln!(
+            snapshot.diff,
+            "diff --git a/{path} b/{path}\nnew file\n--- /dev/null\n+++ b/{path}"
+        );
+        if lines > 0 {
+            let _ = writeln!(snapshot.diff, "@@ -0,0 +1,{lines} @@");
+            for line in text.lines() {
+                let _ = writeln!(snapshot.diff, "+{line}");
+            }
+            if !text.ends_with('\n') {
+                snapshot.diff.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
 }
 
 /// The session root relative to the work-tree root, without a trailing slash.
@@ -418,8 +523,13 @@ fn added_lines(diff: &str) -> Vec<(&str, u64, &str)> {
     let mut added = Vec::new();
     let mut path: &str = "";
     let mut new_line: u64 = 0;
+    let mut in_hunk = false;
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            path = "";
+        }
+        if !in_hunk && let Some(rest) = line.strip_prefix("+++ ") {
             path = if rest == "/dev/null" {
                 ""
             } else {
@@ -428,6 +538,7 @@ fn added_lines(diff: &str) -> Vec<(&str, u64, &str)> {
             continue;
         }
         if line.starts_with("@@") {
+            in_hunk = true;
             if let Some(plus) = line.find('+') {
                 let digits: String = line[plus + 1..]
                     .chars()
@@ -437,6 +548,9 @@ fn added_lines(diff: &str) -> Vec<(&str, u64, &str)> {
                     new_line = value;
                 }
             }
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if let Some(text) = line.strip_prefix('+') {
@@ -752,7 +866,8 @@ fn has_test(root: &Path, path: &str) -> bool {
     if has_test_file(root, path) {
         return true;
     }
-    extension_of(path).as_deref() == Some("rs") && has_inline_tests(&root.join(path))
+    extension_of(path).as_deref() == Some("rs")
+        && regular_file(root, Path::new(path)).is_some_and(|file| has_inline_tests(&file))
 }
 
 /// A changed source module that has no test of its own.
@@ -760,6 +875,7 @@ fn is_untested_source(root: &Path, path: &str) -> bool {
     is_source_path(path)
         && !is_test_path(path)
         && !is_marker_path(path)
+        && regular_file(root, Path::new(path)).is_some()
         && !is_empty_file(root, path)
         && !has_test(root, path)
 }
@@ -858,7 +974,13 @@ fn scan(snapshot: &Snapshot, root: &Path) -> Vec<Finding> {
     let tests_changed = changed.iter().any(|path| is_test_path(path));
     if !tests_changed
         && !full(&findings)
-        && let Some(source) = changed.iter().find(|path| is_untested_source(root, path))
+        && let Some(source) = changed.iter().find(|path| {
+            !snapshot
+                .file_stats
+                .iter()
+                .any(|stat| &stat.path == *path && stat.binary)
+                && is_untested_source(root, path)
+        })
     {
         findings.push(Finding::new(
                 source,
@@ -894,7 +1016,24 @@ fn render(snapshot: &Snapshot, findings: &[Finding], lines: usize) -> String {
     );
     let untracked = snapshot.untracked();
     if untracked > 0 {
+        let inspected = snapshot
+            .status
+            .iter()
+            .filter(|entry| entry.status == "??")
+            .filter(|entry| {
+                snapshot
+                    .file_stats
+                    .iter()
+                    .any(|stat| stat.path == entry.path)
+            })
+            .count();
         out.push_str(&format!("untracked: {untracked}\n"));
+        if inspected < untracked {
+            out.push_str(&format!(
+                "{} untracked file(s) not inspected (review limits, links, or unavailable paths)\n",
+                untracked - inspected
+            ));
+        }
     }
 
     if findings.is_empty() {
@@ -914,7 +1053,7 @@ fn render(snapshot: &Snapshot, findings: &[Finding], lines: usize) -> String {
 
     let all: Vec<&str> = snapshot.diff.lines().collect();
     if all.is_empty() {
-        out.push_str("diff: empty (untracked files are not shown)\n");
+        out.push_str("diff: empty (no reviewable text changes)\n");
         return out;
     }
     let shown = lines.min(all.len());
@@ -1111,6 +1250,67 @@ fn run() { println!(\"debug\"); }\n\
             .await
             .expect("clean");
         assert!(empty.diff.is_empty());
+    }
+
+    #[tokio::test]
+    async fn working_tree_review_scans_only_bounded_scoped_new_text() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo(&[("workspace/base.rs", "fn base() {}\n")]);
+        let workspace = dir.path().join("workspace");
+        std::fs::write(
+            workspace.join("new module.rs"),
+            concat!(
+                "+++ Not a header\n",
+                "const KEY: &str = \"AKIAABCDEFGHIJKLMNOP\";\n",
+                "fn check() { println!(\"debug\"); }\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(workspace.join("binary.rs"), b"\0binary\n").unwrap();
+        std::fs::write(
+            workspace.join("large.rs"),
+            vec![b'x'; MAX_UNTRACKED_FILE_BYTES + 1],
+        )
+        .unwrap();
+        std::fs::write(workspace.join("unrelated.rs"), "fn out_of_scope() {}").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.path().join("outside.rs"), "fn outside_secret() {}").unwrap();
+            std::os::unix::fs::symlink(dir.path().join("outside.rs"), workspace.join("link.rs"))
+                .unwrap();
+        }
+        let mut paths = vec![
+            "new module.rs".into(),
+            "large.rs".into(),
+            "binary.rs".into(),
+        ];
+        if cfg!(unix) {
+            paths.push("link.rs".into());
+        }
+        let snapshot = collect_snapshot(&workspace, false, Some(&paths))
+            .await
+            .unwrap();
+        let findings = scan(&snapshot, &workspace);
+        let rendered = render(&snapshot, &findings, 400);
+        assert_eq!(snapshot.totals(), (3, 0));
+        assert!(rendered.contains("new module.rs:2"), "{rendered}");
+        assert!(rendered.contains("AWS access key"), "{rendered}");
+        assert!(
+            rendered.contains("new module.rs:3") && rendered.contains("println!"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("binary file changed"), "{rendered}");
+        assert!(rendered.contains("not inspected"), "{rendered}");
+        assert!(
+            !rendered.contains("outside_secret") && !rendered.contains("unrelated.rs"),
+            "{rendered}"
+        );
+        let staged = collect_snapshot(&workspace, true, Some(&paths))
+            .await
+            .unwrap();
+        assert!(staged.changed_paths().is_empty());
     }
 
     #[tokio::test]
