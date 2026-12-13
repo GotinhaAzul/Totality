@@ -280,29 +280,39 @@ async fn run_turn_inner(
                     && c.kind == "tool-dispatch"
                     && let Some(id) = c.payload.get("call_id").and_then(|v| v.as_str())
                 {
-                    dispatches.insert(id.to_owned(), entry.seq);
+                    // Use the dispatched tool, not a provider alias that was routed to it.
+                    let name = c
+                        .payload
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    dispatches.insert(id.to_owned(), (entry.seq, name));
                 }
             }
         }
         let verify_configured = !core.config.verify.steps.is_empty();
         for call in missing {
-            let dispatch_recorded = dispatches
-                .get(&call.id)
-                .is_some_and(|start| *start > call.seq);
-            // Read-only calls have no effects to inspect: retrying them is
-            // safe, and the message must say so instead of warning about
-            // unknown effects.
+            let dispatch = dispatches.get(&call.id).filter(|(seq, _)| *seq > call.seq);
+            let name = dispatch
+                .and_then(|(_, name)| name.as_deref())
+                .unwrap_or(&call.name);
             let read_only =
-                support::reads_only(&core, &call.name, &support::arguments_raw(&call.arguments));
-            let content = crate::context::missing_result_note(&call.name, read_only);
+                support::reads_only(&core, name, &support::arguments_raw(&call.arguments));
+            let content = crate::context::missing_result_note(name, read_only);
             let mut details = serde_json::json!({
                 "code": "tool_outcome_unknown",
-                "dispatch_recorded": dispatch_recorded,
+                "dispatch_recorded": dispatch.is_some(),
             });
             // A dispatched mutation may have reached the workspace without a
             // change fact to record it. Keep the verification obligation on
             // the result so the next turn does not treat it as settled.
-            if dispatch_recorded && verify_configured && support::mutates_workspace(&call.name) {
+            // Without the result, no details.session exist to tell us what a
+            // shell command or git operation changed. Exempt known reads.
+            if dispatch.is_some()
+                && verify_configured
+                && (support::mutates_workspace(name)
+                    || (matches!(name, "bash" | "git") && !read_only))
+            {
                 details["verify_required"] = serde_json::json!(true);
             }
             if let Err(error) = session.append(crate::session::EntryKind::ToolResult(
@@ -871,9 +881,11 @@ mod tests {
             &dispatches[0].id,
             &results[0],
             &changes[0].id,
+            &dispatches[1].id,
             &results[1],
+            &changes[1].id,
         ] {
-            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), results[1]);
+            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), changes[1].id);
         }
         for id in results {
             assert_eq!(saved.tree.owner_of_result(&id).as_ref(), Some(&owner.id));
@@ -905,8 +917,9 @@ mod tests {
             .unwrap();
         let compaction = saved.tree.active_leaf_id().unwrap();
         assert_eq!(saved.tree.complete_batch(&owner).unwrap(), results);
+        let changes = saved.customs_on_path("fs-change");
         for id in [&owner, &results[0]] {
-            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), results[1]);
+            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), changes[1].id);
         }
         // The compaction is a boundary of its own, not a rewrite of the batch.
         assert_eq!(

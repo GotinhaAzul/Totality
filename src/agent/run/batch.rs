@@ -258,10 +258,8 @@ pub(super) async fn execute_batch(
     batch.run(&ctx, &active, calls).await
 }
 
-/// Append the batch's queued session entries in order, removing each from
-/// `deferred` only after its append succeeded. A failed write must never drop
-/// the facts recorded after it: the entry that failed and everything behind it
-/// stay pending, so a retry (or the next check) still sees them.
+/// Remove only the confirmed prefix. A failure ends the batch: report what
+/// did not settle, not a promise to replay this in-memory queue on resume.
 fn append_deferred(
     session: &mut crate::session::Session,
     deferred: &mut Vec<CustomData>,
@@ -276,7 +274,11 @@ fn append_deferred(
             let mut unwritten = vec![custom];
             unwritten.extend(pending);
             *deferred = unwritten;
-            return Err(error);
+            return Err(error.context(format!(
+                "{} session fact(s) not confirmed, starting at {}",
+                deferred.len(),
+                deferred[0].kind
+            )));
         }
     }
     Ok(())
@@ -1334,7 +1336,12 @@ mod tests {
             CustomData::new("third"),
         ];
         let error = append_deferred(&mut session, &mut deferred, false).unwrap_err();
-        assert!(error.to_string().contains("injected"), "{error}");
+        assert!(format!("{error:#}").contains("injected"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("2 session fact(s) not confirmed, starting at second")
+        );
         assert_eq!(
             deferred
                 .iter()

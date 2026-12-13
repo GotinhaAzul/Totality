@@ -19,7 +19,8 @@ use super::support::{
 /// Whether the batch will defer a `fs-change` fact for this result: a
 /// file-writing tool, or any tool whose details carry one (`bash`, `git`).
 fn produces_change_fact(run: &CallRun, details: Option<&Value>) -> bool {
-    mutates_workspace(&run.call.name)
+    // A nonzero exit doesn't undo changes the command already reported.
+    (!run.result.is_error && mutates_workspace(&run.call.name) && run.args_path.is_some())
         || details
             .and_then(|details| details.get("session"))
             .and_then(Value::as_array)
@@ -33,8 +34,6 @@ fn produces_change_fact(run: &CallRun, details: Option<&Value>) -> bool {
 /// Record on the result that its mutation still needs a verification fact.
 /// The change fact is appended after the result; if that write fails, this
 /// marker is what keeps the obligation visible when the session is reopened.
-/// `mutated` mirrors the change-fact condition in `commit_details`: only a
-/// successful mutation records one, so only it needs the marker.
 pub(super) fn mark_verify_required(tool_result: &mut ToolResult, plan_verify: bool, mutated: bool) {
     if !plan_verify || !mutated {
         return;
@@ -178,8 +177,7 @@ impl Batch<'_> {
         // obligation on the result itself: if that append fails, the turn dies
         // with the mutation already in the log, and the next turn must still
         // verify instead of treating the batch as settled.
-        let mutated =
-            !tool_result.is_error && produces_change_fact(run, tool_result.details.as_ref());
+        let mutated = produces_change_fact(run, tool_result.details.as_ref());
         mark_verify_required(&mut tool_result, self.plan_verify, mutated);
         let entry_id = append_tool_result(
             &self.env.core.session,
