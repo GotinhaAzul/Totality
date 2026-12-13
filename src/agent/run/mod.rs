@@ -402,11 +402,20 @@ pub(crate) fn hook_env(core: &Core) -> crate::hooks::HookEnv<'_> {
     }
 }
 
-/// Make hook failures and added context visible in the transcript.
-pub(super) fn hook_notices(tx: &UnboundedSender<AgentEvent>, hooks: &crate::hooks::Outcome) {
+/// Make hook failures visible even when the action they describe is rejected:
+/// a guardrail that never ran must not look like approval.
+pub(super) fn hook_warnings(tx: &UnboundedSender<AgentEvent>, hooks: &crate::hooks::Outcome) {
     for warning in &hooks.warnings {
         let _ = tx.send(AgentEvent::Notice(format!("[hook] {warning}")));
     }
+}
+
+/// Make added context visible. Call it only once the message that carries the
+/// context is committed, so a rejected action does not claim it was added.
+pub(super) fn hook_context_notices(
+    tx: &UnboundedSender<AgentEvent>,
+    hooks: &crate::hooks::Outcome,
+) {
     for context in &hooks.contexts {
         let _ = tx.send(AgentEvent::Notice(format!(
             "[hook] {} added context ({} chars)",
@@ -414,6 +423,12 @@ pub(super) fn hook_notices(tx: &UnboundedSender<AgentEvent>, hooks: &crate::hook
             context.text.chars().count()
         )));
     }
+}
+
+/// Make hook failures and added context visible in the transcript.
+pub(super) fn hook_notices(tx: &UnboundedSender<AgentEvent>, hooks: &crate::hooks::Outcome) {
+    hook_warnings(tx, hooks);
+    hook_context_notices(tx, hooks);
 }
 
 /// The configured window, if the model profile or `[model]` pins one.

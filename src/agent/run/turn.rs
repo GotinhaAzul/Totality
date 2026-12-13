@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::{
     AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
-    hook_env, hook_notices,
+    hook_context_notices, hook_env, hook_notices, hook_warnings,
 };
 use crate::agent::calls::CallLedger;
 use crate::agent::gates::{self, LoopGuard};
@@ -35,6 +35,25 @@ pub(super) const REPETITION_CAUSE: &str = "the model began repeating itself";
 pub(super) enum CompactionTrigger {
     ContextError,
     Resume(&'static str),
+}
+
+/// A snapshot of the corrections waiting at the tool boundary. Only pop
+/// after the user entry commits. On any early exit (including a dropped
+/// future), put the uncommitted suffix ahead of messages queued meanwhile.
+struct PendingSteers<'a> {
+    core: &'a Core,
+    messages: std::collections::VecDeque<String>,
+}
+
+impl Drop for PendingSteers<'_> {
+    fn drop(&mut self) {
+        if !self.messages.is_empty()
+            && let Ok(mut queue) = self.core.steering.lock()
+        {
+            self.messages.append(&mut queue);
+            *queue = std::mem::take(&mut self.messages);
+        }
+    }
 }
 
 /// One turn's threaded state: the budget and prompt resolved before the loop,
@@ -765,41 +784,59 @@ impl<'a> TurnState<'a> {
             return Step::Next(());
         }
         let attachment_budget = self.budget.chars_for(self.budget.usable_prompt() / 4);
-        let mut pending = steered.into_iter();
-        while let Some(text) = pending.next() {
-            let mentions = crate::agent::mentions::resolve_with(
-                &core.tool_context(),
-                &text,
-                attachment_budget,
-                core.config.prompt.attach_named_files,
-            )
-            .await;
-            if !mentions.attachments.is_empty() {
-                let _ = tx.send(AgentEvent::Notice(format!(
-                    "attached {}",
-                    attachment_names(&mentions.attachments).join(", ")
-                )));
+        let mut pending = PendingSteers {
+            core,
+            messages: steered.into(),
+        };
+        while let Some(text) = pending.messages.front() {
+            if self.cancel.is_cancelled() {
+                return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }
-            for skipped in &mentions.skipped {
-                let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
+            let env = hook_env(core);
+            let prompt_hooks = crate::hooks::pending_steer(&env, text).await;
+            // A hook that failed is visible even if this correction is
+            // rejected; its added context becomes visible only if accepted.
+            hook_warnings(tx, &prompt_hooks);
+            if self.cancel.is_cancelled() {
+                return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }
-            if let Err(err) = append_user_with(&core.session, &text, mentions.attachments) {
-                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
-            }
-            let prompt_hooks = crate::hooks::user_prompt(&hook_env(core.as_ref()), &text).await;
-            hook_notices(tx, &prompt_hooks);
-            if let Some(block) = prompt_hooks.blocked {
+            if let Some(block) = &prompt_hooks.blocked {
                 let message = format!(
                     "hook {:?} blocked this steer: {}. The model was not called.",
                     block.hook, block.reason
                 );
                 report_error(core.as_ref(), tx, "hook_block", &message, false);
-                // Put it and anything behind it back for the prompt.
-                core.steer(text);
-                for rest in pending {
-                    core.steer(rest);
-                }
                 return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
+            }
+            let mentions = crate::agent::mentions::resolve_with(
+                &core.tool_context(),
+                text,
+                attachment_budget,
+                core.config.prompt.attach_named_files,
+            )
+            .await;
+            if self.cancel.is_cancelled() {
+                return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+            }
+            let attached = attachment_names(&mentions.attachments);
+            if let Err(err) = append_user_with(&core.session, text, mentions.attachments) {
+                return Step::Done(TurnOutcome::error("session_write", err.to_string()));
+            }
+            let text = pending.messages.pop_front().expect("committed front steer");
+            crate::hooks::record_contexts(
+                &env,
+                crate::config::HookEvent::UserPrompt,
+                &prompt_hooks,
+            );
+            hook_context_notices(tx, &prompt_hooks);
+            if !attached.is_empty() {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "attached {}",
+                    attached.join(", ")
+                )));
+            }
+            for skipped in &mentions.skipped {
+                let _ = tx.send(AgentEvent::Notice(format!("not attached: {skipped}")));
             }
             let _ = tx.send(AgentEvent::Steered(text));
         }

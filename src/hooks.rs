@@ -173,6 +173,14 @@ struct Run {
 /// session. Stops at the first explicit block; a blocking failure also stops
 /// the event.
 pub async fn fire(env: &HookEnv<'_>, event: HookEvent, payload: Value) -> Outcome {
+    let outcome = run_hooks(env, event, payload).await;
+    env.record_contexts(event, &outcome);
+    outcome
+}
+
+/// Log the hook invocations immediately, but let the caller decide when
+/// their context can be attached to an accepted message.
+async fn run_hooks(env: &HookEnv<'_>, event: HookEvent, payload: Value) -> Outcome {
     let mut outcome = Outcome::default();
     let hooks: Vec<(String, HookConfig)> = env
         .config
@@ -204,7 +212,6 @@ pub async fn fire(env: &HookEnv<'_>, event: HookEvent, payload: Value) -> Outcom
             });
         }
     }
-    env.record_contexts(event, &outcome);
     outcome
 }
 
@@ -321,6 +328,12 @@ fn start_recorded(session: &SessionHandle, expected: &[String]) -> bool {
 
 pub async fn user_prompt(env: &HookEnv<'_>, prompt: &str) -> Outcome {
     fire(env, HookEvent::UserPrompt, json!({"prompt": prompt})).await
+}
+
+/// A queued correction is not a user entry yet. Its context must follow
+/// that entry, not the preceding tool result, and be omitted on rejection.
+pub(crate) async fn pending_steer(env: &HookEnv<'_>, prompt: &str) -> Outcome {
+    run_hooks(env, HookEvent::UserPrompt, json!({"prompt": prompt})).await
 }
 
 pub async fn pre_tool(env: &HookEnv<'_>, name: &str, arguments: &Value) -> Outcome {

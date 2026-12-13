@@ -41,7 +41,7 @@ set defaults and cannot be hook names.
 | Event | Runs | Typical use |
 |---|---|---|
 | `session_start` | once per session, before the first model call | load environment facts, announce a policy |
-| `user_prompt` | after the user message is recorded, before the model sees it | classify the request, add a reminder |
+| `user_prompt` | after the user message is recorded, before the model sees it; a queued mid-turn correction runs the hook first and is recorded only if the hook accepts it | classify the request, add a reminder |
 | `pre_tool` | after the permission policy allows or asks, before the harness gates and before any approval prompt | policy check, block a dangerous command |
 | `post_tool` | after a tool ran, before its result is stored; for an edit held for hunk review, after its hunks were applied or rejected | format the edited file, add a note |
 | `pre_compact` | before a deterministic compaction | record why context is being rebuilt |
