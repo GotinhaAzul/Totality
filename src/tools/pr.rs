@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use super::git::{self, PENDING_KIND, Run};
 use super::{Tool, ToolContext, ToolPack, ToolResult, object_schema, optional_str};
 use crate::config::{GitApproval, GitConfig};
+use crate::session::verification::{CheckOutcome, VerificationEvent};
 use crate::session::{EntryKind, Session};
 
 /// Pending-approval action name shared by drafts and comments.
@@ -213,19 +214,19 @@ fn recorded_verification(session: &Session) -> (Verification, Option<String>) {
         let EntryKind::Custom(custom) = &entry.kind else {
             continue;
         };
-        match custom.kind.as_str() {
-            "fs-change" if result != Verification::Missing => result = Verification::Stale,
-            "verify-result" => {
-                if !crate::session::Session::counts_as_project_verify(&custom.payload) {
-                    continue;
-                }
-                let passed = custom.payload.get("passed").and_then(Value::as_bool) == Some(true);
+        match VerificationEvent::from_entry(&entry.kind) {
+            Some(VerificationEvent::WorkspaceChange(_) | VerificationEvent::ChecksChanged)
+                if result != Verification::Missing =>
+            {
+                result = Verification::Stale;
+            }
+            Some(VerificationEvent::ProjectCheck(outcome)) => {
                 tree = custom
                     .payload
                     .get("tree")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                result = if passed {
+                result = if outcome == CheckOutcome::Passed {
                     let steps = custom
                         .payload
                         .get("steps")
@@ -1027,6 +1028,39 @@ mod tests {
         // A pass without a recorded tree cannot vouch for the commits.
         verify_record(&mut session, json!({"passed": true}));
         assert_eq!(verification(&session, cwd), Verification::Stale);
+    }
+
+    #[test]
+    fn changing_checks_on_the_same_head_invalidates_pr_evidence() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path());
+        let cwd = dir.path();
+        let ctx = test_context(cwd);
+        let mut session = ctx.session.lock().unwrap();
+        let head = git::head(cwd).unwrap();
+        let tree = git::content_tree(cwd).unwrap();
+        let pass = json!({"passed": true, "steps": [{"name": "test"}], "tree": tree});
+        verify_record(&mut session, pass.clone());
+        assert!(matches!(
+            verification(&session, cwd),
+            Verification::Passed(_)
+        ));
+
+        session.append_custom("verify-stale").unwrap();
+        assert_eq!(git::head(cwd).unwrap(), head);
+        assert_eq!(verification(&session, cwd), Verification::Stale);
+
+        verify_record(
+            &mut session,
+            json!({"passed": true, "targeted": true, "tree": tree}),
+        );
+        assert_eq!(verification(&session, cwd), Verification::Stale);
+        verify_record(&mut session, pass);
+        assert!(matches!(
+            verification(&session, cwd),
+            Verification::Passed(_)
+        ));
     }
 
     #[test]
