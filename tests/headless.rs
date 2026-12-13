@@ -537,6 +537,7 @@ async fn piped_text_drops_partial_stream_even_when_usage_arrived() {
         replies: vec![
             scripted_reply("failed attémpt", false),
             scripted_reply("complete reply", true),
+            scripted_reply("next reply", true),
         ],
         ..Fake::default()
     })
@@ -549,12 +550,37 @@ async fn piped_text_drops_partial_stream_even_when_usage_arrived() {
     )
     .unwrap();
 
-    let output = run_tot(&env, &base, &["--print", "answer"]).await;
+    let output = run_tot_persistent(&env, &base, &["--print", "answer"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(output.stdout, b"complete reply\n");
     assert_eq!(fake.requests.load(Ordering::SeqCst), 2);
     assert!(stderr.contains("incomplete"), "{stderr}");
+
+    // The pipe, retry request, on-disk history and next process must agree.
+    let next = run_tot_persistent(&env, &base, &["--continue", "-p", "Next."]).await;
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(next.stdout, b"next reply\n");
+    let bodies = fake.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    for request in &bodies[1..] {
+        assert!(!request["messages"].to_string().contains("failed attémpt"));
+    }
+    let answers: Vec<_> = bodies[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"] == "assistant")
+        .map(|msg| msg["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(answers, ["complete reply"]);
+    let lines = session_lines(&env);
+    let saved: Vec<_> = lines
+        .iter()
+        .filter(|entry| entry["type"] == "assistant")
+        .map(|entry| entry["data"]["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(saved, ["complete reply", "next reply"]);
 }
 
 #[tokio::test]
@@ -1242,7 +1268,7 @@ command = ["git", "grep", "-q", "-F", "answer=42", "--", "{path}"]
         .replace("call_1", "call_edit"),
         text_frames("Answer updated."),
     ]).await;
-    let output = run_tot(
+    let output = run_tot_persistent(
         &env,
         &base,
         &[
@@ -1257,12 +1283,25 @@ command = ["git", "grep", "-q", "-F", "answer=42", "--", "{path}"]
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(output.stdout, b"Answer updated.\n");
+    assert_project_check(&session_lines(&env), 0);
     assert!(stderr.contains("[harness] verify passed"), "{stderr}");
     assert_eq!(fake.requests.load(Ordering::SeqCst), 3);
     assert_eq!(
         std::fs::read(env.cwd.join(path)).unwrap(),
         b"answer=42\r\nmode=test\r\n"
     );
+}
+
+fn assert_project_check(entries: &[serde_json::Value], exit: i32) {
+    let checks: Vec<_> = entries
+        .iter()
+        .filter(|e| e["type"] == "custom" && e["data"]["kind"] == "verify-result")
+        .map(|e| &e["data"])
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0]["targeted"], false);
+    assert_eq!(checks[0]["passed"], exit == 0);
+    assert_eq!(checks[0]["steps"][0]["exit_code"], exit);
 }
 
 /// Simulate a stopped process using actual prefixes of the CLI's JSONL log.
@@ -1282,7 +1321,7 @@ async fn interrupted_receipts_still_run_the_project_check_on_resume() {
     let (base, _) = spawn_script(vec![
         tool_call_frames(
             "bash",
-            serde_json::json!({"command":"printf blue > sample.txt; exit 1"}),
+            serde_json::json!({"command":"printf blue >> sample.txt; exit 1"}),
         ),
         text_frames("Finished."),
     ])
@@ -1296,14 +1335,29 @@ async fn interrupted_receipts_still_run_the_project_check_on_resume() {
             "--skip-ask",
             "-p",
             "Save the sample.",
+            "--json",
         ],
     )
     .await;
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    let events: Vec<serde_json::Value> = std::str::from_utf8(&initial.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert!(
-        String::from_utf8_lossy(&initial.stderr).contains("verify_failed"),
-        "{initial:?}"
+        events
+            .iter()
+            .any(|e| e["type"] == "error" && e["code"] == "verify_failed")
     );
+    let done = events.last().unwrap();
+    assert_eq!(done["type"], "done");
+    assert_eq!(done["status"], "Blocked");
+    assert_eq!(events.iter().filter(|e| e["type"] == "done").count(), 1);
     let lines = session_lines(&env);
+    assert_project_check(&lines, 1);
+    // Appending, not overwriting, makes an accidental re-execution visible.
+    assert_eq!(std::fs::read(env.cwd.join("sample.txt")).unwrap(), b"blue");
     let receipt = lines
         .iter()
         .position(|e| e["type"] == "tool_result")
@@ -1344,8 +1398,13 @@ async fn interrupted_receipts_still_run_the_project_check_on_resume() {
             String::from_utf8_lossy(&resumed.stderr).contains("verify_failed"),
             "{resumed:?}"
         );
+        let saved: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_project_check(&saved, 1);
         let session = totality::Session::open(&path).unwrap();
-        assert_eq!(session.customs_on_path("verify-result").len(), 1);
         assert_eq!(session.customs_on_path("tool-dispatch").len(), 1);
         assert_eq!(std::fs::read(env.cwd.join("sample.txt")).unwrap(), b"blue");
     }

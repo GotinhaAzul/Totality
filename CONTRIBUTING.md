@@ -48,6 +48,10 @@ to develop or to run the test suite.
 
 ## Checks
 
+For a quick local pass on Linux or macOS, run `sh tests/contracts.sh`. It
+combines the linters with [functional contracts](tests/README.md#fast-functional-contracts)
+for verification, recovery, checkout, streaming and steering. No model required.
+
 CI runs these and they are all required on Linux and macOS:
 
 ```sh
