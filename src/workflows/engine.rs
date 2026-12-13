@@ -245,25 +245,21 @@ impl Facts {
                 }
             }
             match &entry.kind {
-                EntryKind::Custom(custom) => match custom.kind.as_str() {
-                    "todo-state" => {
-                        facts.open_tasks = custom
-                            .payload
-                            .get("tasks")
-                            .and_then(|v| v.as_array())
-                            .map(|tasks| {
-                                tasks
-                                    .iter()
-                                    .filter(|task| {
-                                        task.get("status").and_then(|s| s.as_str())
-                                            != Some("completed")
-                                    })
-                                    .count() as u64
-                            })
-                            .unwrap_or(0);
-                    }
-                    _ => {}
-                },
+                EntryKind::Custom(custom) if custom.kind == "todo-state" => {
+                    facts.open_tasks = custom
+                        .payload
+                        .get("tasks")
+                        .and_then(|v| v.as_array())
+                        .map(|tasks| {
+                            tasks
+                                .iter()
+                                .filter(|task| {
+                                    task.get("status").and_then(|s| s.as_str()) != Some("completed")
+                                })
+                                .count() as u64
+                        })
+                        .unwrap_or(0);
+                }
                 EntryKind::Assistant(assistant) => {
                     if let Some(tool_calls) = &assistant.tool_calls {
                         for call in tool_calls {
