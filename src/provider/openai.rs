@@ -1,5 +1,6 @@
 //! OpenAI-compatible streaming client.
 
+use std::borrow::Cow;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -705,16 +706,16 @@ fn classify_http(code: u16, body: &str, model: &str) -> Option<ProviderError> {
 /// renders with `--jinja`) reject a system message after a non-system turn or
 /// demand strictly alternating roles; one combined system turn is accepted by
 /// all of them and keeps the same prefix for KV-cache reuse.
-fn merge_leading_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+fn merge_leading_system(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
     let system_count = messages
         .iter()
         .filter(|message| matches!(message, ChatMessage::System { .. }))
         .count();
     if system_count == 0 {
-        return messages.to_vec();
+        return Cow::Borrowed(messages);
     }
     if system_count == 1 && matches!(messages.first(), Some(ChatMessage::System { .. })) {
-        return messages.to_vec();
+        return Cow::Borrowed(messages);
     }
     let combined = messages
         .iter()
@@ -732,7 +733,7 @@ fn merge_leading_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             .filter(|message| !matches!(message, ChatMessage::System { .. }))
             .cloned(),
     );
-    merged
+    Cow::Owned(merged)
 }
 
 /// Record the exact body sent at `--debug`, with every occurrence of the
@@ -740,10 +741,10 @@ fn merge_leading_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 /// body, but a custom endpoint can echo it back into `extra_body`, so scrub it
 /// anyway.
 fn log_request_body(body: &Value, api_key: &str) {
-    let redacted = logged_request_body(body, api_key);
+    // Field expressions are evaluated only when the tracing callsite is enabled.
     tracing::debug!(
         target: "totality::provider::request",
-        body = %redacted,
+        body = %logged_request_body(body, api_key),
         "chat request body"
     );
 }
@@ -1347,6 +1348,22 @@ mod tests {
             extra_body: None,
             include_usage: false,
             reasoning_field: None,
+        }
+    }
+
+    #[test]
+    fn already_normalized_requests_borrow_their_messages() {
+        let messages = [
+            ChatMessage::System {
+                content: "rules".into(),
+            },
+            ChatMessage::user("question"),
+        ];
+        for input in [&messages[..], &messages[1..], &messages[..0]] {
+            let Cow::Borrowed(output) = merge_leading_system(input) else {
+                panic!("normalizing this request must not clone its messages");
+            };
+            assert!(std::ptr::eq(output, input));
         }
     }
 
