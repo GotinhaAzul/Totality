@@ -408,6 +408,9 @@ are not asked again; their conditions are evaluated against the resumed run.
 Resume reopens the recorded session so the model keeps its context.
 If that session file is gone, the run warns and starts a new session. `--json`
 emits one JSON event per line, including each attempt and the terminal failure.
+If a model request retries after streaming partial text, a `discard` event
+retracts the last `chars` Unicode scalar values of that step's `text` events.
+Plain piped output and the saved step detail omit the discarded text.
 `--no-session` keeps the journal in memory and writes nothing.
 
 Success means: every executed step met its requirement and every declared

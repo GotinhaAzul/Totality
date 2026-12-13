@@ -25,6 +25,7 @@ type ToolReply = Option<(&'static str, Value)>;
 struct Fake {
     requests: Arc<Mutex<Vec<Value>>>,
     tools: Arc<Mutex<VecDeque<ToolReply>>>,
+    interrupted: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn chat(State(fake): State<Fake>, body: String) -> Response {
@@ -32,6 +33,11 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
         .lock()
         .unwrap()
         .push(serde_json::from_str(&body).unwrap_or_default());
+    if let Some(text) = fake.interrupted.lock().unwrap().take() {
+        // A valid content delta followed by EOF, without a finish reason or [DONE].
+        let chunk = json!({"choices":[{"delta":{"content":text}}]});
+        return sse(&format!("data: {chunk}\n\n"));
+    }
     let next_tool = fake.tools.lock().unwrap().pop_front().flatten();
     let (delta, reason) = if let Some((tool, args)) = next_tool {
         let id = fake.requests.lock().unwrap().len();
@@ -48,6 +54,10 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
         json!({"choices":[{"delta":delta}]}),
         json!({"choices":[{"delta":{}, "finish_reason":reason}]}),
     );
+    sse(&frames)
+}
+
+fn sse(frames: &str) -> Response {
     let chunks: Vec<Result<Bytes, Infallible>> = frames
         .as_bytes()
         .chunks(9)
@@ -178,6 +188,67 @@ id = "push"
 run = "approval"
 message = "Push the branch?"
 "#;
+
+#[tokio::test]
+async fn workflow_retry_discards_partial_text_from_output_and_journal() {
+    const PARTIAL: &str = "café 🧪";
+    for json_mode in [false, true] {
+        let (base, fake) = spawn_endpoint().await;
+        *fake.interrupted.lock().unwrap() = Some(PARTIAL);
+        let env = env();
+        std::fs::write(
+            env.config_dir.join("config.toml"),
+            "[model]\nretry_backoff_ms = 10\n",
+        )
+        .unwrap();
+        write_workflow(
+            &env,
+            "retry",
+            "name = \"retry\"\n[[step]]\nid = \"answer\"\nprompt = \"Answer.\"\n",
+        );
+        let mut args = vec![
+            "--endpoint",
+            &base,
+            "--model",
+            "test-model",
+            "workflow",
+            "run",
+            "retry",
+        ];
+        if json_mode {
+            args.push("--json");
+        }
+        let output = run(&env, &args, "").await;
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fake.requests.lock().unwrap().len(), 2);
+        let step = &journal(&env, "retry").unwrap()["steps"][0];
+        assert_eq!(step["detail"], "done", "{stdout}");
+        assert_eq!(step["attempts"], 1, "a provider retry is not a step retry");
+        if json_mode {
+            let text_events: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["type"] == "text" || event["type"] == "discard")
+                .collect();
+            assert_eq!(
+                text_events,
+                [
+                    json!({"type":"text","text":PARTIAL}),
+                    json!({"type":"discard","chars":PARTIAL.chars().count()}),
+                    json!({"type":"text","text":"done"}),
+                ]
+            );
+        } else {
+            assert!(!stdout.contains(PARTIAL), "{stdout}");
+            assert_eq!(stdout.lines().last(), Some("done"), "{stdout}");
+        }
+    }
+}
 
 #[tokio::test]
 async fn accepting_an_approval_records_the_decision() {

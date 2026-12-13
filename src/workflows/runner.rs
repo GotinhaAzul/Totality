@@ -2,7 +2,7 @@
 //! same streaming and cancellation as headless mode, plus a stdin approval
 //! gate.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -124,6 +124,9 @@ impl StepExecutor for AgentExecutor {
         let cancel_turn = cancel.clone();
         let handle = tokio::spawn(async move { run_turn(core, message, tx, cancel_turn).await });
 
+        // A provider retry can retract a partial answer. Like `tot -p`, stream
+        // to a terminal but hold plain piped output until the turn settles.
+        let stream = !self.json && std::io::stdout().is_terminal();
         let mut detail = String::new();
         let mut outcome = None;
         while let Some(event) = rx.recv().await {
@@ -131,11 +134,24 @@ impl StepExecutor for AgentExecutor {
                 AgentEvent::TextDelta(text) => {
                     if self.json {
                         self.say(json!({"type":"text","text":text}), || {});
-                    } else {
+                    } else if stream {
                         print!("{text}");
                         let _ = std::io::stdout().flush();
                     }
                     detail.push_str(&text);
+                }
+                AgentEvent::Discard { chars } => {
+                    // The count is Unicode scalar values, not UTF-8 bytes.
+                    for _ in 0..chars {
+                        detail.pop();
+                    }
+                    if self.json {
+                        self.say(crate::events::event_json(&event), || {});
+                    } else if stream {
+                        eprintln!(
+                            "\n[retry] the {chars} characters above were a failed partial reply"
+                        );
+                    }
                 }
                 AgentEvent::ToolStarted { name, summary, .. } => {
                     let value = json!({"type":"tool_started","name":name,"summary":summary});
@@ -203,6 +219,10 @@ impl StepExecutor for AgentExecutor {
                 );
             }
         };
+        if !self.json && !stream {
+            print!("{detail}");
+            let _ = std::io::stdout().flush();
+        }
         let status = match outcome.status {
             TurnStatus::Done => StepStatus::Succeeded,
             TurnStatus::Cancelled => StepStatus::Cancelled,
