@@ -255,7 +255,7 @@ impl SessionTree {
 
     /// Change facts follow their result. Stopping on the receipt itself
     /// makes rewind undo the last write while retaining its successful result.
-    fn change_boundary<'a>(&'a self, result: &'a Entry) -> &'a Entry {
+    fn change_boundary<'a>(&'a self, result: &'a Entry) -> Result<&'a Entry, CheckoutError> {
         let mut boundary = result;
         let mut cursor = self.index[&result.id];
         while let BatchChild::One(next) = self.batch_child[cursor] {
@@ -267,7 +267,26 @@ impl SessionTree {
             }
             cursor = next;
         }
-        boundary
+        // Older checkouts could fork at the receipt, before its change
+        // facts. Do not silently roll back to the common ancestor. Only
+        // inspect the suffix for this exceptional case, never per UI row.
+        if matches!(self.batch_child[cursor], BatchChild::Fork) {
+            let mut parents = std::collections::HashSet::from([self.entries[cursor].id.as_str()]);
+            for entry in &self.entries[cursor + 1..] {
+                if let EntryKind::Custom(custom) = &entry.kind
+                    && entry
+                        .parent
+                        .as_deref()
+                        .is_some_and(|id| parents.contains(id))
+                {
+                    if custom.kind == "fs-change" {
+                        return Err(CheckoutError::AmbiguousChanges);
+                    }
+                    parents.insert(entry.id.as_str());
+                }
+            }
+        }
+        Ok(boundary)
     }
 
     /// Assistant owning a result or interleaved metadata. The walk stops
@@ -345,7 +364,7 @@ impl SessionTree {
             });
         }
         let last = last.expect("a complete batch has a result");
-        Ok(self.change_boundary(last).id.clone())
+        Ok(self.change_boundary(last)?.id.clone())
     }
 }
 
@@ -354,6 +373,7 @@ pub enum CheckoutError {
     NotFound(String),
     Marker(String),
     SessionHeader,
+    AmbiguousChanges,
     IncompleteBatch { have: usize, want: usize },
 }
 
@@ -363,6 +383,10 @@ impl fmt::Display for CheckoutError {
             CheckoutError::NotFound(id) => write!(f, "entry {id} does not exist"),
             CheckoutError::Marker(id) => write!(f, "entry {id} is a checkout marker, not a step"),
             CheckoutError::SessionHeader => write!(f, "the session header is not a step"),
+            CheckoutError::AmbiguousChanges => write!(
+                f,
+                "ambiguous file changes after the last tool result; choose a completed step on the intended branch"
+            ),
             CheckoutError::IncompleteBatch { have, want } => write!(
                 f,
                 "step incomplete ({have} of {want} tool results); choose the last completed result"
@@ -579,6 +603,24 @@ mod tests {
             assert_eq!(tree.resolve_checkout(target).unwrap(), "e7");
         }
         assert_eq!(tree.resolve_checkout("e8").unwrap(), "e8");
+    }
+
+    #[test]
+    fn a_fork_after_all_changes_does_not_hide_the_completed_step() {
+        let (mut tree, _) = SessionTree::from_entries(vec![
+            assistant_with_calls(1, None, 1),
+            result(2, "e1", "call_0"),
+            custom(3, "e2", "fs-change"),
+            custom(4, "e3", "prompt-state"),
+            custom(5, "e3", "rewind"),
+        ]);
+        assert_eq!(tree.resolve_checkout("e1").unwrap(), "e3");
+        // A legacy branch before even one additional change is ambiguous.
+        tree.push(custom(6, "e4", "fs-change"));
+        assert_eq!(
+            tree.resolve_checkout("e1"),
+            Err(CheckoutError::AmbiguousChanges)
+        );
     }
 
     #[test]

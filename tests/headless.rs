@@ -1397,8 +1397,25 @@ async fn rewind_preserves_both_writes_at_the_batch_boundary() {
         );
     }
     let log = files_with_suffix(&env.data_dir.join("sessions"), ".jsonl");
-    let session = totality::Session::open(&log[0]).unwrap();
-    assert_eq!(session.customs_on_path("fs-change").len(), 2);
+    // Older checkouts could branch at the last receipt. A resume on that
+    // branch writes a mode record beside the final fs-change. Returning to
+    // the original branch must not let rewind drop the second file.
+    {
+        let mut session = totality::Session::open(&log[0]).unwrap();
+        assert_eq!(session.customs_on_path("fs-change").len(), 2);
+        let original = session.active_leaf_id().unwrap();
+        let results = session.tree.complete_batch(owner).unwrap();
+        session.move_leaf(results.last().unwrap(), "tree").unwrap();
+        session.append_custom("permission-mode").unwrap();
+        session.move_leaf(&original, "tree").unwrap();
+        session.fsync().unwrap();
+    }
+    let refused = run_tot_persistent(&env, &base, &["--rewind", &format!("last:{owner}")]).await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ambiguous file changes"));
+    for name in ["one.txt", "two.txt"] {
+        assert_eq!(std::fs::read(env.cwd.join(name)).unwrap(), b"blue");
+    }
 }
 
 fn session_lines(env: &Env) -> Vec<serde_json::Value> {
