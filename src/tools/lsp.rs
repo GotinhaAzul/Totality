@@ -2492,6 +2492,36 @@ done
         );
     }
 
+    /// The median of `samples`, after sorting them in place.
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    /// The nearest-rank p95 of `samples`, after sorting them in place.
+    fn p95(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[(samples.len() * 95 / 100).min(samples.len() - 1)]
+    }
+
+    /// Rewrite `src/lib.rs` from `value - 1` to `value` and time the tool call.
+    async fn timed_edit(ctx: &ToolContext, value: u32) -> Duration {
+        let started = Instant::now();
+        let result = crate::tools::edit::EditTool
+            .call(
+                ctx,
+                json!({
+                    "path": "src/lib.rs",
+                    "old": format!("pub fn value() -> u32 {{ {} }}\n", value - 1),
+                    "new": format!("pub fn value() -> u32 {{ {value} }}\n"),
+                }),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(!result.is_error, "{}", result.content);
+        elapsed
+    }
+
     #[tokio::test]
     async fn warm_gate_stays_under_the_latency_target() {
         // The fake language server is a POSIX script; Windows has no shebang
@@ -2499,34 +2529,59 @@ done
         if cfg!(windows) {
             return;
         }
-        use std::time::Instant;
+        // A shared runner can deschedule either process for a while, so compare
+        // the gated edits with the same edits done with the gate off in the
+        // same run instead of against a clock speed the runner does not have.
+        // The budget sits below the smallest gate wait (200 ms): a gate that
+        // lets a wait expire on every edit adds at least that much and fails.
+        const ROUNDS: usize = 20;
+        const ADDED_BUDGET: Duration = Duration::from_millis(150);
+        // One scheduling spike is not a product regression; a hang is.
+        const SPIKE_BUDGET: Duration = Duration::from_secs(1);
+        const HANG_CEILING: Duration = Duration::from_secs(5);
 
         let (dir, _) = rust_file("pub fn value() -> u32 { 0 }\n");
-        let ctx = lsp_context(dir.path(), "rust-analyzer", None);
+        let ctx = lsp_context(dir.path(), "rust-analyzer", Some(LspGate::Warn));
         warm(&ctx, "src/lib.rs").await;
         read_path(&ctx, "src/lib.rs").await;
 
-        let mut latencies = Vec::new();
-        for value in 1..=5 {
-            let started = Instant::now();
-            let result = crate::tools::edit::EditTool
-                .call(
-                    &ctx,
-                    json!({
-                        "path": "src/lib.rs",
-                        "old": format!("pub fn value() -> u32 {{ {} }}\n", value - 1),
-                        "new": format!("pub fn value() -> u32 {{ {value} }}\n"),
-                    }),
-                )
-                .await;
-            latencies.push(started.elapsed());
-            assert!(!result.is_error, "{}", result.content);
+        // Alternate the phases so both see the same runner load. The ungated
+        // edit leaves the server holding the previous text, the same state a
+        // warm gate finds after an edit that skipped diagnostics.
+        let mut ungated = Vec::with_capacity(ROUNDS);
+        let mut gated = Vec::with_capacity(ROUNDS);
+        let mut value = 1;
+        for _ in 0..ROUNDS {
+            ctx.services.lsp.set_gate(LspGate::Off);
+            ungated.push(timed_edit(&ctx, value).await);
+            value += 1;
+            ctx.services.lsp.set_gate(LspGate::Warn);
+            gated.push(timed_edit(&ctx, value).await);
+            value += 1;
         }
-        latencies.sort();
-        let p95 = latencies[(latencies.len() * 95 / 100).min(latencies.len() - 1)];
+
+        let mut added: Vec<Duration> = gated
+            .iter()
+            .zip(&ungated)
+            .map(|(gated, ungated)| gated.saturating_sub(*ungated))
+            .collect();
+        let added_median = median(&mut added);
+        let added_p95 = p95(&mut added);
+        let gated_p95 = p95(&mut gated);
+        let ungated_p95 = p95(&mut ungated);
         assert!(
-            p95 < std::time::Duration::from_millis(300),
-            "warm gate p95 was {p95:?}"
+            added_median <= ADDED_BUDGET,
+            "a warm gate added {added_median:?} at the median (budget {ADDED_BUDGET:?}); \
+             ungated p95 {ungated_p95:?}, gated p95 {gated_p95:?}, added {added:?}"
+        );
+        assert!(
+            added_p95 <= SPIKE_BUDGET,
+            "a warm gate added {added_p95:?} at p95 (spike budget {SPIKE_BUDGET:?}); \
+             ungated p95 {ungated_p95:?}, gated p95 {gated_p95:?}, added {added:?}"
+        );
+        assert!(
+            gated_p95 < HANG_CEILING,
+            "a warm edit took {gated_p95:?} at p95 (ceiling {HANG_CEILING:?})"
         );
     }
 
