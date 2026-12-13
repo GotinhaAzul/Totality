@@ -3032,7 +3032,7 @@ mod perf_bench {
         transcript.discard_text("rejected é🙂".chars().count());
         transcript.text_delta("replacement");
         transcript.prepare(80, &theme, false);
-        let rendered = joined(transcript.lines());
+        let rendered = crate::ui::lines_text(transcript.lines());
         assert!(rendered.contains("kept 🦀"), "{rendered}");
         assert!(rendered.contains("replacement"), "{rendered}");
         assert!(!rendered.contains("rejected"), "{rendered}");
