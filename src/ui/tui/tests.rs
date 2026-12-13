@@ -285,6 +285,97 @@ async fn switching_models_reprobes_the_context_window() {
     assert_eq!(app.core().unwrap().model.budget.context_window, 8192);
 }
 
+#[tokio::test]
+async fn rejected_profile_keeps_session_and_running_core_unchanged() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let (len, warnings) = {
+        let session = session_of(&app);
+        (session.tree.len(), session.warnings.clone())
+    };
+    let mut candidate = app.config.clone();
+    let mut profile = candidate.profile().clone();
+    profile.tools = vec!["nonexistent-test-tool".into()];
+    candidate.profiles.insert("broken".into(), profile);
+    candidate.profile_name = "broken".into();
+    candidate.mcp.insert(
+        "candidate-only".into(),
+        crate::config::McpServerConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    candidate.permissions.rules = serde_json::from_value(serde_json::json!([
+        {"tool": "read", "action": "deny"}
+    ]))
+    .unwrap();
+    app.spawn_rebuild(Switch::Profile("broken".into()), candidate);
+    app.settle().await;
+
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(app.header.profile, old.config.profile_name());
+    assert!(old.mcp.status().is_empty());
+    let session = session_of(&app);
+    assert_eq!(session.tree.len(), len, "failed rebuild recorded a switch");
+    assert_eq!(session.warnings, warnings);
+}
+
+#[tokio::test]
+async fn prepared_switch_is_recorded_only_when_installed() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let mut candidate = app.config.clone();
+    candidate.permissions.rules = serde_json::from_value(serde_json::json!([
+        {"tool": "read", "action": "deny"}
+    ]))
+    .unwrap();
+    let permissions_before = session_of(&app).customs_on_path("permissions").len();
+    let prepared = app::prepare_rebuild(&old, candidate).await.unwrap();
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(
+        session_of(&app).customs_on_path("permissions").len(),
+        permissions_before
+    );
+
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Model("m".into()),
+        result: Ok(prepared),
+    })
+    .await;
+    let installed = app.core().unwrap();
+    assert!(!Arc::ptr_eq(installed, &old));
+    assert_ne!(
+        installed.permissions.policy().hash(),
+        old.permissions.policy().hash()
+    );
+    let session = session_of(&app);
+    let changes = session.customs_on_path("permissions");
+    assert_eq!(changes.len(), permissions_before + 1);
+    let crate::session::EntryKind::Custom(change) = &changes.last().unwrap().kind else {
+        panic!("expected a permissions fact");
+    };
+    assert_eq!(
+        change.payload["rules_hash"],
+        installed.permissions.policy().hash()
+    );
+}
+
+#[tokio::test]
+async fn changing_engine_on_same_endpoint_does_not_reuse_old_engine() {
+    let (_dir, mut app) = test_app().await;
+    assert_eq!(
+        app.core().unwrap().model.engine,
+        crate::provider::Engine::Generic
+    );
+    let mut candidate = app.config.clone();
+    candidate.model.engine = "vllm".into();
+    app.rebuild_core_with(candidate).await.unwrap();
+    assert_eq!(
+        app.core().unwrap().model.engine,
+        crate::provider::Engine::Vllm
+    );
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
