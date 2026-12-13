@@ -77,6 +77,7 @@ pub(super) struct TurnState<'a> {
     keep_work_recoveries: u8,
     pub(super) cache_watch: CacheWatch,
     pub(super) call_ledger: CallLedger,
+    replay_pair_check: context::ReplayPairCheck,
     pub(super) compacted_since_model_call: bool,
     pub(super) invalid_tool_calls: u32,
     pub(super) one_call_reminded: bool,
@@ -150,6 +151,7 @@ impl<'a> TurnState<'a> {
             keep_work_recoveries: 0,
             cache_watch: CacheWatch::default(),
             call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
+            replay_pair_check: context::ReplayPairCheck::default(),
             compacted_since_model_call: false,
             invalid_tool_calls: 0,
             one_call_reminded: false,
@@ -473,7 +475,9 @@ impl<'a> TurnState<'a> {
         let core = self.core;
         // A missing or duplicate pair would silently attach another call's
         // output; fail the turn before the request is sent instead.
-        let pairs = context::validate_tool_pairs(&core.session.lock().expect("session lock"));
+        let pairs = self
+            .replay_pair_check
+            .validate(&core.session.lock().expect("session lock"));
         if let Err(err) = pairs {
             let code = err.code().to_string();
             let message = err.message;

@@ -6,7 +6,7 @@ pub mod compact;
 
 use crate::provider::{ChatMessage, ImageData, ToolCall};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{
@@ -453,7 +453,11 @@ impl std::error::Error for ToolPairError {}
 /// mismatch is a typed, pre-request failure rather than another call's output
 /// silently appearing in a tool message.
 pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
-    if let Some(call) = interrupted_calls(session)?.first() {
+    validate_pairs_on_path(&session.context_path())
+}
+
+fn validate_pairs_on_path(path: &[&Entry]) -> Result<(), ToolPairError> {
+    if let Some(call) = interrupted_calls_on_path(path)?.first() {
         return Err(ToolPairError::new(
             "tool_result_missing",
             format!(
@@ -463,6 +467,53 @@ pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
         ));
     }
     Ok(())
+}
+
+/// Per-turn cache of a fully validated branch prefix. A new branch,
+/// compaction, or any reference to an older tool id uses the full oracle.
+#[derive(Default)]
+pub(crate) struct ReplayPairCheck {
+    anchor: Option<String>,
+    paired: HashSet<String>,
+}
+
+impl ReplayPairCheck {
+    pub(crate) fn validate(&mut self, session: &Session) -> Result<(), ToolPairError> {
+        if let Some(anchor) = &self.anchor
+            && let Some(suffix) = session.tree.replay_suffix_after(anchor)
+            && !suffix
+                .iter()
+                .flat_map(|entry| pair_ids(entry))
+                .any(|id| self.paired.contains(id))
+        {
+            validate_pairs_on_path(&suffix)?;
+            self.paired.extend(
+                suffix
+                    .iter()
+                    .flat_map(|entry| pair_ids(entry))
+                    .map(str::to_owned),
+            );
+        } else {
+            let path = session.context_path();
+            validate_pairs_on_path(&path)?;
+            self.paired = path
+                .iter()
+                .flat_map(|entry| pair_ids(entry))
+                .map(str::to_owned)
+                .collect();
+        }
+        self.anchor = session.active_leaf_id();
+        Ok(())
+    }
+}
+
+fn pair_ids(entry: &Entry) -> impl Iterator<Item = &str> {
+    let (calls, result) = match &entry.kind {
+        EntryKind::Assistant(data) => (data.tool_calls.as_deref().unwrap_or_default(), None),
+        EntryKind::ToolResult(data) => (&[][..], Some(data.call_id.as_str())),
+        _ => (&[][..], None),
+    };
+    calls.iter().map(|call| call.id.as_str()).chain(result)
 }
 
 /// A call on the replay path with no recorded result.
@@ -500,11 +551,14 @@ fn arguments_raw(arguments: &serde_json::Value) -> String {
 /// Validate the entire active replay path before repairing anything. Never
 /// run a missing call again: its side effects may already have happened.
 pub(crate) fn interrupted_calls(session: &Session) -> Result<Vec<InterruptedCall>, ToolPairError> {
-    let path = session.context_path();
+    interrupted_calls_on_path(&session.context_path())
+}
+
+fn interrupted_calls_on_path(path: &[&Entry]) -> Result<Vec<InterruptedCall>, ToolPairError> {
     let mut order = Vec::new();
     let mut calls: HashMap<&str, (&str, u64)> = HashMap::new();
     let mut results: HashMap<&str, u64> = HashMap::new();
-    for entry in &path {
+    for entry in path {
         match &entry.kind {
             EntryKind::Assistant(assistant) => {
                 for call in assistant.tool_calls.as_deref().unwrap_or_default() {
@@ -1270,6 +1324,89 @@ mod tests {
         result(&mut session, "call_0009", "orphan");
         let err = validate_tool_pairs(&session).expect_err("orphan result");
         assert_eq!(err.code(), "tool_result_orphan");
+    }
+
+    #[test]
+    fn incremental_pair_validation_matches_full_oracle_after_append_checkout_and_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        let mut cached = ReplayPairCheck::default();
+        let parity = |cached: &mut ReplayPairCheck, session: &Session| {
+            let expected = validate_tool_pairs(session).map_err(|e| (e.code(), e.message));
+            let got = cached.validate(session).map_err(|e| (e.code(), e.message));
+            assert_eq!(got, expected);
+        };
+        user(&mut session, "begin");
+        let start = session.active_leaf_id().unwrap();
+        read_call(&mut session, "first", None, "a");
+        parity(&mut cached, &session);
+        result(&mut session, "first", "ok");
+        parity(&mut cached, &session);
+        let complete = session.active_leaf_id().unwrap();
+        read_call(&mut session, "second", None, "b");
+        result(&mut session, "second", "ok");
+        parity(&mut cached, &session);
+        result(&mut session, "first", "duplicate outside cached suffix");
+        parity(&mut cached, &session);
+        session.move_leaf(&complete, "test").unwrap();
+        parity(&mut cached, &session);
+        session.move_leaf(&start, "test").unwrap();
+        result(&mut session, "first", "orphan on sibling");
+        parity(&mut cached, &session);
+        session.move_leaf(&complete, "test").unwrap();
+        compaction(&mut session, None);
+        parity(&mut cached, &session);
+        read_call(&mut session, "first", None, "a");
+        result(&mut session, "first", "valid after dropping old tail");
+        parity(&mut cached, &session);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run explicitly with --ignored --nocapture"]
+    fn replay_pair_validation_benchmark() {
+        use std::time::Instant;
+        for pairs in [500, 5_000, 50_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = session(dir.path());
+            let mut cached = ReplayPairCheck::default();
+            for index in 0..pairs {
+                let id = format!("seed-{index}");
+                read_call(&mut session, &id, None, "a");
+                result(&mut session, &id, "ok");
+            }
+            cached.validate(&session).unwrap();
+            let mut warm = Vec::new();
+            let mut full = Vec::new();
+            for index in 0..19 {
+                let id = format!("new-{index}");
+                read_call(&mut session, &id, None, "a");
+                result(&mut session, &id, "ok");
+                let old = || {
+                    let start = Instant::now();
+                    std::hint::black_box(validate_tool_pairs(&session)).unwrap();
+                    start.elapsed().as_micros()
+                };
+                let mut new = || {
+                    let start = Instant::now();
+                    std::hint::black_box(cached.validate(&session)).unwrap();
+                    start.elapsed().as_micros()
+                };
+                let (a, b) = if index % 2 == 0 {
+                    (old(), new())
+                } else {
+                    let b = new();
+                    (old(), b)
+                };
+                full.push(a);
+                warm.push(b);
+            }
+            warm.sort_unstable();
+            full.sort_unstable();
+            eprintln!(
+                "{pairs} pairs, median microseconds: full={}, suffix={}",
+                full[9], warm[9]
+            );
+        }
     }
 
     fn assert_leading_system(messages: &[ChatMessage], expected: &str) {
