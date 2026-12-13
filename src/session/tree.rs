@@ -120,55 +120,56 @@ impl SessionTree {
         self.active_leaf_id().and_then(|id| self.get(&id))
     }
 
+    /// Walk the branch backwards without materializing the summarized prefix.
+    fn ancestors(&self, id: &str) -> impl Iterator<Item = &Entry> + '_ {
+        std::iter::successors(self.get(id), |entry| {
+            entry.parent.as_deref().and_then(|parent| self.get(parent))
+        })
+        .take(self.entries.len().saturating_add(5))
+    }
+
     /// Path from the root to `id` inclusive. Checkout markers never appear.
     pub fn path_to(&self, id: &str) -> Vec<&Entry> {
-        let mut path = Vec::new();
-        let mut cursor = id;
-        let mut guard = 0usize;
-        while let Some(entry) = self.get(cursor) {
-            path.push(entry);
-            guard += 1;
-            if guard > self.entries.len() + 4 {
-                break;
-            }
-            match &entry.parent {
-                Some(parent) => cursor = parent,
-                None => break,
-            }
-        }
+        let mut path: Vec<_> = self.ancestors(id).collect();
         path.reverse();
         path
     }
 
-    /// Entries that form the provider context: the active branch after the
-    /// latest compaction, compaction entry included.
+    /// Entries that form the provider context: the latest summary, its kept
+    /// exchange (if still on this branch), then everything after the summary.
+    /// A compacted prefix is never walked unless checking an invalid keep anchor.
     pub fn context_path(&self) -> Vec<&Entry> {
         let Some(leaf) = self.active_leaf_id() else {
             return Vec::new();
         };
-        let path = self.path_to(&leaf);
-        let Some(pos) = path.iter().rposition(|e| e.is_compaction()) else {
-            return path;
-        };
-        // The summary comes first, then the recent exchange the compaction
-        // kept verbatim (it precedes the compaction entry on the branch),
-        // then everything after it. A kept range that crosses an older
-        // compaction would replay that summary too, so it is ignored.
-        let mut context = vec![path[pos]];
-        if let EntryKind::Compaction(compaction) = &path[pos].kind
-            && let Some(keep) = compaction.keep_from.as_deref()
-            && let Some(start) = path[..pos].iter().position(|e| e.id == keep)
-            && !path[start..pos].iter().any(|e| e.is_compaction())
-        {
-            context.extend(
-                path[start..pos]
-                    .iter()
-                    .copied()
-                    .filter(|e| e.replay_in_compacted_tail()),
-            );
+        let mut ancestors = self.ancestors(&leaf);
+        let mut suffix = Vec::new();
+        while let Some(entry) = ancestors.next() {
+            let EntryKind::Compaction(compaction) = &entry.kind else {
+                suffix.push(entry);
+                continue;
+            };
+            let mut context = vec![entry];
+            if let Some(keep) = compaction.keep_from.as_deref() {
+                let mut kept = Vec::new();
+                for recent in ancestors {
+                    if recent.is_compaction() {
+                        break;
+                    }
+                    if recent.replay_in_compacted_tail() {
+                        kept.push(recent);
+                    }
+                    if recent.id == keep {
+                        context.extend(kept.into_iter().rev());
+                        break;
+                    }
+                }
+            }
+            context.extend(suffix.into_iter().rev());
+            return context;
         }
-        context.extend_from_slice(&path[pos + 1..]);
-        context
+        suffix.reverse();
+        suffix
     }
 
     /// Direct children in file order, excluding checkout markers.
@@ -503,6 +504,36 @@ mod tests {
         let (tree, _) = SessionTree::from_entries(entries);
         let ids: Vec<&str> = tree.context_path().iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["e5", "e2", "e3", "e4", "e6"]);
+    }
+
+    #[test]
+    fn context_path_ignores_a_keep_anchor_on_a_sibling_branch() {
+        let (tree, warnings) = SessionTree::from_entries(vec![
+            user(1, None, "root"),
+            user(2, Some("e1"), "sibling"),
+            user(3, Some("e1"), "active"),
+            compaction(4, "e3", Some("e2")),
+            user(5, Some("e4"), "after"),
+        ]);
+        assert!(warnings.is_empty());
+        let ids: Vec<_> = tree.context_path().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["e4", "e5"]);
+    }
+
+    #[test]
+    fn context_path_follows_checkout_to_the_right_compaction() {
+        let (tree, warnings) = SessionTree::from_entries(vec![
+            user(1, None, "root"),
+            user(2, Some("e1"), "kept"),
+            compaction(3, "e2", Some("e2")),
+            user(4, Some("e3"), "after"),
+            compaction(5, "e4", None),
+            checkout(6, "e4"),
+        ]);
+        assert!(warnings.is_empty());
+        let ids: Vec<_> = tree.context_path().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["e3", "e2", "e4"]);
+        assert_eq!(tree.path_to("e4").len(), 4);
     }
 
     #[test]
