@@ -1,0 +1,36 @@
+name: Isolated Muse Ember smoke
+
+on:
+  push:
+    branches: [test/muse-ember-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  openrouter-free:
+    if: github.event.head_commit.message == 'Run isolated Ember smoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: totality-muse-smoke
+    steps:
+      - name: Fetch the reviewed Totality candidate
+        run: |
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/GotinhaAzul/Totality.git 0a61f373d41e4779e9981ec52d28380b80d23ca5
+          git -C candidate checkout --detach FETCH_HEAD
+      - name: Build without the API key
+        working-directory: candidate
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked
+      - name: Run the free OpenRouter route
+        working-directory: candidate
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_EMBER_TEST_KEY }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::Set environment secret OPENROUTER_EMBER_TEST_KEY in totality-muse-smoke."
+            exit 2
+          fi
+          python3 tests/manual/openrouter_smoke.py --tot target/debug/tot
