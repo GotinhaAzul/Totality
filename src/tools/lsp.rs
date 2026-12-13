@@ -2501,7 +2501,20 @@ done
     /// The nearest-rank p95 of `samples`, after sorting them in place.
     fn p95(samples: &mut [Duration]) -> Duration {
         samples.sort_unstable();
-        samples[(samples.len() * 95 / 100).min(samples.len() - 1)]
+        samples[(samples.len() * 95).div_ceil(100) - 1]
+    }
+
+    #[test]
+    fn nearest_rank_p95_tolerates_one_spike_in_twenty() {
+        let normal = Duration::from_millis(10);
+        let spike = Duration::from_secs(2);
+        let mut samples = [normal; 20];
+        samples[0] = spike;
+        assert_eq!(p95(&mut samples), normal);
+        // One spike in 19 or two in 20 must still reach the measured tail.
+        assert_eq!(p95(&mut samples[1..]), spike);
+        samples[0] = spike;
+        assert_eq!(p95(&mut samples), spike);
     }
 
     /// Rewrite `src/lib.rs` from `value - 1` to `value` and time the tool call.
