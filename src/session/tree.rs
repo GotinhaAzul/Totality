@@ -311,24 +311,24 @@ impl SessionTree {
                 if calls.is_empty() {
                     return Ok(target.to_string());
                 }
-                match self.complete_batch(&owner) {
-                    Some(results) => {
-                        let last = results
-                            .last()
-                            .and_then(|id| self.get(id))
-                            .expect("non-empty batch");
-                        // Metadata recorded after settlement remains a separate
-                        // checkout target; an in-flight marker never is.
-                        if matches!(entry.kind, EntryKind::Custom(_)) && entry.seq > last.seq {
-                            Ok(target.to_string())
-                        } else {
-                            Ok(last.id.clone())
-                        }
-                    }
-                    None => Err(CheckoutError::IncompleteBatch {
-                        have: self.batch_results(&owner).len(),
+                let results = self.batch_results(&owner);
+                let last = results.last().copied();
+                // Metadata appended after the last persisted result is a
+                // separate step boundary even while the batch is still in
+                // flight: what never landed is the rest of the batch, not
+                // this entry. Only metadata recorded inside the in-flight
+                // span is ambiguous.
+                if matches!(entry.kind, EntryKind::Custom(_))
+                    && last.is_some_and(|last| entry.seq > last.seq)
+                {
+                    Ok(target.to_string())
+                } else if results.len() == calls.len() {
+                    Ok(last.expect("a complete batch has a result").id.clone())
+                } else {
+                    Err(CheckoutError::IncompleteBatch {
+                        have: results.len(),
                         want: calls.len(),
-                    }),
+                    })
                 }
             }
             _ => Ok(target.to_string()),
@@ -439,6 +439,14 @@ mod tests {
         }
     }
 
+    fn custom(seq: u64, parent: &str, kind: &str) -> Entry {
+        entry(
+            seq,
+            Some(parent),
+            EntryKind::Custom(CustomData::new(kind.to_string())),
+        )
+    }
+
     #[test]
     fn path_and_active_leaf_after_checkout() {
         let entries = vec![
@@ -500,6 +508,56 @@ mod tests {
             tree.resolve_checkout("e3"),
             Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
         ));
+    }
+
+    #[test]
+    fn metadata_after_the_last_result_stays_a_target_in_an_incomplete_batch() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            result(3, "e2", "call_0"),
+            custom(4, "e3", "suggestion"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        // The suggestion came after the only persisted result: it is a valid
+        // step boundary, and the missing call belongs to the batch, not it.
+        assert_eq!(tree.resolve_checkout("e4").unwrap(), "e4");
+        // The result itself is still inside the in-flight batch.
+        assert!(matches!(
+            tree.resolve_checkout("e3"),
+            Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
+        ));
+    }
+
+    #[test]
+    fn metadata_inside_the_in_flight_span_is_not_a_target() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            custom(3, "e2", "tool-dispatch"),
+            result(4, "e3", "call_0"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        assert!(matches!(
+            tree.resolve_checkout("e3"),
+            Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
+        ));
+    }
+
+    #[test]
+    fn metadata_after_a_complete_batch_keeps_its_own_target() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            result(3, "e2", "call_0"),
+            result(4, "e3", "call_1"),
+            custom(5, "e4", "profile-change"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        assert_eq!(tree.resolve_checkout("e5").unwrap(), "e5");
+        assert_eq!(tree.resolve_checkout("e2").unwrap(), "e4");
+        assert_eq!(tree.resolve_checkout("e3").unwrap(), "e4");
+        assert_eq!(tree.resolve_checkout("e4").unwrap(), "e4");
     }
 
     #[test]
