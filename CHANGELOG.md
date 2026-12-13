@@ -1,14 +1,27 @@
 # Changelog
 
-All notable changes to LocalHarness are recorded here. The format follows
+All notable changes to Totality are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+Totality now ships native macOS and Windows builds. A failed project
+check now blocks a model's claim that an edit is done. Interrupted batches
+can be reconciled on resume without replaying tool calls.
+
 ### Added
 
+- Opt in to Keep work going with `/settings budgets.keep_work_going true`.
+  After a model cutoff or loop, Totality can compact and resume at most
+  twice per turn. It does not resume a cancellation, a blocked hook or an
+  exhausted budget (#233).
+- Sleeping llama.cpp models get a separate cold-start timeout (#232).
+- Contributors can run `sh tests/contracts.sh` on Linux or macOS to check
+  the linters and 21 named contracts without a model server (#259).
 - Windows x86_64 support (#226):
   - The crate compiles for `x86_64-pc-windows-msvc`. A `src/platform` layer
     keeps the Unix implementation and gives Windows the same contracts:
@@ -31,16 +44,11 @@ release may change defaults when the change is called out below.
   - Release tags build `x86_64-pc-windows-msvc` and publish
     `tot-vX.Y.Z-x86_64-pc-windows-msvc.zip` with `tot.exe`, `tot.ps1`, the man
     page, licenses, and README; `SHA256SUMS` covers the zip.
-  - `ci.yml` adds a `windows-latest` job for format, clippy, a compile check of
-    every target, and a release build. The Windows integration suite is still
-    being ported, so that job names `cargo check --all-targets` instead of
-    `cargo test`; neither the CI job nor the release installer check has run
-    from this branch.
-  - The Windows AppContainer sandbox backend is not included yet. `--sandbox`
-    fails closed with `SANDBOX_UNAVAILABLE` before anything runs;
-    `--no-sandbox` is the explicit opt-out. The profile/DACL groundwork is on
-    the `feat/windows-sandbox` worktree and still needs a `CreateProcessW`
-    trampoline and a Windows hardware spike.
+  - Windows CI runs format, Clippy, a compile check of every target, library
+    unit tests, a native CLI edit-and-verify smoke test and a release build.
+    The full integration suite is still being ported.
+  - The Windows AppContainer sandbox backend is not included. `--sandbox`
+    fails closed with `SANDBOX_UNAVAILABLE`.
 - macOS support (#177):
   - CI runs format, clippy, the full test suite, and a release build on
     `macos-15` (Apple silicon) and `macos-15-intel` (x86_64). Release tags
@@ -58,8 +66,35 @@ release may change defaults when the change is called out below.
   - The release workflow signs and notarizes macOS binaries when the Apple
     Developer secrets are configured, and ships unsigned artifacts otherwise.
 
+### Changed
+
+- **For scripts and workflows:** when verification is required, a failed,
+  missing or stale project check blocks completion even if the model says
+  it is done. The CLI exits 1 and reports `Blocked` in JSON. A workflow can
+  still explicitly require a failed check with `require = { verify = "fail" }`.
+  Automatic review focuses on this turn's changes (#244, #252).
+- The generation budget adapts to the current prompt. A response cut off
+  at the output limit gets a chance to continue before context is discarded.
+  Compaction retains the current objective and refreshes summaries when
+  cited sources change (#245, #248, #250, #252).
+- Qwen coding presets distinguish thinking and non-thinking sampling.
+  Retained reasoning is replayed only within its user turn (#246, #247).
+- The prompt prefix stays stable after compaction. Long sessions avoid
+  walking past the active compaction boundary, hashing the same source
+  repeatedly in a snapshot and copying unused request data
+  (#249, #251, #252, #254, #256).
+
 ### Fixed
 
+- Resume reconciles interrupted tool batches without rerunning the tools.
+  If a required session record cannot be saved, the batch stops before
+  the next effect. Rewind keeps a completed batch together and refuses
+  ambiguous file changes in older session branches (#243, #257).
+- Retrying a broken stream discards the unfinished answer from piped
+  output, session history and workflow journals (#252, #255).
+- Steering messages queued while a prompt hook is running keep their
+  order. Rejected or cancelled input returns to the draft instead of being
+  silently replayed (#258).
 - Reasoning that repeats across model calls, separated by tool results, now
   reaches the repetition guard (#225). A turn-scoped history of normalized
   reasoning trips when a block is at least 80% contained in earlier blocks and
@@ -942,7 +977,8 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/GotinhaAzul/Totality/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/GotinhaAzul/Totality/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/GotinhaAzul/Totality/compare/v0.2.0...v0.3.0
