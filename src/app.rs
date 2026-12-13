@@ -1180,6 +1180,7 @@ async fn rebuild_surface(
         sampler_warnings,
         structured_warnings,
         mcp_warnings,
+        mcp,
         derived_notice,
     })
 }
