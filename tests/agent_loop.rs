@@ -948,7 +948,7 @@ async fn a_missing_tool_result_is_recovered_once_without_reexecuting_it() {
     let requests = harness.provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
-        assert!(request.messages.iter().any(|msg| matches!(msg, totality::provider::ChatMessage::Tool {call_id, content} if call_id == "call_0002" && content.contains("[cancelled]"))));
+        assert!(request.messages.iter().any(|msg| matches!(msg, totality::provider::ChatMessage::Tool {call_id, content} if call_id == "call_0002" && content.contains("[tool_outcome_unknown]"))));
     }
     let session = harness.session.lock().unwrap();
     assert_eq!(session.context_path().iter().filter(|e| matches!(&e.kind, EntryKind::ToolResult(r) if r.call_id == "call_0002" && r.is_error)).count(), 1);

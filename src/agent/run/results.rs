@@ -133,7 +133,7 @@ impl Batch<'_> {
         duration_ms: u64,
         capped: &context::CappedContent,
         origin_tag: &str,
-    ) -> ToolResult {
+    ) -> anyhow::Result<ToolResult> {
         if run.result.is_error {
             note_gate_error(self.env.core, &run.result.content);
         }
@@ -148,12 +148,9 @@ impl Batch<'_> {
             &tool_result,
             capped.artifact.clone(),
             Some(origin_tag.to_string()),
-        );
-        if let (Some(tool), Some(args), Some(entry_id)) = (
-            run.tool.as_deref(),
-            run.evidence_args.as_ref(),
-            entry_id.as_deref(),
-        ) && tool.evidence_enabled()
+        )?;
+        if let (Some(tool), Some(args)) = (run.tool.as_deref(), run.evidence_args.as_ref())
+            && tool.evidence_enabled()
             && let Err(error) = record_evidence(
                 self.env.core,
                 tool,
@@ -162,13 +159,13 @@ impl Batch<'_> {
                 evidence_output,
                 run.result.is_error,
                 run.result.details.as_ref(),
-                entry_id,
+                &entry_id,
                 duration_ms,
             )
         {
             tracing::warn!(%error, tool = run.call.name, "evidence entry was not recorded");
         }
-        tool_result
+        Ok(tool_result)
     }
 
     /// Fold the entries and flags a tool put in `details` into the batch:

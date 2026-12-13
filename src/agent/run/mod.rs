@@ -270,16 +270,34 @@ async fn run_turn_inner(
                 return TurnOutcome::error(error.code(), error.message.clone());
             }
         };
-        for (id, name, _) in missing {
+        // Old logs and read-only calls have no dispatch marker. Absence
+        // is not evidence that a call was cancelled or never ran. Scan the
+        // active path only on recovery, once even for a large broken batch.
+        let mut dispatches = std::collections::HashMap::new();
+        if !missing.is_empty() {
+            for entry in session.context_path() {
+                if let crate::session::EntryKind::Custom(c) = &entry.kind
+                    && c.kind == "tool-dispatch"
+                    && let Some(id) = c.payload.get("call_id").and_then(|v| v.as_str())
+                {
+                    dispatches.insert(id.to_owned(), entry.seq);
+                }
+            }
+        }
+        for (id, name, seq) in missing {
+            let dispatch_recorded = dispatches.get(&id).is_some_and(|start| *start > seq);
             let content = format!(
-                "[cancelled] no result was recorded for {name}; the step was interrupted. Check its effects before retrying."
+                "[tool_outcome_unknown] no result was recorded for {name}; its effects are unknown. Check before retrying."
             );
             if let Err(error) = session.append(crate::session::EntryKind::ToolResult(
                 crate::session::ToolResultData {
                     call_id: id,
                     content: content.clone(),
                     is_error: true,
-                    details: Some(serde_json::json!({"code": "cancelled"})),
+                    details: Some(serde_json::json!({
+                        "code": "tool_outcome_unknown",
+                        "dispatch_recorded": dispatch_recorded,
+                    })),
                     artifact: None,
                 },
             )) {
@@ -587,7 +605,7 @@ async fn run_loop(
 
         let calls = assistant.tool_calls.clone().unwrap_or_default();
         step!(state.tool_checkpoint(&calls).await);
-        let batch = state.execute_tools(&calls).await;
+        let batch = step!(state.execute_tools(&calls).await);
         step!(state.note_invalid_calls(&batch));
         step!(state.finish_batch(&batch).await);
         step!(state.apply_steering().await);
@@ -755,6 +773,207 @@ mod tests {
             mcp: Default::default(),
             startup: None,
         }
+    }
+
+    struct WritePair(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Provider for WritePair {
+        async fn chat_stream(
+            &self,
+            _: ChatRequest,
+            tx: UnboundedSender<StreamItem>,
+            _: CancellationToken,
+        ) {
+            use crate::provider::StreamEvent;
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                for (index, path) in ["first.txt", "second.txt"].into_iter().enumerate() {
+                    tx.send(Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        id: Some(format!("w{index}")),
+                        name: Some("write".into()),
+                        arguments: Some(json!({"path":path,"content":"landed"}).to_string()),
+                    }))
+                    .unwrap();
+                }
+                tx.send(Ok(StreamEvent::Finish("tool_calls".into())))
+                    .unwrap();
+            } else {
+                tx.send(Ok(StreamEvent::Delta("done".into()))).unwrap();
+                tx.send(Ok(StreamEvent::Finish("stop".into()))).unwrap();
+            }
+        }
+
+        fn endpoint(&self) -> &str {
+            "http://127.0.0.1:0"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+    }
+
+    fn write_pair_core(dir: &std::path::Path, provider: Arc<WritePair>) -> Core {
+        let mut core = probe_core(dir, provider.endpoint().into());
+        core.model.provider = provider;
+        core.surface.tools = vec![core.surface.registry.get("write").unwrap()];
+        let header = core.session.lock().unwrap().header().unwrap().clone();
+        let session = Session::create(&core.paths, header, false).unwrap();
+        core.artifacts = session.artifacts.clone();
+        core.session = Arc::new(Mutex::new(session));
+        core
+    }
+
+    #[tokio::test]
+    async fn completed_write_receipts_keep_checkout_and_compaction_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = write_pair_core(dir.path(), Arc::new(WritePair(Default::default())));
+        let path = core.session.lock().unwrap().path.clone().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_turn(
+            Arc::new(core),
+            "write two files".into(),
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(outcome.status, TurnStatus::Done);
+        let saved = Session::open(&path).unwrap();
+        let owner = saved
+            .context_path()
+            .into_iter()
+            .find(|e| e.has_tool_calls())
+            .unwrap();
+        let results = saved.tree.complete_batch(&owner.id).unwrap();
+        assert_eq!(results.len(), 2);
+        let dispatches = saved.customs_on_path("tool-dispatch");
+        let changes = saved.customs_on_path("fs-change");
+        assert_eq!((dispatches.len(), changes.len()), (2, 2));
+        for id in [
+            &owner.id,
+            &dispatches[0].id,
+            &results[0],
+            &changes[0].id,
+            &results[1],
+        ] {
+            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), results[1]);
+        }
+        for id in results {
+            assert_eq!(saved.tree.owner_of_result(&id).as_ref(), Some(&owner.id));
+        }
+    }
+
+    async fn run_with_write_failure(
+        fail: fn(&crate::session::EntryKind) -> bool,
+        first_landed: bool,
+        pending: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(WritePair(Default::default()));
+        let core = write_pair_core(dir.path(), provider.clone());
+        let path = core.session.lock().unwrap().path.clone().unwrap();
+        core.session.lock().unwrap().fail_write = Some(fail);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_turn(
+            Arc::new(core),
+            "write two files".into(),
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+        let first = dir.path().join("first.txt");
+        assert_eq!(first.exists(), first_landed);
+        if first_landed {
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "landed");
+        }
+        assert!(
+            !dir.path().join("second.txt").exists(),
+            "second write ran without a receipt for the first"
+        );
+        assert_eq!(outcome.status, TurnStatus::Error);
+        assert_eq!(outcome.error.unwrap().0, "session_write");
+        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                event,
+                AgentEvent::ToolFinished {
+                    is_error: false,
+                    ..
+                }
+            ));
+        }
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(
+            crate::context::interrupted_calls(&reopened).unwrap().len(),
+            pending
+        );
+        assert_eq!(
+            reopened.customs_on_path("tool-dispatch").len(),
+            usize::from(first_landed)
+        );
+
+        // Actually resume from disk twice. No automatic retry of either
+        // mutation, no duplicate repairs and no inferred cancellation.
+        let mut resumed = probe_core(dir.path(), provider.endpoint().into());
+        resumed.model.provider = provider;
+        resumed.artifacts = reopened.artifacts.clone();
+        resumed.session = Arc::new(Mutex::new(reopened));
+        let resumed = Arc::new(resumed);
+        for _ in 0..2 {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let outcome = run_turn(
+                resumed.clone(),
+                "continue".into(),
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(outcome.status, TurnStatus::Done);
+        }
+        drop(resumed);
+        let saved = Session::open(&path).unwrap();
+        let results: Vec<_> = saved
+            .context_path()
+            .into_iter()
+            .filter_map(|e| e.tool_result())
+            .collect();
+        assert_eq!(results.len(), 2);
+        let repaired = &results[2 - pending..];
+        for (i, result) in repaired.iter().enumerate() {
+            let details = result.details.as_ref().unwrap();
+            assert!(result.is_error);
+            assert_eq!(details["code"], "tool_outcome_unknown");
+            assert_eq!(
+                details["dispatch_recorded"],
+                first_landed && pending == 2 && i == 0
+            );
+        }
+        assert_eq!(first.exists(), first_landed);
+        assert!(!dir.path().join("second.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn missing_tool_receipt_stops_the_batch_before_the_next_effect() {
+        run_with_write_failure(
+            |kind| matches!(kind, crate::session::EntryKind::ToolResult(_)),
+            true,
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_tool_dispatch_prevents_effects() {
+        run_with_write_failure(|kind| matches!(kind, crate::session::EntryKind::Custom(c) if c.kind == "tool-dispatch"), false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn missing_tool_change_fact_stops_the_batch() {
+        run_with_write_failure(
+            |kind| matches!(kind, crate::session::EntryKind::Custom(c) if c.kind == "fs-change"),
+            true,
+            1,
+        )
+        .await;
     }
 
     #[tokio::test]

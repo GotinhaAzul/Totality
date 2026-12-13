@@ -541,23 +541,21 @@ pub(super) fn append_tool_result(
     result: &ToolResult,
     artifact: Option<String>,
     provenance: Option<String>,
-) -> Option<String> {
-    if let Ok(mut session) = session.lock() {
-        match session.append_tagged(
-            EntryKind::ToolResult(ToolResultData {
-                call_id: call.id.clone(),
-                content: result.content.clone(),
-                is_error: result.is_error,
-                details: result.details.clone(),
-                artifact,
-            }),
-            provenance,
-        ) {
-            Ok(entry) => return Some(entry.id),
-            Err(error) => tracing::warn!(%error, "tool result entry was not written"),
-        }
-    }
-    None
+) -> anyhow::Result<String> {
+    let mut session = session
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+    let entry = session.append_tagged(
+        EntryKind::ToolResult(ToolResultData {
+            call_id: call.id.clone(),
+            content: result.content.clone(),
+            is_error: result.is_error,
+            details: result.details.clone(),
+            artifact,
+        }),
+        provenance,
+    )?;
+    Ok(entry.id)
 }
 
 #[allow(clippy::too_many_arguments)]

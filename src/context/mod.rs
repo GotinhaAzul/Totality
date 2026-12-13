@@ -609,7 +609,7 @@ fn push_assistant(
         let content = match result {
             Some(result) => result.content.clone(),
             None => format!(
-                "[cancelled] no result was recorded for {}; the step was interrupted",
+                "[tool_outcome_unknown] no result was recorded for {}; check its effects before retrying",
                 call.name
             ),
         };

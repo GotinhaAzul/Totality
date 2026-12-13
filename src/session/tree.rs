@@ -201,45 +201,69 @@ impl SessionTree {
         }
     }
 
-    /// The tool-result chain answering the assistant entry `assistant_id`.
+    /// Follow one unambiguous batch, skipping non-message metadata such
+    /// as dispatch intents, evidence and change facts. Do not join siblings.
     pub fn batch_results(&self, assistant_id: &str) -> Vec<&Entry> {
         let mut results = Vec::new();
-        let mut cursor = assistant_id.to_string();
-        loop {
-            let next = self
-                .entries
-                .iter()
-                .find(|e| e.is_tool_result() && e.parent.as_deref() == Some(cursor.as_str()));
-            match next {
-                Some(entry) => {
-                    results.push(entry);
-                    cursor = entry.id.clone();
-                    if results.len() > 256 {
-                        break;
-                    }
-                }
-                None => break,
+        let Some(&start) = self.index.get(assistant_id) else {
+            return results;
+        };
+        let calls = self.assistant_calls(assistant_id).unwrap_or_default();
+        let mut pending: std::collections::HashSet<_> =
+            calls.iter().map(|call| call.id.as_str()).collect();
+        if pending.is_empty() || pending.len() != calls.len() {
+            return results;
+        }
+        // Parents precede children. A second child on the in-flight path
+        // makes checkout ambiguous, even if the first path looked complete.
+        let mut cursor = assistant_id;
+        let mut ancestors = std::collections::HashSet::new();
+        for next in &self.entries[start + 1..] {
+            if !matches!(next.kind, EntryKind::Custom(_) | EntryKind::ToolResult(_)) {
+                continue;
             }
+            let Some(parent) = next.parent.as_deref() else {
+                continue;
+            };
+            if ancestors.contains(parent) {
+                return Vec::new();
+            }
+            if parent != cursor {
+                continue;
+            }
+            if let Some(result) = next.tool_result() {
+                if !pending.remove(result.call_id.as_str()) {
+                    return Vec::new();
+                }
+                results.push(next);
+            }
+            if !pending.is_empty() || next.is_tool_result() {
+                ancestors.insert(cursor);
+            }
+            cursor = &next.id;
         }
         results
     }
 
-    /// Assistant entry owning a tool result, if any.
-    pub fn owner_of_result(&self, id: &str) -> Option<String> {
+    /// Assistant owning a result or interleaved metadata. The walk stops
+    /// at a user message, compaction, error, or other non-batch boundary.
+    fn batch_owner(&self, id: &str) -> Option<&Entry> {
         let mut entry = self.get(id)?;
-        let mut guard = 0;
-        while entry.is_tool_result() {
-            guard += 1;
-            if guard > 256 {
+        for _ in 0..self.len() {
+            if !matches!(entry.kind, EntryKind::ToolResult(_) | EntryKind::Custom(_)) {
                 return None;
             }
-            let parent = entry.parent.as_ref()?;
-            entry = self.get(parent)?;
+            entry = self.get(entry.parent.as_deref()?)?;
             if entry.is_assistant() {
-                return Some(entry.id.clone());
+                return Some(entry);
             }
         }
         None
+    }
+
+    pub fn owner_of_result(&self, id: &str) -> Option<String> {
+        self.get(id)?.tool_result()?;
+        self.batch_owner(id).map(|entry| entry.id.clone())
     }
 
     /// Whether the assistant's tool batch has all its results.
@@ -279,8 +303,8 @@ impl SessionTree {
                     Ok(target.to_string())
                 }
             }
-            EntryKind::ToolResult(_) => {
-                let Some(owner) = self.owner_of_result(target) else {
+            EntryKind::ToolResult(_) | EntryKind::Custom(_) => {
+                let Some(owner) = self.batch_owner(target).map(|e| e.id.clone()) else {
                     return Ok(target.to_string());
                 };
                 let calls = self.assistant_calls(&owner).unwrap_or_default();
@@ -288,7 +312,19 @@ impl SessionTree {
                     return Ok(target.to_string());
                 }
                 match self.complete_batch(&owner) {
-                    Some(results) => Ok(results.last().cloned().unwrap_or(owner)),
+                    Some(results) => {
+                        let last = results
+                            .last()
+                            .and_then(|id| self.get(id))
+                            .expect("non-empty batch");
+                        // Metadata recorded after settlement remains a separate
+                        // checkout target; an in-flight marker never is.
+                        if matches!(entry.kind, EntryKind::Custom(_)) && entry.seq > last.seq {
+                            Ok(target.to_string())
+                        } else {
+                            Ok(last.id.clone())
+                        }
+                    }
                     None => Err(CheckoutError::IncompleteBatch {
                         have: self.batch_results(&owner).len(),
                         want: calls.len(),
@@ -435,6 +471,21 @@ mod tests {
         assert_eq!(tree.resolve_checkout("e2").unwrap(), "e4");
         assert_eq!(tree.resolve_checkout("e3").unwrap(), "e4");
         assert_eq!(tree.resolve_checkout("e4").unwrap(), "e4");
+    }
+
+    #[test]
+    fn ambiguous_or_mismatched_receipts_cannot_complete_a_batch() {
+        let mut tree = SessionTree::new();
+        tree.push(assistant_with_calls(1, None, 2));
+        tree.push(result(2, "e1", "call_0"));
+        let (mut mismatched, _) = SessionTree::from_entries(tree.entries().to_vec());
+        mismatched.push(result(3, "e2", "other"));
+        assert!(mismatched.resolve_checkout("e1").is_err());
+        tree.push(result(3, "e2", "call_1"));
+        assert!(tree.resolve_checkout("e1").is_ok());
+        tree.push(result(4, "e2", "call_1"));
+        assert!(tree.resolve_checkout("e1").is_err());
+        assert!(tree.resolve_checkout("e4").is_err());
     }
 
     #[test]
