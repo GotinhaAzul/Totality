@@ -230,15 +230,21 @@ impl Turn {
     /// The turn's outcome. `seen` is the outcome carried by a `TurnDone`
     /// event, when the caller saw one; a panicked turn becomes an error.
     pub async fn outcome(self, seen: Option<TurnOutcome>) -> TurnOutcome {
-        match (seen, self.handle.await) {
-            (Some(outcome), _) => outcome,
-            (None, Ok(outcome)) => outcome,
-            (None, Err(error)) => TurnOutcome {
-                status: TurnStatus::Error,
-                error: Some(("turn_panicked".into(), error.to_string())),
-                gate_errors: Default::default(),
-            },
-        }
+        self.join(seen).await.unwrap_or_else(|error| TurnOutcome {
+            status: TurnStatus::Error,
+            error: Some(("turn_panicked".into(), error.to_string())),
+            gate_errors: Default::default(),
+        })
+    }
+
+    /// Preserve the distinction between a runtime outcome and a join failure
+    /// for callers that already have a frontend-specific panic path.
+    pub(crate) async fn join(
+        self,
+        seen: Option<TurnOutcome>,
+    ) -> Result<TurnOutcome, tokio::task::JoinError> {
+        let joined = self.handle.await;
+        seen.map_or(joined, Ok)
     }
 }
 
@@ -289,6 +295,32 @@ pub fn valid_session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn frontend_observes_the_same_blocked_or_cancelled_outcome_after_join() {
+        for status in [TurnStatus::Blocked, TurnStatus::Cancelled] {
+            let (_, events) = mpsc::unbounded_channel();
+            let fallback = Turn {
+                events,
+                handle: tokio::spawn(async move { TurnOutcome::ok(status) }),
+            };
+            assert_eq!(fallback.join(None).await.unwrap().status, status);
+
+            let (_, events) = mpsc::unbounded_channel();
+            let observed = Turn {
+                events,
+                handle: tokio::spawn(async { TurnOutcome::ok(TurnStatus::Done) }),
+            };
+            assert_eq!(
+                observed
+                    .join(Some(TurnOutcome::ok(status)))
+                    .await
+                    .unwrap()
+                    .status,
+                status
+            );
+        }
+    }
 
     #[test]
     fn only_builtin_read_tools_skip_permission() {

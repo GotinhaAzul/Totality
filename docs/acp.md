@@ -72,6 +72,12 @@ output-limit notices) are sent as `agent_thought_chunk` with the text
 therefore show them separately from the model's answer and filter them out of
 a chat transcript.
 
+ACP text chunks are append-only in this adapter. If a provider retry discards
+a partial reply, an editor may still display chunks it has already received;
+the settled session history excludes the discarded reply. This differs from
+the headless JSON and HTTP SSE adapters, which emit a `discard` event for
+clients to retract those characters.
+
 Stop reasons match the CLI's turn status:
 
 | CLI status | ACP `stopReason` |

@@ -36,6 +36,7 @@ pub mod settings;
 pub mod skills;
 pub mod text;
 pub mod tools;
+mod turn_text;
 pub mod ui;
 pub mod verify_setup;
 pub mod workflows;

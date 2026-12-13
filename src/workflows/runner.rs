@@ -10,7 +10,9 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{AgentEvent, Core, TurnStatus, run_turn};
+use crate::agent::{AgentEvent, Core, TurnStatus};
+use crate::host::start_turn;
+use crate::turn_text::AcceptedText;
 use crate::workflows::engine::{
     Approval, Facts, StepExecutor, StepReport, StepSpec, StepStatus, ToolObservation,
     observations_since,
@@ -118,18 +120,14 @@ impl StepExecutor for AgentExecutor {
             }
         }
         let start = self.branch_length();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel = self.cancel.child_token();
-        let core = self.core.clone();
-        let cancel_turn = cancel.clone();
-        let handle = tokio::spawn(async move { run_turn(core, message, tx, cancel_turn).await });
+        let mut turn = start_turn(self.core.clone(), message, self.cancel.child_token());
 
         // A provider retry can retract a partial answer. Like `tot -p`, stream
         // to a terminal but hold plain piped output until the turn settles.
         let stream = !self.json && std::io::stdout().is_terminal();
-        let mut detail = String::new();
+        let mut detail = AcceptedText::default();
         let mut outcome = None;
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = turn.events.recv().await {
             match event {
                 AgentEvent::TextDelta(text) => {
                     if self.json {
@@ -138,13 +136,10 @@ impl StepExecutor for AgentExecutor {
                         print!("{text}");
                         let _ = std::io::stdout().flush();
                     }
-                    detail.push_str(&text);
+                    detail.push(&text);
                 }
                 AgentEvent::Discard { chars } => {
-                    // The count is Unicode scalar values, not UTF-8 bytes.
-                    for _ in 0..chars {
-                        detail.pop();
-                    }
+                    detail.discard(chars);
                     if self.json {
                         self.say(crate::events::event_json(&event), || {});
                     } else if stream {
@@ -204,11 +199,9 @@ impl StepExecutor for AgentExecutor {
                 _ => {}
             }
         }
-        let joined = handle.await;
-        let outcome = match (outcome, joined) {
-            (Some(outcome), _) => outcome,
-            (None, Ok(outcome)) => outcome,
-            (None, Err(error)) => {
+        let outcome = match turn.join(outcome).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 return self.report(
                     start,
                     StepStatus::Failed {
@@ -220,7 +213,7 @@ impl StepExecutor for AgentExecutor {
             }
         };
         if !self.json && !stream {
-            print!("{detail}");
+            print!("{}", detail.as_str());
             let _ = std::io::stdout().flush();
         }
         let status = match outcome.status {
@@ -235,6 +228,7 @@ impl StepExecutor for AgentExecutor {
             }
         };
         let detail = detail
+            .as_str()
             .lines()
             .rev()
             .find(|line| !line.trim().is_empty())
