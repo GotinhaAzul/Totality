@@ -157,6 +157,23 @@ pub fn analyze_turn(session: &Session, verify_configured: bool) -> TurnFacts {
     analyze_turn_since(session, verify_configured, None)
 }
 
+/// A `verify_required` marker: the change fact and the mutation result that
+/// stands in for it carry the same key.
+fn requires_verify(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
+    payload
+        .get("verify_required")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
+fn result_requires_verify(result: &crate::session::ToolResultData) -> bool {
+    result
+        .details
+        .as_ref()
+        .and_then(|details| details.as_object())
+        .is_some_and(requires_verify)
+}
+
 /// Facts after the entry `since` (the user message that began the turn).
 pub fn analyze_turn_since(
     session: &Session,
@@ -182,22 +199,26 @@ pub fn analyze_turn_since(
     // verifying. Recover the obligation without importing its plan or files.
     if verify_configured {
         for entry in branch[..turn_start].iter().rev() {
-            let EntryKind::Custom(custom) = &entry.kind else {
-                continue;
-            };
-            if custom.kind == "verify-result" && Session::counts_as_project_verify(&custom.payload)
-            {
-                break;
-            }
-            if custom.kind == "fs-change"
-                && custom
-                    .payload
-                    .get("verify_required")
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-            {
-                facts.unverified_mutations = true;
-                break;
+            match &entry.kind {
+                EntryKind::Custom(custom) => {
+                    if custom.kind == "verify-result"
+                        && Session::counts_as_project_verify(&custom.payload)
+                    {
+                        break;
+                    }
+                    if custom.kind == "fs-change" && requires_verify(&custom.payload) {
+                        facts.unverified_mutations = true;
+                        break;
+                    }
+                }
+                // A mutation result carries the obligation its change fact
+                // would record: when that fact never reached the log, the
+                // result is the only trace left.
+                EntryKind::ToolResult(result) if result_requires_verify(result) => {
+                    facts.unverified_mutations = true;
+                    break;
+                }
+                _ => {}
             }
         }
     }
@@ -265,6 +286,9 @@ pub fn analyze_turn_since(
                         facts.verify_called = true;
                     }
                 }
+            }
+            EntryKind::ToolResult(result) if result_requires_verify(result) => {
+                facts.unverified_mutations = true;
             }
             _ => {}
         }

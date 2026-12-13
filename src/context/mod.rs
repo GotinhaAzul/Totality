@@ -452,20 +452,53 @@ impl std::error::Error for ToolPairError {}
 /// mismatch is a typed, pre-request failure rather than another call's output
 /// silently appearing in a tool message.
 pub fn validate_tool_pairs(session: &Session) -> Result<(), ToolPairError> {
-    if let Some((id, name, seq)) = interrupted_calls(session)?.first() {
+    if let Some(call) = interrupted_calls(session)?.first() {
         return Err(ToolPairError::new(
             "tool_result_missing",
-            format!("tool call {id:?} ({name:?}, entry {seq}) has no recorded result"),
+            format!(
+                "tool call {:?} ({:?}, entry {}) has no recorded result",
+                call.id, call.name, call.seq
+            ),
         ));
     }
     Ok(())
 }
 
+/// A call on the replay path with no recorded result.
+#[derive(Debug, Clone)]
+pub(crate) struct InterruptedCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) seq: u64,
+    pub(crate) arguments: serde_json::Value,
+}
+
+/// The text the model sees for a call whose result never reached the log.
+/// A read-only call has no effects to check, so retrying it is safe; an
+/// effectful one must be inspected before it runs again.
+pub(crate) fn missing_result_note(name: &str, read_only: bool) -> String {
+    if read_only {
+        format!(
+            "[tool_outcome_unknown] no result was recorded for {name}; result unknown; safe to retry."
+        )
+    } else {
+        format!(
+            "[tool_outcome_unknown] no result was recorded for {name}; its effects are unknown. Check before retrying."
+        )
+    }
+}
+
+/// The raw JSON a tool reads to classify a call by action.
+fn arguments_raw(arguments: &serde_json::Value) -> String {
+    match arguments {
+        serde_json::Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Validate the entire active replay path before repairing anything. Never
 /// run a missing call again: its side effects may already have happened.
-pub(crate) fn interrupted_calls(
-    session: &Session,
-) -> Result<Vec<(String, String, u64)>, ToolPairError> {
+pub(crate) fn interrupted_calls(session: &Session) -> Result<Vec<InterruptedCall>, ToolPairError> {
     let path = session.context_path();
     let mut order = Vec::new();
     let mut calls: HashMap<&str, (&str, u64)> = HashMap::new();
@@ -492,7 +525,12 @@ pub(crate) fn interrupted_calls(
                             ),
                         ));
                     }
-                    order.push((call.id.as_str(), call.name.as_str(), entry.seq));
+                    order.push((
+                        call.id.as_str(),
+                        call.name.as_str(),
+                        entry.seq,
+                        &call.arguments,
+                    ));
                     calls.insert(call.id.as_str(), (call.name.as_str(), entry.seq));
                 }
             }
@@ -531,8 +569,13 @@ pub(crate) fn interrupted_calls(
     }
     Ok(order
         .into_iter()
-        .filter(|(id, _, _)| !results.contains_key(id))
-        .map(|(id, name, seq)| (id.to_owned(), name.to_owned(), seq))
+        .filter(|(id, _, _, _)| !results.contains_key(id))
+        .map(|(id, name, seq, arguments)| InterruptedCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            seq,
+            arguments: arguments.clone(),
+        })
         .collect())
 }
 
@@ -608,9 +651,9 @@ fn push_assistant(
         let result = results.after(&call.id, seq);
         let content = match result {
             Some(result) => result.content.clone(),
-            None => format!(
-                "[cancelled] no result was recorded for {}; the step was interrupted",
-                call.name
+            None => missing_result_note(
+                &call.name,
+                crate::agent::limits::call_read_only(&call.name, &arguments_raw(&call.arguments)),
             ),
         };
         if let Some((image, path)) = result.and_then(tool_image) {

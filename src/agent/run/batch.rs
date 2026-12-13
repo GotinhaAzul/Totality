@@ -121,7 +121,7 @@ pub(super) struct BatchEnv<'a> {
 /// What the batch has accumulated so far: session entries, change accounting,
 /// and the flags the loop reads from its outcome.
 pub(super) struct BatchState {
-    /// Session entries a tool asked for, flushed once the batch ends.
+    /// Session entries a tool asked for, committed before crediting its result.
     pub(super) deferred: Vec<CustomData>,
     pub(super) inferred_mutations: usize,
     pub(super) inferred_files: HashSet<String>,
@@ -238,7 +238,7 @@ pub(super) async fn execute_batch(
     read_available: bool,
     turn_start: Option<&str>,
     caps: context::ResultCaps,
-) -> BatchOutcome {
+) -> anyhow::Result<BatchOutcome> {
     // Caps follow this turn's budget, which window detection may have
     // resized since the core was built.
     let mut ctx = core.tool_context_with(cancel.clone());
@@ -256,6 +256,32 @@ pub(super) async fn execute_batch(
     );
     batch.plan_review(&ctx, &active, calls);
     batch.run(&ctx, &active, calls).await
+}
+
+/// Remove only the confirmed prefix. A failure ends the batch: report what
+/// did not settle, not a promise to replay this in-memory queue on resume.
+fn append_deferred(
+    session: &mut crate::session::Session,
+    deferred: &mut Vec<CustomData>,
+    verify_required: bool,
+) -> anyhow::Result<()> {
+    let mut pending = std::mem::take(deferred).into_iter();
+    while let Some(mut custom) = pending.next() {
+        if custom.kind == "fs-change" && verify_required {
+            custom.payload.insert("verify_required".into(), json!(true));
+        }
+        if let Err(error) = session.append(EntryKind::Custom(custom.clone())) {
+            let mut unwritten = vec![custom];
+            unwritten.extend(pending);
+            *deferred = unwritten;
+            return Err(error.context(format!(
+                "{} session fact(s) not confirmed, starting at {}",
+                deferred.len(),
+                deferred[0].kind
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Batch<'a> {
@@ -315,10 +341,10 @@ impl<'a> Batch<'a> {
         ctx: &crate::tools::ToolContext,
         active: &[&str],
         calls: &[ToolCall],
-    ) -> BatchOutcome {
+    ) -> anyhow::Result<BatchOutcome> {
         for (position, original) in calls.iter().enumerate() {
             if self.env.core.model.model_profile.one_call && position > 0 {
-                self.reject_one_call(calls, original);
+                self.reject_one_call(calls, original)?;
                 continue;
             }
             if self.env.cancel.is_cancelled() {
@@ -327,16 +353,16 @@ impl<'a> Batch<'a> {
                     &calls[position..],
                     "cancelled",
                     "cancelled; this call did not run",
-                );
+                )?;
                 break;
             }
-            self.run_call(ctx, active, position, original).await;
+            self.run_call(ctx, active, position, original).await?;
             if self.state.guard_trip.is_some() {
                 self.append_not_run(
                     &calls[position + 1..],
                     "loop_guard",
                     "not executed: the loop guard stopped this batch",
-                );
+                )?;
                 break;
             }
         }
@@ -347,21 +373,10 @@ impl<'a> Batch<'a> {
         if !self.buffered.is_empty()
             && let Some(reviewer) = self.reviewer.clone()
         {
-            self.review_buffered(ctx, &reviewer).await;
+            self.review_buffered(ctx, &reviewer).await?;
         }
 
-        if let Ok(mut session) = self.env.core.session.lock() {
-            for mut custom in std::mem::take(&mut self.state.deferred) {
-                // A process can stop after a successful write but before settlement.
-                // Keep the obligation with the mutation, not the volatile turn.
-                if custom.kind == "fs-change" && self.plan_verify {
-                    custom.payload.insert("verify_required".into(), json!(true));
-                }
-                if let Err(err) = session.append(EntryKind::Custom(custom)) {
-                    tracing::warn!(%err, "cannot append custom session entry");
-                }
-            }
-        }
+        self.commit_details(false)?;
 
         // The batch may have changed the workspace after the ledger ran out of
         // idle calls (a `sed -i`, a script writing a file the harness never
@@ -369,12 +384,28 @@ impl<'a> Batch<'a> {
         // turn.
         self.env.progress.recheck_workspace(&ctx.cwd);
 
-        BatchOutcome {
+        Ok(BatchOutcome {
             cancelled: self.state.cancelled,
             end_turn: self.state.end_turn,
             thread_split: self.state.thread_split,
             invalid_calls: self.state.invalid_calls,
+        })
+    }
+
+    /// Never grant progress or dispatch another call past a failed receipt.
+    /// Pure reads need no extra sync; mutations and their verification facts do.
+    pub(super) fn commit_details(&mut self, effect: bool) -> anyhow::Result<()> {
+        if !effect && self.state.deferred.is_empty() {
+            return Ok(());
         }
+        let mut session = self
+            .env
+            .core
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+        append_deferred(&mut session, &mut self.state.deferred, self.plan_verify)?;
+        session.fsync()
     }
 
     /// Decide whether this batch runs behind a hunk review, and set up the
@@ -468,7 +499,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Calls beyond the first when the profile allows only one per message.
-    fn reject_one_call(&mut self, calls: &[ToolCall], original: &ToolCall) {
+    fn reject_one_call(&mut self, calls: &[ToolCall], original: &ToolCall) -> anyhow::Result<()> {
         self.state.invalid_calls += 1;
         append_tool_result(
             &self.env.core.session,
@@ -483,11 +514,17 @@ impl<'a> Batch<'a> {
             ),
             None,
             Some(crate::provenance::tool_tag(&original.name)),
-        );
+        )?;
+        Ok(())
     }
 
     /// Record that these calls did not run, so every call keeps one result.
-    fn append_not_run(&mut self, remaining: &[ToolCall], code: &str, message: &str) {
+    fn append_not_run(
+        &mut self,
+        remaining: &[ToolCall],
+        code: &str,
+        message: &str,
+    ) -> anyhow::Result<()> {
         for call in remaining {
             append_tool_result(
                 &self.env.core.session,
@@ -495,8 +532,9 @@ impl<'a> Batch<'a> {
                 &ToolResult::err(code, message),
                 None,
                 Some(crate::provenance::tool_tag(&call.name)),
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// One call: route its name, emit `ToolStarted`, decide, run, and shape
@@ -507,7 +545,7 @@ impl<'a> Batch<'a> {
         active: &[&str],
         position: usize,
         original: &ToolCall,
-    ) {
+    ) -> anyhow::Result<()> {
         let routed = route_call(active, original);
         let call = routed.call;
         let summary_args = summarize_args(&call.arguments);
@@ -549,10 +587,10 @@ impl<'a> Batch<'a> {
         } else if let Some(args) = self.repair_arguments(&mut run) {
             self.authorize(ctx, &args, &mut run).await;
             if self.prepare_capture(ctx, &mut run) {
-                self.execute(ctx, &args, &mut run).await;
+                self.execute(ctx, &args, &mut run).await?;
             }
         }
-        self.post_process(ctx, active, position, &mut run).await;
+        self.post_process(ctx, active, position, &mut run).await
     }
 
     fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
@@ -891,7 +929,12 @@ impl<'a> Batch<'a> {
 
     /// The loop guard, then the tool call itself under the timeout and the
     /// cancel token.
-    async fn execute(&mut self, ctx: &crate::tools::ToolContext, args: &Value, run: &mut CallRun) {
+    async fn execute(
+        &mut self,
+        ctx: &crate::tools::ToolContext,
+        args: &Value,
+        run: &mut CallRun,
+    ) -> anyhow::Result<()> {
         let core = self.env.core;
         let call_name = run.call.name.clone();
         let signature = format!(
@@ -906,8 +949,23 @@ impl<'a> Batch<'a> {
                 self.state.guard_trip = Some(("loop_guard".into(), reason));
             }
             LoopDecision::Ok => {
-                run.executed = true;
                 let tool = run.tool.clone().unwrap();
+                // The assistant's proposed batch is not proof of dispatch. A
+                // marker means this call may run, never that it succeeded.
+                if !tool.read_only() {
+                    let mut session = core
+                        .session
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+                    if session.path.is_some() {
+                        let marker = CustomData::new("tool-dispatch")
+                            .with("call_id", run.call.id.as_str())
+                            .with("name", run.call.name.as_str());
+                        session.append(EntryKind::Custom(marker))?;
+                        session.fsync()?;
+                    }
+                }
+                run.executed = true;
                 let capture = self.capture.clone();
                 let capture_start = run.capture_start;
                 let call_id = run.call.id.clone();
@@ -974,6 +1032,7 @@ impl<'a> Batch<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Shape one call's result for the model: buffer a captured mutation for
@@ -984,7 +1043,7 @@ impl<'a> Batch<'a> {
         active: &[&str],
         position: usize,
         run: &mut CallRun,
-    ) {
+    ) -> anyhow::Result<()> {
         // A captured write did not touch the disk. Hold its result until the
         // review applies the accepted hunks, then report the real outcome.
         if let (Some(capture), Some(start)) = (&self.capture, run.capture_start) {
@@ -1023,9 +1082,9 @@ impl<'a> Batch<'a> {
                         .reviewer
                         .clone()
                         .expect("review_active implies a reviewer");
-                    self.review_buffered(ctx, &reviewer).await;
+                    self.review_buffered(ctx, &reviewer).await?;
                 }
-                return;
+                return Ok(());
             }
         }
 
@@ -1094,8 +1153,11 @@ impl<'a> Batch<'a> {
         let cap_override = run.tool.as_deref().and_then(|tool| tool.result_cap());
         let capped = self.cap_result(ctx, run, cap_override, &scan_output);
         let tool_result =
-            self.append_result(run, &evidence_output, duration_ms, &capped, &origin_tag);
+            self.append_result(run, &evidence_output, duration_ms, &capped, &origin_tag)?;
         let (verified_ok, changed) = self.apply_details(ctx, run, &tool_result);
+        self.commit_details(
+            run.executed && run.tool.as_ref().is_some_and(|tool| !tool.read_only()),
+        )?;
         self.record_progress(ctx, run, &tool_result, changed, verified_ok);
         let _ = self.env.tx.send(AgentEvent::ToolFinished {
             call_id: run.call.id.clone(),
@@ -1106,6 +1168,7 @@ impl<'a> Batch<'a> {
             preview: preview_block(tool_body(&tool_result.content)),
             artifact: capped.artifact,
         });
+        Ok(())
     }
 
     async fn post_tool_hook(
@@ -1259,5 +1322,36 @@ mod tests {
     fn arguments_raw_roundtrips_objects_and_strings() {
         assert_eq!(arguments_raw(&json!({"a":1})), "{\"a\":1}");
         assert_eq!(arguments_raw(&json!("{}")), "{}");
+    }
+
+    #[test]
+    fn a_failed_deferred_write_keeps_the_entries_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::context::test_session(dir.path(), "e");
+        session.fail_write =
+            Some(|kind| matches!(kind, EntryKind::Custom(data) if data.kind == "second"));
+        let mut deferred = vec![
+            CustomData::new("first"),
+            CustomData::new("second"),
+            CustomData::new("third"),
+        ];
+        let error = append_deferred(&mut session, &mut deferred, false).unwrap_err();
+        assert!(format!("{error:#}").contains("injected"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("2 session fact(s) not confirmed, starting at second")
+        );
+        assert_eq!(
+            deferred
+                .iter()
+                .map(|data| data.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "third"],
+            "a failed append must keep the rest of the batch's facts pending"
+        );
+        assert_eq!(session.customs_on_path("first").len(), 1);
+        assert!(session.customs_on_path("second").is_empty());
+        assert!(session.customs_on_path("third").is_empty());
     }
 }

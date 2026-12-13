@@ -611,7 +611,7 @@ impl<'a> TurnState<'a> {
             }
             BudgetCheck::Exhausted(reason) if self.progress.try_pivot() => {
                 for call in calls {
-                    append_tool_result(
+                    if let Err(err) = append_tool_result(
                         &self.core.session,
                         call,
                         &ToolResult::err(
@@ -620,7 +620,9 @@ impl<'a> TurnState<'a> {
                         ),
                         None,
                         Some(crate::provenance::tool_tag(&call.name)),
-                    );
+                    ) {
+                        return self.tool_write_error(err);
+                    }
                 }
                 if let Err(err) = request_pivot(self.core.as_ref(), self.tx, &self.progress, reason)
                 {
@@ -630,7 +632,7 @@ impl<'a> TurnState<'a> {
             }
             BudgetCheck::Exhausted(reason) => {
                 for call in calls {
-                    append_tool_result(
+                    if let Err(err) = append_tool_result(
                         &self.core.session,
                         call,
                         &ToolResult::err(
@@ -639,7 +641,9 @@ impl<'a> TurnState<'a> {
                         ),
                         None,
                         Some(crate::provenance::tool_tag(&call.name)),
-                    );
+                    ) {
+                        return self.tool_write_error(err);
+                    }
                 }
                 let message = self.progress.checkpoint_message(reason);
                 finish_with_summary(
@@ -658,7 +662,19 @@ impl<'a> TurnState<'a> {
         Step::Next(())
     }
 
-    pub(super) async fn execute_tools(&mut self, calls: &[ToolCall]) -> BatchOutcome {
+    fn tool_write_error<T>(&self, error: anyhow::Error) -> Step<T> {
+        let message = format!(
+            "cannot persist tool batch: {error:#}. Check for partial effects before retrying."
+        );
+        let _ = self.tx.send(AgentEvent::Error {
+            code: "session_write".into(),
+            message: message.clone(),
+            recoverable: false,
+        });
+        Step::Done(TurnOutcome::error("session_write", message))
+    }
+
+    pub(super) async fn execute_tools(&mut self, calls: &[ToolCall]) -> Step<BatchOutcome> {
         let _ = self.tx.send(AgentEvent::State(AgentState::ToolBatch));
         let batch = execute_batch(
             self.core,
@@ -677,7 +693,10 @@ impl<'a> TurnState<'a> {
         )
         .await;
         let _ = self.tx.send(AgentEvent::State(AgentState::PostTool));
-        batch
+        match batch {
+            Ok(batch) => Step::Next(batch),
+            Err(error) => self.tool_write_error(error),
+        }
     }
 
     /// Count calls the one-call rule rejected; nudge once, then stop.

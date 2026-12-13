@@ -184,15 +184,15 @@ impl Batch<'_> {
         &mut self,
         ctx: &crate::tools::ToolContext,
         reviewer: &std::sync::Arc<dyn crate::tools::hunk::HunkReviewer>,
-    ) {
+    ) -> anyhow::Result<()> {
         if self.buffered.is_empty() {
-            return;
+            return Ok(());
         }
         let calls = std::mem::take(&mut self.buffered);
         let mut reviewed = self.commit_review(ctx, reviewer, &calls).await;
         for (index, call) in calls.iter().enumerate() {
             self.deliver_reviewed_call(ctx, call, index, &mut reviewed)
-                .await;
+                .await?;
         }
 
         let mut entry = CustomData::new("hunk-review")
@@ -211,6 +211,7 @@ impl Batch<'_> {
             entry = entry.with("error", error.to_string());
         }
         self.state.deferred.push(entry);
+        Ok(())
     }
 
     /// Ask the reviewer and commit the accepted hunks in one atomic write.
@@ -287,7 +288,7 @@ impl Batch<'_> {
         call: &BufferedCall,
         index: usize,
         reviewed: &mut ReviewedSet,
-    ) {
+    ) -> anyhow::Result<()> {
         let ReviewedCall {
             mut result,
             changed,
@@ -354,18 +355,21 @@ impl Batch<'_> {
             capped.truncated = true;
         }
         self.state.batch_chars += capped.content.chars().count();
-        let tool_result = ToolResult {
+        let mut tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: result.is_error,
             details: result.details.clone(),
         };
-        let _ = append_tool_result(
+        // The reviewed hunk landed; its `fs-change` is written below. Keep
+        // the same obligation on the result in case that write fails.
+        super::results::mark_verify_required(&mut tool_result, self.plan_verify, changed);
+        append_tool_result(
             &self.env.core.session,
             &call.call,
             &tool_result,
             capped.artifact.clone(),
             Some(crate::provenance::tool_tag(&call.call.name)),
-        );
+        )?;
 
         let write_path = call
             .writes
@@ -393,6 +397,7 @@ impl Batch<'_> {
                 crate::tools::write::record_own_write(ctx, &write.path);
             }
         }
+        self.commit_details(true)?;
         let raw = arguments_raw(&call.call.arguments);
         let family = tool_family(&call.call.name, &raw);
         let changes: Vec<_> = workspace_changes
@@ -425,5 +430,6 @@ impl Batch<'_> {
             preview: preview_block(tool_body(&tool_result.content)),
             artifact: capped.artifact,
         });
+        Ok(())
     }
 }

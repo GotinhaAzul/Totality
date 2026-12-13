@@ -1265,6 +1265,159 @@ command = ["git", "grep", "-q", "-F", "answer=42", "--", "{path}"]
     );
 }
 
+/// Simulate a stopped process using actual prefixes of the CLI's JSONL log.
+/// A failing command can still change files. Its exit code is not a rollback.
+#[tokio::test]
+async fn interrupted_receipts_still_run_the_project_check_on_resume() {
+    if !common::bash_available() {
+        common::skip("bash is not installed");
+        return;
+    }
+    let env = env();
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        "[gates]\nauto_settle = true\n[[verify.steps]]\nname = \"check\"\ncommand = [\"bash\", \"-c\", \"exit 1\"]\n",
+    ).unwrap();
+    let (base, _) = spawn_script(vec![
+        tool_call_frames(
+            "bash",
+            serde_json::json!({"command":"printf blue > sample.txt; exit 1"}),
+        ),
+        text_frames("Finished."),
+    ])
+    .await;
+    let initial = run_tot_persistent(
+        &env,
+        &base,
+        &[
+            "--profile",
+            "coding",
+            "--skip-ask",
+            "-p",
+            "Save the sample.",
+        ],
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&initial.stderr).contains("verify_failed"),
+        "{initial:?}"
+    );
+    let lines = session_lines(&env);
+    let receipt = lines
+        .iter()
+        .position(|e| e["type"] == "tool_result")
+        .unwrap();
+    assert_eq!(lines[receipt]["data"]["is_error"], true);
+    assert_eq!(
+        lines[receipt]["data"]["details"]["session"][0]["kind"],
+        "fs-change"
+    );
+    let dispatch = lines
+        .iter()
+        .position(|e| e["data"]["kind"] == "tool-dispatch")
+        .unwrap();
+    assert!(dispatch < receipt);
+    for end in [receipt, dispatch] {
+        let path = env.home.join(format!("prefix-{end}.jsonl"));
+        let prefix: String = lines[..=end]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&path, prefix).unwrap();
+        let resumed = run_tot_persistent(
+            &env,
+            &base,
+            &[
+                "--profile",
+                "coding",
+                "--skip-ask",
+                "--resume",
+                path.to_str().unwrap(),
+                "-p",
+                "Continue.",
+            ],
+        )
+        .await;
+        assert_eq!(resumed.status.code(), Some(1), "prefix {end}: {resumed:?}");
+        assert!(
+            String::from_utf8_lossy(&resumed.stderr).contains("verify_failed"),
+            "{resumed:?}"
+        );
+        let session = totality::Session::open(&path).unwrap();
+        assert_eq!(session.customs_on_path("verify-result").len(), 1);
+        assert_eq!(session.customs_on_path("tool-dispatch").len(), 1);
+        assert_eq!(std::fs::read(env.cwd.join("sample.txt")).unwrap(), b"blue");
+    }
+}
+
+#[tokio::test]
+async fn rewind_preserves_both_writes_at_the_batch_boundary() {
+    let env = env();
+    let calls = ["one.txt", "two.txt"].iter().enumerate().map(|(index,path)| {
+        serde_json::json!({
+            "index":index, "id":format!("call_{index}"),
+            "function":{"name":"write","arguments":serde_json::json!({"path":path,"content":"blue"}).to_string()}
+        })
+    }).collect::<Vec<_>>();
+    let delta = serde_json::json!({"choices":[{"delta":{"tool_calls":calls}}]});
+    let (base, _) = spawn_script(vec![
+        format!("data: {delta}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"),
+        text_frames("Done."),
+    ]).await;
+    let initial = run_tot_persistent(
+        &env,
+        &base,
+        &[
+            "--profile",
+            "coding",
+            "--skip-ask",
+            "-p",
+            "Save both samples.",
+        ],
+    )
+    .await;
+    assert!(initial.status.success(), "{initial:?}");
+    let lines = session_lines(&env);
+    let owner = lines.iter().find(|e| e["type"] == "assistant").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let changes: Vec<_> = lines
+        .iter()
+        .filter(|e| e["data"]["kind"] == "fs-change")
+        .collect();
+    assert_eq!(changes.len(), 2);
+    let rewind = run_tot_persistent(&env, &base, &["--rewind", &format!("last:{owner}")]).await;
+    assert!(rewind.status.success(), "{rewind:?}");
+    for name in ["one.txt", "two.txt"] {
+        assert_eq!(
+            std::fs::read(env.cwd.join(name)).unwrap_or_default(),
+            b"blue",
+            "{name}: {rewind:?}"
+        );
+    }
+    let log = files_with_suffix(&env.data_dir.join("sessions"), ".jsonl");
+    // Older checkouts could branch at the last receipt. A resume on that
+    // branch writes a mode record beside the final fs-change. Returning to
+    // the original branch must not let rewind drop the second file.
+    {
+        let mut session = totality::Session::open(&log[0]).unwrap();
+        assert_eq!(session.customs_on_path("fs-change").len(), 2);
+        let original = session.active_leaf_id().unwrap();
+        let results = session.tree.complete_batch(owner).unwrap();
+        session.move_leaf(results.last().unwrap(), "tree").unwrap();
+        session.append_custom("permission-mode").unwrap();
+        session.move_leaf(&original, "tree").unwrap();
+        session.fsync().unwrap();
+    }
+    let refused = run_tot_persistent(&env, &base, &["--rewind", &format!("last:{owner}")]).await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ambiguous file changes"));
+    for name in ["one.txt", "two.txt"] {
+        assert_eq!(std::fs::read(env.cwd.join(name)).unwrap(), b"blue");
+    }
+}
+
 fn session_lines(env: &Env) -> Vec<serde_json::Value> {
     fn find(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

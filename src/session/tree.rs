@@ -10,6 +10,16 @@ use super::entry::{Entry, EntryKind, ToolCall};
 pub struct SessionTree {
     entries: Vec<Entry>,
     index: HashMap<String, usize>,
+    // One slot per entry: building /tree must not rescan the remaining
+    // session for every assistant row. Links always point forward.
+    batch_child: Vec<BatchChild>,
+}
+
+#[derive(Debug)]
+enum BatchChild {
+    None,
+    One(usize),
+    Fork,
 }
 
 impl SessionTree {
@@ -51,7 +61,17 @@ impl SessionTree {
     }
 
     pub fn push(&mut self, entry: Entry) {
-        self.index.insert(entry.id.clone(), self.entries.len());
+        let index = self.entries.len();
+        if matches!(entry.kind, EntryKind::Custom(_) | EntryKind::ToolResult(_))
+            && let Some(parent) = entry.parent.as_ref().and_then(|id| self.index.get(id))
+        {
+            self.batch_child[*parent] = match self.batch_child[*parent] {
+                BatchChild::None => BatchChild::One(index),
+                _ => BatchChild::Fork,
+            };
+        }
+        self.batch_child.push(BatchChild::None);
+        self.index.insert(entry.id.clone(), index);
         self.entries.push(entry);
     }
 
@@ -202,45 +222,93 @@ impl SessionTree {
         }
     }
 
-    /// The tool-result chain answering the assistant entry `assistant_id`.
+    /// Follow one unambiguous batch, skipping non-message metadata such
+    /// as dispatch intents, evidence and change facts. Do not join siblings.
     pub fn batch_results(&self, assistant_id: &str) -> Vec<&Entry> {
         let mut results = Vec::new();
-        let mut cursor = assistant_id.to_string();
+        let Some(&start) = self.index.get(assistant_id) else {
+            return results;
+        };
+        let calls = self.assistant_calls(assistant_id).unwrap_or_default();
+        let mut pending: std::collections::HashSet<_> =
+            calls.iter().map(|call| call.id.as_str()).collect();
+        if pending.is_empty() || pending.len() != calls.len() {
+            return results;
+        }
+        let mut cursor = start;
         loop {
-            let next = self
-                .entries
-                .iter()
-                .find(|e| e.is_tool_result() && e.parent.as_deref() == Some(cursor.as_str()));
-            match next {
-                Some(entry) => {
-                    results.push(entry);
-                    cursor = entry.id.clone();
-                    if results.len() > 256 {
-                        break;
-                    }
+            let next = match self.batch_child[cursor] {
+                BatchChild::None => break,
+                BatchChild::Fork if pending.is_empty() => break,
+                BatchChild::Fork => return Vec::new(),
+                BatchChild::One(index) => index,
+            };
+            if let Some(result) = self.entries[next].tool_result() {
+                if !pending.remove(result.call_id.as_str()) {
+                    return Vec::new();
                 }
-                None => break,
+                results.push(&self.entries[next]);
             }
+            cursor = next;
         }
         results
     }
 
-    /// Assistant entry owning a tool result, if any.
-    pub fn owner_of_result(&self, id: &str) -> Option<String> {
+    /// Change facts follow their result. Stopping on the receipt itself
+    /// makes rewind undo the last write while retaining its successful result.
+    fn change_boundary<'a>(&'a self, result: &'a Entry) -> Result<&'a Entry, CheckoutError> {
+        let mut boundary = result;
+        let mut cursor = self.index[&result.id];
+        while let BatchChild::One(next) = self.batch_child[cursor] {
+            let EntryKind::Custom(custom) = &self.entries[next].kind else {
+                break;
+            };
+            if custom.kind == "fs-change" {
+                boundary = &self.entries[next];
+            }
+            cursor = next;
+        }
+        // Older checkouts could fork at the receipt, before its change
+        // facts. Do not silently roll back to the common ancestor. Only
+        // inspect the suffix for this exceptional case, never per UI row.
+        if matches!(self.batch_child[cursor], BatchChild::Fork) {
+            let mut parents = std::collections::HashSet::from([self.entries[cursor].id.as_str()]);
+            for entry in &self.entries[cursor + 1..] {
+                if let EntryKind::Custom(custom) = &entry.kind
+                    && entry
+                        .parent
+                        .as_deref()
+                        .is_some_and(|id| parents.contains(id))
+                {
+                    if custom.kind == "fs-change" {
+                        return Err(CheckoutError::AmbiguousChanges);
+                    }
+                    parents.insert(entry.id.as_str());
+                }
+            }
+        }
+        Ok(boundary)
+    }
+
+    /// Assistant owning a result or interleaved metadata. The walk stops
+    /// at a user message, compaction, error, or other non-batch boundary.
+    fn batch_owner(&self, id: &str) -> Option<&Entry> {
         let mut entry = self.get(id)?;
-        let mut guard = 0;
-        while entry.is_tool_result() {
-            guard += 1;
-            if guard > 256 {
+        for _ in 0..self.len() {
+            if !matches!(entry.kind, EntryKind::ToolResult(_) | EntryKind::Custom(_)) {
                 return None;
             }
-            let parent = entry.parent.as_ref()?;
-            entry = self.get(parent)?;
+            entry = self.get(entry.parent.as_deref()?)?;
             if entry.is_assistant() {
-                return Some(entry.id.clone());
+                return Some(entry);
             }
         }
         None
+    }
+
+    pub fn owner_of_result(&self, id: &str) -> Option<String> {
+        self.get(id)?.tool_result()?;
+        self.batch_owner(id).map(|entry| entry.id.clone())
     }
 
     /// Whether the assistant's tool batch has all its results.
@@ -261,43 +329,43 @@ impl SessionTree {
         let entry = self
             .get(target)
             .ok_or_else(|| CheckoutError::NotFound(target.to_string()))?;
-        match &entry.kind {
-            EntryKind::Session(_) => Err(CheckoutError::SessionHeader),
-            EntryKind::Checkout(_) => Err(CheckoutError::Marker(target.to_string())),
-            EntryKind::Assistant(a) => {
-                if a.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
-                    match self.complete_batch(target) {
-                        Some(results) => Ok(results
-                            .last()
-                            .cloned()
-                            .unwrap_or_else(|| target.to_string())),
-                        None => Err(CheckoutError::IncompleteBatch {
-                            have: self.batch_results(target).len(),
-                            want: a.tool_calls.as_ref().map(|c| c.len()).unwrap_or(0),
-                        }),
-                    }
-                } else {
-                    Ok(target.to_string())
-                }
-            }
-            EntryKind::ToolResult(_) => {
-                let Some(owner) = self.owner_of_result(target) else {
+        let owner = match &entry.kind {
+            EntryKind::Session(_) => return Err(CheckoutError::SessionHeader),
+            EntryKind::Checkout(_) => return Err(CheckoutError::Marker(target.to_string())),
+            EntryKind::Assistant(_) => entry,
+            EntryKind::ToolResult(_) | EntryKind::Custom(_) => {
+                let Some(owner) = self.batch_owner(target) else {
                     return Ok(target.to_string());
                 };
-                let calls = self.assistant_calls(&owner).unwrap_or_default();
-                if calls.is_empty() {
-                    return Ok(target.to_string());
-                }
-                match self.complete_batch(&owner) {
-                    Some(results) => Ok(results.last().cloned().unwrap_or(owner)),
-                    None => Err(CheckoutError::IncompleteBatch {
-                        have: self.batch_results(&owner).len(),
-                        want: calls.len(),
-                    }),
-                }
+                owner
             }
-            _ => Ok(target.to_string()),
+            _ => return Ok(target.to_string()),
+        };
+        let Some(calls) = owner
+            .assistant()
+            .and_then(|a| a.tool_calls.as_deref())
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(target.to_string());
+        };
+        let results = self.batch_results(&owner.id);
+        let last = results.last().copied();
+        // Independent metadata (e.g. a suggestion) remains a step of its own.
+        // A dispatch or change fact is part of its batch, never a shortcut
+        // around an incomplete batch.
+        if matches!(&entry.kind, EntryKind::Custom(c) if !matches!(c.kind.as_str(), "tool-dispatch" | "fs-change"))
+            && last.is_some_and(|result| entry.seq > result.seq)
+        {
+            return Ok(target.to_string());
         }
+        if results.len() != calls.len() {
+            return Err(CheckoutError::IncompleteBatch {
+                have: results.len(),
+                want: calls.len(),
+            });
+        }
+        let last = last.expect("a complete batch has a result");
+        Ok(self.change_boundary(last)?.id.clone())
     }
 }
 
@@ -306,6 +374,7 @@ pub enum CheckoutError {
     NotFound(String),
     Marker(String),
     SessionHeader,
+    AmbiguousChanges,
     IncompleteBatch { have: usize, want: usize },
 }
 
@@ -315,6 +384,10 @@ impl fmt::Display for CheckoutError {
             CheckoutError::NotFound(id) => write!(f, "entry {id} does not exist"),
             CheckoutError::Marker(id) => write!(f, "entry {id} is a checkout marker, not a step"),
             CheckoutError::SessionHeader => write!(f, "the session header is not a step"),
+            CheckoutError::AmbiguousChanges => write!(
+                f,
+                "ambiguous file changes after the last tool result; choose a completed step on the intended branch"
+            ),
             CheckoutError::IncompleteBatch { have, want } => write!(
                 f,
                 "step incomplete ({have} of {want} tool results); choose the last completed result"
@@ -404,6 +477,14 @@ mod tests {
         }
     }
 
+    fn custom(seq: u64, parent: &str, kind: &str) -> Entry {
+        entry(
+            seq,
+            Some(parent),
+            EntryKind::Custom(CustomData::new(kind.to_string())),
+        )
+    }
+
     #[test]
     fn path_and_active_leaf_after_checkout() {
         let entries = vec![
@@ -439,6 +520,21 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_or_mismatched_receipts_cannot_complete_a_batch() {
+        let mut tree = SessionTree::new();
+        tree.push(assistant_with_calls(1, None, 2));
+        tree.push(result(2, "e1", "call_0"));
+        let (mut mismatched, _) = SessionTree::from_entries(tree.entries().to_vec());
+        mismatched.push(result(3, "e2", "other"));
+        assert!(mismatched.resolve_checkout("e1").is_err());
+        tree.push(result(3, "e2", "call_1"));
+        assert!(tree.resolve_checkout("e1").is_ok());
+        tree.push(result(4, "e2", "call_1"));
+        assert!(tree.resolve_checkout("e1").is_err());
+        assert!(tree.resolve_checkout("e4").is_err());
+    }
+
+    #[test]
     fn incomplete_batch_is_not_a_target() {
         let entries = vec![
             user(1, None, "hi"),
@@ -450,6 +546,98 @@ mod tests {
             tree.resolve_checkout("e3"),
             Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
         ));
+    }
+
+    #[test]
+    fn metadata_after_the_last_result_stays_a_target_in_an_incomplete_batch() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            result(3, "e2", "call_0"),
+            custom(4, "e3", "suggestion"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        // The suggestion came after the only persisted result: it is a valid
+        // step boundary, and the missing call belongs to the batch, not it.
+        assert_eq!(tree.resolve_checkout("e4").unwrap(), "e4");
+        // The result itself is still inside the in-flight batch.
+        assert!(matches!(
+            tree.resolve_checkout("e3"),
+            Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
+        ));
+    }
+
+    #[test]
+    fn metadata_inside_the_in_flight_span_is_not_a_target() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            custom(3, "e2", "tool-dispatch"),
+            result(4, "e3", "call_0"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        assert!(matches!(
+            tree.resolve_checkout("e3"),
+            Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
+        ));
+    }
+
+    #[test]
+    fn dispatch_and_changes_cannot_split_an_interrupted_batch() {
+        let (mut tree, _) = SessionTree::from_entries(vec![
+            assistant_with_calls(1, None, 2),
+            result(2, "e1", "call_0"),
+            custom(3, "e2", "fs-change"),
+            custom(4, "e3", "tool-dispatch"),
+        ]);
+        for target in ["e3", "e4"] {
+            assert_eq!(
+                tree.resolve_checkout(target),
+                Err(CheckoutError::IncompleteBatch { have: 1, want: 2 })
+            );
+        }
+        tree.push(result(5, "e4", "call_1"));
+        tree.push(custom(6, "e5", "fs-change"));
+        tree.push(custom(7, "e6", "fs-change"));
+        tree.push(custom(8, "e7", "profile-change"));
+        for target in ["e1", "e2", "e3", "e4", "e5", "e6", "e7"] {
+            assert_eq!(tree.resolve_checkout(target).unwrap(), "e7");
+        }
+        assert_eq!(tree.resolve_checkout("e8").unwrap(), "e8");
+    }
+
+    #[test]
+    fn a_fork_after_all_changes_does_not_hide_the_completed_step() {
+        let (mut tree, _) = SessionTree::from_entries(vec![
+            assistant_with_calls(1, None, 1),
+            result(2, "e1", "call_0"),
+            custom(3, "e2", "fs-change"),
+            custom(4, "e3", "prompt-state"),
+            custom(5, "e3", "rewind"),
+        ]);
+        assert_eq!(tree.resolve_checkout("e1").unwrap(), "e3");
+        // A legacy branch before even one additional change is ambiguous.
+        tree.push(custom(6, "e4", "fs-change"));
+        assert_eq!(
+            tree.resolve_checkout("e1"),
+            Err(CheckoutError::AmbiguousChanges)
+        );
+    }
+
+    #[test]
+    fn metadata_after_a_complete_batch_keeps_its_own_target() {
+        let entries = vec![
+            user(1, None, "hi"),
+            assistant_with_calls(2, Some("e1"), 2),
+            result(3, "e2", "call_0"),
+            result(4, "e3", "call_1"),
+            custom(5, "e4", "profile-change"),
+        ];
+        let (tree, _) = SessionTree::from_entries(entries);
+        assert_eq!(tree.resolve_checkout("e5").unwrap(), "e5");
+        assert_eq!(tree.resolve_checkout("e2").unwrap(), "e4");
+        assert_eq!(tree.resolve_checkout("e3").unwrap(), "e4");
+        assert_eq!(tree.resolve_checkout("e4").unwrap(), "e4");
     }
 
     #[test]

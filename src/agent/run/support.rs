@@ -209,6 +209,12 @@ pub(super) fn reads_only(core: &Core, name: &str, arguments: &str) -> bool {
         || call_read_only(name, arguments)
 }
 
+/// Tools that change the workspace without reporting a `fs-change` of their
+/// own: the batch synthesizes the change fact from the call's target.
+pub(super) fn mutates_workspace(name: &str) -> bool {
+    matches!(name, "write" | "edit" | "patch" | "undo")
+}
+
 /// Whether a write target belongs to the workspace. Absolute paths outside the
 /// session directory — a temporary root, a scratch file in another tree — are
 /// not progress: changing them does not advance the task, so they neither renew
@@ -541,23 +547,21 @@ pub(super) fn append_tool_result(
     result: &ToolResult,
     artifact: Option<String>,
     provenance: Option<String>,
-) -> Option<String> {
-    if let Ok(mut session) = session.lock() {
-        match session.append_tagged(
-            EntryKind::ToolResult(ToolResultData {
-                call_id: call.id.clone(),
-                content: result.content.clone(),
-                is_error: result.is_error,
-                details: result.details.clone(),
-                artifact,
-            }),
-            provenance,
-        ) {
-            Ok(entry) => return Some(entry.id),
-            Err(error) => tracing::warn!(%error, "tool result entry was not written"),
-        }
-    }
-    None
+) -> anyhow::Result<String> {
+    let mut session = session
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+    let entry = session.append_tagged(
+        EntryKind::ToolResult(ToolResultData {
+            call_id: call.id.clone(),
+            content: result.content.clone(),
+            is_error: result.is_error,
+            details: result.details.clone(),
+            artifact,
+        }),
+        provenance,
+    )?;
+    Ok(entry.id)
 }
 
 #[allow(clippy::too_many_arguments)]

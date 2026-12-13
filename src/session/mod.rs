@@ -124,6 +124,9 @@ pub struct Session {
     store: Option<SessionStore>,
     next_seq: u64,
     redactor: Redactor,
+    /// Per-session write fault for deterministic turn-loop tests, never global.
+    #[cfg(test)]
+    pub(crate) fail_write: Option<fn(&EntryKind) -> bool>,
 }
 
 impl Session {
@@ -143,6 +146,8 @@ impl Session {
                 store: None,
                 next_seq: 1,
                 redactor: Redactor::new(redact),
+                #[cfg(test)]
+                fail_write: None,
             };
             let header = session.make_entry(0, "s0", None, EntryKind::Session(header), None);
             session.tree.push(header);
@@ -176,6 +181,8 @@ impl Session {
             store: Some(store),
             next_seq: 1,
             redactor: Redactor::new(redact),
+            #[cfg(test)]
+            fail_write: None,
         };
         let header_entry = session.make_entry(0, "s0", None, EntryKind::Session(header), None);
         session.write_entry(&header_entry)?;
@@ -224,6 +231,8 @@ impl Session {
             store: Some(store),
             next_seq,
             redactor: Redactor::new(redact),
+            #[cfg(test)]
+            fail_write: None,
         };
         // Entries are replayed exactly as they were saved. Redaction is never
         // applied to replayed text: a model that sees a placeholder in place
@@ -556,6 +565,10 @@ impl Session {
     }
 
     fn write_entry(&mut self, entry: &Entry) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_write.is_some_and(|fail| fail(&entry.kind)) {
+            anyhow::bail!("injected session write failure");
+        }
         if let Some(store) = &mut self.store {
             store
                 .append(entry)
