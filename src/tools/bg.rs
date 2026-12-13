@@ -70,9 +70,13 @@ pub struct PersistedJob {
 
 /// Every job recorded on the session's active branch, oldest first.
 pub fn persisted_jobs(session: &crate::session::Session) -> Vec<PersistedJob> {
+    persisted_jobs_from_branch(&session.branch_entries())
+}
+
+pub(crate) fn persisted_jobs_from_branch(branch: &[&crate::session::Entry]) -> Vec<PersistedJob> {
     use crate::session::EntryKind;
     let mut jobs: Vec<PersistedJob> = Vec::new();
-    for entry in session.branch_entries() {
+    for entry in branch {
         let EntryKind::Custom(custom) = &entry.kind else {
             continue;
         };
