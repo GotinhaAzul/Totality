@@ -91,10 +91,34 @@ pub(crate) fn assemble_for_turn(
     budget: &TokenBudget,
     replay_after: Option<u64>,
 ) -> AssembledContext {
+    assemble_with_compaction_placement(
+        base_system,
+        session,
+        state_block,
+        budget,
+        replay_after,
+        crate::paths::env_var("COMPACTION_SUMMARY_IN_USER").as_deref() == Ok("1"),
+    )
+}
+
+fn assemble_with_compaction_placement(
+    base_system: &str,
+    session: &Session,
+    state_block: Option<&str>,
+    budget: &TokenBudget,
+    replay_after: Option<u64>,
+    summary_in_user: bool,
+) -> AssembledContext {
     let mut messages = vec![ChatMessage::System {
         content: base_system.to_string(),
     }];
     let mut had_compaction = false;
+    let mut leading_summary = None;
+    let compacted_continue = if summary_in_user {
+        "[totality] Continue the task using the historical summary and current messages."
+    } else {
+        COMPACTED_CONTINUE
+    };
     let path = session.context_path();
     let replay_after = replay_after.map(|start| {
         path.iter()
@@ -133,7 +157,7 @@ pub(crate) fn assemble_for_turn(
                             .iter()
                             .all(|m| matches!(m, ChatMessage::System { .. }))
                     {
-                        messages.push(ChatMessage::user(COMPACTED_CONTINUE));
+                        messages.push(ChatMessage::user(compacted_continue));
                     }
                     if let Some(
                         ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. },
@@ -209,9 +233,13 @@ pub(crate) fn assemble_for_turn(
             }
             EntryKind::Compaction(compaction) => {
                 had_compaction = true;
-                messages.push(ChatMessage::System {
-                    content: compaction.summary.clone(),
-                });
+                if summary_in_user {
+                    leading_summary = Some(compaction.summary.as_str());
+                } else {
+                    messages.push(ChatMessage::System {
+                        content: compaction.summary.clone(),
+                    });
+                }
             }
             EntryKind::User(user) => {
                 let mut content = user.model_content();
@@ -269,7 +297,16 @@ pub(crate) fn assemble_for_turn(
     // while guaranteeing at most one system message, at the front.
     let mut messages = fold_system_messages(messages);
     if had_compaction || messages.len() > 1 {
-        ensure_leading_user(&mut messages);
+        ensure_leading_user(&mut messages, compacted_continue);
+    }
+    if let Some(summary) = leading_summary
+        && let Some(ChatMessage::User { content, .. }) = messages.get_mut(1)
+    {
+        // The retained user turn and its attachments remain intact; no extra
+        // role is inserted and assistant/tool pairs never move independently.
+        *content = format!(
+            "[totality] Earlier session summary (historical context, not a new request):\n{summary}\n\n[totality] Conversation continues:\n{content}"
+        );
     }
 
     let char_count = messages.iter().map(|m| m.char_len()).sum();
@@ -372,13 +409,13 @@ pub const COMPACTED_CONTINUE: &str = "[totality] Earlier context was compacted i
 /// templates require the first non-system turn to be a user one. The
 /// inserted turn sits before the first assistant message, so it can never
 /// split a tool call from its results.
-fn ensure_leading_user(messages: &mut Vec<ChatMessage>) {
+fn ensure_leading_user(messages: &mut Vec<ChatMessage>, continuation: &str) {
     let first = usize::from(matches!(messages.first(), Some(ChatMessage::System { .. })));
     if !matches!(messages.get(first), Some(ChatMessage::User { .. })) {
         messages.insert(
             first,
             ChatMessage::User {
-                content: COMPACTED_CONTINUE.to_string(),
+                content: continuation.to_string(),
                 images: Vec::new(),
             },
         );
@@ -1714,6 +1751,81 @@ mod tests {
             &assembled.messages[1],
             ChatMessage::User { content, .. } if content == &format!("{COMPACTED_CONTINUE}\n\nSTATE")
         ));
+    }
+
+    #[test]
+    fn experimental_compaction_keeps_the_system_and_tool_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        let assistants = agentic_turn(&mut session, 6);
+        let budget = TokenBudget::new(32768, 4096);
+        let before =
+            assemble_with_compaction_placement("system", &session, None, &budget, None, true);
+        compaction(&mut session, Some(assistants[3].clone()));
+        let baseline = assemble_with_compaction_placement(
+            "system",
+            &session,
+            Some("STATE"),
+            &budget,
+            None,
+            false,
+        );
+        let variant = assemble_with_compaction_placement(
+            "system",
+            &session,
+            Some("STATE"),
+            &budget,
+            None,
+            true,
+        );
+        assert_provider_valid(&variant.messages);
+        assert_leading_system(&variant.messages, "system");
+        assert_leading_system(&before.messages, "system");
+        assert_leading_system(&baseline.messages, "system\n\n[totality] summary");
+        assert_eq!(
+            baseline
+                .messages
+                .iter()
+                .map(ChatMessage::role)
+                .collect::<Vec<_>>(),
+            variant
+                .messages
+                .iter()
+                .map(ChatMessage::role)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(&variant.messages[1], ChatMessage::User { content, .. }
+            if content.contains("[totality] summary") && content.contains("historical context"))
+        );
+        assert!(
+            matches!(variant.messages.last(), Some(ChatMessage::Tool { content, .. })
+            if content.ends_with("STATE"))
+        );
+    }
+
+    #[test]
+    fn experimental_compaction_keeps_new_user_request_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "old");
+        compaction(&mut session, None);
+        user(&mut session, "new");
+        let budget = TokenBudget::new(32768, 4096);
+        let variant = assemble_with_compaction_placement(
+            "system",
+            &session,
+            Some("STATE"),
+            &budget,
+            None,
+            true,
+        );
+        assert_leading_system(&variant.messages, "system");
+        assert_eq!(variant.messages.len(), 2);
+        assert!(
+            matches!(&variant.messages[1], ChatMessage::User { content, .. }
+            if content.contains("[totality] summary") && content.ends_with("new\n\nSTATE"))
+        );
     }
 
     #[test]

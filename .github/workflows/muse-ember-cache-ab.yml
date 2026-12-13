@@ -1,0 +1,38 @@
+name: Isolated Muse Ember compaction A-B
+
+on:
+  push:
+    branches: [test/muse-ember-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  compaction-a-b:
+    if: github.event.head_commit.message == 'Run isolated Ember compaction A-B'
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    environment: totality-muse-smoke
+    steps:
+      - name: Fetch exact experiment commit
+        run: |
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/GotinhaAzul/Totality.git "$GITHUB_SHA"
+          git -C candidate checkout --detach FETCH_HEAD
+      - name: Validate and build without the API key
+        working-directory: candidate
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --lib context::tests
+          cargo +stable build --locked
+      - name: Run both placements on the free Meta route
+        working-directory: candidate
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_EMBER_TEST_KEY }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::Missing environment secret OPENROUTER_EMBER_TEST_KEY."
+            exit 2
+          fi
+          EMBER_AB_ARM=baseline python3 .github/scripts/muse-cache-ab.py target/debug/tot
+          EMBER_AB_ARM=stable-system python3 .github/scripts/muse-cache-ab.py target/debug/tot
