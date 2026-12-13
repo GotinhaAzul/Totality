@@ -209,6 +209,12 @@ pub(super) fn reads_only(core: &Core, name: &str, arguments: &str) -> bool {
         || call_read_only(name, arguments)
 }
 
+/// Tools that change the workspace without reporting a `fs-change` of their
+/// own: the batch synthesizes the change fact from the call's target.
+pub(super) fn mutates_workspace(name: &str) -> bool {
+    matches!(name, "write" | "edit" | "patch" | "undo")
+}
+
 /// Whether a write target belongs to the workspace. Absolute paths outside the
 /// session directory — a temporary root, a scratch file in another tree — are
 /// not progress: changing them does not advance the task, so they neither renew

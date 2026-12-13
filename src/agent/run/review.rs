@@ -355,11 +355,14 @@ impl Batch<'_> {
             capped.truncated = true;
         }
         self.state.batch_chars += capped.content.chars().count();
-        let tool_result = ToolResult {
+        let mut tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: result.is_error,
             details: result.details.clone(),
         };
+        // The reviewed hunk landed; its `fs-change` is written below. Keep
+        // the same obligation on the result in case that write fails.
+        super::results::mark_verify_required(&mut tool_result, self.plan_verify, changed);
         append_tool_result(
             &self.env.core.session,
             &call.call,

@@ -12,8 +12,40 @@ use crate::session::CustomData;
 
 use super::batch::{Batch, CallRun, ThreadSplit};
 use super::support::{
-    append_tool_result, credit_bash_reads, inside_workspace, note_gate_error, record_evidence,
+    append_tool_result, credit_bash_reads, inside_workspace, mutates_workspace, note_gate_error,
+    record_evidence,
 };
+
+/// Whether the batch will defer a `fs-change` fact for this result: a
+/// file-writing tool, or any tool whose details carry one (`bash`, `git`).
+fn produces_change_fact(run: &CallRun, details: Option<&Value>) -> bool {
+    mutates_workspace(&run.call.name)
+        || details
+            .and_then(|details| details.get("session"))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.get("kind").and_then(Value::as_str) == Some("fs-change"))
+            })
+}
+
+/// Record on the result that its mutation still needs a verification fact.
+/// The change fact is appended after the result; if that write fails, this
+/// marker is what keeps the obligation visible when the session is reopened.
+/// `mutated` says whether the call changed the workspace, not whether its
+/// result was successful: a hook can block the result after the write landed.
+pub(super) fn mark_verify_required(tool_result: &mut ToolResult, plan_verify: bool, mutated: bool) {
+    if !plan_verify || !mutated {
+        return;
+    }
+    let details = tool_result
+        .details
+        .get_or_insert_with(|| Value::Object(Default::default()));
+    if let Some(object) = details.as_object_mut() {
+        object.insert("verify_required".into(), Value::Bool(true));
+    }
+}
 
 fn workspace_file_change<'a>(
     ctx: &crate::tools::ToolContext,
@@ -137,11 +169,18 @@ impl Batch<'_> {
         if run.result.is_error {
             note_gate_error(self.env.core, &run.result.content);
         }
-        let tool_result = ToolResult {
+        let mut tool_result = ToolResult {
             content: capped.content.clone(),
             is_error: run.result.is_error,
             details: run.result.details.clone(),
         };
+        // The change fact is appended after this result. Keep the same
+        // obligation on the result itself: if that append fails, the turn dies
+        // with the mutation already in the log, and the next turn must still
+        // verify instead of treating the batch as settled.
+        let mutated =
+            !tool_result.is_error && produces_change_fact(run, tool_result.details.as_ref());
+        mark_verify_required(&mut tool_result, self.plan_verify, mutated);
         let entry_id = append_tool_result(
             &self.env.core.session,
             &run.call,
@@ -253,7 +292,7 @@ impl Batch<'_> {
             }
         }
         if !tool_result.is_error
-            && matches!(run.call.name.as_str(), "write" | "edit" | "patch" | "undo")
+            && mutates_workspace(&run.call.name)
             && let Some(path) = &run.args_path
         {
             // A write to a path outside the session directory (including a

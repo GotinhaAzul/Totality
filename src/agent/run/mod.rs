@@ -284,20 +284,33 @@ async fn run_turn_inner(
                 }
             }
         }
-        for (id, name, seq) in missing {
-            let dispatch_recorded = dispatches.get(&id).is_some_and(|start| *start > seq);
-            let content = format!(
-                "[tool_outcome_unknown] no result was recorded for {name}; its effects are unknown. Check before retrying."
-            );
+        let verify_configured = !core.config.verify.steps.is_empty();
+        for call in missing {
+            let dispatch_recorded = dispatches
+                .get(&call.id)
+                .is_some_and(|start| *start > call.seq);
+            // Read-only calls have no effects to inspect: retrying them is
+            // safe, and the message must say so instead of warning about
+            // unknown effects.
+            let read_only =
+                support::reads_only(&core, &call.name, &support::arguments_raw(&call.arguments));
+            let content = crate::context::missing_result_note(&call.name, read_only);
+            let mut details = serde_json::json!({
+                "code": "tool_outcome_unknown",
+                "dispatch_recorded": dispatch_recorded,
+            });
+            // A dispatched mutation may have reached the workspace without a
+            // change fact to record it. Keep the verification obligation on
+            // the result so the next turn does not treat it as settled.
+            if dispatch_recorded && verify_configured && support::mutates_workspace(&call.name) {
+                details["verify_required"] = serde_json::json!(true);
+            }
             if let Err(error) = session.append(crate::session::EntryKind::ToolResult(
                 crate::session::ToolResultData {
-                    call_id: id,
+                    call_id: call.id,
                     content: content.clone(),
                     is_error: true,
-                    details: Some(serde_json::json!({
-                        "code": "tool_outcome_unknown",
-                        "dispatch_recorded": dispatch_recorded,
-                    })),
+                    details: Some(details),
                     artifact: None,
                 },
             )) {
@@ -823,8 +836,7 @@ mod tests {
         core
     }
 
-    #[tokio::test]
-    async fn completed_write_receipts_keep_checkout_and_compaction_ownership() {
+    async fn completed_write_session() -> (tempfile::TempDir, Session) {
         let dir = tempfile::tempdir().unwrap();
         let core = write_pair_core(dir.path(), Arc::new(WritePair(Default::default())));
         let path = core.session.lock().unwrap().path.clone().unwrap();
@@ -838,6 +850,12 @@ mod tests {
         .await;
         assert_eq!(outcome.status, TurnStatus::Done);
         let saved = Session::open(&path).unwrap();
+        (dir, saved)
+    }
+
+    #[tokio::test]
+    async fn completed_write_receipts_keep_checkout_ownership() {
+        let (_dir, saved) = completed_write_session().await;
         let owner = saved
             .context_path()
             .into_iter()
@@ -862,14 +880,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_compaction_after_a_complete_batch_keeps_batch_ownership() {
+        let (_dir, mut saved) = completed_write_session().await;
+        let owner = saved
+            .context_path()
+            .into_iter()
+            .find(|e| e.has_tool_calls())
+            .unwrap()
+            .id
+            .clone();
+        let results = saved.tree.complete_batch(&owner).unwrap();
+        saved
+            .append(crate::session::EntryKind::Compaction(
+                crate::session::CompactionData {
+                    summary: "summary".into(),
+                    tokens_before: 100,
+                    reason: "auto".into(),
+                    thread_id: None,
+                    keep_from: None,
+                    sources: Vec::new(),
+                },
+            ))
+            .unwrap();
+        let compaction = saved.tree.active_leaf_id().unwrap();
+        assert_eq!(saved.tree.complete_batch(&owner).unwrap(), results);
+        for id in [&owner, &results[0]] {
+            assert_eq!(saved.tree.resolve_checkout(id).unwrap(), results[1]);
+        }
+        // The compaction is a boundary of its own, not a rewrite of the batch.
+        assert_eq!(
+            saved.tree.resolve_checkout(&compaction).unwrap(),
+            compaction
+        );
+        for id in &results {
+            assert_eq!(saved.tree.owner_of_result(id).as_ref(), Some(&owner));
+        }
+    }
+
     async fn run_with_write_failure(
         fail: fn(&crate::session::EntryKind) -> bool,
         first_landed: bool,
         pending: usize,
+        verify: bool,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(WritePair(Default::default()));
-        let core = write_pair_core(dir.path(), provider.clone());
+        let mut core = write_pair_core(dir.path(), provider.clone());
+        if verify {
+            // Verification is configured, so a mutation must leave an
+            // obligation even when its change fact cannot be written.
+            core.config.verify.steps = vec![crate::config::VerifyStep {
+                name: "check".into(),
+                command: vec!["true".into()],
+                timeout_secs: 10,
+            }];
+            core.surface
+                .tools
+                .push(core.surface.registry.get("verify").unwrap());
+        }
         let path = core.session.lock().unwrap().path.clone().unwrap();
         core.session.lock().unwrap().fail_write = Some(fail);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -902,6 +971,34 @@ mod tests {
             ));
         }
         let reopened = Session::open(&path).unwrap();
+        if verify {
+            // The change fact never reached the log; the mutation result must
+            // carry its own obligation, or a reopened session would look
+            // settled and the next turn would never verify.
+            assert!(
+                reopened.customs_on_path("fs-change").is_empty(),
+                "this case fails on the change-fact write"
+            );
+            let first_result = reopened
+                .context_path()
+                .into_iter()
+                .find_map(|entry| entry.tool_result())
+                .expect("the first write left a result");
+            assert_eq!(
+                first_result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("verify_required"))
+                    .and_then(|value| value.as_bool()),
+                Some(true),
+                "the mutation result carries the obligation its change fact lost"
+            );
+            let facts = crate::agent::gates::analyze_turn(&reopened, true);
+            assert!(
+                facts.unverified_mutations,
+                "the verify obligation must survive a failed change-fact write"
+            );
+        }
         assert_eq!(
             crate::context::interrupted_calls(&reopened).unwrap().len(),
             pending
@@ -946,6 +1043,20 @@ mod tests {
                 details["dispatch_recorded"],
                 first_landed && pending == 2 && i == 0
             );
+            assert!(
+                result.content.contains("its effects are unknown"),
+                "a write with no receipt must not suggest a safe retry: {}",
+                result.content
+            );
+        }
+        if verify {
+            // A later turn starts after its own user message: the obligation
+            // must still be visible when the failed turn is already history.
+            let facts = crate::agent::gates::analyze_turn(&saved, true);
+            assert!(
+                facts.unverified_mutations,
+                "a later turn must still recover the obligation from the result"
+            );
         }
         assert_eq!(first.exists(), first_landed);
         assert!(!dir.path().join("second.txt").exists());
@@ -957,13 +1068,14 @@ mod tests {
             |kind| matches!(kind, crate::session::EntryKind::ToolResult(_)),
             true,
             2,
+            false,
         )
         .await;
     }
 
     #[tokio::test]
     async fn missing_tool_dispatch_prevents_effects() {
-        run_with_write_failure(|kind| matches!(kind, crate::session::EntryKind::Custom(c) if c.kind == "tool-dispatch"), false, 2).await;
+        run_with_write_failure(|kind| matches!(kind, crate::session::EntryKind::Custom(c) if c.kind == "tool-dispatch"), false, 2, false).await;
     }
 
     #[tokio::test]
@@ -972,6 +1084,7 @@ mod tests {
             |kind| matches!(kind, crate::session::EntryKind::Custom(c) if c.kind == "fs-change"),
             true,
             1,
+            true,
         )
         .await;
     }
