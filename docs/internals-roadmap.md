@@ -109,7 +109,29 @@ fixed branch tips, then measure assembly and first-token time separately at
 provider-reported cached tokens (when available), and repeated file reads.
 Do not confuse a faster projection with faster model generation.
 
-## 5. Subtract code only after checking its contract
+## 5. Apply configuration changes as a transaction
+
+In `app.rs`, rebuilding a running model/profile can mutate effective
+configuration or rules before provider and tool-surface validation completes.
+Prepare the resolved profile, provider identity and candidate tool surface
+without touching live state; swap the candidate only after all preparation
+succeeds. Key reuse to the configuration that actually determines the
+connection and model behavior, not only endpoint and model name. Rejecting a
+profile must leave the current turn configuration intact.
+
+Avoid holding the session lock during filesystem or Git work where possible.
+For compaction source checks and PR preflight, take the necessary branch
+snapshot under the lock, perform slow reads outside it, then revalidate that
+the branch/version is still current before recording a decision. Add a
+deliberately slow I/O fixture to verify that cancellation and unrelated reads
+are not delayed.
+
+**Acceptance:** invalid profile switches leave the old profile and tool
+surface usable; valid switches match a fresh start. Stale I/O results from a
+previous branch or profile are discarded. Measure lock hold time separately
+from total work time.
+
+## 6. Subtract code only after checking its contract
 
 Start with behavior duplicated across live frontends, not files that merely
 look large. Inventory CLI aliases, TOML keys, public wire events, bundled
