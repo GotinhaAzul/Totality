@@ -7769,7 +7769,9 @@ async fn a_reserved_looking_human_steer_resets_reasoning_replay() {
 }
 
 // A file barrier, not a sleep, decides when the third steer is queued.
-// The hook runs in the test workspace, just as it does from the TUI.
+// The hooks run in the test workspace, just as they do from the TUI: one
+// adds context, one fails under `on_error = "warn"`, and one holds the turn
+// until the test blocks it or cancels it.
 async fn steer_during_prompt_hook(stop: bool) {
     require_sh!();
     let dir = tempfile::tempdir().unwrap();
@@ -7786,6 +7788,33 @@ async fn steer_during_prompt_hook(stop: bool) {
             *) echo '{}' ;;
         esac
     "#;
+    config.hooks.entries.insert(
+        "a-context".into(),
+        HookConfig {
+            event: HookEvent::UserPrompt,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"case "$(cat)" in *steer-A*) echo '{"context":"rejected-context"}' ;; *) echo '{}' ;; esac"#.into(),
+            ],
+            timeout_secs: 10,
+            on_error: Some(HookOnError::Warn),
+        },
+    );
+    config.hooks.entries.insert(
+        "b-warn".into(),
+        HookConfig {
+            event: HookEvent::UserPrompt,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"case "$(cat)" in *steer-A*) echo boom >&2; exit 1 ;; *) echo '{}' ;; esac"#
+                    .into(),
+            ],
+            timeout_secs: 10,
+            on_error: Some(HookOnError::Warn),
+        },
+    );
     config.hooks.entries.insert(
         "pause".into(),
         HookConfig {
@@ -7842,9 +7871,30 @@ async fn steer_during_prompt_hook(stop: bool) {
     );
     assert_eq!(user_messages(&harness.session), ["read note.txt"]);
     assert_eq!(harness.provider.requests.lock().unwrap().len(), 1);
+    let mut events = Vec::new();
     while let Ok(event) = rx.try_recv() {
-        assert!(!matches!(event, AgentEvent::Steered(_)));
+        events.push(event);
     }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Steered(_)))
+    );
+    // A hook failure stays visible even though its correction was rejected.
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(text) if text.contains("b-warn") && text.contains("boom")
+        )),
+        "{events:?}"
+    );
+    // The context from `a-context` belongs to the rejected correction, so it
+    // is neither recorded nor replayed.
+    assert_eq!(
+        custom_kinds(&harness.session, "hook-context"),
+        0,
+        "a rejected steer must not record hook context"
+    );
 
     // The TUI restores the pending messages to the editor. Simulate the
     // user discarding that draft and submitting an unrelated next prompt.
@@ -7855,7 +7905,9 @@ async fn steer_during_prompt_hook(stop: bool) {
     for message in &requests[1].messages {
         let rendered = format!("{message:?}");
         assert!(
-            !rendered.contains("steer-") && !rendered.contains("context-for-A"),
+            !rendered.contains("steer-")
+                && !rendered.contains("context-for-A")
+                && !rendered.contains("rejected-context"),
             "{rendered}"
         );
     }

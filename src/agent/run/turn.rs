@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::{
     AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
-    hook_env, hook_notices,
+    hook_context_notices, hook_env, hook_notices, hook_warnings,
 };
 use crate::agent::calls::CallLedger;
 use crate::agent::gates::{self, LoopGuard};
@@ -794,6 +794,9 @@ impl<'a> TurnState<'a> {
             }
             let env = hook_env(core);
             let prompt_hooks = crate::hooks::pending_steer(&env, text).await;
+            // A hook that failed is visible even if this correction is
+            // rejected; its added context becomes visible only if accepted.
+            hook_warnings(tx, &prompt_hooks);
             if self.cancel.is_cancelled() {
                 return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }
@@ -825,7 +828,7 @@ impl<'a> TurnState<'a> {
                 crate::config::HookEvent::UserPrompt,
                 &prompt_hooks,
             );
-            hook_notices(tx, &prompt_hooks);
+            hook_context_notices(tx, &prompt_hooks);
             if !attached.is_empty() {
                 let _ = tx.send(AgentEvent::Notice(format!(
                     "attached {}",
