@@ -790,7 +790,7 @@ pub fn state_block_with(
 
     let mut changed: Vec<String> = Vec::new();
     let mut evidence = VerificationEvidence::default();
-    for entry in session.branch_entries() {
+    for entry in &branch {
         if let Some(event) = VerificationEvent::from_entry(&entry.kind) {
             evidence.observe(event);
             match event {
