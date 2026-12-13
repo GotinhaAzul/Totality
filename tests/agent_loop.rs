@@ -7768,6 +7768,150 @@ async fn a_reserved_looking_human_steer_resets_reasoning_replay() {
     }
 }
 
+// A file barrier, not a sleep, decides when the third steer is queued.
+// The hook runs in the test workspace, just as it does from the TUI.
+async fn steer_during_prompt_hook(stop: bool) {
+    require_sh!();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "sample").unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["read".into()];
+    let hook = r#"
+        case "$(cat)" in
+            *steer-A*)
+                : > paused
+                while [ ! -f resume ]; do sleep 0.02; done
+                if [ -f block ]; then exit 2; fi
+                echo '{"context":"context-for-A"}' ;;
+            *) echo '{}' ;;
+        esac
+    "#;
+    config.hooks.entries.insert(
+        "pause".into(),
+        HookConfig {
+            event: HookEvent::UserPrompt,
+            command: vec!["sh".into(), "-c".into(), hook.into()],
+            timeout_secs: 15,
+            on_error: Some(HookOnError::Block),
+        },
+    );
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("read", json!({"path":"note.txt"})),
+            text_script("continued"),
+        ],
+        config,
+    );
+    harness.core.steer("steer-A".into());
+    harness.core.steer("steer-B".into());
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = tokio::spawn(run_turn(
+        harness.core.clone(),
+        "read note.txt".into(),
+        tx,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !dir.path().join("paused").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first steer reached the hook");
+    harness.core.steer("steer-C".into());
+    if stop {
+        cancel.cancel();
+    } else {
+        std::fs::write(dir.path().join("block"), "").unwrap();
+    }
+    std::fs::write(dir.path().join("resume"), "").unwrap();
+    let outcome = turn.await.unwrap();
+    assert_eq!(
+        outcome.status,
+        if stop {
+            TurnStatus::Cancelled
+        } else {
+            TurnStatus::Blocked
+        }
+    );
+    assert_eq!(
+        harness.core.queued_steering(),
+        ["steer-A", "steer-B", "steer-C"]
+    );
+    assert_eq!(user_messages(&harness.session), ["read note.txt"]);
+    assert_eq!(harness.provider.requests.lock().unwrap().len(), 1);
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AgentEvent::Steered(_)));
+    }
+
+    // The TUI restores the pending messages to the editor. Simulate the
+    // user discarding that draft and submitting an unrelated next prompt.
+    harness.core.take_steering();
+    assert_eq!(run(&harness, "continue").await.0.status, TurnStatus::Done);
+    let requests = harness.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for message in &requests[1].messages {
+        let rendered = format!("{message:?}");
+        assert!(
+            !rendered.contains("steer-") && !rendered.contains("context-for-A"),
+            "{rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blocked_steer_restores_fifo_without_replay() {
+    steer_during_prompt_hook(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_during_a_steer_hook_restores_fifo_without_replay() {
+    steer_during_prompt_hook(true).await;
+}
+
+#[tokio::test]
+async fn accepted_steer_keeps_its_own_hook_context_once() {
+    require_sh!();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "sample").unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").unwrap().tools = vec!["read".into()];
+    let hook =
+        r#"case "$(cat)" in *steer-A*) echo '{"context":"context-for-A"}' ;; *) echo '{}' ;; esac"#;
+    config.hooks.entries.insert(
+        "note".into(),
+        HookConfig {
+            event: HookEvent::UserPrompt,
+            command: vec!["sh".into(), "-c".into(), hook.into()],
+            timeout_secs: 10,
+            on_error: Some(HookOnError::Block),
+        },
+    );
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            tool_script("read", json!({"path":"note.txt"})),
+            text_script("continued"),
+        ],
+        config,
+    );
+    harness.core.steer("steer-A".into());
+    let (outcome, _) = run(&harness, "read note.txt").await;
+    assert_eq!(outcome.status, TurnStatus::Done);
+    assert!(harness.core.queued_steering().is_empty());
+    let requests = harness.provider.requests.lock().unwrap();
+    let messages = &requests[1].messages;
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, ChatMessage::User { content, .. }
+        if content.contains("steer-A") && content.contains("context-for-A")))
+    );
+    assert_eq!(format!("{messages:?}").matches("context-for-A").count(), 1);
+}
+
 #[tokio::test]
 async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_batch() {
     let dir = tempfile::tempdir().unwrap();

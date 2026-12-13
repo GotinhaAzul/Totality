@@ -1807,6 +1807,23 @@ async fn permissions_approve_runs_while_the_model_is_working() {
     assert_eq!(app.input.text(), "fix the bug");
 }
 
+#[tokio::test]
+async fn unfinished_steers_are_restored_before_the_draft_without_auto_send() {
+    for status in [TurnStatus::Blocked, TurnStatus::Cancelled] {
+        let (_dir, mut app) = test_app().await;
+        app.turn.turn_active = true;
+        for text in ["first", "second", "third"] {
+            app.input.set_text(text);
+            app.handle_key(key(KeyCode::Enter)).await;
+        }
+        app.input.set_text("draft");
+        app.finish_turn(Some(TurnOutcome::ok(status)));
+        assert_eq!(app.input.text(), "first\n\nsecond\n\nthird\n\ndraft");
+        assert!(!app.turn.turn_active);
+        assert!(app.core().unwrap().queued_steering().is_empty());
+    }
+}
+
 async fn next_init(app: &mut App) {
     let mut rx = app.jobs.bg_rx.take().unwrap();
     loop {
