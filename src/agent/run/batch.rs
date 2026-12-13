@@ -258,6 +258,30 @@ pub(super) async fn execute_batch(
     batch.run(&ctx, &active, calls).await
 }
 
+/// Append the batch's queued session entries in order, removing each from
+/// `deferred` only after its append succeeded. A failed write must never drop
+/// the facts recorded after it: the entry that failed and everything behind it
+/// stay pending, so a retry (or the next check) still sees them.
+fn append_deferred(
+    session: &mut crate::session::Session,
+    deferred: &mut Vec<CustomData>,
+    verify_required: bool,
+) -> anyhow::Result<()> {
+    let mut pending = std::mem::take(deferred).into_iter();
+    while let Some(mut custom) = pending.next() {
+        if custom.kind == "fs-change" && verify_required {
+            custom.payload.insert("verify_required".into(), json!(true));
+        }
+        if let Err(error) = session.append(EntryKind::Custom(custom.clone())) {
+            let mut unwritten = vec![custom];
+            unwritten.extend(pending);
+            *deferred = unwritten;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 impl<'a> Batch<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -378,12 +402,7 @@ impl<'a> Batch<'a> {
             .session
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
-        for mut custom in self.state.deferred.drain(..) {
-            if custom.kind == "fs-change" && self.plan_verify {
-                custom.payload.insert("verify_required".into(), json!(true));
-            }
-            session.append(EntryKind::Custom(custom))?;
-        }
+        append_deferred(&mut session, &mut self.state.deferred, self.plan_verify)?;
         session.fsync()
     }
 
@@ -1301,5 +1320,31 @@ mod tests {
     fn arguments_raw_roundtrips_objects_and_strings() {
         assert_eq!(arguments_raw(&json!({"a":1})), "{\"a\":1}");
         assert_eq!(arguments_raw(&json!("{}")), "{}");
+    }
+
+    #[test]
+    fn a_failed_deferred_write_keeps_the_entries_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::context::test_session(dir.path(), "e");
+        session.fail_write =
+            Some(|kind| matches!(kind, EntryKind::Custom(data) if data.kind == "second"));
+        let mut deferred = vec![
+            CustomData::new("first"),
+            CustomData::new("second"),
+            CustomData::new("third"),
+        ];
+        let error = append_deferred(&mut session, &mut deferred, false).unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(
+            deferred
+                .iter()
+                .map(|data| data.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "third"],
+            "a failed append must keep the rest of the batch's facts pending"
+        );
+        assert_eq!(session.customs_on_path("first").len(), 1);
+        assert!(session.customs_on_path("second").is_empty());
+        assert!(session.customs_on_path("third").is_empty());
     }
 }
