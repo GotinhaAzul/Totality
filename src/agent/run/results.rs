@@ -33,8 +33,8 @@ fn produces_change_fact(run: &CallRun, details: Option<&Value>) -> bool {
 /// Record on the result that its mutation still needs a verification fact.
 /// The change fact is appended after the result; if that write fails, this
 /// marker is what keeps the obligation visible when the session is reopened.
-/// `mutated` says whether the call changed the workspace, not whether its
-/// result was successful: a hook can block the result after the write landed.
+/// `mutated` mirrors the change-fact condition in `commit_details`: only a
+/// successful mutation records one, so only it needs the marker.
 pub(super) fn mark_verify_required(tool_result: &mut ToolResult, plan_verify: bool, mutated: bool) {
     if !plan_verify || !mutated {
         return;
