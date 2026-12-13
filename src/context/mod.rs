@@ -8,6 +8,7 @@ use crate::provider::{ChatMessage, ImageData, ToolCall};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{
     ArtifactStore, AssistantData, Entry, EntryKind, ImageRef, Session, ToolResultData,
 };
@@ -785,37 +786,24 @@ pub fn state_block_with(
     }
 
     let mut changed: Vec<String> = Vec::new();
-    let mut expired = false;
-    let mut verify: Option<bool> = None;
+    let mut evidence = VerificationEvidence::default();
     for entry in session.branch_entries() {
-        if let EntryKind::Custom(custom) = &entry.kind {
-            if custom.kind == "verify-stale" {
-                expired = true;
-            }
-            if custom.kind == "fs-change"
-                && let Some(path) = custom.payload.get("path").and_then(|v| v.as_str())
-                && !changed.iter().any(|p| p == path)
-            {
-                changed.push(path.to_string());
-            }
-            if custom.kind == "verify-result"
-                && crate::session::Session::counts_as_project_verify(&custom.payload)
-            {
-                verify = Some(
-                    custom
-                        .payload
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                );
-                expired = false;
+        if let Some(event) = VerificationEvent::from_entry(&entry.kind) {
+            evidence.observe(event);
+            match event {
+                VerificationEvent::WorkspaceChange(Some(path))
+                    if !changed.iter().any(|p| p == path) =>
+                {
+                    changed.push(path.to_string());
+                }
                 // Only what changed after the latest verify is unverified.
-                changed.clear();
+                VerificationEvent::ProjectCheck(_) => changed.clear(),
+                _ => {}
             }
         }
     }
     if !changed.is_empty() {
-        let label = if verify.is_some() {
+        let label = if evidence.latest_report().is_some() {
             "changed since verify"
         } else {
             "changed"
@@ -824,12 +812,12 @@ pub fn state_block_with(
     }
     rows.push((
         5,
-        match verify {
-            Some(true) if expired || !changed.is_empty() => {
+        match evidence.latest_report() {
+            Some(CheckOutcome::Passed) if evidence.checks_changed() || !changed.is_empty() => {
                 "verify: stale (workspace or checks changed; rerun verify)".to_string()
             }
-            Some(true) => "verify: passed".to_string(),
-            Some(false) => "verify: failed".to_string(),
+            Some(CheckOutcome::Passed) => "verify: passed".to_string(),
+            Some(CheckOutcome::Failed | CheckOutcome::Unreadable) => "verify: failed".to_string(),
             None => "verify: not run".to_string(),
         },
     ));
