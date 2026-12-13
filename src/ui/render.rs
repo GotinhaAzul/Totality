@@ -3031,7 +3031,6 @@ mod perf_bench {
         transcript.text_delta("rejected é🙂");
         transcript.discard_text("rejected é🙂".chars().count());
         transcript.text_delta("replacement");
-        transcript.finish_turn();
         transcript.prepare(80, &theme, false);
         let rendered = joined(transcript.lines());
         assert!(rendered.contains("kept 🦀"), "{rendered}");
