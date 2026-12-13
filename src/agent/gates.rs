@@ -799,6 +799,80 @@ mod tests {
         assert!(todo_gate_notice(1, false).is_none());
     }
 
+    /// Independent oracle: after a write, only the most recent full check
+    /// matters. A targeted pass cannot cancel a red or cover another edit.
+    #[test]
+    fn settlement_requires_fresh_proof_within_the_turn_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = GateTools::from_names(["verify"].into_iter());
+        // Every length-three suffix after a write: 4^3 distinct histories.
+        for word in 0..64 {
+            let mut log = session(dir.path());
+            let mut proof = None;
+            let mut trace = String::new();
+            for event in [0, word / 16, word / 4 % 4, word % 4] {
+                let fact = match event {
+                    0 => {
+                        trace.push('W');
+                        proof = None;
+                        CustomData::new("fs-change").with("path", "sample.txt")
+                    }
+                    1 | 2 => {
+                        let pass = event == 1;
+                        trace.push(if pass { '+' } else { '-' });
+                        proof = Some(pass);
+                        CustomData::new("verify-result").with("passed", pass)
+                    }
+                    _ => {
+                        trace.push('T');
+                        CustomData::new("verify-result")
+                            .with("passed", true)
+                            .with("targeted", true)
+                    }
+                };
+                log.append(EntryKind::Custom(fact)).unwrap();
+            }
+            let facts = analyze_turn(&log, true);
+            for attempts in [0, 1, 4] {
+                let mut budget = limits();
+                budget.verify_attempts = attempts;
+                let mut progress = RunProgress::new(budget);
+                // The two-continuation turn cap is shared with other gates.
+                let allowance = if proof.is_none() { attempts.min(2) } else { 0 };
+                for _ in 0..allowance {
+                    assert!(
+                        matches!(
+                            settle(&facts, &mut progress, tools),
+                            SettleDecision::Continue {
+                                kind: SettleKind::Verify,
+                                ..
+                            }
+                        ),
+                        "{trace}, attempts={attempts}"
+                    );
+                }
+                let decision = settle(&facts, &mut progress, tools);
+                assert!(
+                    matches!(
+                        (proof, &decision),
+                        (Some(true), SettleDecision::Done)
+                            | (
+                                Some(false),
+                                SettleDecision::Block {
+                                    code: "verify_failed",
+                                    ..
+                                }
+                            )
+                            | (None, SettleDecision::Block { .. })
+                    ),
+                    "{trace}, attempts={attempts}: {decision:?}"
+                );
+                assert_eq!(progress.verify_attempts, allowance, "{trace}");
+                assert_eq!(progress.settle_continuations, allowance, "{trace}");
+            }
+        }
+    }
+
     #[test]
     fn verify_gate_is_capped_and_does_not_fight_review() {
         let mut progress = RunProgress::new(limits());

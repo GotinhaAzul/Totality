@@ -582,6 +582,68 @@ mod tests {
         ));
     }
 
+    /// Generate every cut of one to four mixed read/write calls. Before the
+    /// last receipt no batch entry is selectable. Once complete, the latest
+    /// persisted receipt or change must be a fixed point for every target.
+    #[test]
+    fn every_batch_prefix_preserves_ownership_and_checkout_boundaries() {
+        for count in 1..=4 {
+            for mask in 0..1 << count {
+                let mut owner = assistant_with_calls(1, None, count);
+                let EntryKind::Assistant(data) = &mut owner.kind else {
+                    unreachable!()
+                };
+                for (i, call) in data.tool_calls.as_mut().unwrap().iter_mut().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        call.name = "write".into();
+                    }
+                }
+                let mut tree = SessionTree::new();
+                tree.push(owner);
+                let mut receipts = 0;
+                for i in 0..count {
+                    let write = mask & (1 << i) != 0;
+                    let steps: &[_] = if write {
+                        &["tool-dispatch", "result", "fs-change"]
+                    } else {
+                        &["result"]
+                    };
+                    for step in steps {
+                        let seq = tree.len() as u64 + 1;
+                        let parent = &tree.last().unwrap().id;
+                        let next = if *step == "result" {
+                            receipts += 1;
+                            result(seq, parent, &format!("call_{i}"))
+                        } else {
+                            custom(seq, parent, step)
+                        };
+                        tree.push(next);
+                        let last = tree.last().unwrap();
+                        let expected = if receipts == count {
+                            Ok(last.id.clone())
+                        } else {
+                            Err(CheckoutError::IncompleteBatch {
+                                have: receipts,
+                                want: count,
+                            })
+                        };
+                        for target in tree.entries() {
+                            assert_eq!(
+                                tree.resolve_checkout(&target.id),
+                                expected,
+                                "calls={count} writes={mask:b} cut={seq} target={}",
+                                target.id
+                            );
+                            if target.is_tool_result() {
+                                assert_eq!(tree.owner_of_result(&target.id).as_deref(), Some("e1"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn dispatch_and_changes_cannot_split_an_interrupted_batch() {
         let (mut tree, _) = SessionTree::from_entries(vec![

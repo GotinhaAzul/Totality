@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Functional contracts (no skipped fixtures)
+        run: sh tests/contracts.sh --tests-only
       - run: cargo test --locked
       - run: umask 077 && cargo test --locked --lib tools::write::tests
       - run: cargo run --locked --quiet -- skill lint --all
@@ -112,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck install.sh packaging/homebrew/render.sh
+      - run: shellcheck install.sh packaging/homebrew/render.sh tests/contracts.sh
       - run: bash -n install.sh packaging/homebrew/render.sh packaging/aur/totality-bin/PKGBUILD packaging/aur/totality/PKGBUILD
 
   audit:

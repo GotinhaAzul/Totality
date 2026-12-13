@@ -3,6 +3,51 @@
 The suite runs on Linux, macOS, and Windows. Tests isolate their state in
 temporary directories and never touch the runner's real profile.
 
+## Fast functional contracts
+
+From the repository root on Linux or macOS:
+
+```sh
+sh tests/contracts.sh
+```
+
+Requires stable Rust with rustfmt and Clippy, Git, Bash, sh and loopback HTTP.
+The default command runs formatting, all-target Clippy with warnings as errors,
+bundled skill lint and the named tests below. Skill lint preserves its existing
+warning policy. Use `--tests-only` to rerun just the contracts. With dependencies
+cached, set `CARGO_NET_OFFLINE=true` to keep Cargo offline too.
+
+The command uses the same Rust tests as `cargo test --locked`. It requires a
+passing libtest result for **each** selected name, not just Cargo exit zero:
+missing, renamed, ignored and runtime-skipped cases fail the gate. Two tiny
+negative controls check the selector itself on every run. Keep the
+exact names in `tests/contracts.sh` in sync with test renames. It uses libtest's
+plain, colorless output and the test kit's `SKIP:` marker. If that output changes,
+update the runner rather than dropping the check.
+
+| Failure to catch | Executable check | Observable contract |
+|---|---|---|
+| A model says “done” after a failed or outdated check | `agent::gates`, `headless`, `workflows` | 64 histories after a write × three retry budgets. A targeted pass cannot clear a red check or cover another edit. The CLI exits 1, reports terminal `Blocked`, and stores a failed project check. Only an explicit negative workflow requirement can accept red. |
+| An interrupted write repeats or the next effect runs without a receipt | `agent::run`, `interrupted_receipts_still_run_the_project_check_on_resume` | Inject failure at dispatch, result and change-fact append. Reopen genuine JSONL prefixes after a partial command. Appending to a file makes replay visible; check exact bytes and one real failed verification. |
+| Checkout splits a batch or rewind undoes a retained write | `session::tree`, `rewind_preserves_both_writes_at_the_batch_boundary` | Enumerate every read/write ordering of one to four calls. At each recorded step, check every target and result owner. The real CLI preserves both files and refuses ambiguous legacy forks. |
+| A truncated stream contaminates a later answer | `piped_text_drops_partial_stream_even_when_usage_arrived`, `workflow_retry_discards_partial_text_from_output_and_journal` | Check stdout, retry request, saved assistant entries, a new process with `--continue`, workflow journal and JSON discard events. |
+| A queued message is lost, reordered or replayed | `agent_loop`, `ui::tui` | Pause a prompt hook with a file barrier. Check FIFO on cancel or block, accepted context once, and restoration to the draft without auto-send. |
+
+The CLI fixtures run the compiled `tot` binary against a scripted local SSE
+endpoint, real temporary files and subprocesses. The smaller cases exercise
+the state machine and UI directly. These are behavioral checks, not an import
+graph or a guarantee of model quality.
+
+**Cost and scope.** On one Linux cloud runner with a warm debug build the
+command took about 4 seconds (three runs); tests alone took about 2 seconds.
+A clean build costs more. Linux CI runs the named checks before the full suite;
+the other CI jobs retain their platform-specific coverage. This does not
+replace the full suite, release builds, packaging checks, or the separate
+advisory dependency audit. Before release, also exercise a real model,
+interactive terminal cancellation and reload on the target OS. Session
+prefixes and injected write failures do not simulate power loss or prove
+exactly-once execution.
+
 ## Missing host tools
 
 Some tests need an external program. On Windows, Git for Windows normally
