@@ -111,11 +111,15 @@ Do not confuse a faster projection with faster model generation.
 
 ## 5. Apply configuration changes as a transaction
 
-In `app.rs`, rebuilding a running model/profile can mutate effective
-configuration or rules before provider and tool-surface validation completes.
-Prepare the resolved profile, provider identity and candidate tool surface
-without touching live state; swap the candidate only after all preparation
-succeeds. Key reuse to the configuration that actually determines the
+In `app.rs`, rebuilding a running model/profile already builds a fresh `Core`
+and installs it only at the end, so live configuration, provider and
+permissions stay in place until validation succeeds. The session history is
+what changes early: `record_profile_change` appends warnings and a
+`profile-change` entry before the new core is installed, so a rejected profile
+can leave the history claiming a switch that never took effect. Prepare the
+resolved profile, provider identity and candidate tool surface without
+touching live state; swap the candidate and record the profile change only
+after all preparation succeeds. Key reuse to the configuration that actually determines the
 connection and model behavior, not only endpoint and model name. Rejecting a
 profile must leave the current turn configuration intact.
 
