@@ -7,6 +7,28 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-13
+
+This patch carries the verification and session internals from #262 and #263
+into the 0.6 series. It requires no session format migration and does not
+enable parallel tool execution or change prompt placement by default.
+
+### Changed
+
+- CLI, TUI, and workflows share the logic for retracting streamed text after
+  retries. Model and profile switches are staged before taking effect (#262).
+- Reuse the active session branch when assembling context. During a turn,
+  validate only newly appended tool call/result pairs when safe; compaction
+  and changes to the active branch fall back to full validation (#262, #263).
+- Set `TOT_TRACE_PROMPT_PREFIX=1` to diagnose prefix changes without logging
+  prompt text. The diagnostic does not guarantee a provider cache-hit rate (#263).
+
+### Fixed
+
+- Changing project checks invalidates previous PR verification, even when
+  the commit has not changed. A targeted check cannot replace a full project
+  pass (#263).
+
 ## [0.6.0] - 2026-12-13
 
 Totality now ships native macOS and Windows builds. A failed project
@@ -977,7 +999,8 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/GotinhaAzul/Totality/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/GotinhaAzul/Totality/compare/v0.3.0...v0.4.0
