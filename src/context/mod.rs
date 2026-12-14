@@ -8,6 +8,7 @@ use crate::provider::{ChatMessage, ImageData, ToolCall};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{
     ArtifactStore, AssistantData, Entry, EntryKind, ImageRef, Session, ToolResultData,
 };
@@ -714,10 +715,13 @@ pub fn state_block_with(
     used_percent: f32,
     live: &LiveState,
 ) -> String {
+    // Take one short-lived snapshot. State can outlive compaction, so this
+    // must be the entire active branch, not just the provider replay tail.
+    let branch = session.branch_entries();
     // (priority, row): a lower priority number is kept longer.
     let mut rows: Vec<(u8, String)> = Vec::new();
 
-    if let Some(custom) = current_workflow_step(session) {
+    if let Some(custom) = current_workflow_step(&branch) {
         let text = |key: &str| {
             custom
                 .payload
@@ -755,7 +759,7 @@ pub fn state_block_with(
         .iter()
         .map(|(id, _)| id.as_str())
         .collect();
-    for job in crate::tools::bg::persisted_jobs(session) {
+    for job in crate::tools::bg::persisted_jobs_from_branch(&branch) {
         // Recorded as started, never as ended, and not running here: it
         // belonged to an earlier run of the harness.
         if job.exit.is_none() && !supervised.contains(&job.id.as_str()) {
@@ -769,7 +773,7 @@ pub fn state_block_with(
         rows.push((2, format!("jobs: {}", jobs.join("; "))));
     }
 
-    let open: Vec<String> = crate::tools::todo::plan_snapshot(session)
+    let open: Vec<String> = crate::tools::todo::plan_snapshot_from_branch(&branch)
         .into_iter()
         .filter(|(_, status)| *status != crate::tools::todo::PlanStatus::Completed)
         .map(|(content, status)| {
@@ -785,37 +789,24 @@ pub fn state_block_with(
     }
 
     let mut changed: Vec<String> = Vec::new();
-    let mut expired = false;
-    let mut verify: Option<bool> = None;
-    for entry in session.branch_entries() {
-        if let EntryKind::Custom(custom) = &entry.kind {
-            if custom.kind == "verify-stale" {
-                expired = true;
-            }
-            if custom.kind == "fs-change"
-                && let Some(path) = custom.payload.get("path").and_then(|v| v.as_str())
-                && !changed.iter().any(|p| p == path)
-            {
-                changed.push(path.to_string());
-            }
-            if custom.kind == "verify-result"
-                && crate::session::Session::counts_as_project_verify(&custom.payload)
-            {
-                verify = Some(
-                    custom
-                        .payload
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                );
-                expired = false;
+    let mut evidence = VerificationEvidence::default();
+    for entry in &branch {
+        if let Some(event) = VerificationEvent::from_entry(&entry.kind) {
+            evidence.observe(event);
+            match event {
+                VerificationEvent::WorkspaceChange(Some(path))
+                    if !changed.iter().any(|p| p == path) =>
+                {
+                    changed.push(path.to_string());
+                }
                 // Only what changed after the latest verify is unverified.
-                changed.clear();
+                VerificationEvent::ProjectCheck(_) => changed.clear(),
+                _ => {}
             }
         }
     }
     if !changed.is_empty() {
-        let label = if verify.is_some() {
+        let label = if evidence.latest_report().is_some() {
             "changed since verify"
         } else {
             "changed"
@@ -824,17 +815,18 @@ pub fn state_block_with(
     }
     rows.push((
         5,
-        match verify {
-            Some(true) if expired || !changed.is_empty() => {
+        match evidence.latest_report() {
+            Some(CheckOutcome::Passed) if evidence.checks_changed() || !changed.is_empty() => {
                 "verify: stale (workspace or checks changed; rerun verify)".to_string()
             }
-            Some(true) => "verify: passed".to_string(),
-            Some(false) => "verify: failed".to_string(),
+            Some(CheckOutcome::Passed) => "verify: passed".to_string(),
+            Some(CheckOutcome::Failed | CheckOutcome::Unreadable) => "verify: failed".to_string(),
             None => "verify: not run".to_string(),
         },
     ));
-    if let Some(entry) = session.latest_custom_on_path("thread-state")
-        && let EntryKind::Custom(custom) = &entry.kind
+    if let Some(entry) = branch.iter().rev().find(
+        |entry| matches!(&entry.kind, EntryKind::Custom(custom) if custom.kind == "thread-state"),
+    ) && let EntryKind::Custom(custom) = &entry.kind
         && let Some(title) = custom.payload.get("title").and_then(|v| v.as_str())
     {
         rows.push((6, format!("thread: {title}")));
@@ -886,8 +878,7 @@ pub const WORKFLOW_STEP_ENTRY: &str = "workflow-step";
 /// The workflow step the current turn runs for. A step entry is followed by
 /// the step's own prompt; once the user writes another prompt, the step is
 /// history and no longer current.
-fn current_workflow_step(session: &Session) -> Option<&crate::session::CustomData> {
-    let branch = session.branch_entries();
+fn current_workflow_step<'a>(branch: &[&'a Entry]) -> Option<&'a crate::session::CustomData> {
     let at = branch.iter().rposition(
         |entry| matches!(&entry.kind, EntryKind::Custom(custom) if custom.kind == WORKFLOW_STEP_ENTRY),
     )?;
@@ -1011,6 +1002,115 @@ mod tests {
                 sources: Vec::new(),
             }),
         );
+    }
+
+    #[test]
+    fn prompt_state_reports_branch_facts_from_before_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut active = session(dir.path());
+        push(
+            &mut active,
+            EntryKind::Custom(
+                CustomData::new("bg-job")
+                    .with("id", "build")
+                    .with("log", "build.log"),
+            ),
+        );
+        push(
+            &mut active,
+            EntryKind::Custom(
+                CustomData::new("todo-state").with("tasks", json!(["finish report"])),
+            ),
+        );
+        push(
+            &mut active,
+            EntryKind::Custom(CustomData::new("thread-state").with("title", "chosen")),
+        );
+        let parent = active.active_leaf_id().unwrap();
+        push(
+            &mut active,
+            EntryKind::Custom(CustomData::new("thread-state").with("title", "sibling")),
+        );
+        push(
+            &mut active,
+            EntryKind::Custom(
+                CustomData::new("bg-exit")
+                    .with("id", "build")
+                    .with("exit_code", 0),
+            ),
+        );
+        active.move_leaf(&parent, "test").unwrap();
+        compaction(&mut active, None);
+        user(&mut active, "continue");
+
+        let state = state_block(&active, None, 0.0);
+        assert!(
+            state.contains("build unknown, from an earlier run (log build.log)"),
+            "{state}"
+        );
+        assert!(state.contains("todos open: finish report"), "{state}");
+        assert!(state.contains("thread: chosen"), "{state}");
+        assert!(!state.contains("sibling"), "{state}");
+    }
+
+    /// Compare byte-stable model-facing messages, tool-call IDs and state
+    /// projection time on the same visible tail at three history sizes.
+    #[test]
+    #[ignore = "manual projection timing; no machine-dependent CI assertion"]
+    fn measure_prompt_projection_with_compacted_history() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let budget = TokenBudget::new(32768, 4096);
+        for count in [1_000, 10_000, 100_000] {
+            let mut session = session(dir.path());
+            push(
+                &mut session,
+                EntryKind::Custom(
+                    CustomData::new("bg-job")
+                        .with("id", "build")
+                        .with("log", "build.log"),
+                ),
+            );
+            push(
+                &mut session,
+                EntryKind::Custom(
+                    CustomData::new("todo-state").with("tasks", json!(["finish report"])),
+                ),
+            );
+            push(
+                &mut session,
+                EntryKind::Custom(CustomData::new("thread-state").with("title", "chosen")),
+            );
+            for _ in 0..count {
+                user(&mut session, "old summarized text");
+            }
+            compaction(&mut session, None);
+            user(&mut session, "same visible task");
+            read_call(&mut session, "call_fixture", None, "report.txt");
+            result(&mut session, "call_fixture", "same report content");
+
+            let assemble = || {
+                let state = state_block(&session, None, 40.0);
+                crate::context::assemble("system", &session, Some(&state), &budget)
+            };
+            let warm = assemble();
+            let output = format!("{:?}", warm.messages);
+            let digest = Sha256::digest(output.as_bytes());
+            let mut samples: Vec<_> = (0..19)
+                .map(|_| {
+                    let start = Instant::now();
+                    std::hint::black_box(assemble());
+                    start.elapsed()
+                })
+                .collect();
+            samples.sort_unstable();
+            println!(
+                "{count}: median = {:?}; {} prompt chars; {} messages; message digest {digest:x}",
+                samples[9],
+                warm.char_count,
+                warm.messages.len()
+            );
+        }
     }
 
     #[test]

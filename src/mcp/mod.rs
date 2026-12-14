@@ -124,6 +124,22 @@ impl McpManager {
         Self::default()
     }
 
+    /// Stage status and configuration edits in a separate manager, retaining
+    /// only clients that still match. A rejected rebuild cannot close or
+    /// replace a client owned by the running core.
+    pub(crate) async fn for_rebuild(&self, config: &Config) -> Self {
+        let clients = self.clients.lock().await;
+        let reusable = clients
+            .iter()
+            .filter(|(name, client)| config.mcp.get(*name) == Some(client.config()))
+            .map(|(name, client)| (name.clone(), client.clone()))
+            .collect();
+        Self {
+            clients: tokio::sync::Mutex::new(reusable),
+            status: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Last known state of every configured server.
     pub fn status(&self) -> Vec<ServerStatus> {
         match self.status.lock() {

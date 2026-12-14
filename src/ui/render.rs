@@ -371,8 +371,7 @@ impl Transcript {
         if let Some(block) = self.live_assistant.as_mut()
             && let BlockKind::Assistant { text, .. } = &mut block.kind
         {
-            let keep = text.chars().count().saturating_sub(chars);
-            *text = text.chars().take(keep).collect();
+            crate::turn_text::discard_suffix(text, chars);
             self.mark_tail_dirty();
         }
     }
@@ -3021,6 +3020,22 @@ mod perf_bench {
         t.finish_turn();
         t.prepare(50, &theme, false);
         assert_eq!(text(t.lines()), fresh(&t, 50));
+    }
+
+    #[test]
+    fn retry_retracts_unicode_from_live_text_not_a_settled_tool_segment() {
+        let theme = Theme::bundled("default");
+        let mut transcript = Transcript::new(false);
+        transcript.text_delta("kept 🦀");
+        transcript.tool_started("read-1", "read", "example.txt");
+        transcript.text_delta("rejected é🙂");
+        transcript.discard_text("rejected é🙂".chars().count());
+        transcript.text_delta("replacement");
+        transcript.prepare(80, &theme, false);
+        let rendered = crate::ui::lines_text(transcript.lines());
+        assert!(rendered.contains("kept 🦀"), "{rendered}");
+        assert!(rendered.contains("replacement"), "{rendered}");
+        assert!(!rendered.contains("rejected"), "{rendered}");
     }
 
     /// Streaming through the settled-head cache paints exactly what a full

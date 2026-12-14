@@ -5,6 +5,7 @@ pub mod entry;
 pub mod rewind;
 pub mod store;
 pub mod tree;
+pub(crate) mod verification;
 
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};

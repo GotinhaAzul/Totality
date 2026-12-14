@@ -1051,24 +1051,13 @@ pub async fn select_tools(
     Ok((tools, warnings))
 }
 
-/// Reuse the running permission state unless the rule set changed; record a
-/// new rule set on the session. Rules change only when the config files do.
+/// Reuse the running permission state unless the rule set changed.
 fn rebuild_permissions(old: &Core, policy: Policy) -> Arc<Permissions> {
     if policy.hash() == old.permissions.policy().hash() {
-        return old.permissions.clone();
+        old.permissions.clone()
+    } else {
+        Arc::new(old.permissions.with_policy(policy))
     }
-    let permissions = Arc::new(old.permissions.with_policy(policy));
-    if let Ok(mut session) = old.session.lock()
-        && let Err(error) = session.append(EntryKind::Custom(
-            CustomData::new("permissions")
-                .with("mode", permissions.mode().label())
-                .with("rules_hash", permissions.policy().hash())
-                .with("rules", permissions.policy().len()),
-        ))
-    {
-        tracing::warn!(%error, "cannot record the permission rules in the session");
-    }
-    permissions
 }
 
 /// The tool surface and prompt a rebuild produces from the new config.
@@ -1082,27 +1071,46 @@ struct RebuiltSurface {
     model_profile: ModelProfile,
     sampler_warnings: Vec<String>,
     structured_warnings: Vec<String>,
+    mcp_warnings: Vec<String>,
+    mcp: Arc<crate::mcp::McpManager>,
+    derived_notice: Option<String>,
 }
 
 /// Probe the new target, choose the surface and tools, and plan the prompt.
-/// MCP warnings and derived-surface notes are recorded on the session here;
-/// the remaining warnings are returned for the caller's order.
+/// Keep all session-facing changes off the live session until commit.
+struct RebuildModel {
+    same_target: bool,
+    compatible_backend: bool,
+    context_window: u32,
+}
+
 async fn rebuild_surface(
     old: &Core,
     config: &mut Config,
     provider: &dyn Provider,
     registry: &ToolRegistry,
     permissions: &Permissions,
-    same_target: bool,
-    context_window: u32,
+    target: RebuildModel,
 ) -> Result<RebuiltSurface> {
+    let RebuildModel {
+        same_target,
+        compatible_backend,
+        context_window,
+    } = target;
     // Same target: keep the conformance result unless it never ran. A model
     // switch probes again so the mode tracks the newly loaded server.
     let tool_probe = if same_target && old.model.tool_probe.is_some() {
         old.model.tool_probe.clone()
     } else {
         let mut scratch = config.model_profile().1;
-        resolve_tool_probe(provider, &old.paths, &mut scratch, &mut Vec::new()).await
+        resolve_tool_probe_with_cache(
+            provider,
+            &old.paths,
+            &mut scratch,
+            &mut Vec::new(),
+            compatible_backend,
+        )
+        .await
     };
     // A new server is probed again; a profile the user picked since is theirs.
     if !same_target || config.profile_name != DERIVED_PROFILE {
@@ -1110,25 +1118,15 @@ async fn rebuild_surface(
     }
     // A surface derived from the old server's probe is derived again, but only
     // a changed target is worth a fresh notice on the session.
-    if let Some(probe) = &tool_probe
-        && let Some(line) = derive_surface(config, probe)
-        && !same_target
-        && let Ok(mut session) = old.session.lock()
-    {
-        record_profile_change(config, line, probe, &mut session);
-    }
-    let (tools, mcp_warnings) = select_tools(registry, config, &old.paths, &old.mcp).await?;
+    let derived_notice = tool_probe
+        .as_ref()
+        .and_then(|probe| derive_surface(config, probe))
+        .filter(|_| !same_target);
+    let mcp = Arc::new(old.mcp.for_rebuild(config).await);
+    let (tools, mcp_warnings) = select_tools(registry, config, &old.paths, &mcp).await?;
     // Plan mode filters every rebuild, so a workflow or profile switch cannot
     // bring a mutating tool back while it is active.
     let tools = permissions.filter_tools(tools, registry);
-    if !mcp_warnings.is_empty() {
-        for warning in &mcp_warnings {
-            tracing::warn!("{warning}");
-        }
-        if let Ok(mut session) = old.session.lock() {
-            session.warnings.extend(mcp_warnings);
-        }
-    }
     let (_, mut model_profile) = config.model_profile();
     let output = output_reservation_for(config, &model_profile, context_window);
     let mut tool_specs = ToolRegistry::specs_with(&tools, model_profile.short_tool_schemas());
@@ -1181,12 +1179,75 @@ async fn rebuild_surface(
         model_profile,
         sampler_warnings,
         structured_warnings,
+        mcp_warnings,
+        mcp,
+        derived_notice,
     })
 }
 
-/// Rebuild the core between turns after a config change (`/model`,
-/// `/profile`, `/theme`), reusing the open session and run state.
-pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Core>> {
+/// Candidate and its session facts. A discarded rebuild leaves the previous
+/// session, permission rules, model cache and MCP status untouched.
+pub(crate) struct PreparedRebuild {
+    previous: Arc<Core>,
+    core: Arc<Core>,
+    permissions_changed: bool,
+    previous_mode: crate::policy::PermissionMode,
+    derived_notice: Option<String>,
+    agent_warnings: Vec<String>,
+    warnings: Vec<String>,
+    schema_choice: Option<SchemaChoice>,
+}
+
+impl PreparedRebuild {
+    /// Accept the candidate immediately before installation, with no await
+    /// between recording its effects and installing it.
+    pub(crate) fn commit(self, current: &Arc<Core>) -> Result<Arc<Core>> {
+        if !Arc::ptr_eq(current, &self.previous) || current.permissions.mode() != self.previous_mode
+        {
+            bail!("the running configuration changed while preparing this switch; try again");
+        }
+        {
+            let mut session = current
+                .session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cannot lock session to commit the configuration"))?;
+            if self.permissions_changed {
+                let permissions = &self.core.permissions;
+                session.append(EntryKind::Custom(
+                    CustomData::new("permissions")
+                        .with("mode", permissions.mode().label())
+                        .with("rules_hash", permissions.policy().hash())
+                        .with("rules", permissions.policy().len()),
+                ))?;
+            }
+            if let (Some(line), Some(probe)) = (self.derived_notice, &self.core.model.tool_probe) {
+                record_profile_change(&self.core.config, line, probe, &mut session);
+            }
+            for warning in self.agent_warnings {
+                if !session.warnings.contains(&warning) {
+                    session.warnings.push(warning);
+                }
+            }
+            session.warnings.extend(self.warnings);
+            if let Some(choice) = &self.schema_choice {
+                record_schema_choice(&mut session, choice);
+            }
+        }
+        Ok(self.core)
+    }
+}
+
+/// Rebuild the core between turns, reusing the open session and run state.
+pub async fn rebuild_core(old: &Arc<Core>, config: Config) -> Result<Arc<Core>> {
+    prepare_rebuild(old, config).await?.commit(old)
+}
+
+/// Prepare a model or profile switch without modifying running session state.
+pub(crate) async fn prepare_rebuild(
+    old: &Arc<Core>,
+    mut config: Config,
+) -> Result<PreparedRebuild> {
+    let previous_mode = old.permissions.mode();
     let model = if config.model.model.trim().is_empty() {
         old.model.provider.model().to_string()
     } else {
@@ -1194,11 +1255,25 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
     };
     config.model.model = model.clone();
     let provider: Arc<dyn Provider> = Arc::new(OpenAiCompatProvider::new(&config.model, model)?);
-    // Same endpoint and model: keep the detected window and any truncation
-    // limit seen from the server instead of probing again.
-    let same_target = old.model.provider.model() == provider.model()
-        && old.config.model.endpoint == config.model.endpoint;
-    let resolved = resolve_window_truth(&config, provider.as_ref(), &old.window.window_cache).await;
+    // Two accounts or engine pins can point at the same model name and URL
+    // but still resolve to different capabilities behind a gateway.
+    let compatible_backend = old.config.model.api_key == config.model.api_key
+        && Engine::parse(&old.config.model.engine) == Engine::parse(&config.model.engine);
+    let same_target = compatible_backend
+        && old.model.provider.model() == provider.model()
+        && old.model.provider.endpoint() == provider.endpoint();
+    let remembered_windows = if compatible_backend {
+        old.window
+            .window_cache
+            .lock()
+            .ok()
+            .map(|cache| cache.clone())
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let window_cache = Arc::new(Mutex::new(remembered_windows));
+    let resolved = resolve_window_truth(&config, provider.as_ref(), &window_cache).await;
     let (server_window, detected_window) = if same_target {
         (
             old.window.server_window.clone(),
@@ -1209,6 +1284,7 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
     };
     let registry = build_registry(&config);
     let permissions = rebuild_permissions(old, compile_policy(&config)?);
+    let permissions_changed = !Arc::ptr_eq(&permissions, &old.permissions);
     let RebuiltSurface {
         tool_probe,
         tools,
@@ -1219,28 +1295,22 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
         model_profile,
         sampler_warnings,
         structured_warnings,
+        mcp_warnings,
+        mcp,
+        derived_notice,
     } = rebuild_surface(
         old,
         &mut config,
         provider.as_ref(),
         &registry,
         &permissions,
-        same_target,
-        resolved.window,
+        RebuildModel {
+            same_target,
+            compatible_backend,
+            context_window: resolved.window,
+        },
     )
     .await?;
-    if let Ok(mut session) = old.session.lock() {
-        for warning in &planned.agents.warnings {
-            if !session.warnings.contains(warning) {
-                session.warnings.push(warning.clone());
-            }
-        }
-        session.warnings.extend(sampler_warnings);
-        session.warnings.extend(structured_warnings);
-        if let Some(choice) = &planned.schema_choice {
-            record_schema_choice(&mut session, choice);
-        }
-    }
     let limits = RunLimits::from(&config.budgets);
     let detected = if model_profile.vision.is_some() {
         None
@@ -1260,7 +1330,7 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
         vision,
         ..old.services.clone()
     };
-    Ok(Arc::new(Core {
+    let core = Arc::new(Core {
         config,
         paths: old.paths.clone(),
         surface: ToolSurface {
@@ -1298,9 +1368,9 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
             window_notice,
             window_notice_sent: std::sync::Once::new(),
             detected_window,
-            window_cache: old.window.window_cache.clone(),
+            window_cache,
         },
-        mcp: old.mcp.clone(),
+        mcp,
         approver: old.approver.clone(),
         reviewer: std::sync::RwLock::new(old.reviewer()),
         permissions,
@@ -1313,7 +1383,21 @@ pub async fn rebuild_core(old: &Arc<Core>, mut config: Config) -> Result<Arc<Cor
         } else {
             None
         },
-    }))
+    });
+    Ok(PreparedRebuild {
+        previous: old.clone(),
+        core,
+        permissions_changed,
+        previous_mode,
+        derived_notice,
+        agent_warnings: planned.agents.warnings,
+        warnings: mcp_warnings
+            .into_iter()
+            .chain(sampler_warnings)
+            .chain(structured_warnings)
+            .collect(),
+        schema_choice: planned.schema_choice,
+    })
 }
 
 /// Warning to show once before the first turn: a clamped profile or an
@@ -1575,6 +1659,16 @@ async fn resolve_tool_probe(
     profile: &mut crate::config::ModelProfile,
     tool_specs: &mut Vec<crate::provider::ToolSpec>,
 ) -> Option<probe::ToolProbe> {
+    resolve_tool_probe_with_cache(provider, paths, profile, tool_specs, true).await
+}
+
+async fn resolve_tool_probe_with_cache(
+    provider: &dyn Provider,
+    paths: &Paths,
+    profile: &mut crate::config::ModelProfile,
+    tool_specs: &mut Vec<crate::provider::ToolSpec>,
+    use_cache: bool,
+) -> Option<probe::ToolProbe> {
     if crate::paths::env_os("SKIP_TOOL_PROBE").is_some() {
         return None;
     }
@@ -1584,7 +1678,8 @@ async fn resolve_tool_probe(
     let metadata = probe::tool_probe_metadata(provider).await;
     let key = probe::tool_probe_key(provider, metadata.build.as_deref());
     let cache_path = paths.data_dir.join("tool-probe-cache.json");
-    if let Some(cached) = probe::load_tool_probe(&cache_path, &key)
+    if use_cache
+        && let Some(cached) = probe::load_tool_probe(&cache_path, &key)
         && cached.native()
         && cached.model == provider.model()
         && cached.build.as_deref() == metadata.build.as_deref()
@@ -1599,7 +1694,7 @@ async fn resolve_tool_probe(
     .await;
     match probed {
         Ok(Ok(result)) => {
-            if let Err(error) = probe::store_tool_probe(&cache_path, &key, &result) {
+            if use_cache && let Err(error) = probe::store_tool_probe(&cache_path, &key, &result) {
                 tracing::warn!(%error, "cannot write the tool probe cache");
             }
             apply_tool_probe(&result, profile, tool_specs);

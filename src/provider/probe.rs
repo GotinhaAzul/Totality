@@ -237,31 +237,6 @@ fn model_ids(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Context size advertised for `model` in a `/v1/models` body. Loaded/runtime
-/// sizes win over maximums. llama.cpp's `meta.n_ctx_train` is deliberately
-/// ignored: it is the trained length, not what the server allocated.
-///
-/// Kept as the single-number view for diagnostics; [`probe_context_truth`]
-/// reports the trained, allocated, and per-slot values separately.
-#[cfg_attr(not(test), allow(dead_code))]
-fn window_from_models(value: &serde_json::Value, model: &str) -> Option<u32> {
-    let entry = value["data"]
-        .as_array()?
-        .iter()
-        .find(|item| item["id"].as_str() == Some(model))?;
-    const KEYS: &[&str] = &[
-        "loaded_context_length", // LM Studio
-        "max_model_len",         // vLLM
-        "context_length",        // OpenRouter, LiteLLM, many gateways
-        "context_window",
-        "max_context_length", // LM Studio
-        "max_input_tokens",
-    ];
-    KEYS.iter()
-        .find_map(|key| positive(&entry[*key]))
-        .or_else(|| positive(&entry["top_provider"]["context_length"]))
-}
-
 fn positive(value: &serde_json::Value) -> Option<u32> {
     value
         .as_u64()
@@ -1256,12 +1231,20 @@ mod tests {
             {"id": "b", "context_length": 200000, "max_model_len": 0},
             {"id": "c", "meta": {"n_ctx_train": 131072}},
             {"id": "d", "loaded_context_length": 16384, "max_context_length": 131072},
+            {"id": "e", "max_input_tokens": 16384, "top_provider": {"context_length": 4096}},
         ]});
-        assert_eq!(window_from_models(&body, "a"), Some(8192));
-        assert_eq!(window_from_models(&body, "b"), Some(200000));
-        assert_eq!(window_from_models(&body, "c"), None);
-        assert_eq!(window_from_models(&body, "d"), Some(16384));
-        assert_eq!(window_from_models(&body, "zzz"), None);
+        for (model, trained, allocated) in [
+            ("a", None, Some(8192)),
+            ("b", None, Some(200_000)),
+            ("c", Some(131_072), None),
+            ("d", Some(131_072), Some(16_384)),
+            ("e", None, Some(4096)),
+            ("zzz", None, None),
+        ] {
+            let (max, loaded) = truth_from_models(&body, model);
+            assert_eq!(max.map(|part| part.value), trained, "{model}");
+            assert_eq!(loaded.map(|part| part.value), allocated, "{model}");
+        }
     }
 
     #[test]

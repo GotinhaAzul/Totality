@@ -268,7 +268,7 @@ enum BgEvent {
     /// A core rebuilt for a model or profile switch.
     Rebuilt {
         switch: Switch,
-        result: std::result::Result<Arc<Core>, String>,
+        result: std::result::Result<app::PreparedRebuild, String>,
     },
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
@@ -883,6 +883,14 @@ impl App {
             BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
             BgEvent::Rebuilt { switch, result } => {
                 self.jobs.switching = None;
+                let result = result.and_then(|prepared| {
+                    let current = self
+                        .core()
+                        .ok_or_else(|| "no running configuration".to_string())?;
+                    prepared
+                        .commit(current)
+                        .map_err(|error| format!("{error:#}"))
+                });
                 let core = match result {
                     Ok(core) => core,
                     Err(error) => {
@@ -936,7 +944,7 @@ impl App {
         self.set_notice(switch.label(), Role::Muted);
         self.jobs.switching = Some(switch.clone());
         tokio::spawn(async move {
-            let result = app::rebuild_core(&old, config)
+            let result = app::prepare_rebuild(&old, config)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BgEvent::Rebuilt { switch, result });

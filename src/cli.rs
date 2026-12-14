@@ -2348,9 +2348,11 @@ async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) 
     let status = outcome.status;
     if let Some(schema) = schema {
         if status == TurnStatus::Done {
-            let value = schema.validate_response(&text.pending).map_err(|error| {
-                anyhow::anyhow!("no validated final structured answer: {error}")
-            })?;
+            let value = schema
+                .validate_response(text.pending.as_str())
+                .map_err(|error| {
+                    anyhow::anyhow!("no validated final structured answer: {error}")
+                })?;
             // The validator also accepts a JSON code fence; stdout does not.
             println!("{}", serde_json::to_string(&value)?);
         }
@@ -2393,7 +2395,7 @@ async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) 
 struct HeadlessText {
     stream: bool,
     structured: bool,
-    pending: String,
+    pending: crate::turn_text::AcceptedText,
 }
 
 impl HeadlessText {
@@ -2402,7 +2404,7 @@ impl HeadlessText {
         Self {
             stream: !structured && std::io::stdout().is_terminal(),
             structured,
-            pending: String::new(),
+            pending: Default::default(),
         }
     }
 
@@ -2411,7 +2413,7 @@ impl HeadlessText {
             print!("{text}");
             std::io::stdout().flush()?;
         } else {
-            self.pending.push_str(text);
+            self.pending.push(text);
         }
         Ok(())
     }
@@ -2420,14 +2422,13 @@ impl HeadlessText {
         if self.stream {
             eprintln!("\n[retry] the {chars} characters above were a failed partial reply");
         } else {
-            let keep = self.pending.chars().count().saturating_sub(chars);
-            self.pending = self.pending.chars().take(keep).collect();
+            self.pending.discard(chars);
         }
     }
 
     fn flush(&mut self) -> Result<()> {
-        if !self.pending.is_empty() {
-            print!("{}", std::mem::take(&mut self.pending));
+        if !self.pending.as_str().is_empty() {
+            print!("{}", self.pending.take());
             std::io::stdout().flush()?;
         }
         Ok(())
@@ -2553,12 +2554,12 @@ mod tests {
         let mut text = super::HeadlessText {
             stream: false,
             structured: false,
-            pending: String::new(),
+            pending: Default::default(),
         };
         text.push("half an ans").unwrap();
         text.discard("half an ans".len());
         text.push("the whole answer").unwrap();
-        assert_eq!(text.pending, "the whole answer");
+        assert_eq!(text.pending.as_str(), "the whole answer");
     }
     use super::*;
 

@@ -82,6 +82,44 @@ fn mutation_new_content(args: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
+/// Only native search bodies are candidates. `read` can update the edit
+/// tracker, store an image, or call a vision provider. An alias might also
+/// involve repair and is not part of this deliberately narrow sample.
+fn shadow_search(name: &str, args: &Value) -> bool {
+    match name {
+        "glob" => true,
+        "grep" => !args
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.starts_with("artifact:")),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct SearchShadow {
+    pending: Option<Duration>,
+    pairs: usize,
+    serial: Duration,
+    ideal_two_slots: Duration,
+}
+
+impl SearchShadow {
+    /// Group nonoverlapping pairs of adjacent successful searches. Any other
+    /// call (including a denied, failed, or cancelled search) is a barrier.
+    fn record(&mut self, elapsed: Option<Duration>) {
+        match (self.pending.take(), elapsed) {
+            (None, Some(next)) => self.pending = Some(next),
+            (Some(first), Some(second)) => {
+                self.pairs += 1;
+                self.serial += first + second;
+                self.ideal_two_slots += first.max(second);
+            }
+            (_, None) => {}
+        }
+    }
+}
+
 /// Calls that will hit the mutating-tool path, after name routing.
 fn mutation_call_indexes(calls: &[ToolCall], active: &[&str]) -> Vec<usize> {
     calls
@@ -342,6 +380,11 @@ impl<'a> Batch<'a> {
         active: &[&str],
         calls: &[ToolCall],
     ) -> anyhow::Result<BatchOutcome> {
+        let observe_searches = tracing::enabled!(tracing::Level::DEBUG)
+            && !self.env.core.model.model_profile.one_call
+            && self.env.core.config.hooks.entries.is_empty()
+            && calls.len() > 1;
+        let mut shadow = SearchShadow::default();
         for (position, original) in calls.iter().enumerate() {
             if self.env.core.model.model_profile.one_call && position > 0 {
                 self.reject_one_call(calls, original)?;
@@ -356,7 +399,12 @@ impl<'a> Batch<'a> {
                 )?;
                 break;
             }
-            self.run_call(ctx, active, position, original).await?;
+            let elapsed = self
+                .run_call(ctx, active, position, original, observe_searches)
+                .await?;
+            if observe_searches {
+                shadow.record(elapsed);
+            }
             if self.state.guard_trip.is_some() {
                 self.append_not_run(
                     &calls[position + 1..],
@@ -365,6 +413,15 @@ impl<'a> Batch<'a> {
                 )?;
                 break;
             }
+        }
+
+        if shadow.pairs > 0 {
+            tracing::debug!(
+                pairs = shadow.pairs,
+                serial_us = shadow.serial.as_micros() as u64,
+                ideal_two_slots_us = shadow.ideal_two_slots.as_micros() as u64,
+                "serial search bodies: two-slot shadow estimate"
+            );
         }
 
         // A cancel, guard trip, or an early break can leave captured mutations
@@ -545,7 +602,8 @@ impl<'a> Batch<'a> {
         active: &[&str],
         position: usize,
         original: &ToolCall,
-    ) -> anyhow::Result<()> {
+        observe_searches: bool,
+    ) -> anyhow::Result<Option<Duration>> {
         let routed = route_call(active, original);
         let call = routed.call;
         let summary_args = summarize_args(&call.arguments);
@@ -582,15 +640,21 @@ impl<'a> Batch<'a> {
             unknown_suggestion: routed.suggestion,
         };
 
+        let mut elapsed = None;
         if run.tool.is_none() {
             self.reject_missing_tool(active, &mut run);
         } else if let Some(args) = self.repair_arguments(&mut run) {
             self.authorize(ctx, &args, &mut run).await;
             if self.prepare_capture(ctx, &mut run) {
-                self.execute(ctx, &args, &mut run).await?;
+                let observe = observe_searches
+                    && shadow_search(&original.name, &args)
+                    && run.call.name == original.name
+                    && run.tool.as_ref().is_some_and(|tool| tool.read_only());
+                elapsed = self.execute(ctx, &args, &mut run, observe).await?;
             }
         }
-        self.post_process(ctx, active, position, &mut run).await
+        self.post_process(ctx, active, position, &mut run).await?;
+        Ok(elapsed.filter(|_| !run.result.is_error))
     }
 
     fn reject_missing_tool(&mut self, active: &[&str], run: &mut CallRun) {
@@ -934,7 +998,8 @@ impl<'a> Batch<'a> {
         ctx: &crate::tools::ToolContext,
         args: &Value,
         run: &mut CallRun,
-    ) -> anyhow::Result<()> {
+        observe_search: bool,
+    ) -> anyhow::Result<Option<Duration>> {
         let core = self.env.core;
         let call_name = run.call.name.clone();
         let signature = format!(
@@ -1001,6 +1066,7 @@ impl<'a> Batch<'a> {
                     )
                 };
                 let cancel = self.env.cancel;
+                let body_started = observe_search.then(Instant::now);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -1030,9 +1096,12 @@ impl<'a> Batch<'a> {
                         };
                     }
                 }
+                if !run.result.is_error && !cancel.is_cancelled() {
+                    return Ok(body_started.map(|start| start.elapsed()));
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Shape one call's result for the model: buffer a captured mutation for
@@ -1285,6 +1354,51 @@ impl<'a> Batch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_search_defaults_unknown_and_stateful_tools_to_barriers() {
+        for name in ["grep", "glob"] {
+            assert!(shadow_search(name, &json!({"path": "."})), "{name}");
+        }
+        for name in [
+            "read",
+            "write",
+            "find",
+            "bash",
+            "git",
+            "verify",
+            "functions.grep",
+            "webfetch",
+            "mcp__files__list",
+            "future_tool",
+        ] {
+            assert!(!shadow_search(name, &json!({})), "{name}");
+        }
+        assert!(!shadow_search("grep", &json!({"path":"artifact:out-3"})));
+    }
+
+    #[test]
+    fn shadow_pairs_exclude_gaps_and_use_the_slowest_body_per_pair() {
+        let mut shadow = SearchShadow::default();
+        // Slower-first models the case in which the second body would finish
+        // first. A mutation or cancelled search between two others resets it.
+        for millis in [
+            Some(50),
+            Some(10),
+            Some(30),
+            None,
+            Some(90),
+            None,
+            Some(8),
+            Some(15),
+        ] {
+            shadow.record(millis.map(Duration::from_millis));
+        }
+        assert_eq!(shadow.pairs, 2);
+        assert_eq!(shadow.serial, Duration::from_millis(83));
+        assert_eq!(shadow.ideal_two_slots, Duration::from_millis(65));
+        assert!(shadow.pending.is_none());
+    }
 
     #[test]
     fn loop_guard_treats_a_reordered_path_set_as_the_same_read() {

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{EntryKind, Session};
 
 /// A retry count above this is a configuration mistake, not persistence.
@@ -235,45 +236,30 @@ impl Facts {
         let mut files = HashSet::new();
         let mut calls: HashMap<String, String> = HashMap::new();
         let mut facts = Facts::default();
+        let mut evidence = VerificationEvidence::default();
         for entry in session.branch_entries() {
+            if let Some(event) = VerificationEvent::from_entry(&entry.kind) {
+                evidence.observe(event);
+                if let VerificationEvent::WorkspaceChange(Some(path)) = event {
+                    files.insert(path.to_string());
+                }
+            }
             match &entry.kind {
-                EntryKind::Custom(custom) => match custom.kind.as_str() {
-                    "verify-stale" => facts.last_verify = VerifyState::None,
-                    "fs-change" => {
-                        facts.last_verify = VerifyState::None;
-                        if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
-                            files.insert(path.to_string());
-                        }
-                    }
-                    "verify-result" => {
-                        if !crate::session::Session::counts_as_project_verify(&custom.payload) {
-                            continue;
-                        }
-                        facts.last_verify =
-                            match custom.payload.get("passed").and_then(|v| v.as_bool()) {
-                                Some(true) => VerifyState::Pass,
-                                Some(false) => VerifyState::Fail,
-                                None => facts.last_verify,
-                            };
-                    }
-                    "todo-state" => {
-                        facts.open_tasks = custom
-                            .payload
-                            .get("tasks")
-                            .and_then(|v| v.as_array())
-                            .map(|tasks| {
-                                tasks
-                                    .iter()
-                                    .filter(|task| {
-                                        task.get("status").and_then(|s| s.as_str())
-                                            != Some("completed")
-                                    })
-                                    .count() as u64
-                            })
-                            .unwrap_or(0);
-                    }
-                    _ => {}
-                },
+                EntryKind::Custom(custom) if custom.kind == "todo-state" => {
+                    facts.open_tasks = custom
+                        .payload
+                        .get("tasks")
+                        .and_then(|v| v.as_array())
+                        .map(|tasks| {
+                            tasks
+                                .iter()
+                                .filter(|task| {
+                                    task.get("status").and_then(|s| s.as_str()) != Some("completed")
+                                })
+                                .count() as u64
+                        })
+                        .unwrap_or(0);
+                }
                 EntryKind::Assistant(assistant) => {
                     if let Some(tool_calls) = &assistant.tool_calls {
                         for call in tool_calls {
@@ -297,30 +283,31 @@ impl Facts {
             }
         }
         facts.changed_files = files.len() as u64;
+        facts.last_verify = Self::verify_state(evidence.current_readable());
         facts
     }
 
     /// The last verify result after branch index `start`.
     pub fn verify_since(session: &Session, start: usize) -> VerifyState {
         let branch = session.branch_entries();
-        for entry in branch.iter().skip(start).rev() {
-            if let EntryKind::Custom(custom) = &entry.kind
-                && matches!(custom.kind.as_str(), "fs-change" | "verify-stale")
-            {
-                return VerifyState::None;
-            }
-            if let EntryKind::Custom(custom) = &entry.kind
-                && custom.kind == "verify-result"
-                && crate::session::Session::counts_as_project_verify(&custom.payload)
-            {
-                return match custom.payload.get("passed").and_then(|v| v.as_bool()) {
-                    Some(true) => VerifyState::Pass,
-                    Some(false) => VerifyState::Fail,
-                    None => VerifyState::None,
-                };
-            }
+        // All recognized events are decisive for a step, including a full
+        // check whose stored outcome cannot be read.
+        Self::verify_state(
+            branch
+                .iter()
+                .skip(start)
+                .rev()
+                .find_map(|entry| VerificationEvent::from_entry(&entry.kind))
+                .and_then(VerificationEvent::outcome),
+        )
+    }
+
+    fn verify_state(outcome: Option<CheckOutcome>) -> VerifyState {
+        match outcome {
+            Some(CheckOutcome::Passed) => VerifyState::Pass,
+            Some(CheckOutcome::Failed) => VerifyState::Fail,
+            Some(CheckOutcome::Unreadable) | None => VerifyState::None,
         }
-        VerifyState::None
     }
 }
 
@@ -2360,6 +2347,127 @@ mod tests {
         assert_eq!(facts.last_verify, VerifyState::Pass);
         assert_eq!(facts.open_tasks, 1);
         assert_eq!(Facts::verify_since(&session, 0), VerifyState::Pass);
+    }
+
+    #[test]
+    fn verification_consumers_keep_their_distinct_branch_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = crate::paths::Paths::discover(dir.path()).unwrap();
+        paths.config_dir = dir.path().join("config");
+        paths.data_dir = dir.path().join("data");
+        let mut session = Session::create(
+            &paths,
+            SessionData {
+                cwd: dir.path().display().to_string(),
+                endpoint: "http://x".into(),
+                model: "m".into(),
+                profile: "coding".into(),
+                app: "test".into(),
+                redact: true,
+                context: None,
+                permissions: None,
+            },
+            true,
+        )
+        .unwrap();
+        use crate::session::CustomData;
+        let append = |session: &mut Session, data| session.append(EntryKind::Custom(data)).unwrap();
+        let check = |session: &Session, summary: &str, aggregate, step| {
+            let block = crate::context::state_block(session, None, 10.0);
+            assert!(block.lines().any(|line| line == summary), "{block}");
+            assert_eq!(Facts::from_session(session).last_verify, aggregate);
+            assert_eq!(Facts::verify_since(session, 0), step);
+        };
+
+        check(
+            &session,
+            "verify: not run",
+            VerifyState::None,
+            VerifyState::None,
+        );
+        // Historical records without a targeted field are full checks.
+        let pass = append(
+            &mut session,
+            CustomData::new("verify-result").with("passed", true),
+        );
+        let step_start = session.branch_entries().len();
+
+        append(
+            &mut session,
+            CustomData::new("verify-result")
+                .with("targeted", true)
+                .with("passed", false),
+        );
+        check(
+            &session,
+            "verify: passed",
+            VerifyState::Pass,
+            VerifyState::Pass,
+        );
+        assert_eq!(Facts::verify_since(&session, step_start), VerifyState::None);
+
+        // An unreadable full report is shown as failed, does not replace the
+        // aggregate's last readable proof, and cannot satisfy a step.
+        append(
+            &mut session,
+            CustomData::new("verify-result").with("passed", "unknown"),
+        );
+        check(
+            &session,
+            "verify: failed",
+            VerifyState::Pass,
+            VerifyState::None,
+        );
+
+        append(
+            &mut session,
+            CustomData::new("fs-change").with("path", "retired.rs"),
+        );
+        check(
+            &session,
+            "verify: failed",
+            VerifyState::None,
+            VerifyState::None,
+        );
+        assert_eq!(Facts::from_session(&session).changed_files, 1);
+
+        session.move_leaf(&pass.id, "tree").unwrap();
+        append(&mut session, CustomData::new("verify-stale"));
+        append(
+            &mut session,
+            CustomData::new("verify-result")
+                .with("targeted", true)
+                .with("passed", true),
+        );
+        check(
+            &session,
+            "verify: stale (workspace or checks changed; rerun verify)",
+            VerifyState::None,
+            VerifyState::None,
+        );
+        assert_eq!(Facts::from_session(&session).changed_files, 0);
+        assert!(!crate::context::state_block(&session, None, 10.0).contains("retired.rs"));
+
+        append(
+            &mut session,
+            CustomData::new("verify-result").with("passed", false),
+        );
+        check(
+            &session,
+            "verify: failed",
+            VerifyState::Fail,
+            VerifyState::Fail,
+        );
+        append(
+            &mut session,
+            CustomData::new("verify-result").with("passed", true),
+        );
+        check(
+            &session,
+            "verify: passed",
+            VerifyState::Pass,
+            VerifyState::Pass,
+        );
     }
 
     #[tokio::test]

@@ -162,10 +162,11 @@ fn parse_task(value: &Value) -> Option<Task> {
 }
 
 fn read_state(session: &Session) -> TodoState {
-    let Some(entry) = session.latest_custom_on_path("todo-state") else {
-        return TodoState::default();
-    };
-    let EntryKind::Custom(custom) = &entry.kind else {
+    read_state_entry(session.latest_custom_on_path("todo-state"))
+}
+
+fn read_state_entry(entry: Option<&crate::session::Entry>) -> TodoState {
+    let Some(EntryKind::Custom(custom)) = entry.map(|entry| &entry.kind) else {
         return TodoState::default();
     };
     let tasks = custom
@@ -202,7 +203,20 @@ pub enum PlanStatus {
 
 /// The current plan on the session's active branch, for the UI.
 pub fn plan_snapshot(session: &Session) -> Vec<(String, PlanStatus)> {
-    read_state(session)
+    snapshot(read_state(session))
+}
+
+pub(crate) fn plan_snapshot_from_branch(
+    branch: &[&crate::session::Entry],
+) -> Vec<(String, PlanStatus)> {
+    let entry = branch.iter().rev().copied().find(
+        |entry| matches!(&entry.kind, EntryKind::Custom(custom) if custom.kind == "todo-state"),
+    );
+    snapshot(read_state_entry(entry))
+}
+
+fn snapshot(state: TodoState) -> Vec<(String, PlanStatus)> {
+    state
         .tasks
         .into_iter()
         .map(|task| {
