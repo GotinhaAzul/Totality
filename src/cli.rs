@@ -2531,6 +2531,8 @@ fn init_logging(paths: &Paths, debug: bool) {
     }
     let filter = if debug {
         EnvFilter::new("totality=debug,warn")
+    } else if crate::paths::env_var("TRACE_PROMPT_PREFIX").as_deref() == Ok("1") {
+        EnvFilter::new("totality=warn,error,totality::provider::wire_prefix=debug")
     } else {
         EnvFilter::new("totality=warn,error")
     };

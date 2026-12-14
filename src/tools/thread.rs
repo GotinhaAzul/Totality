@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 
+use crate::session::verification::{CheckOutcome, VerificationEvent};
 use crate::session::{EntryKind, Session};
 use crate::tools::{Tool, ToolContext, ToolPack, ToolResult, optional_str, required_str};
 
@@ -191,29 +192,22 @@ fn snapshot_of(session: &Session) -> Snapshot {
         let EntryKind::Custom(custom) = &entry.kind else {
             continue;
         };
-        match custom.kind.as_str() {
-            "verify-stale" => last_mutation = Some(index),
-            "fs-change" => {
-                if let Some(path) = custom.payload.get("path").and_then(|v| v.as_str()) {
-                    if !snap.files.iter().any(|existing| existing == path) {
-                        snap.files.push(path.to_string());
-                    }
-                    last_mutation = Some(index);
+        match VerificationEvent::from_entry(&entry.kind) {
+            Some(VerificationEvent::ChecksChanged) => last_mutation = Some(index),
+            Some(VerificationEvent::WorkspaceChange(Some(path))) => {
+                if !snap.files.iter().any(|existing| existing == path) {
+                    snap.files.push(path.to_string());
                 }
+                last_mutation = Some(index);
             }
+            Some(VerificationEvent::ProjectCheck(outcome)) => {
+                last_verify = Some((index, outcome == CheckOutcome::Passed));
+            }
+            _ => {}
+        }
+        match custom.kind.as_str() {
             "todo-state" => {
                 snap.todos = parse_todos(&custom.payload);
-            }
-            "verify-result" => {
-                if !crate::session::Session::counts_as_project_verify(&custom.payload) {
-                    continue;
-                }
-                let passed = custom
-                    .payload
-                    .get("passed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                last_verify = Some((index, passed));
             }
             "thread-state" => {
                 if let Some(state) = parse_thread(&custom.payload) {

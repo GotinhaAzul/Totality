@@ -192,6 +192,24 @@ impl SessionTree {
         suffix
     }
 
+    /// Replay grows by a simple suffix only until checkout/fork or compaction
+    /// changes the anchor. All entries on the prior path are immutable.
+    pub(crate) fn replay_suffix_after(&self, anchor: &str) -> Option<Vec<&Entry>> {
+        let leaf = self.active_leaf_id()?;
+        let mut suffix = Vec::new();
+        for entry in self.ancestors(&leaf) {
+            if entry.id == anchor {
+                suffix.reverse();
+                return Some(suffix);
+            }
+            if entry.is_compaction() {
+                return None;
+            }
+            suffix.push(entry);
+        }
+        None
+    }
+
     /// Direct children in file order, excluding checkout markers.
     pub fn children(&self, id: &str) -> Vec<&Entry> {
         self.entries

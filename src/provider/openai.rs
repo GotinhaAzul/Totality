@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +33,7 @@ pub struct OpenAiCompatProvider {
     urls: EndpointUrls,
     api_key: String,
     model: String,
+    wire_prefix: Option<std::sync::Mutex<WirePrefix>>,
     timeouts: Timeouts,
     /// Last measured microseconds per uncached prompt token; no prompt data is retained.
     prefill_us: std::sync::atomic::AtomicU64,
@@ -48,6 +50,8 @@ impl OpenAiCompatProvider {
             urls: endpoint_urls(&config.endpoint),
             api_key: config.api_key.clone(),
             model: model.into(),
+            wire_prefix: (crate::paths::env_var("TRACE_PROMPT_PREFIX").as_deref() == Ok("1"))
+                .then(Default::default),
             prefill_us: std::sync::atomic::AtomicU64::new(0),
             timeouts: Timeouts {
                 total: config.total_timeout(),
@@ -184,6 +188,22 @@ impl OpenAiCompatProvider {
             Ok(body) => body,
             Err(err) => return Attempt::Failed(err),
         };
+        if let Some(previous) = &self.wire_prefix {
+            let next = WirePrefix::capture(&body);
+            if let Ok(mut previous) = previous.lock() {
+                let change = previous.compare(&next);
+                tracing::debug!(
+                    target: "totality::provider::wire_prefix",
+                    common_messages = change.common_messages,
+                    previous_messages = previous.messages.len(),
+                    current_messages = next.messages.len(),
+                    tools_changed = change.tools_changed,
+                    had_previous = previous.observed,
+                    "wire prompt prefix comparison"
+                );
+                *previous = next;
+            }
+        }
         log_request_body(&body, &self.api_key);
         let mut request = self.client.post(self.url()).json(&body);
         if !self.api_key.is_empty() {
@@ -734,6 +754,63 @@ fn merge_leading_system(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
             .cloned(),
     );
     Cow::Owned(merged)
+}
+
+/// Diagnostic only: compare the JSON actually sent after provider normalization.
+/// The provider's internal chat template and cache decisions are not observable.
+#[derive(Default)]
+struct WirePrefix {
+    observed: bool,
+    messages: Vec<[u8; 32]>,
+    tools: [u8; 32],
+}
+
+struct PrefixChange {
+    common_messages: usize,
+    tools_changed: bool,
+}
+
+impl WirePrefix {
+    fn capture(body: &Value) -> Self {
+        fn digest(value: &Value) -> [u8; 32] {
+            struct Sink(Sha256);
+            impl std::io::Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut sink = Sink(Sha256::new());
+            // A JSON Value can always be written to this infallible sink.
+            serde_json::to_writer(&mut sink, value).expect("hash JSON value");
+            sink.0.finalize().into()
+        }
+        Self {
+            observed: true,
+            messages: body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(digest)
+                .collect(),
+            tools: digest(&body["tools"]),
+        }
+    }
+
+    fn compare(&self, next: &Self) -> PrefixChange {
+        PrefixChange {
+            common_messages: self
+                .messages
+                .iter()
+                .zip(&next.messages)
+                .take_while(|(a, b)| a == b)
+                .count(),
+            tools_changed: self.observed && self.tools != next.tools,
+        }
+    }
 }
 
 /// Record the exact body sent at `--debug`, with every occurrence of the
@@ -1565,6 +1642,28 @@ mod tests {
         req.extra_body = Some(json!({"temperature": 0.9}));
         let body = build_body(&req, false).unwrap();
         assert_eq!(body["temperature"], json!(0.9));
+    }
+
+    #[test]
+    fn wire_prefix_distinguishes_append_rewrite_and_schema_change() {
+        let first = json!({
+            "messages": [{"role":"system","content":"fixed"},{"role":"user","content":"first"}],
+            "tools": [{"name":"read"}]
+        });
+        let prefix = WirePrefix::capture(&first);
+        let mut next = first.clone();
+        next["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":"done"}));
+        let append = prefix.compare(&WirePrefix::capture(&next));
+        assert_eq!(append.common_messages, 2);
+        assert!(!append.tools_changed);
+        next["messages"][1]["content"] = json!("rewritten");
+        next["tools"][0]["name"] = json!("grep");
+        let changed = prefix.compare(&WirePrefix::capture(&next));
+        assert_eq!(changed.common_messages, 1);
+        assert!(changed.tools_changed);
     }
 
     #[test]
