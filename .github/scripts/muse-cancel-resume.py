@@ -132,7 +132,7 @@ def report(value):
     print("EMBER_CANCEL_REPORT_END")
 
 
-def run(binary):
+def run(binary, initial_binary=None):
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not key.strip():
         sys.exit("Missing runner secret")
@@ -179,7 +179,7 @@ max_wall_minutes = 2
                and k != "OPENROUTER_API_KEY"}
         env.update(TOT_API_KEY=key, TOT_CONFIG_DIR=str(config),
                    TOT_DATA_DIR=str(data), TOT_HOME=str(root))
-        with server(binary, fixture, env) as req:
+        with server(initial_binary or binary, fixture, env) as req:
             sid = read_json(req, "/v1/sessions", {"permission_mode": "accept-edits"})["id"]
             first = turn(req, sid, "Read answer.txt, use edit to change answer=41 to answer=42, then run the verify tool for the entire project. Do not edit anything else.",
                          root / "initial-started")
@@ -220,7 +220,10 @@ if __name__ == "__main__":
     binary = shutil.which(sys.argv[1] if len(sys.argv) > 1 else "tot")
     if not binary:
         sys.exit("Totality binary not found")
+    initial = shutil.which(sys.argv[2]) if len(sys.argv) > 2 else binary
+    if not initial:
+        sys.exit("Baseline Totality binary not found")
     try:
-        sys.exit(run(str(Path(binary).resolve())))
+        sys.exit(run(str(Path(binary).resolve()), str(Path(initial).resolve())))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         sys.exit(f"Smoke test could not complete: {type(exc).__name__}")

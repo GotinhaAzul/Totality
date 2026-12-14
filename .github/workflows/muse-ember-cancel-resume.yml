@@ -20,14 +20,23 @@ jobs:
           git -C study fetch --depth=1 https://github.com/GotinhaAzul/Totality.git "$GITHUB_SHA"
           git -C study show FETCH_HEAD:.github/scripts/muse-cancel-resume.py > cancel-resume.py
           git init candidate
-          git -C candidate fetch --depth=1 https://github.com/GotinhaAzul/Totality.git 0a61f373d41e4779e9981ec52d28380b80d23ca5
+          git -C candidate fetch --depth=1 https://github.com/GotinhaAzul/Totality.git 5329fef9e413fc2f99f86f08ae806ca3fae90ed1
           git -C candidate checkout --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = 5329fef9e413fc2f99f86f08ae806ca3fae90ed1
+          git init baseline
+          git -C baseline fetch --depth=1 https://github.com/GotinhaAzul/Totality.git 25c6a06be79116b6bbca96a371cb263242b5f41e
+          git -C baseline checkout --detach FETCH_HEAD
+          test "$(git -C baseline rev-parse HEAD)" = 25c6a06be79116b6bbca96a371cb263242b5f41e
       - name: Build without the API key
         working-directory: candidate
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build --locked
-      - name: Cancel a real check and reopen the Totality session
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build"
+          cargo +stable build --locked --manifest-path ../baseline/Cargo.toml --bin tot
+          cp "$CARGO_TARGET_DIR/debug/tot" ../tot-v06
+          cargo +stable build --locked --bin tot
+          cp "$CARGO_TARGET_DIR/debug/tot" ../tot-pr262
+      - name: Resume a cancelled v0.6 session on PR 262
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_EMBER_TEST_KEY }}
         run: |
@@ -35,4 +44,4 @@ jobs:
             echo "::error::Missing environment secret OPENROUTER_EMBER_TEST_KEY."
             exit 2
           fi
-          python3 cancel-resume.py candidate/target/debug/tot
+          python3 cancel-resume.py ./tot-pr262 ./tot-v06
