@@ -233,6 +233,7 @@ impl Turn {
         self.join(seen).await.unwrap_or_else(|error| TurnOutcome {
             status: TurnStatus::Error,
             error: Some(("turn_panicked".into(), error.to_string())),
+            verification: Default::default(),
             gate_errors: Default::default(),
         })
     }

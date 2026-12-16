@@ -42,7 +42,33 @@ struct StepRun {
 enum StepOutcome {
     Ran(StepRun),
     SpawnFailed(String),
+    MissingScript,
     Cancelled,
+}
+
+/// A setup failure is not a project result. Preserve the pending mutation
+/// and report why no check could be made, for model and harness calls alike.
+fn setup_error(step: &VerifyStep, partial: bool, code: &str, message: String) -> ToolResult {
+    let label = code.to_ascii_uppercase();
+    ToolResult::err(&label, message).with_details(json!({
+        "code": label,
+        "session": [{
+            "kind": "verify-unavailable",
+            "code": code,
+            "step": step.name,
+            "targeted": partial,
+        }]
+    }))
+}
+
+pub(crate) fn unavailable(result: &ToolResult) -> bool {
+    result.is_error
+        && result
+            .details
+            .as_ref()
+            .and_then(|details| details.pointer("/session/0/kind"))
+            .and_then(Value::as_str)
+            == Some("verify-unavailable")
 }
 
 fn no_verify_error(ctx: &ToolContext) -> ToolResult {
@@ -168,8 +194,10 @@ impl Tool for VerifyTool {
         let mut failed: Option<(String, String, Vec<String>)> = None;
         for step in steps {
             if step.command.is_empty() {
-                return ToolResult::err(
-                    "VERIFY_CONFIG",
+                return setup_error(
+                    step,
+                    partial,
+                    "verify_config",
                     format!(
                         "verify step {:?} has an empty command; add a program and arguments to [[steps]] in .harness/verify.toml",
                         step.name
@@ -188,13 +216,24 @@ impl Tool for VerifyTool {
                     }
                 }
                 StepOutcome::SpawnFailed(message) => {
-                    return ToolResult::err(
-                        "VERIFY_SPAWN",
+                    return setup_error(
+                        step,
+                        partial,
+                        "verify_spawn",
                         format!(
-                            "verify step {:?} could not start: {message}. Check that {:?} exists on PATH and that the command can run in {}. Then retry verify.",
-                            step.name,
-                            step.command.first().map(String::as_str).unwrap_or(""),
-                            ctx.cwd.display()
+                            "verify step {:?} could not start: {message}. Check the configured executable on PATH or its path relative to the project working directory. Then retry verify.",
+                            step.name
+                        ),
+                    );
+                }
+                StepOutcome::MissingScript => {
+                    return setup_error(
+                        step,
+                        partial,
+                        "verify_script_missing",
+                        format!(
+                            "verify step {:?} did not run: the configured script is missing. Restore it or correct the script path relative to the project working directory, then retry verify.",
+                            step.name
                         ),
                     );
                 }
@@ -364,8 +403,58 @@ async fn targeted(ctx: &ToolContext, args: &Value) -> ToolResult {
     }
 }
 
+/// Only inspect a conventional interpreter's direct script argument. Do
+/// not guess at flags, shell expressions, module names or other commands.
+fn script_argument(command: &[String]) -> Option<&str> {
+    let program = std::path::Path::new(command.first()?)
+        .file_stem()?
+        .to_str()?;
+    let arg = command.get(1)?;
+    if arg.starts_with('-') {
+        return None;
+    }
+    let extension = std::path::Path::new(arg).extension()?.to_str()?;
+    matches!(
+        (program, extension),
+        ("python" | "python3" | "py", "py")
+            | ("sh" | "bash", "sh" | "bash")
+            | ("node" | "nodejs", "js" | "mjs" | "cjs")
+    )
+    .then_some(arg)
+}
+
 async fn run_step(ctx: &ToolContext, step: &VerifyStep) -> StepOutcome {
-    let mut command = crate::tools::procenv::command(&step.command[0]);
+    // Keep bare executable names on PATH. Anchor explicit relative paths
+    // before spawning: resolving them after current_dir is platform-specific.
+    // Never search for a moved verifier or run a same-named replacement.
+    let mut program = std::path::PathBuf::from(&step.command[0]);
+    if program.is_relative() && program.components().count() > 1 {
+        let Ok(resolved) = ctx.resolve(&step.command[0]) else {
+            return StepOutcome::SpawnFailed("executable path is not permitted".into());
+        };
+        // On Unix the session launcher can start before the target does.
+        // A known-missing executable must not look like a failing check.
+        #[cfg(unix)]
+        match resolved.try_exists() {
+            Ok(false) => {
+                return StepOutcome::SpawnFailed("the configured executable is missing".into());
+            }
+            Err(_) => return StepOutcome::SpawnFailed("cannot check the executable path".into()),
+            Ok(true) => {}
+        }
+        program = resolved;
+    }
+    if let Some(script) = script_argument(&step.command) {
+        let Ok(path) = ctx.resolve(script) else {
+            return StepOutcome::SpawnFailed("script path is not permitted".into());
+        };
+        match path.try_exists() {
+            Ok(false) => return StepOutcome::MissingScript,
+            Err(_) => return StepOutcome::SpawnFailed("cannot check the script path".into()),
+            Ok(true) => {}
+        }
+    }
+    let mut command = crate::tools::procenv::command(program);
     command
         .args(&step.command[1..])
         .current_dir(&ctx.cwd)

@@ -251,7 +251,7 @@ strip_reasoning = true
 tool_mode = "repair"
 strip_reasoning = true
 parallel_tool_calls = false
-tool_choice = "required"
+tool_choice = "auto"
 one_call = true
 short_tool_schemas = true
 
@@ -477,8 +477,11 @@ keep_exif = false
 
 `strict` is the tested small-model configuration: `read`, `grep`, `glob`,
 `edit`, `bash`, and `todo`, with flat schemas and short descriptions. Its
-model profile sets `parallel_tool_calls = false` and `tool_choice = "required"`
-as request hints, and `one_call = true`.
+model profile sets `parallel_tool_calls = false` and `tool_choice = "auto"`
+as request hints, and `one_call = true`. This permits a final text answer
+without forcing another call. An explicit `tool_choice = "required"` is still
+sent as configured; some local servers then require a tool even on the final
+turn, which can keep the model repeating calls.
 
 You do not have to pick `strict` yourself. At startup the harness sends one
 forced tool call to check the server (cached per model and build). When it
@@ -872,7 +875,13 @@ name = "lint"
 command = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
 ```
 
-Steps run sequentially without a shell and stop at the first failure. When
+Steps run sequentially without a shell and stop at the first failure.
+Relative command paths and script arguments are relative to the project
+working directory, not the directory containing the TOML file. Use a stable
+path such as `["python3", "checks/verify.py"]`. A missing direct script for
+Python, sh/bash or Node is `verify_script_missing`; a command that cannot
+start is `verify_spawn`. Both are unavailable, not a failed assertion.
+Totality does not search for or execute a relocated copy. When
 one fails, up to three `file:line` locations its output names (rustc, Rust
 panics, tsc, Python tracebacks, pytest, Go, gcc and eslint shapes) are attached
 with three lines of context each and count as read. Only existing files under
@@ -903,6 +912,14 @@ wrong in it and shows a one-line `[suggestion]` naming the setting that
 would help; today, repeated compactions in a small window suggest
 `state_block = "after_compaction"`. Each suggestion is shown
 at most once per session and is recorded in the session.
+
+The final `--json` event reports `verification` separately from turn `status`:
+`passed`, `failed`, `stale`, `skipped` (not run), `unavailable`, or
+`not_configured`. Plain `tot -p` reports the verdict on stderr. A configured
+check required after edits cannot silently disappear when a profile such as
+`strict` omits `verify`. The turn blocks with `verify_unavailable` (exit 1);
+the tool is never added automatically. A later `--continue` with an allowed
+profile can satisfy the pending check.
 
 The verification gate distinguishes a failed check (`verify_failed`), no
 permitted project check (`verify_missing`), and changes after the last check

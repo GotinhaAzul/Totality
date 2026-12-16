@@ -4199,7 +4199,7 @@ async fn strict_profile_rejects_a_parallel_call_at_dispatch() {
 
     let requests = harness.provider.requests.lock().unwrap();
     let first = &requests[0];
-    assert_eq!(first.tool_choice.as_deref(), Some("required"));
+    assert_eq!(first.tool_choice.as_deref(), Some("auto"));
     assert_eq!(first.parallel_tool_calls, Some(false));
     assert_eq!(first.tools.len(), 6, "{:?}", first.tools);
     assert_eq!(harness.core.system_prompt, "system");

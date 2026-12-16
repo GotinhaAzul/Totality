@@ -241,6 +241,21 @@ impl Session {
         // saved gets a note instead, and the file writers refuse to write
         // placeholders that are not already in the file.
         for entry in session.tree.entries_mut() {
+            // A saved attachment is a snapshot, not permission to read the
+            // current file on resume. Keep its original line numbers and
+            // withhold only lines that could otherwise become bogus source.
+            if let EntryKind::User(user) = &mut entry.kind {
+                for file in &mut user.attachments {
+                    if file.image.is_none() && contains_placeholder(&file.content) {
+                        file.content = file
+                            .content
+                            .split_inclusive('\n')
+                            .filter(|line| !contains_placeholder(line))
+                            .collect();
+                        file.content.push_str("\n[totality] Incomplete saved attachment: redacted lines were omitted. Redaction markers are not file content; re-read the file before editing.");
+                    }
+                }
+            }
             if let EntryKind::ToolResult(data) = &mut entry.kind
                 && contains_placeholder(&data.content)
                 && !data.content.ends_with(RESUMED_PLACEHOLDER_NOTE)
@@ -505,7 +520,8 @@ impl Session {
             EntryKind::User(data) => {
                 redact(&mut data.content);
                 for attachment in &mut data.attachments {
-                    redact(&mut attachment.content);
+                    attachment.content =
+                        redactor.redact_attachment(&attachment.path, &attachment.content);
                 }
             }
             EntryKind::Assistant(data) => {

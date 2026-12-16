@@ -2511,6 +2511,16 @@ fn render_event(
             eprintln!("[compact] ~{tokens_before} tokens before compaction");
         }
         AgentEvent::TurnDone(outcome) => {
+            use crate::agent::gates::VerificationStatus;
+            let verdict = match outcome.verification {
+                VerificationStatus::NotConfigured => "not configured",
+                VerificationStatus::Skipped => "not run",
+                VerificationStatus::Unavailable => "unavailable",
+                VerificationStatus::Passed => "passed",
+                VerificationStatus::Failed => "failed",
+                VerificationStatus::Stale => "stale",
+            };
+            eprintln!("[verification] {verdict}");
             if !text.structured {
                 text.flush()?;
                 println!();

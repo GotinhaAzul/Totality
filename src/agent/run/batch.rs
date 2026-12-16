@@ -346,7 +346,7 @@ impl<'a> Batch<'a> {
                 turn_start,
             },
             plan_mode: core.config.gates.todo_plan,
-            plan_verify: gate_tools.verify && !core.config.verify.steps.is_empty(),
+            plan_verify: !core.config.verify.steps.is_empty(),
             state: BatchState {
                 deferred: Vec::new(),
                 inferred_mutations: 0,

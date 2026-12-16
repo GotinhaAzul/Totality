@@ -112,6 +112,7 @@ impl super::turn::TurnState<'_> {
         Step::Done(TurnOutcome {
             status: TurnStatus::Blocked,
             error: Some((code.into(), message)),
+            verification: Default::default(),
             gate_errors: Default::default(),
         })
     }
@@ -173,10 +174,7 @@ impl super::turn::TurnState<'_> {
         match gates::settle(facts, &mut self.progress, self.gate_tools) {
             SettleDecision::Done => {
                 if facts.todo_plan_derived {
-                    let settled = gates::settled_derived_plan(
-                        facts,
-                        self.gate_tools.verify && self.verify_configured,
-                    );
+                    let settled = gates::settled_derived_plan(facts, self.verify_configured);
                     let mut session = core.session.lock().expect("session lock");
                     let current = session
                         .latest_custom_on_path("todo-state")
@@ -232,11 +230,20 @@ async fn auto_settle(
                 .unwrap_or(false);
         if passed {
             clean.push("verify passed");
+        } else if crate::tools::verify::unavailable(&result) {
+            // A missing verifier is a setup issue, not a failed assertion
+            // for the model to fix by editing the project.
+            return None;
         } else if !executed {
             // Refused by a rule, a hook or the frontend: nothing for the model
             // to fix, and asking again would be refused again. Settle records
             // the run as unverified.
             progress.verify_attempts = progress.limits.verify_attempts;
+            append_custom(
+                &core.session,
+                "verify-unavailable",
+                json!({"code":"verify_missing"}),
+            );
             let _ = tx.send(AgentEvent::Notice(
                 "[harness] verify skipped (not permitted)".into(),
             ));
@@ -398,7 +405,7 @@ async fn run_settle_check(
         result.content = format!("{note}\n\n{}", result.content);
     }
     // Record the same session facts a model-called run records.
-    if !result.is_error
+    if (!result.is_error || (name == "verify" && crate::tools::verify::unavailable(&result)))
         && let Some(entries) = result
             .details
             .as_ref()

@@ -37,6 +37,7 @@ pub enum TurnStatus {
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
     pub status: TurnStatus,
+    pub verification: super::gates::VerificationStatus,
     pub error: Option<(String, String)>,
     /// Harness gate errors in this turn, by code. Reported in the `--json`
     /// `done` event so harness overhead can be measured.
@@ -48,6 +49,7 @@ impl TurnOutcome {
         Self {
             status,
             error: None,
+            verification: Default::default(),
             gate_errors: std::collections::BTreeMap::new(),
         }
     }
@@ -56,6 +58,7 @@ impl TurnOutcome {
         Self {
             status: TurnStatus::Error,
             error: Some((code.to_string(), message.into())),
+            verification: Default::default(),
             gate_errors: std::collections::BTreeMap::new(),
         }
     }
@@ -66,6 +69,7 @@ impl TurnOutcome {
         Self {
             status: TurnStatus::Budget,
             error: Some((code.to_string(), message.into())),
+            verification: Default::default(),
             gate_errors: std::collections::BTreeMap::new(),
         }
     }
@@ -106,6 +110,19 @@ pub async fn run_turn(
     let mut outcome = run_turn_inner(core.clone(), user_text, tx.clone(), cancel).await;
     // Settings suggestions: read the finished turn, tell the user once.
     if let Ok(mut session) = core.session.lock() {
+        // Use the same branch boundary as the turn, not the last user-role
+        // continuation. Never count targeted checks or a previous turn's pass.
+        outcome.verification = if core.config.verify.steps.is_empty() {
+            super::gates::VerificationStatus::NotConfigured
+        } else {
+            let available = core
+                .surface
+                .tools
+                .iter()
+                .any(|tool| tool.name() == "verify");
+            super::gates::analyze_turn_since(&session, true, before.as_deref())
+                .verification_status(available)
+        };
         let suggestions = crate::agent::suggest::for_turn(
             &session,
             before.as_deref(),
@@ -158,7 +175,7 @@ pub async fn run_turn(
     let _ = tx.send(AgentEvent::State(match outcome.status {
         TurnStatus::Done => AgentState::Done,
         TurnStatus::Cancelled => AgentState::Cancelled,
-        TurnStatus::Error | TurnStatus::ContextTruncated => AgentState::Error,
+        TurnStatus::Error | TurnStatus::ContextTruncated | TurnStatus::Blocked => AgentState::Error,
         _ => AgentState::Done,
     }));
     let _ = tx.send(AgentEvent::TurnDone(outcome.clone()));

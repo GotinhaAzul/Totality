@@ -63,6 +63,8 @@ fn fake_secrets() -> (String, String) {
 
 #[derive(Clone)]
 enum Script {
+    /// No tools: inspect saved @attachments on the next CLI invocation.
+    Text,
     /// Read the file, print it with bash, then write back what bash showed.
     ReadThenWriteBack,
     /// After a resume: copy a replayed placeholder into a new file.
@@ -414,5 +416,56 @@ async fn a_resumed_placeholder_is_annotated_and_never_written() {
     assert!(
         refusal.contains("redaction placeholder"),
         "write was not refused:\n{refusal}"
+    );
+}
+
+#[tokio::test]
+async fn browser_source_survives_attachment_resume_and_secrets_stay_masked() {
+    let env = env();
+    let (aws, password) = fake_secrets();
+    let html = "<script>\nlet W, H;\nW = window.innerWidth;\nH=window.innerHeight\n</script>\n";
+    std::fs::write(env.cwd.join("canvas.html"), html).unwrap();
+    std::fs::write(
+        env.cwd.join("other.js"),
+        format!("const label = 'demo';\nDB_PASSWORD={password}\nOTHER={aws}\n"),
+    )
+    .unwrap();
+    let (base, _) = spawn(Script::Text).await;
+    run_tot(&env, &base, &["-p", "Inspect @canvas.html and @other.js"]).await;
+    let saved = session_text(&env);
+    assert!(!saved.contains(&aws) && !saved.contains(&password));
+    assert!(saved.contains("[REDACTED:"));
+    for line in html.lines() {
+        assert!(saved.contains(line), "source changed while saving: {line}");
+    }
+
+    // Resume from the snapshot, not a fresh read of either file.
+    std::fs::write(env.cwd.join("canvas.html"), "later revision").unwrap();
+    let (base, fake) = spawn(Script::Text).await;
+    run_tot(
+        &env,
+        &base,
+        &["--continue", "-p", "Summarize the attachments"],
+    )
+    .await;
+    let bodies = fake.bodies.lock().unwrap();
+    let replay = bodies[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for line in html.lines() {
+        assert!(replay.contains(line), "source changed on resume: {line}");
+    }
+    assert!(!replay.contains("later revision"));
+    assert!(!replay.contains(&aws) && !replay.contains(&password));
+    assert!(replay.contains("are not file content"));
+    assert!(replay.contains("const label = 'demo';"));
+    assert_eq!(
+        std::fs::read_to_string(env.cwd.join("canvas.html")).unwrap(),
+        "later revision"
     );
 }
