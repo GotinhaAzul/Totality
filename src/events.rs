@@ -127,6 +127,7 @@ pub fn event_json(event: &AgentEvent) -> Value {
         } => json!({"code": code, "message": message, "recoverable": recoverable}),
         AgentEvent::TurnDone(outcome) => json!({
             "status": format!("{:?}", outcome.status),
+            "verification": outcome.verification,
             "gate_errors": outcome.gate_errors,
         }),
     };
@@ -161,6 +162,7 @@ mod tests {
             AgentEvent::TurnDone(TurnOutcome {
                 status: TurnStatus::Done,
                 error: None,
+                verification: Default::default(),
                 gate_errors: Default::default(),
             }),
         ];
@@ -176,9 +178,10 @@ mod tests {
             event_json(&AgentEvent::TurnDone(TurnOutcome {
                 status: TurnStatus::Cancelled,
                 error: None,
+                verification: Default::default(),
                 gate_errors: Default::default(),
             })),
-            json!({"type": "done", "status": "Cancelled", "gate_errors": {}})
+            json!({"type": "done", "status": "Cancelled", "verification": "skipped", "gate_errors": {}})
         );
     }
 }

@@ -122,6 +122,22 @@ impl Redactor {
 
     /// Redact every detected value. Returns a borrow when nothing matched.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_text(text, false)
+    }
+
+    /// A text attachment has a file type. Only browser source snapshots may
+    /// disambiguate expressions that look like generic env assignments.
+    pub(crate) fn redact_attachment(&self, path: &str, text: &str) -> String {
+        let browser_source = matches!(
+            std::path::Path::new(path)
+                .extension()
+                .and_then(|s| s.to_str()),
+            Some("html" | "htm" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "vue" | "svelte")
+        );
+        self.redact_text(text, browser_source).into_owned()
+    }
+
+    fn redact_text<'a>(&self, text: &'a str, browser_source: bool) -> Cow<'a, str> {
         let Some(patterns) = &self.patterns else {
             return Cow::Borrowed(text);
         };
@@ -151,7 +167,14 @@ impl Redactor {
                 .name("env_name")
                 .or_else(|| caps.name("env_generic_name"))
                 .map_or("", |name| name.as_str());
-            if should_redact(raw_kind, name, value.as_str(), whole.as_str()) {
+            // The whole assignment matched before its RHS. Recheck the
+            // expression itself so an exact secret or provider token always
+            // takes precedence over the generic entropy heuristic.
+            let browser_reference = browser_source
+                && raw_kind == "env_generic"
+                && is_browser_reference(value.as_str())
+                && !patterns.is_match(value.as_str());
+            if !browser_reference && should_redact(raw_kind, name, value.as_str(), whole.as_str()) {
                 let kind = refine_kind(raw_kind, value.as_str());
                 changed = true;
                 replaced.push_str(&text[whole.start()..value.start()]);
@@ -384,6 +407,19 @@ fn is_code_reference(value: &str) -> bool {
                 .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
                 && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         })
+}
+
+/// An unquoted property chain rooted at a browser global, not an arbitrary
+/// dotted string. Quoted literals and secret-named assignments are never exempt.
+fn is_browser_reference(value: &str) -> bool {
+    matches!(
+        value.split_once('.'),
+        Some((
+            "window" | "document" | "screen" | "navigator" | "globalThis" | "visualViewport",
+            _
+        ))
+    ) && is_code_reference(value)
+        && !value.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// A generic `.env` value is redacted only when it looks like a credential or
@@ -657,6 +693,28 @@ mod tests {
             redacted.contains("secret_key = [REDACTED:env:"),
             "{redacted}"
         );
+    }
+
+    #[test]
+    fn browser_references_only_disambiguate_generic_source_values() {
+        let source = "1  W = window.innerWidth;\n2  H = document.documentElement.clientHeight;\n";
+        assert_eq!(redactor().redact_attachment("scene.js", source), source);
+        assert!(
+            !redactor()
+                .redact_attachment(".env", source)
+                .contains("window.innerWidth")
+        );
+        let exact = Redactor::with_env_values(&[("TEST_TOKEN", "window.innerWidth")]);
+        assert!(
+            !exact
+                .redact_attachment("scene.js", source)
+                .contains("window.innerWidth")
+        );
+        for line in ["DB_PASSWORD=window.innerWidth", "X=\"window.innerWidth\""] {
+            assert!(contains_placeholder(
+                &redactor().redact_attachment("scene.html", line)
+            ));
+        }
     }
 
     #[test]

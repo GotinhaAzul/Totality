@@ -111,6 +111,19 @@ impl LoopGuard {
     }
 }
 
+/// Outcome of the project check, distinct from the model finishing its answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    NotConfigured,
+    #[default]
+    Skipped,
+    Unavailable,
+    Passed,
+    Failed,
+    Stale,
+}
+
 /// Facts about the current turn, recomputed from the branch.
 #[derive(Debug, Clone, Default)]
 pub struct TurnFacts {
@@ -127,6 +140,8 @@ pub struct TurnFacts {
     pub verify_configured: bool,
     pub unverified_mutations: bool,
     pub last_verify_passed: Option<bool>,
+    /// A project verifier could not run. Not a failing assertion or a pass.
+    pub verify_problem: Option<&'static str>,
     pub verify_called: bool,
     pub review_called: bool,
     pub tool_calls: usize,
@@ -134,6 +149,21 @@ pub struct TurnFacts {
 }
 
 impl TurnFacts {
+    pub fn verification_status(&self, available: bool) -> VerificationStatus {
+        if !self.verify_configured {
+            return VerificationStatus::NotConfigured;
+        }
+        if !available || self.verify_problem.is_some() {
+            return VerificationStatus::Unavailable;
+        }
+        match (self.last_verify_passed, self.unverified_mutations) {
+            (Some(_), true) => VerificationStatus::Stale,
+            (Some(true), false) => VerificationStatus::Passed,
+            (Some(false), false) => VerificationStatus::Failed,
+            (None, _) => VerificationStatus::Skipped,
+        }
+    }
+
     /// A run that changed three distinct files is multi-step. Counting edits
     /// instead made two follow-up edits to one file look like a whole project.
     pub fn multi_step(&self) -> bool {
@@ -269,9 +299,20 @@ pub fn analyze_turn_since(
                 }
                 // A review the harness ran at settle counts like a call.
                 "review-result" => facts.review_called = true,
+                "verify-unavailable" if Session::counts_as_project_verify(&custom.payload) => {
+                    facts.verify_called = true;
+                    facts.verify_problem =
+                        Some(match custom.payload.get("code").and_then(|v| v.as_str()) {
+                            Some("verify_script_missing") => "verify_script_missing",
+                            Some("verify_spawn") => "verify_spawn",
+                            Some("verify_config") => "verify_config",
+                            _ => "verify_missing",
+                        });
+                }
                 "verify-result" => {
                     facts.verify_called = true;
                     if crate::session::Session::counts_as_project_verify(&custom.payload) {
+                        facts.verify_problem = None;
                         facts.unverified_mutations = false;
                         facts.last_verify_passed =
                             custom.payload.get("passed").and_then(|v| v.as_bool());
@@ -297,8 +338,8 @@ pub fn analyze_turn_since(
     facts
 }
 
-/// Which guard tools are present in the active profile. Guards whose tool is
-/// absent are inert.
+/// Which guard tools are present in the active profile. An unavailable tool
+/// must not run, but it cannot waive a configured verification obligation.
 #[derive(Debug, Clone, Copy)]
 pub struct GateTools {
     pub todo: bool,
@@ -341,7 +382,7 @@ pub struct AutoChecks {
 }
 
 pub fn auto_checks(facts: &TurnFacts, progress: &RunProgress, tools: GateTools) -> AutoChecks {
-    let pending = verification_pending(facts, tools);
+    let pending = verification_pending(facts);
     // A correction after the last nudge still deserves a check. This final
     // check never grants an additional model turn or repeats an unchanged red.
     let limit = progress.limits.verify_attempts;
@@ -349,8 +390,11 @@ pub fn auto_checks(facts: &TurnFacts, progress: &RunProgress, tools: GateTools) 
         && progress.verify_attempts == limit
         && facts.unverified_mutations
         && facts.last_verify_passed.is_some();
-    let verify =
-        pending && !fresh_failure(facts) && (progress.verify_attempts < limit || last_correction);
+    let verify = tools.verify
+        && pending
+        && facts.verify_problem.is_none()
+        && !fresh_failure(facts)
+        && (progress.verify_attempts < limit || last_correction);
     let review =
         tools.review && facts.mutations > 0 && !facts.review_called && (!pending || verify);
     AutoChecks { verify, review }
@@ -360,10 +404,10 @@ fn fresh_failure(facts: &TurnFacts) -> bool {
     !facts.unverified_mutations && facts.last_verify_passed == Some(false)
 }
 
-fn verification_pending(facts: &TurnFacts, tools: GateTools) -> bool {
-    tools.verify
-        && facts.verify_configured
+pub(super) fn verification_pending(facts: &TurnFacts) -> bool {
+    facts.verify_configured
         && (facts.unverified_mutations
+            || facts.verify_problem.is_some()
             || fresh_failure(facts)
             || (facts.todo_final_done && facts.last_verify_passed != Some(true)))
 }
@@ -374,7 +418,30 @@ fn verification_pending(facts: &TurnFacts, tools: GateTools) -> bool {
 /// turn that reached settlement is finishing, and demanding a plan as the last
 /// action only produces a plan written after the work.
 pub fn settle(facts: &TurnFacts, progress: &mut RunProgress, tools: GateTools) -> SettleDecision {
-    if verification_pending(facts, tools) {
+    if verification_pending(facts) {
+        if !tools.verify {
+            return SettleDecision::Block {
+                code: "verify_unavailable",
+                message: "Not verified: the active tool profile does not expose verify. Resume with a permitted profile that includes verify to run the configured checks.".into(),
+            };
+        }
+        if let Some(code) = facts.verify_problem {
+            let message = match code {
+                "verify_script_missing" => {
+                    "Not verified: restore the missing script or correct its path relative to the project working directory, then retry verify."
+                }
+                "verify_missing" => {
+                    "Not verified: the configured check was not permitted. Retry verify with approval."
+                }
+                _ => {
+                    "Not verified: the configured check could not start. Check its command and retry verify."
+                }
+            };
+            return SettleDecision::Block {
+                code,
+                message: message.into(),
+            };
+        }
         if fresh_failure(facts) {
             return SettleDecision::Block {
                 code: "verify_failed",

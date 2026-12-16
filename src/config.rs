@@ -310,7 +310,9 @@ impl Config {
                 tool_mode: ToolMode::Repair,
                 strip_reasoning: Some(true),
                 parallel_tool_calls: Some(false),
-                tool_choice: Some("required".into()),
+                // Enforce at most one call, not at least one: a final
+                // text answer must be representable without another tool.
+                tool_choice: Some("auto".into()),
                 one_call: true,
                 short_tool_schemas: Some(ToolSchemas::Short),
                 ..ModelProfile::default()
@@ -2031,7 +2033,7 @@ mod tests {
         let (name, profile) = cfg.model_profile();
         assert_eq!(name, "strict");
         assert_eq!(profile.parallel_tool_calls, Some(false));
-        assert_eq!(profile.tool_choice.as_deref(), Some("required"));
+        assert_eq!(profile.tool_choice.as_deref(), Some("auto"));
         assert!(profile.one_call);
         assert!(profile.short_tool_schemas());
         // The setting takes a bool or "auto"; unset stays the full form.

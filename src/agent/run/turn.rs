@@ -751,10 +751,7 @@ impl<'a> TurnState<'a> {
         }
         // An explicit thread split must not bypass pending verification.
         let facts = self.turn_facts();
-        if self.gate_tools.verify
-            && self.verify_configured
-            && (facts.unverified_mutations || facts.last_verify_passed == Some(false))
-        {
+        if gates::verification_pending(&facts) {
             match self.settle().await {
                 Step::Done(outcome) if outcome.status == TurnStatus::Done => {}
                 other => return other,

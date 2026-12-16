@@ -1353,6 +1353,7 @@ async fn interrupted_receipts_still_run_the_project_check_on_resume() {
     let done = events.last().unwrap();
     assert_eq!(done["type"], "done");
     assert_eq!(done["status"], "Blocked");
+    assert_eq!(done["verification"], "failed");
     assert_eq!(events.iter().filter(|e| e["type"] == "done").count(), 1);
     let lines = session_lines(&env);
     assert_project_check(&lines, 1);
@@ -2068,4 +2069,178 @@ async fn a_headless_history_rewrite_runs_under_yolo() {
         .unwrap()
         .count();
     assert_eq!(bundles, 1);
+}
+
+#[tokio::test]
+async fn strict_allows_final_text_after_a_tool_but_honors_explicit_tool_choice() {
+    for choice in ["auto", "required"] {
+        let env = env();
+        std::fs::write(env.cwd.join("note.txt"), "blue").unwrap();
+        if choice == "required" {
+            std::fs::create_dir_all(&env.config_dir).unwrap();
+            std::fs::write(
+                env.config_dir.join("config.toml"),
+                "[model_profile.strict]\ntool_choice = \"required\"\n",
+            )
+            .unwrap();
+        }
+        let (base, fake) = spawn_fake(Fake {
+            replies: vec![
+                tool_call_frames("read", serde_json::json!({"path": "note.txt"})),
+                text_frames("blue"),
+            ],
+            ..Fake::default()
+        })
+        .await;
+        let output = run_tot(&env, &base, &["--profile", "strict", "-p", "Read the note"]).await;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"blue\n");
+        let bodies = fake.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies.iter() {
+            assert_eq!(body["tool_choice"], choice);
+            assert_eq!(body["parallel_tool_calls"], false);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_reports_effective_profile_and_never_claims_an_unrun_check() {
+    for (profile, configured, expected, status) in [
+        ("coding", true, "passed", "Done"),
+        ("strict", true, "unavailable", "Blocked"),
+        ("strict", false, "not_configured", "Done"),
+    ] {
+        let env = env();
+        std::fs::write(env.cwd.join("note.txt"), "red").unwrap();
+        if configured {
+            std::fs::create_dir_all(&env.config_dir).unwrap();
+            std::fs::write(env.config_dir.join("config.toml"),
+                "[[verify.steps]]\nname = \"check\"\ncommand = [\"sh\", \"-c\", \"echo checked > ran\"]\n").unwrap();
+        }
+        let (base, _) = spawn_script(vec![
+            tool_call_frames("read", serde_json::json!({"path": "note.txt"})),
+            tool_call_frames(
+                "edit",
+                serde_json::json!({"path": "note.txt", "old":"red","new":"blue"}),
+            )
+            .replace("call_1", "call_edit"),
+            text_frames("Changed."),
+        ])
+        .await;
+        let output = run_tot_persistent(
+            &env,
+            &base,
+            &[
+                "--profile",
+                profile,
+                "--skip-ask",
+                "--json",
+                "-p",
+                "Change the note",
+            ],
+        )
+        .await;
+        let events = json_events(&output);
+        let done = events.last().unwrap();
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["status"], status, "{profile}/{configured}: {done}");
+        assert_eq!(done["verification"], expected);
+        assert_eq!(output.status.success(), status == "Done");
+        assert_eq!(
+            std::fs::read_to_string(env.cwd.join("note.txt")).unwrap(),
+            "blue"
+        );
+        assert_eq!(env.cwd.join("ran").is_file(), expected == "passed");
+        if expected == "unavailable" {
+            assert_eq!(done["gate_errors"]["verify_unavailable"], 1);
+            assert!(!events.iter().any(|e| e["name"] == "verify"));
+            let (base, _) = spawn_script(vec![text_frames("Ready.")]).await;
+            let resumed = run_tot_persistent(
+                &env,
+                &base,
+                &[
+                    "--continue",
+                    "--profile",
+                    "coding",
+                    "--skip-ask",
+                    "--json",
+                    "-p",
+                    "Finish.",
+                ],
+            )
+            .await;
+            assert_eq!(
+                json_events(&resumed).last().unwrap()["verification"],
+                "passed"
+            );
+            assert!(env.cwd.join("ran").is_file());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn json_events(output: &std::process::Output) -> Vec<serde_json::Value> {
+    std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_distinguishes_unavailable_launchers_from_a_real_exit_two() {
+    for (cmd, expected, code) in [
+        (
+            r#"["sh", "checks/missing.sh"]"#,
+            "unavailable",
+            "verify_script_missing",
+        ),
+        (r#"["./missing-verifier"]"#, "unavailable", "verify_spawn"),
+        (r#"["sh", "checks/check.sh"]"#, "failed", "verify_failed"),
+    ] {
+        let env = env();
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::create_dir_all(env.cwd.join("checks")).unwrap();
+        std::fs::write(env.cwd.join("checks/check.sh"), "exit 2\n").unwrap();
+        std::fs::write(
+            env.config_dir.join("config.toml"),
+            format!("[[verify.steps]]\nname = \"validate\"\ncommand = {cmd}\n"),
+        )
+        .unwrap();
+        let (base, _) = spawn_script(vec![
+            tool_call_frames(
+                "write",
+                serde_json::json!({"path":"note.txt", "content":"blue"}),
+            ),
+            text_frames("Changed."),
+        ])
+        .await;
+        let output = run_tot(
+            &env,
+            &base,
+            &[
+                "--profile",
+                "coding",
+                "--skip-ask",
+                "--json",
+                "-p",
+                "Write a note",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        let events = json_events(&output);
+        let done = events.last().unwrap();
+        assert_eq!(done["status"], "Blocked");
+        assert_eq!(done["verification"], expected);
+        assert_eq!(done["gate_errors"][code], 1, "{code}: {done}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "error" && e["code"] == code)
+        );
+    }
 }
