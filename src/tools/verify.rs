@@ -432,6 +432,16 @@ async fn run_step(ctx: &ToolContext, step: &VerifyStep) -> StepOutcome {
         let Ok(resolved) = ctx.resolve(&step.command[0]) else {
             return StepOutcome::SpawnFailed("executable path is not permitted".into());
         };
+        // On Unix the session launcher can start before the target does.
+        // A known-missing executable must not look like a failing check.
+        #[cfg(unix)]
+        match resolved.try_exists() {
+            Ok(false) => {
+                return StepOutcome::SpawnFailed("the configured executable is missing".into());
+            }
+            Err(_) => return StepOutcome::SpawnFailed("cannot check the executable path".into()),
+            Ok(true) => {}
+        }
         program = resolved;
     }
     if let Some(script) = script_argument(&step.command) {

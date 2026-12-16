@@ -2234,13 +2234,14 @@ async fn verify_distinguishes_unavailable_launchers_from_a_real_exit_two() {
         assert_eq!(output.status.code(), Some(1));
         let events = json_events(&output);
         let done = events.last().unwrap();
-        assert_eq!(done["status"], "Blocked");
-        assert_eq!(done["verification"], expected);
-        assert_eq!(done["gate_errors"][code], 1, "{code}: {done}");
+        assert_eq!(done["status"], "Blocked", "command {cmd}: {done}");
+        assert_eq!(done["verification"], expected, "command {cmd}: {done}");
+        assert_eq!(done["gate_errors"][code], 1, "command {cmd}: {done}");
         assert!(
             events
                 .iter()
-                .any(|e| e["type"] == "error" && e["code"] == code)
+                .any(|e| e["type"] == "error" && e["code"] == code),
+            "command {cmd}: missing {code} error"
         );
     }
 }
