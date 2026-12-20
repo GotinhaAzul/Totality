@@ -1700,6 +1700,10 @@ async fn tree_search_and_labels_are_local_and_do_not_move_or_rewind() {
         .await
         .unwrap();
     let mut app = App::new(runtime, ui_options()).unwrap();
+    if std::env::var_os("TOTALITY_TREE_CAPTURE").is_some() {
+        // Tests draw without color; captures show the real default palette.
+        app.theme = Theme::bundled("default");
+    }
     app.input.set_text("keep my composer draft");
     let (first, reply, _) = seed_navigation_session(&app);
     let original_leaf = leaf(&app);

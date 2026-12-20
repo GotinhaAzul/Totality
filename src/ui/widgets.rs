@@ -725,7 +725,14 @@ impl ModalData {
                 use crate::ui::tree::TreeEditor;
                 match &view.editor {
                     Some(TreeEditor::Search { .. }) => {
-                        format!(" Search: {}▏ · Enter keep · Esc cancel ", view.query)
+                        let found = match view.rows.len() {
+                            1 => "1 match".to_string(),
+                            count => format!("{count} matches"),
+                        };
+                        format!(
+                            " Search: {}▏ · {found} · Enter keep · Esc cancel ",
+                            view.query
+                        )
                     }
                     Some(TreeEditor::Label { draft, .. }) => {
                         format!(" Label: {draft}▏ · Enter save (empty clears) · Esc cancel ")
@@ -1041,10 +1048,14 @@ pub fn tree_lines(view: &TreeView, width: usize, theme: &Theme) -> Vec<Line<'sta
         lines.push(line);
     }
     if lines.is_empty() {
-        lines.push(Line::styled(
-            "No matching steps · / search · Tab filter",
-            theme.style(Role::Muted),
-        ));
+        let empty = match (view.filter, view.query.trim().is_empty()) {
+            (crate::ui::tree::TreeFilter::Labeled, true) => {
+                "No labeled steps yet · Shift+L labels the selected step · Tab filter"
+            }
+            (_, false) => "No steps match the search · / edit search · Tab filter",
+            _ => "No steps here · Tab filter",
+        };
+        lines.push(Line::styled(empty, theme.style(Role::Muted)));
     }
     lines
 }
