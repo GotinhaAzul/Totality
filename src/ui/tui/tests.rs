@@ -2330,6 +2330,10 @@ fn decision_key() -> KeyEvent {
 }
 
 fn capture_decision(app: &mut App, name: &str) -> String {
+    if std::env::var_os("TOT_DECISION_CAPTURE_DIR").is_some() {
+        // Tests draw without color; captures show the real default palette.
+        app.theme = Theme::bundled("default");
+    }
     let mut screen = EmulatedScreen::new(104, 32);
     screen.frame(app, name);
     let rendered = screen.parser.screen();
