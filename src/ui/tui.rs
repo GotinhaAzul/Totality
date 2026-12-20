@@ -140,8 +140,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     SlashCommand::new(
         "permissions",
-        "choose what runs without asking, or approve after a provenance warning",
-        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)",
+        "choose what runs without asking",
+        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; rules: saved rules and session patterns; forget: drop a session pattern)",
     ),
     SlashCommand::new("tools", "show the active tools", ""),
     SlashCommand::new("mcp", "show MCP server status", ""),
@@ -182,20 +182,18 @@ pub const COMMANDS: &[SlashCommand] = &[
 ];
 
 /// Whether a slash command line may run while a turn is in flight. These
-/// read state or touch only the session's approval latch: `/permissions
-/// approve` covers the model's next sensitive action, so it is useful exactly
-/// while the model works. `/trust confirm` rebuilds the runtime and waits for the turn.
+/// read state or update session rules. `/trust confirm` waits for the turn.
 pub(crate) fn runs_during_turn(line: &str) -> bool {
     let body = line.trim().trim_start_matches('/');
     let (name, rest) = match body.find(char::is_whitespace) {
         Some(position) => (&body[..position], body[position..].trim()),
         None => (body, ""),
     };
-    match name {
+    match complete::canonical_command(name) {
         "help" | "quit" | "debug" | "copy" => true,
         // Recording a complaint only appends to a log; the turn keeps going.
         "bonk" => !matches!(rest, "distill" | "apply"),
-        "permissions" => matches!(rest, "approve" | "why" | "rules") || rest.starts_with("forget"),
+        "permissions" => matches!(rest, "why" | "rules") || rest.starts_with("forget"),
         "trust" => rest != "confirm",
         _ => false,
     }
@@ -1037,7 +1035,9 @@ impl App {
             self.accept_candidate(&completion, 0);
             return true;
         }
-        if let Some(prefix) = completion.common_extension() {
+        if !self.input.completion_selected
+            && let Some(prefix) = completion.common_extension()
+        {
             self.input.replace_before_cursor(completion.start, &prefix);
             self.input.open_popup();
             return true;
@@ -1288,6 +1288,7 @@ impl App {
             });
         let text_width = size.width.saturating_sub(render::PROMPT_WIDTH + 1) as usize;
         let footer = self.footer();
+        let permission_choices = self.permission_choices();
         let rects = render::split_with(
             Rect::new(0, 0, size.width, size.height),
             render::LayoutSpec {
@@ -1295,6 +1296,7 @@ impl App {
                 debug_lines: debug_lines.len(),
                 activity: activity.is_some(),
                 plan_rows: render::plan_rows(&plan),
+                permission_rows: permission_choices.len(),
                 footer: !footer.is_empty(),
             },
         );
@@ -1341,6 +1343,7 @@ impl App {
                     completions: completions.clone(),
                     completion_index,
                     completion_title,
+                    permission_choices: &permission_choices,
                     modal,
                     activity: activity.clone(),
                     plan: plan.clone(),
@@ -2013,7 +2016,7 @@ impl App {
                     self.transcript.turn_note("provenance", &warning, true);
                     self.set_notice(
                         if approval_required {
-                            format!("{origin}: injection warning; approve the next sensitive action with /permissions approve")
+                            format!("{origin}: injection warning; sensitive actions will ask before running")
                         } else {
                             format!("{origin}: injection warning")
                         },

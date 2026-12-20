@@ -761,8 +761,7 @@ impl<'a> Batch<'a> {
             run.result = denied;
         }
         self.gate_frontend(args, run).await;
-        // Provenance approval decided above: spend `/permissions approve` or
-        // ask the frontend only now that the call can run.
+        // Ask about provenance only once all other gates allow the call.
         if !run.result.is_error
             && let Some(required) = pending_provenance.take()
             && let Err(denied) = crate::agent::authorize::confirm_provenance(
@@ -771,6 +770,7 @@ impl<'a> Batch<'a> {
                 run.tool.as_deref().unwrap(),
                 args,
                 required,
+                self.env.cancel,
             )
             .await
         {

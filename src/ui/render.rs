@@ -1909,6 +1909,7 @@ pub struct LayoutRects {
     pub transcript: Rect,
     pub activity: Rect,
     pub plan: Rect,
+    pub permission: Rect,
     pub input: Rect,
     pub debug: Rect,
     /// Working directory, git, model, and context.
@@ -1925,6 +1926,7 @@ pub struct LayoutSpec {
     pub debug_lines: usize,
     pub activity: bool,
     pub plan_rows: usize,
+    pub permission_rows: usize,
     /// The footer has a notice, a question, or a mode to show.
     pub footer: bool,
 }
@@ -1962,6 +1964,7 @@ pub fn split_with(area: Rect, spec: LayoutSpec) -> LayoutRects {
         Constraint::Min(1),
         Constraint::Length(activity_height),
         Constraint::Length(plan_height),
+        Constraint::Length(spec.permission_rows.min(5) as u16),
         Constraint::Length(input_height),
         Constraint::Length(debug_height),
         Constraint::Length(1),
@@ -1977,10 +1980,11 @@ pub fn split_with(area: Rect, spec: LayoutSpec) -> LayoutRects {
         transcript: chunks[0],
         activity,
         plan: chunks[2],
-        input: chunks[3],
-        debug: chunks[4],
-        header: chunks[5],
-        footer: chunks[6],
+        permission: chunks[3],
+        input: chunks[4],
+        debug: chunks[5],
+        header: chunks[6],
+        footer: chunks[7],
     }
 }
 
@@ -2009,6 +2013,7 @@ pub struct Scene<'a> {
     pub completions: Vec<(String, String)>,
     pub completion_index: usize,
     pub completion_title: &'static str,
+    pub permission_choices: &'a [(String, bool)],
     pub modal: Option<&'a ModalData>,
     pub activity: Option<ActivityData>,
     pub plan: Vec<(String, PlanStatus)>,
@@ -2034,6 +2039,7 @@ impl<'a> Scene<'a> {
             completions: Vec::new(),
             completion_index: 0,
             completion_title: "",
+            permission_choices: &[],
             modal: None,
             activity: None,
             plan: Vec::new(),
@@ -2056,6 +2062,7 @@ impl Scene<'_> {
             debug_lines: self.debug_lines.len(),
             activity: self.activity.is_some(),
             plan_rows: plan_rows(&self.plan),
+            permission_rows: self.permission_choices.len(),
             footer: !self.footer.is_empty(),
         }
     }
@@ -2185,6 +2192,46 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
         );
     }
 
+    if rects.permission.height > 0 {
+        // Muted numbers, and the selection as a full-width bar, matching
+        // the pickers so the answer under the cursor is unmistakable.
+        let width = rects.permission.width as usize;
+        for (index, (label, selected)) in scene.permission_choices.iter().enumerate() {
+            let y = rects.permission.y + index as u16;
+            if y >= rects.permission.bottom() {
+                break;
+            }
+            let (number, text) = label
+                .split_once(". ")
+                .map(|(number, text)| (format!("{number}. "), text))
+                .unwrap_or_default();
+            let text = clip_end(text, width.saturating_sub(3 + number.len()));
+            let (line, style) = if *selected {
+                (
+                    Line::from(vec![
+                        Span::styled(" ▸ ", theme.bold(Role::Accent)),
+                        Span::styled(number, theme.bold(Role::Accent)),
+                        Span::styled(text, theme.bold(Role::Accent)),
+                    ]),
+                    ratatui::style::Style::default().bg(theme.color(Role::Selection)),
+                )
+            } else {
+                (
+                    Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(number, theme.style(Role::Muted)),
+                        Span::styled(text, theme.style(Role::Fg)),
+                    ]),
+                    ratatui::style::Style::default(),
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(line).style(style),
+                Rect::new(rects.permission.x, y, rects.permission.width, 1),
+            );
+        }
+    }
+
     if rects.input.height > 0 {
         render_input(frame, scene, rects.input, theme);
     }
@@ -2226,7 +2273,8 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
         );
     }
 
-    if !scene.completions.is_empty() && scene.modal.is_none() {
+    if !scene.completions.is_empty() && scene.modal.is_none() && scene.permission_choices.is_empty()
+    {
         let above = Rect {
             height: rects.input.y.saturating_sub(area.y),
             ..area

@@ -1733,10 +1733,10 @@ input characters. Missing input and unreadable files return prescriptive errors.
   prose containing "ignore" does not match.
 - A hit prepends a visible warning to the tool result, appends a
   `provenance-warning` custom entry, and records a pending approval in
-  `Core::provenance`. The next sensitive action — network, outside-workspace
-  path, external tool, or scope change — returns `provenance_approval` unless
-  the user approves with `/permissions approve` or a frontend approver allows it. Approval
-  covers exactly one action.
+  `Core::provenance`. The TUI requests approval for the exact sensitive
+  action before dispatch; ACP retains its frontend approval callback.
+  Session approvals match the tool and arguments and are invalidated by a
+  new warning. The pending warning survives reopening, but exceptions do not.
 - A tool result can never enable a tool, change the tool set, widen scope,
   change the endpoint, or change the permission mode. Hooks and provenance can
   only deny or add text; enforcement is at dispatch, not in the prompt.
@@ -1751,8 +1751,7 @@ pass. Lifecycle hooks and provenance checks add their inputs inside `decide`
 so the loop keeps one decision point: policy first (a deny skips the hooks),
 then `pre_tool` hooks (block or add context), then provenance. A deny from any
 source wins; hooks and provenance never turn an ask into an allow. A
-provenance approval that something could still grant (`/permissions approve` already
-given, or a frontend approver attached) is resolved by
+provenance approval that an attached frontend can grant is resolved by
 `authorize::confirm_provenance` after the gates, so a call that fails
 `READ_FIRST` or scope never spends the approval.
 

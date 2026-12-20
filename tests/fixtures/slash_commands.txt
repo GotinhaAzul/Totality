@@ -56,8 +56,8 @@
   summary: plan mode: investigate and propose, change nothing
   usage: /plan [approve|exit]   (no argument: enter plan mode, or show the plan)
 /permissions
-  summary: choose what runs without asking, or approve after a provenance warning
-  usage: /permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)
+  summary: choose what runs without asking
+  usage: /permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; rules: saved rules and session patterns; forget: drop a session pattern)
 /tools
   summary: show the active tools
   usage: /tools
@@ -131,7 +131,7 @@ runs during a turn:
   /bonk distill: false
   /bonk apply: false
   /bonk the agent lied: true
-  /permissions approve: true
+  /permissions approve: false
   /permissions why: true
   /permissions rules: true
   /permissions forget 2: true

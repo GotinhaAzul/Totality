@@ -17,8 +17,7 @@
 //! context: they never turn an `Ask` into an `Allow` or re-enable a tool.
 //! What still needs an answer (a policy `Ask`, a provenance approval) is
 //! resolved by [`confirm`] and [`confirm_provenance`] only after the harness
-//! gates pass, so the user is never asked about, and `/permissions approve` is never
-//! spent on, a call that would fail anyway.
+//! gates pass, so the user is never asked about a call that would fail anyway.
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -293,15 +292,21 @@ fn apply_bonk_rules(
 }
 
 /// Resolve a provenance requirement from [`decide`] once the harness gates
-/// passed: spend the user's `/permissions approve` or ask the frontend approver.
+/// passed: verify approval for this exact call.
 pub async fn confirm_provenance(
     core: &Core,
     call: &ToolCall,
     tool: &dyn Tool,
     args: &Value,
     required: Requirement,
+    cancel: &CancellationToken,
 ) -> Result<(), ToolResult> {
-    match provenance::resolve(core, call, args, required).await {
+    let decision = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ToolResult::err("cancelled", "cancelled while waiting for approval")),
+        decision = provenance::resolve(core, call, args, required) => decision,
+    };
+    match decision {
         Decision::Deny { code, message } => {
             log_decision(core, call, tool, args, false, "provenance");
             Err(ToolResult::err(&code, message))
