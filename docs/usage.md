@@ -171,6 +171,15 @@ one of your messages it goes back to just before it and puts the text in the
 prompt to edit and resend; on any other step the next message continues from
 it. `r` does the same and also restores the files (a rewind), `R` forces it.
 
+Inside `/tree`, press `/` and type to search message previews, entry IDs,
+and labels; Enter keeps the query, Esc restores the previous query, and
+Ctrl+U clears the field while editing. Tab and Shift+Tab cycle **All**,
+**Messages** (user and assistant), and **Labeled**. Press Shift+L on a step to
+add or edit its label, then Enter to save (an empty label clears it). Labels
+are local to the session, survive reopening a saved session, and never move the
+conversation or change files. Once out of either editor, Enter still only
+navigates, and `r` / `R` are the explicit file rewind actions.
+
 `/rewind` with no argument opens a picker of your messages on the branch,
 newest first, with how many files each would restore; type to filter.
 `/rewind [turns]` restores every file the harness wrote after the target to its

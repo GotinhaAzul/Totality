@@ -27,6 +27,29 @@ impl App {
     /// A paste: cleaned, and collapsed to a chip when large (except while a
     /// hunk is open for editing, where the text itself is what is edited).
     pub(super) fn handle_paste(&mut self, text: &str) {
+        use crate::ui::tree::{MAX_LABEL_CHARS, MAX_QUERY_CHARS, TreeEditor};
+        if let Some(ModalData::Tree(view)) = &mut self.overlay.modal {
+            let text = crate::sanitize::display(text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            match view.editor.as_mut() {
+                Some(TreeEditor::Search { .. }) => {
+                    let mut query = view.query.clone();
+                    query.extend(
+                        text.chars()
+                            .take(MAX_QUERY_CHARS.saturating_sub(query.chars().count())),
+                    );
+                    view.set_query(query);
+                }
+                Some(TreeEditor::Label { draft, .. }) => {
+                    draft.extend(
+                        text.chars()
+                            .take(MAX_LABEL_CHARS.saturating_sub(draft.chars().count())),
+                    );
+                }
+                None => {}
+            }
+            return;
+        }
         let text = crate::sanitize::paste(text);
         if self.overlay.hunk_edit.is_some() {
             self.input.insert_text(&text);
@@ -532,7 +555,53 @@ impl App {
 
     /// Tree: movement, then jumping to the highlighted row (or rewinding it).
     fn handle_tree_key(&mut self, view: &mut TreeView, key: &KeyEvent) -> ModalKey {
+        use crate::ui::tree::{MAX_LABEL_CHARS, MAX_QUERY_CHARS, TreeEditor};
+        if let Some(mut editor) = view.editor.take() {
+            match (&mut editor, key.code) {
+                (TreeEditor::Search { prior }, KeyCode::Esc) => view.set_query(prior.clone()),
+                (_, KeyCode::Esc | KeyCode::Enter) => {
+                    if key.code == KeyCode::Enter
+                        && let TreeEditor::Label { id, draft } = editor
+                    {
+                        match self.tree_label(&id, &draft) {
+                            Ok(label) => view.set_label(&id, label),
+                            Err(error) => {
+                                self.set_notice(format!("cannot save label: {error}"), Role::Error);
+                                view.editor = Some(TreeEditor::Label { id, draft });
+                            }
+                        }
+                    }
+                }
+                (TreeEditor::Search { .. }, code) => {
+                    let mut query = view.query.clone();
+                    if edit_tree_text(&mut query, code, key.modifiers, MAX_QUERY_CHARS) {
+                        view.set_query(query);
+                    }
+                    view.editor = Some(editor);
+                }
+                (TreeEditor::Label { draft, .. }, code) => {
+                    edit_tree_text(draft, code, key.modifiers, MAX_LABEL_CHARS);
+                    view.editor = Some(editor);
+                }
+            }
+            return None;
+        }
         match key.code {
+            KeyCode::Char('/') if key.modifiers.is_empty() => {
+                view.editor = Some(TreeEditor::Search {
+                    prior: view.query.clone(),
+                });
+            }
+            KeyCode::Char('L') => {
+                if let Some(row) = view.selected_row() {
+                    view.editor = Some(TreeEditor::Label {
+                        id: row.id.clone(),
+                        draft: row.label.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            KeyCode::Tab => view.cycle_filter(false),
+            KeyCode::BackTab => view.cycle_filter(true),
             KeyCode::Esc | KeyCode::Char('q') => return Some(ModalFlow::Close),
             KeyCode::Up | KeyCode::Char('k') => view.move_by(-1),
             KeyCode::Down | KeyCode::Char('j') => view.move_by(1),
@@ -717,5 +786,24 @@ impl App {
                 self.input.fill_history_entry(&text);
             }
         }
+    }
+}
+
+fn edit_tree_text(text: &mut String, code: KeyCode, modifiers: KeyModifiers, limit: usize) -> bool {
+    match code {
+        KeyCode::Backspace => text.pop().is_some(),
+        KeyCode::Char('u') if modifiers == KeyModifiers::CONTROL => {
+            text.clear();
+            true
+        }
+        KeyCode::Char(ch)
+            if !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                && !crate::sanitize::needs_cleaning(ch.encode_utf8(&mut [0; 4]))
+                && text.chars().count() < limit =>
+        {
+            text.push(ch);
+            true
+        }
+        _ => false,
     }
 }

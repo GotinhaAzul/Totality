@@ -721,9 +721,25 @@ impl HunkReviewModal {
 impl ModalData {
     pub fn title(&self) -> String {
         match self {
-            ModalData::Tree(_) => {
-                " Session tree · ↑↓ move · [ ] messages · Enter go here · r rewind files too · Esc close "
-                    .into()
+            ModalData::Tree(view) => {
+                use crate::ui::tree::TreeEditor;
+                match &view.editor {
+                    Some(TreeEditor::Search { .. }) => {
+                        format!(" Search: {}▏ · Enter keep · Esc cancel ", view.query)
+                    }
+                    Some(TreeEditor::Label { draft, .. }) => {
+                        format!(" Label: {draft}▏ · Enter save (empty clears) · Esc cancel ")
+                    }
+                    None if !view.query.is_empty() => format!(
+                        " Tree · {} · /{} · / search · Tab filter · L label ",
+                        view.filter.title(),
+                        view.query
+                    ),
+                    None => format!(
+                        " Tree · {} · / search · Tab filter · L label · Enter go · r rewind · Esc ",
+                        view.filter.title()
+                    ),
+                }
             }
             ModalData::Sessions(_) => " Sessions · Enter resume · Esc close ".into(),
             ModalData::Tools(_) => " Tools ".into(),
@@ -988,7 +1004,13 @@ pub fn tree_lines(view: &TreeView, width: usize, theme: &Theme) -> Vec<Line<'sta
         let here = if row.active { "  ← here" } else { "" };
         // `●` marks the active branch so the way back is easy to follow.
         let marker = if row.on_path { "● " } else { "  " };
-        let fixed = UnicodeWidthStr::width(row.prefix.as_str())
+        let label = row
+            .label
+            .as_ref()
+            .map(|label| format!("[{}] ", clip_end(label, width / 3)))
+            .unwrap_or_default();
+        let fixed = UnicodeWidthStr::width(label.as_str())
+            + UnicodeWidthStr::width(row.prefix.as_str())
             + 2
             + 3
             + UnicodeWidthStr::width(tail.as_str())
@@ -1002,6 +1024,7 @@ pub fn tree_lines(view: &TreeView, width: usize, theme: &Theme) -> Vec<Line<'sta
             Span::styled(row.prefix.clone(), theme.style(Role::Border)),
             Span::styled(marker, theme.style(Role::Accent)),
             Span::styled(format!("{}  ", row.role), role_style(row.role, theme)),
+            Span::styled(label, theme.bold(Role::Accent)),
             Span::styled(
                 clip_end(&row.preview, width.saturating_sub(fixed).max(10)),
                 preview_style,
@@ -1018,7 +1041,10 @@ pub fn tree_lines(view: &TreeView, width: usize, theme: &Theme) -> Vec<Line<'sta
         lines.push(line);
     }
     if lines.is_empty() {
-        lines.push(Line::styled("(empty session)", theme.style(Role::Muted)));
+        lines.push(Line::styled(
+            "No matching steps · / search · Tab filter",
+            theme.style(Role::Muted),
+        ));
     }
     lines
 }

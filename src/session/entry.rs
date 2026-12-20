@@ -24,6 +24,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// UI metadata only; it never moves the active conversation.
+    pub(crate) fn is_tree_label(&self) -> bool {
+        matches!(&self.kind, EntryKind::Custom(data) if data.kind == "tree-label")
+    }
+
     pub fn is_checkout(&self) -> bool {
         matches!(self.kind, EntryKind::Checkout(_))
     }
