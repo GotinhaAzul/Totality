@@ -61,7 +61,6 @@ impl App {
         // The agent is blocked on these: answer them before anything else.
         if let Some(pending) = &self.overlay.pending_ask {
             let request = &pending.request;
-            let keys = self.permission_keys();
             let subject = match request.tool.as_str() {
                 "bash" | "bg" => format!("$ {}", request.subject),
                 _ => request.subject.clone(),
@@ -69,7 +68,7 @@ impl App {
             return Some(Attention::new(
                 &approve_what(&request.tool),
                 subject,
-                &keys,
+                "↑↓ choose · Enter confirm · Esc deny",
                 true,
             ));
         }

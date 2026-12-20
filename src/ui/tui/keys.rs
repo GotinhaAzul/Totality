@@ -417,12 +417,13 @@ impl App {
         // completion: `/the dr` + Enter runs `/theme dracula`.
         if let Some(completion) = self.current_completion()
             && completion.kind != complete::Kind::Path
-            && !completion.token.is_empty()
             && self.input.cursor_at_end()
-            && !completion
-                .candidates
-                .iter()
-                .any(|candidate| candidate.value == completion.token)
+            && (self.input.completion_selected
+                || (!completion.token.is_empty()
+                    && !completion
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.value == completion.token)))
         {
             let index = self
                 .input

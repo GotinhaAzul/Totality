@@ -191,7 +191,7 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
         Some(position) => (&body[..position], body[position..].trim()),
         None => (body, ""),
     };
-    match name {
+    match complete::canonical_command(name) {
         "help" | "quit" | "debug" | "copy" => true,
         // Recording a complaint only appends to a log; the turn keeps going.
         "bonk" => !matches!(rest, "distill" | "apply"),
@@ -1037,7 +1037,9 @@ impl App {
             self.accept_candidate(&completion, 0);
             return true;
         }
-        if let Some(prefix) = completion.common_extension() {
+        if !self.input.completion_selected
+            && let Some(prefix) = completion.common_extension()
+        {
             self.input.replace_before_cursor(completion.start, &prefix);
             self.input.open_popup();
             return true;
@@ -1288,6 +1290,7 @@ impl App {
             });
         let text_width = size.width.saturating_sub(render::PROMPT_WIDTH + 1) as usize;
         let footer = self.footer();
+        let permission_choices = self.permission_choices();
         let rects = render::split_with(
             Rect::new(0, 0, size.width, size.height),
             render::LayoutSpec {
@@ -1295,6 +1298,7 @@ impl App {
                 debug_lines: debug_lines.len(),
                 activity: activity.is_some(),
                 plan_rows: render::plan_rows(&plan),
+                permission_rows: permission_choices.len(),
                 footer: !footer.is_empty(),
             },
         );
@@ -1341,6 +1345,7 @@ impl App {
                     completions: completions.clone(),
                     completion_index,
                     completion_title,
+                    permission_choices: &permission_choices,
                     modal,
                     activity: activity.clone(),
                     plan: plan.clone(),

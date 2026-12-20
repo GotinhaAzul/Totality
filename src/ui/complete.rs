@@ -142,6 +142,15 @@ pub struct Sources {
     pub home: Option<PathBuf>,
 }
 
+/// Keep the singular spelling usable when arguments have already been typed.
+pub fn canonical_command(name: &str) -> &str {
+    if name == "permission" {
+        "permissions"
+    } else {
+        name
+    }
+}
+
 /// Commands that take arguments, so accepting their name adds a space.
 pub fn takes_args(command: &str) -> bool {
     matches!(
@@ -216,7 +225,7 @@ pub fn complete(
         if token_start <= leading {
             return complete_command(token, token_start, commands);
         }
-        let command = words.first()?.trim_start_matches('/');
+        let command = canonical_command(words.first()?.trim_start_matches('/'));
         // Words fully typed after the command name.
         let complete_args: Vec<&str> = words[1..]
             .iter()

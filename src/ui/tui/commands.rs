@@ -26,7 +26,7 @@ impl App {
             return;
         }
 
-        match name {
+        match complete::canonical_command(name) {
             "help" => self.command_help(rest),
             "quit" => self.quit = true,
             "model" => self.command_model(rest).await,
@@ -75,7 +75,7 @@ impl App {
     }
 
     pub(super) fn command_help(&mut self, topic: &str) {
-        let topic = topic.trim().trim_start_matches('/');
+        let topic = complete::canonical_command(topic.trim().trim_start_matches('/'));
         if topic.is_empty() {
             self.transcript.push_note("help", help_text(), false);
             return;
@@ -109,10 +109,6 @@ impl App {
     }
 
     pub(super) fn unknown_command(&mut self, name: &str) {
-        if name == "approve" {
-            self.set_notice("/approve moved: use /permissions approve", Role::Warning);
-            return;
-        }
         let available: Vec<String> = COMMANDS
             .iter()
             .map(|command| format!("/{}", command.name))

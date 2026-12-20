@@ -469,6 +469,40 @@ fn match_session_by_prefix_suffix_and_ambiguity() {
 }
 
 #[tokio::test]
+async fn enter_submits_the_selected_permission_argument() {
+    let (_dir, mut app) = test_app().await;
+    let down = key(KeyCode::Down);
+    let enter = key(KeyCode::Enter);
+    for accept_with_tab in [false, true] {
+        app.input.set_text("/permission ");
+        for _ in 0..3 {
+            app.handle_key(down).await;
+        }
+        if accept_with_tab {
+            app.handle_key(key(KeyCode::Tab)).await;
+            assert_eq!(app.input.text(), "/permission skip-ask ");
+        }
+        app.handle_key(enter).await;
+        assert!(app.input.is_empty());
+        assert!(app.overlay.modal.is_none(), "do not open the mode picker");
+        assert_eq!(
+            app.overlay.pending_mode_confirm,
+            Some(crate::policy::PermissionMode::SkipAsk)
+        );
+        assert_eq!(
+            app.core().unwrap().permissions.mode(),
+            crate::policy::PermissionMode::Ask,
+            "submitting the command must not bypass mode confirmation"
+        );
+        app.handle_key(key(KeyCode::Esc)).await;
+    }
+
+    app.input.set_text("/permissions ");
+    app.handle_key(enter).await;
+    assert!(matches!(app.overlay.modal, Some(ModalData::Picker(_))));
+}
+
+#[tokio::test]
 async fn tab_completes_commands_arguments_and_paths() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("work");
@@ -1374,7 +1408,7 @@ async fn a_permission_prompt_shows_the_exact_command_and_answers_with_y_or_n() {
     let shown = screen.parser.screen().contents();
     assert!(shown.contains("$ git push origin feature/x"), "{shown}");
     assert!(shown.contains("push-asks"), "{shown}");
-    assert!(shown.contains("1 yes"), "{shown}");
+    assert!(shown.contains("1. Yes"), "{shown}");
     // Bare letters are always prompt text, even long after the question
     // appeared. No debounce can turn the start of a message into an answer.
     app.handle_key(key(KeyCode::Char('y'))).await;
@@ -1438,9 +1472,17 @@ async fn a_pending_question_takes_over_the_bottom_of_the_screen() {
     assert!(activity.attention);
     assert_eq!(activity.label, "Needs you: Approve command");
     assert_eq!(activity.detail, "$ cargo test --all");
+    assert_eq!(activity.meta, "↑↓ choose · Enter confirm · Esc deny");
     assert_eq!(
-        activity.meta,
-        "1 yes · 2 session: cargo test * · ▸3 no · ↑↓ enter"
+        app.permission_choices(),
+        vec![
+            ("1. Yes".to_string(), false),
+            ("2. No".to_string(), true),
+            (
+                "3. Yes, and allow cargo test * for this session".to_string(),
+                false
+            ),
+        ]
     );
     let footer = app.footer();
     assert!(footer.status_badge);
@@ -1453,6 +1495,16 @@ async fn a_pending_question_takes_over_the_bottom_of_the_screen() {
     let shown = screen.parser.screen().contents();
     assert!(shown.contains("Needs you: Approve command"), "{shown}");
     assert!(shown.contains("WAITING FOR YOU"), "{shown}");
+    let lines: Vec<&str> = shown.lines().collect();
+    let yes = lines
+        .iter()
+        .position(|line| line.contains("1. Yes"))
+        .unwrap();
+    assert!(lines[yes + 1].contains("▸ 2. No"), "{shown}");
+    assert!(
+        lines[yes + 2].contains("3. Yes, and allow cargo test *"),
+        "{shown}"
+    );
 
     // Answered: the bottom goes back to normal.
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT))
@@ -1527,11 +1579,11 @@ async fn a_suggested_rule_is_offered_and_a_saves_it_only_when_offered() {
         shown.contains("approved this exact command 2 times"),
         "{shown}"
     );
-    assert!(shown.contains("2 always"), "{shown}");
+    assert!(shown.contains("3. Yes, always (save the rule)"), "{shown}");
     let bar = app
         .activity()
         .expect("the question is on the activity line");
-    assert_eq!(bar.meta, "1 yes · 2 always · ▸3 no · ↑↓ enter");
+    assert_eq!(bar.meta, "↑↓ choose · Enter confirm · Esc deny");
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
         .await;
     assert_eq!(answer.await.unwrap(), crate::policy::AskAnswer::AllowAlways);
@@ -1812,11 +1864,11 @@ async fn permissions_approve_runs_while_the_model_is_working() {
             .unwrap_or_default()
     };
 
-    // Idle, the old spelling is gone and points to the new one.
+    // The retired standalone command does not redirect to another approval flow.
     app.input.set_text("/approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert!(
-        notice(&app).contains("/approve moved: use /permissions approve"),
+        notice(&app).contains("unknown command /approve"),
         "{}",
         notice(&app)
     );
@@ -2200,11 +2252,9 @@ async fn typing_during_a_question_drafts_and_can_deny_with_that_message() {
     assert!(app.overlay.pending_ask.is_some());
     assert_eq!(app.input.text(), "why not use the existing file");
     // With a draft, Enter's default is "no, and send my message".
-    assert!(
-        app.permission_keys().contains("▸4 no + send message")
-            || app.permission_keys().contains("▸3 no + send message"),
-        "{}",
-        app.permission_keys()
+    assert_eq!(
+        app.permission_choices().last(),
+        Some(&("3. No, and send my message as the reason".to_string(), true))
     );
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(
@@ -2237,10 +2287,9 @@ async fn arrows_pick_the_session_pattern_and_later_matching_calls_skip_the_quest
         session_rule: crate::policy::SessionRule::for_call(&facts("cargo test -p a")),
     };
     app.show_permission_request(permission::PendingAsk { request, reply });
-    // The default is the fail-closed "no" (choice 3); Up reaches the session
-    // pattern (choice 2).
-    app.handle_key(key(KeyCode::Up)).await;
-    assert!(app.permission_keys().contains("▸2 session: cargo test *"));
+    // The default is the fail-closed "no" (choice 2); Down reaches the session pattern.
+    app.handle_key(key(KeyCode::Down)).await;
+    assert!(app.permission_choices()[2].1);
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(
         answer.await.unwrap(),

@@ -2,13 +2,9 @@
 //!
 //! The turn task sends the request over the background channel and waits; the
 //! transcript shows the exact command or path (and a diff when one exists),
-//! and the footer lists the answers: this call, a pattern for the rest of the
-//! session, the saved rule when one is suggested, no, and "no, and tell the
-//! model" once the user has typed a draft. Arrows and Enter (or the number
-//! keys) pick. `y`/`n` still answer, but only as the first key on an empty
-//! prompt after the question has been up for a moment, so a sentence that
-//! was being typed when it appeared goes into the prompt instead of
-//! approving anything. Cancelling the turn or closing the TUI denies.
+//! and a vertical list shows the answers. Arrows and Enter select, or use
+//! Alt+Y / Alt+N. Bare letters and digits still edit the draft, so typing
+//! cannot approve anything. Cancelling the turn or closing the TUI denies.
 
 use super::*;
 
@@ -59,8 +55,7 @@ pub(super) struct AskUi {
     pub moved: bool,
 }
 
-/// The transcript text for a question: the exact subject, then the preview,
-/// then the answers.
+/// Preserve the exact subject and preview in the transcript.
 pub(super) fn ask_text(request: &AskRequest) -> String {
     let mut text = match request.tool.as_str() {
         "bash" | "bg" => format!("$ {}", request.subject),
@@ -80,19 +75,15 @@ pub(super) fn ask_text(request: &AskRequest) -> String {
             suggestion.toml()
         ));
     }
-    text.push_str("\n\nAllow this call?");
-    for (index, (_, label)) in choices_for(request, false).iter().enumerate() {
-        text.push_str(&format!("\n  {} {label}", index + 1));
-    }
-    text.push_str(
-        "\nUp/Down and Enter choose. Type a message first to deny and tell the model what to do instead.",
-    );
     text
 }
 
 /// The answers for `request`, with their long labels.
 fn choices_for(request: &AskRequest, draft: bool) -> Vec<(Choice, String)> {
-    let mut choices = vec![(Choice::Allow, "Yes, this exact call".to_string())];
+    let mut choices = vec![
+        (Choice::Allow, "Yes".to_string()),
+        (Choice::Deny, "No".to_string()),
+    ];
     if let Some(rule) = &request.session_rule {
         choices.push((
             Choice::AllowSession,
@@ -105,7 +96,6 @@ fn choices_for(request: &AskRequest, draft: bool) -> Vec<(Choice, String)> {
             "Yes, always (save the rule)".to_string(),
         ));
     }
-    choices.push((Choice::Deny, "No".to_string()));
     if draft {
         choices.push((
             Choice::DenyWithNote,
@@ -113,24 +103,6 @@ fn choices_for(request: &AskRequest, draft: bool) -> Vec<(Choice, String)> {
         ));
     }
     choices
-}
-
-/// The footer's short name for a choice.
-fn short_label(choice: Choice, request: &AskRequest) -> String {
-    match choice {
-        Choice::Allow => "yes".into(),
-        Choice::AllowSession => format!(
-            "session: {}",
-            request
-                .session_rule
-                .as_ref()
-                .map(|rule| rule.label())
-                .unwrap_or_default()
-        ),
-        Choice::AllowAlways => "always".into(),
-        Choice::Deny => "no".into(),
-        Choice::DenyWithNote => "no + send message".into(),
-    }
 }
 
 impl App {
@@ -188,27 +160,14 @@ impl App {
             .min(choices.len().saturating_sub(1))
     }
 
-    /// The footer and activity line's answer list, the selection marked.
-    pub(super) fn permission_keys(&self) -> String {
-        let Some(pending) = &self.overlay.pending_ask else {
-            return String::new();
-        };
+    /// Live choice rows and their selection; separate from the one-line key hint.
+    pub(super) fn permission_choices(&self) -> Vec<(String, bool)> {
         let selected = self.ask_selected();
-        let mut parts: Vec<String> = self
-            .ask_choices()
-            .iter()
+        self.ask_choices()
+            .into_iter()
             .enumerate()
-            .map(|(index, (choice, _))| {
-                let label = short_label(*choice, &pending.request);
-                if index == selected {
-                    format!("▸{} {label}", index + 1)
-                } else {
-                    format!("{} {label}", index + 1)
-                }
-            })
-            .collect();
-        parts.push("↑↓ enter".into());
-        parts.join(" · ")
+            .map(|(index, (_, label))| (format!("{}. {label}", index + 1), index == selected))
+            .collect()
     }
 
     /// Answer the pending question. Returns false when there is none.
@@ -342,14 +301,8 @@ impl App {
         true
     }
 
-    /// Footer status: an open question first, then a non-default mode.
+    /// Footer status for a non-default mode.
     pub(super) fn permission_status(&self) -> Option<(String, Role)> {
-        if self.overlay.pending_ask.is_some() {
-            return Some((
-                format!("permission: {}", self.permission_keys()),
-                Role::Warning,
-            ));
-        }
         if let Some(mode) = self.overlay.pending_mode_confirm {
             return Some((
                 format!("{}: press y to confirm · any key cancels", mode.label()),

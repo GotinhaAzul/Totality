@@ -26,6 +26,7 @@ pub struct InputState {
     history_index: Option<usize>,
     draft: String,
     pub completion_index: usize,
+    pub completion_selected: bool,
     /// Set by Tab to show on-demand (path) completions; cleared on edit.
     popup_open: bool,
     /// Per-project file prompts are appended to, so Up recalls them across
@@ -61,6 +62,7 @@ impl InputState {
             history_index: None,
             draft: String::new(),
             completion_index: 0,
+            completion_selected: false,
             popup_open: false,
             history_file: None,
             pastes: Vec::new(),
@@ -539,6 +541,7 @@ impl InputState {
         let len = len as isize;
         let next = (self.completion_index as isize + delta).rem_euclid(len);
         self.completion_index = next as usize;
+        self.completion_selected = true;
     }
 
     /// Open the on-demand completion popup (file paths) until the text
@@ -553,6 +556,7 @@ impl InputState {
 
     pub fn reset_completion(&mut self) {
         self.completion_index = 0;
+        self.completion_selected = false;
         self.popup_open = false;
     }
 
