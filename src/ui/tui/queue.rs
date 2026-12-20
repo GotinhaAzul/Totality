@@ -96,7 +96,9 @@ impl App {
     }
 
     pub(super) fn open_queue_after_removal(&mut self) {
-        if !self.queue_items().is_empty() {
+        if self.queue_items().is_empty() {
+            self.overlay.modal = None;
+        } else {
             self.open_queue();
         }
     }

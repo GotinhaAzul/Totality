@@ -2306,6 +2306,18 @@ fn save_queue_capture(app: &App, name: &str) {
     std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
 }
 
+#[tokio::test]
+async fn deleting_the_last_queued_message_closes_the_queue_picker() {
+    let (_dir, mut app) = test_app().await;
+    app.turn.turn_active = true;
+    app.core().unwrap().steer("only pending".into());
+    app.open_queue();
+    assert!(matches!(app.overlay.modal, Some(ModalData::Picker(_))));
+    app.handle_key(key(KeyCode::Delete)).await;
+    assert!(app.overlay.modal.is_none());
+    assert!(app.core().unwrap().queued_steering().is_empty());
+}
+
 async fn next_init(app: &mut App) {
     let mut rx = app.jobs.bg_rx.take().unwrap();
     loop {
