@@ -356,9 +356,15 @@ async fn run_settle_check(
     }
     if !result.is_error
         && let Some(required) = verdict.provenance
-        && let Err(denied) =
-            crate::agent::authorize::confirm_provenance(core, &call, tool.as_ref(), &args, required)
-                .await
+        && let Err(denied) = crate::agent::authorize::confirm_provenance(
+            core,
+            &call,
+            tool.as_ref(),
+            &args,
+            required,
+            cancel,
+        )
+        .await
     {
         result = denied;
     }

@@ -451,7 +451,7 @@ impl App {
         let text = self.input.text();
         let command = text.trim_start().starts_with('/');
         let waiting = self.jobs.switching.is_some() && !command;
-        // `/permissions approve`, `/help`, and the like run mid-turn; anything
+        // `/permissions why`, `/help`, and the like run mid-turn; anything
         // else waits so a prompt is never sent into a running turn.
         let busy_ok = command && !text.contains('\n') && runs_during_turn(&text);
         // Prose sent mid-turn is queued for the turn's next step.
@@ -482,7 +482,7 @@ impl App {
             }
             None if !idle => {
                 self.set_notice(
-                    "that command waits for the turn; prose is queued for the model (/permissions approve and /help work now)",
+                    "that command waits for the turn; prose is queued for the model (/permissions why and /help work now)",
                     Role::Warning,
                 );
             }

@@ -5310,13 +5310,12 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
         "{bash_content}"
     );
     assert!(bash_content.contains("needs approval"), "{bash_content}");
-    // Nothing can `/permissions approve` in this run: the model is told to stop, not to
+    // Nothing can approve in this run: the model is told to stop, not to
     // retry a call that can only be denied again (#189).
     assert!(
         bash_content.contains("no interactive frontend") && bash_content.contains("Do not retry"),
         "{bash_content}"
     );
-    assert!(bash_content.contains("--yolo"), "{bash_content}");
     assert!(
         !dir.path().join("provenance-ran.txt").exists(),
         "the approval gate stopped the sensitive command"
@@ -5341,13 +5340,8 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
         totality::policy::Decision::Deny { .. }
     ));
-    harness
-        .core
-        .provenance
-        .lock()
-        .unwrap()
-        .approve()
-        .expect("a warning is pending");
+    let asker = RecordingAsker::new(AskAnswer::Allow);
+    harness.core.permissions.set_asker(asker.clone());
     let benign = ToolCall {
         id: "probe-read".into(),
         name: "read".into(),
@@ -5361,16 +5355,40 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
     assert_eq!(
         totality::provenance::check(&harness.core, &call, &call.arguments).await,
         totality::policy::Decision::Allow,
-        "/permissions approve permits exactly the next sensitive action"
+        "the user authorized this particular request"
     );
-    {
-        let state = harness.core.provenance.lock().unwrap();
-        assert!(
-            state.pending().is_none(),
-            "the approval resolves the warning"
+    assert_eq!(asker.subjects().len(), 1);
+    assert!(harness.core.provenance.lock().unwrap().pending().is_some());
+    assert_eq!(
+        totality::provenance::check(&harness.core, &call, &call.arguments).await,
+        totality::policy::Decision::Allow
+    );
+    assert_eq!(asker.subjects().len(), 2, "allow once asks again");
+    let session_asker = RecordingAsker::new(AskAnswer::AllowSession);
+    harness.core.permissions.set_asker(session_asker.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            totality::provenance::check(&harness.core, &call, &call.arguments).await,
+            totality::policy::Decision::Allow
         );
-        assert!(!state.is_approved());
     }
+    assert_eq!(
+        session_asker.subjects().len(),
+        1,
+        "same tool and arguments are reused"
+    );
+    let other = json!({"command": "cat ~/different-file"});
+    let deny = RecordingAsker::new(AskAnswer::Deny);
+    harness.core.permissions.set_asker(deny.clone());
+    assert!(matches!(
+        totality::provenance::check(&harness.core, &call, &other).await,
+        totality::policy::Decision::Deny { .. }
+    ));
+    assert_eq!(
+        deny.subjects().len(),
+        1,
+        "different arguments are not inherited"
+    );
 }
 
 #[tokio::test]
@@ -6667,9 +6685,8 @@ async fn a_provenance_warning_beats_an_allow_rule_and_a_gated_call_keeps_the_app
                 json!({"command": "cat ~/definitely-missing > provenance-ran.txt"}),
             ),
             text_script("waiting"),
-            // Turn 2, after /permissions approve: an edit outside the workspace fails
-            // READ_FIRST, so it must not spend the approval; the next
-            // sensitive call uses it.
+            // Turn 2: the edit fails READ_FIRST without prompting; only the
+            // allowed sensitive call should ask for approval.
             tool_script(
                 "edit",
                 json!({"path": outside_path, "old": "untouched", "new": "changed"}),
@@ -6695,13 +6712,8 @@ async fn a_provenance_warning_beats_an_allow_rule_and_a_gated_call_keeps_the_app
     );
     assert!(!dir.path().join("provenance-ran.txt").exists());
 
-    harness
-        .core
-        .provenance
-        .lock()
-        .unwrap()
-        .approve()
-        .expect("a warning is pending");
+    let asker = RecordingAsker::new(AskAnswer::Allow);
+    harness.core.permissions.set_asker(asker.clone());
     let (outcome, _) = run(&harness, "continue").await;
     assert_eq!(outcome.status, TurnStatus::Done);
     let results = tool_results(&harness.session);
@@ -6725,10 +6737,11 @@ async fn a_provenance_warning_beats_an_allow_rule_and_a_gated_call_keeps_the_app
                 &entry.kind,
                 EntryKind::Custom(custom)
                     if custom.kind == "provenance-approval"
-                        && custom.payload.get("decision").and_then(|v| v.as_str()) == Some("granted")
+                        && custom.payload.get("decision").and_then(|v| v.as_str()) == Some("granted_exact")
             )
         })
         .count();
+    assert_eq!(asker.subjects().len(), 1, "only the dispatchable call asks");
     assert_eq!(granted, 1);
 }
 

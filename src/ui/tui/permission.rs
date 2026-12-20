@@ -13,6 +13,7 @@ use crate::policy::{AskAnswer, AskRequest, Asker, PermissionMode};
 /// A pending question and the channel its answer goes back on.
 pub(super) struct PendingAsk {
     pub request: AskRequest,
+    pub provenance: bool,
     pub reply: tokio::sync::oneshot::Sender<AskAnswer>,
 }
 
@@ -24,10 +25,24 @@ pub(super) struct TuiAsker {
 #[async_trait::async_trait]
 impl Asker for TuiAsker {
     async fn ask(&self, request: AskRequest) -> AskAnswer {
+        self.send_request(request, false).await
+    }
+
+    async fn ask_provenance(&self, request: AskRequest) -> AskAnswer {
+        self.send_request(request, true).await
+    }
+}
+
+impl TuiAsker {
+    async fn send_request(&self, request: AskRequest, provenance: bool) -> AskAnswer {
         let (reply, answer) = tokio::sync::oneshot::channel();
         if self
             .tx
-            .send(BgEvent::Permission(PendingAsk { request, reply }))
+            .send(BgEvent::Permission(PendingAsk {
+                request,
+                provenance,
+                reply,
+            }))
             .is_err()
         {
             return AskAnswer::Deny;
@@ -56,7 +71,15 @@ pub(super) struct AskUi {
 }
 
 /// Preserve the exact subject and preview in the transcript.
-pub(super) fn ask_text(request: &AskRequest) -> String {
+pub(super) fn ask_text(request: &AskRequest, provenance: bool) -> String {
+    if provenance {
+        return format!(
+            "{}\n\n{}: {}",
+            request.preview.as_deref().unwrap_or_default(),
+            request.tool,
+            request.subject
+        );
+    }
     let mut text = match request.tool.as_str() {
         "bash" | "bg" => format!("$ {}", request.subject),
         _ => format!("{}: {}", request.tool, request.subject),
@@ -116,13 +139,24 @@ impl App {
     }
 
     pub(super) fn show_permission_request(&mut self, pending: PendingAsk) {
+        if pending.reply.is_closed() {
+            return;
+        }
         // A newer question replaces an unanswered one; the old one is denied.
         if let Some(previous) = self.overlay.pending_ask.take() {
             let _ = previous.reply.send(AskAnswer::Deny);
         }
         self.transcript.push_note(
-            format!("permission · {}", pending.request.tool),
-            ask_text(&pending.request),
+            format!(
+                "{} · {}",
+                if pending.provenance {
+                    "untrusted instructions"
+                } else {
+                    "permission"
+                },
+                pending.request.tool
+            ),
+            ask_text(&pending.request, pending.provenance),
             false,
         );
         self.transcript.scroll_end();
@@ -135,7 +169,19 @@ impl App {
         self.overlay
             .pending_ask
             .as_ref()
-            .map(|pending| choices_for(&pending.request, !self.input.is_empty()))
+            .map(|pending| {
+                if pending.provenance {
+                    return vec![
+                        (Choice::Allow, "Yes, just this once".into()),
+                        (
+                            Choice::AllowSession,
+                            "Allow this exact action for this session".into(),
+                        ),
+                        (Choice::Deny, "No".into()),
+                    ];
+                }
+                choices_for(&pending.request, !self.input.is_empty())
+            })
             .unwrap_or_default()
     }
 
@@ -178,6 +224,9 @@ impl App {
         let verdict = match &answer {
             AskAnswer::Allow => "allowed".to_string(),
             AskAnswer::AllowAlways => "allowed and saved the rule".to_string(),
+            AskAnswer::AllowSession if pending.provenance => {
+                "allowed this exact action for this session".into()
+            }
             AskAnswer::AllowSession => format!(
                 "allowed {} for this session",
                 pending

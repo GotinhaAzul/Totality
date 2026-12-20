@@ -558,10 +558,6 @@ fn complete_argument(
             ),
             Candidate::new("why", "which layer allowed or denied the last calls"),
             Candidate::new(
-                "approve",
-                "allow the next sensitive action after a provenance warning",
-            ),
-            Candidate::new(
                 "rules",
                 "list saved rules and this session's allow patterns",
             ),
@@ -815,7 +811,6 @@ mod tests {
                 "skip-ask",
                 "yolo",
                 "why",
-                "approve",
                 "rules",
                 "forget"
             ]

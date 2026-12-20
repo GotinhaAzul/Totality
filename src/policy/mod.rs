@@ -424,6 +424,11 @@ impl AskAnswer {
 #[async_trait]
 pub trait Asker: Send + Sync {
     async fn ask(&self, request: AskRequest) -> AskAnswer;
+
+    /// An exact action gated by a warning about untrusted instructions.
+    async fn ask_provenance(&self, request: AskRequest) -> AskAnswer {
+        self.ask(request).await
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -582,10 +582,6 @@ impl App {
             self.open_picker(picker, "no permission levels");
             return;
         }
-        if argument == "approve" {
-            self.approve_provenance();
-            return;
-        }
         if argument == "rules" {
             let Some(core) = self.core().cloned() else {
                 return;
@@ -642,7 +638,7 @@ impl App {
         }
         let Some(mode) = PermissionMode::parse(argument) else {
             self.set_notice(
-                "permissions: normal, accept-edits, deny-all, skip-ask, yolo, why, approve, rules, or forget <n|all>",
+                "permissions: normal, accept-edits, deny-all, skip-ask, yolo, why, rules, or forget <n|all>",
                 Role::Error,
             );
             return;
@@ -1442,37 +1438,6 @@ impl App {
             selected: 0,
             scroll: 0,
         }));
-    }
-
-    /// Approve exactly the next sensitive action after a provenance warning.
-    /// `/permissions approve`: permit exactly the next sensitive action
-    /// after a provenance warning.
-    pub(super) fn approve_provenance(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let pending = {
-            let mut state = runtime
-                .core
-                .provenance
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            state.approve()
-        };
-        match pending {
-            Some(pending) => self.set_notice(
-                format!(
-                    "approved the next sensitive action; warning from {} ({})",
-                    pending.origin,
-                    pending.patterns.join(", ")
-                ),
-                Role::Success,
-            ),
-            None => self.set_notice(
-                "no provenance warning is pending; nothing to approve",
-                Role::Muted,
-            ),
-        }
     }
 
     pub(super) fn command_mcp(&mut self) {

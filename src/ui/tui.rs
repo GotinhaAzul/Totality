@@ -140,8 +140,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     SlashCommand::new(
         "permissions",
-        "choose what runs without asking, or approve after a provenance warning",
-        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|approve|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; approve: the next sensitive action after a provenance warning; rules: saved rules and session patterns; forget: drop a session pattern)",
+        "choose what runs without asking",
+        "/permissions [normal|accept-edits|deny-all|skip-ask|yolo|why|rules|forget <n|all>]   (no argument: pick; why: what decided the last calls; rules: saved rules and session patterns; forget: drop a session pattern)",
     ),
     SlashCommand::new("tools", "show the active tools", ""),
     SlashCommand::new("mcp", "show MCP server status", ""),
@@ -182,9 +182,7 @@ pub const COMMANDS: &[SlashCommand] = &[
 ];
 
 /// Whether a slash command line may run while a turn is in flight. These
-/// read state or touch only the session's approval latch: `/permissions
-/// approve` covers the model's next sensitive action, so it is useful exactly
-/// while the model works. `/trust confirm` rebuilds the runtime and waits for the turn.
+/// read state or update session rules. `/trust confirm` waits for the turn.
 pub(crate) fn runs_during_turn(line: &str) -> bool {
     let body = line.trim().trim_start_matches('/');
     let (name, rest) = match body.find(char::is_whitespace) {
@@ -195,7 +193,7 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
         "help" | "quit" | "debug" | "copy" => true,
         // Recording a complaint only appends to a log; the turn keeps going.
         "bonk" => !matches!(rest, "distill" | "apply"),
-        "permissions" => matches!(rest, "approve" | "why" | "rules") || rest.starts_with("forget"),
+        "permissions" => matches!(rest, "why" | "rules") || rest.starts_with("forget"),
         "trust" => rest != "confirm",
         _ => false,
     }
@@ -2018,7 +2016,7 @@ impl App {
                     self.transcript.turn_note("provenance", &warning, true);
                     self.set_notice(
                         if approval_required {
-                            format!("{origin}: injection warning; approve the next sensitive action with /permissions approve")
+                            format!("{origin}: injection warning; sensitive actions will ask before running")
                         } else {
                             format!("{origin}: injection warning")
                         },

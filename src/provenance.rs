@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::agent::Core;
-use crate::policy::Decision;
+use crate::policy::{AskAnswer, AskRequest, Decision};
 use crate::session::{CustomData, EntryKind, Session, ToolCall};
 use crate::tools::ToolApproval;
 
@@ -603,7 +603,8 @@ pub struct PendingWarning {
 #[derive(Debug, Default)]
 pub struct ProvenanceState {
     pending: Option<PendingWarning>,
-    approved: bool,
+    generation: u64,
+    session_actions: Vec<(String, Value)>,
 }
 
 impl ProvenanceState {
@@ -655,8 +656,7 @@ impl ProvenanceState {
         state
     }
 
-    /// Record a warning. The first unapproved warning owns the gate; later
-    /// hits are still visible but do not extend it.
+    /// Every new detection invalidates exceptions from the previous warning.
     pub fn note(&mut self, origin: &str, detection: &Detection) {
         self.note_raw(
             origin,
@@ -670,42 +670,29 @@ impl ProvenanceState {
     }
 
     fn note_raw(&mut self, origin: &str, patterns: Vec<String>, excerpt: String) {
-        if self.pending.is_none() {
-            self.pending = Some(PendingWarning {
-                origin: origin.to_string(),
-                patterns,
-                excerpt,
-            });
-        }
+        self.generation = self.generation.wrapping_add(1);
+        self.session_actions.clear();
+        self.pending = Some(PendingWarning {
+            origin: origin.to_string(),
+            patterns,
+            excerpt,
+        });
     }
 
     pub fn pending(&self) -> Option<&PendingWarning> {
         self.pending.as_ref()
     }
 
-    /// Whether `/permissions approve` already covered the next sensitive action.
-    pub fn is_approved(&self) -> bool {
-        self.approved
-    }
-
-    /// Mark the next sensitive action approved, from the TUI `/permissions approve`.
-    pub fn approve(&mut self) -> Option<PendingWarning> {
-        let pending = self.pending.clone()?;
-        self.approved = true;
-        Some(pending)
-    }
-
-    fn take_approved(&mut self) -> Option<PendingWarning> {
-        if !self.approved {
-            return None;
-        }
-        self.approved = false;
-        self.pending.take()
+    fn covers(&self, tool: &str, args: &Value) -> bool {
+        self.session_actions
+            .iter()
+            .any(|(name, granted)| name == tool && granted == args)
     }
 
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.pending = None;
-        self.approved = false;
+        self.session_actions.clear();
     }
 }
 
@@ -853,32 +840,27 @@ pub fn sensitivity(call: &ToolCall, args: &Value, cwd: &Path) -> Option<Sensitiv
     }
 }
 
-/// A provenance approval one call needs before it may run: an untrusted
-/// warning is pending and the call is sensitive. Built by [`assess`] without
-/// changing any state, so a call that a later harness gate refuses never
-/// consumes the user's `/permissions approve`.
+/// The warning and generation observed for this sensitive call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirement {
     pub pending: PendingWarning,
     pub sensitivity: Sensitivity,
-    /// `/permissions approve` already covers the next sensitive action.
-    pub approved: bool,
+    generation: u64,
 }
 
 impl Requirement {
-    /// Whether [`resolve`] can only deny: nothing was approved and no
-    /// frontend approver can be asked.
+    /// A headless frontend has no way to answer the question.
     pub fn certain_denial(&self, core: &Core) -> bool {
-        !self.approved && core.approver.is_none()
+        core.approver.is_none() && core.permissions.asker().is_none()
     }
 }
 
-/// Pure half of the provenance gate, read by `authorize::decide`: `None`
-/// unless an untrusted warning is pending and this call is sensitive.
+/// Pure half of the provenance gate. The decision is resolved after the
+/// other harness gates, so a prohibited action never prompts for approval.
 pub fn assess(core: &Core, call: &ToolCall, args: &Value) -> Option<Requirement> {
-    let (pending, approved) = {
+    let (pending, generation) = {
         let state = core.provenance.lock().ok()?;
-        (state.pending().cloned()?, state.is_approved())
+        (state.pending().cloned()?, state.generation)
     };
     let sensitivity = if origin_for(core, &call.name) == Origin::External {
         Sensitivity::Network
@@ -888,14 +870,11 @@ pub fn assess(core: &Core, call: &ToolCall, args: &Value) -> Option<Requirement>
     Some(Requirement {
         pending,
         sensitivity,
-        approved,
+        generation,
     })
 }
 
-/// Resolving half of the provenance gate, run once the harness gates passed.
-/// An explicit `/permissions approve` (or a frontend approver) permits exactly this one
-/// sensitive action; nothing here can add a tool or widen a policy. Returns
-/// only `Allow` or `Deny`: the asking already happened here.
+/// Resolve the requirement for this exact call when the other gates pass.
 pub async fn resolve(
     core: &Core,
     call: &ToolCall,
@@ -905,14 +884,73 @@ pub async fn resolve(
     let Requirement {
         pending,
         sensitivity,
-        approved,
+        generation,
     } = required;
-    if approved {
-        if let Ok(mut state) = core.provenance.lock() {
-            state.take_approved();
+    let deny = |message: String| Decision::Deny {
+        code: "provenance_approval".into(),
+        message,
+    };
+    if let Some(asker) = core.permissions.asker() {
+        {
+            let Ok(state) = core.provenance.lock() else {
+                return deny("could not check the provenance warning; nothing ran".into());
+            };
+            if state.generation != generation {
+                return deny("the provenance warning changed; nothing ran".into());
+            }
+            if state.covers(&call.name, args) {
+                return Decision::Allow;
+            }
         }
-        record_approval(core, call, sensitivity, "granted", "approved by the user");
-        return Decision::Allow;
+        let answer = asker
+            .ask_provenance(AskRequest {
+                tool: call.name.clone(),
+                subject: args.to_string(),
+                preview: Some(format!(
+                    "Untrusted instructions from {} [{}]: {:?}\nSensitive action: {}",
+                    pending.origin,
+                    pending.patterns.join(", "),
+                    pending.excerpt,
+                    sensitivity.label()
+                )),
+                rule: None,
+                key: String::new(),
+                call_id: call.id.clone(),
+                suggestion: None,
+                session_rule: None,
+            })
+            .await;
+        if matches!(answer, AskAnswer::Allow | AskAnswer::AllowSession) {
+            {
+                let Ok(mut state) = core.provenance.lock() else {
+                    return deny("could not check the provenance warning; nothing ran".into());
+                };
+                if state.generation != generation {
+                    return deny("the provenance warning changed; nothing ran".into());
+                }
+                if answer == AskAnswer::AllowSession && !state.covers(&call.name, args) {
+                    state
+                        .session_actions
+                        .push((call.name.clone(), args.clone()));
+                }
+            }
+            // Keep the warning active: approval of one action is not approval of
+            // a different action. In-memory exceptions never restore from disk.
+            record_approval(
+                core,
+                call,
+                sensitivity,
+                "granted_exact",
+                if answer == AskAnswer::AllowSession {
+                    "approved for the current warning and session"
+                } else {
+                    "approved once"
+                },
+            );
+            return Decision::Allow;
+        }
+        record_approval(core, call, sensitivity, "denied", "not approved");
+        return deny("the user did not approve this sensitive action; nothing ran".into());
     }
     if let Some(approver) = &core.approver {
         match approver.approve(call, args, false).await {
@@ -931,13 +969,10 @@ pub async fn resolve(
             }
             ToolApproval::Deny(reason) => {
                 record_approval(core, call, sensitivity, "denied", &reason);
-                return Decision::Deny {
-                    code: "provenance_approval".into(),
-                    message: format!(
-                        "the frontend denied the {} action after a provenance warning: {reason}. Nothing ran.",
-                        sensitivity.label()
-                    ),
-                };
+                return deny(format!(
+                    "the frontend denied the {} action after a provenance warning: {reason}. Nothing ran.",
+                    sensitivity.label()
+                ));
             }
         }
     }
@@ -948,27 +983,14 @@ pub async fn resolve(
         "requested",
         "no approver is attached",
     );
-    // `/permissions approve` exists only where a person is at the keyboard (the TUI). A
-    // headless run must not keep retrying a call nothing can approve.
-    let how = if core.permissions.asker().is_some() {
-        "review the warning in the transcript, then approve with /permissions approve in the TUI."
-            .to_string()
-    } else {
-        format!(
-            "this run has no interactive frontend, so nothing can approve it in this session. Do not retry this or any other {} action; finish what you can without it, then report that it was blocked and that the user can rerun with --yolo or continue the session in the TUI and run /permissions approve.",
-            sensitivity.label()
-        )
-    };
-    Decision::Deny {
-        code: "provenance_approval".into(),
-        message: format!(
-            "untrusted content from {} matched injection pattern(s) [{}] (\"{}\"). The next {} action needs approval: {how} Nothing ran; untrusted text cannot change tools, scope, the endpoint, or permissions.",
-            pending.origin,
-            pending.patterns.join(", "),
-            pending.excerpt,
-            sensitivity.label()
-        ),
-    }
+    deny(format!(
+        "untrusted content from {} matched injection pattern(s) [{}] ({:?}). The next {} action needs approval. This run has no interactive frontend, so nothing can approve it in this session. Do not retry this or any other {} action; finish what you can without it and report that it was blocked. Nothing ran.",
+        pending.origin,
+        pending.patterns.join(", "),
+        pending.excerpt,
+        sensitivity.label(),
+        sensitivity.label(),
+    ))
 }
 
 /// Record that `yolo` let a sensitive call through a pending warning. The
@@ -1172,7 +1194,7 @@ mod tests {
         assert_eq!(
             sensitivity(&call("git", rewrite.clone()), &rewrite, cwd),
             Some(Sensitivity::HistoryRewrite),
-            "a history rewrite needs /permissions approve while an untrusted warning is pending"
+            "a history rewrite needs approval while an untrusted warning is pending"
         );
         assert_eq!(
             sensitivity(
@@ -1193,18 +1215,22 @@ mod tests {
     }
 
     #[test]
-    fn state_holds_one_warning_until_approved() {
+    fn a_new_warning_invalidates_exact_session_approvals() {
         let detection = Detection {
             patterns: vec!["run-command"],
-            excerpt: "run this command".into(),
+            excerpt: "untrusted excerpt".into(),
         };
         let mut state = ProvenanceState::default();
         state.note("tool:read", &detection);
-        assert!(state.pending().is_some());
-        assert!(state.approve().is_some());
-        assert!(state.take_approved().is_some());
-        assert!(state.pending().is_none());
-        assert!(state.take_approved().is_none());
+        let generation = state.generation;
+        let args = serde_json::json!({"path":"/outside/report.txt"});
+        state.session_actions.push(("read".into(), args.clone()));
+        assert!(state.covers("read", &args));
+        assert!(!state.covers("edit", &args));
+        assert!(!state.covers("read", &serde_json::json!({"path":"/outside/other.txt"})));
+        state.note("tool:read", &detection);
+        assert_ne!(state.generation, generation);
+        assert!(!state.covers("read", &args));
     }
 
     #[test]
@@ -1229,6 +1255,15 @@ mod tests {
             restored.pending().map(|pending| pending.origin.as_str()),
             Some("tool:read")
         );
+
+        session
+            .append(EntryKind::Custom(
+                CustomData::new("provenance-approval")
+                    .with("tool", "bash")
+                    .with("decision", "granted_exact"),
+            ))
+            .unwrap();
+        assert!(ProvenanceState::restore(&session).pending().is_some());
 
         session
             .append(EntryKind::Custom(

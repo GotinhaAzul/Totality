@@ -170,10 +170,10 @@ dispatch:
 - A hit adds a visible `[provenance]` warning to the tool result, records a
   `provenance-warning` entry, and requires approval for the next sensitive
   action: network access, a path outside the workspace, or a scope change.
-- Review the warning, then run `/permissions approve` in the TUI to allow exactly the next
-  sensitive action. It works while the model is still working, so its retry
-  in the same turn goes through. Without approval the call returns `provenance_approval` and
-  does not run. A frontend permission callback (ACP) can also be the approver.
+- The TUI presents the exact sensitive action with the warning. Enter defaults
+  to **No**. Approve once or for this session, for the same tool and arguments
+  only. A new warning invalidates session approvals. Approvals are not
+  restored from disk. ACP retains its frontend permission callback.
 - Untrusted content can never enable a denied tool, add a tool, change the
   endpoint, widen `/sec` scope, or change the permission mode. Hooks and
   provenance can only deny or add visible text; the enforcement is in the
@@ -183,9 +183,8 @@ dispatch:
   warning. An approval is spent only by a call that passed every other gate.
 
 The detector is a speed bump, not a proof of safety. Encoded or paraphrased
-instructions may pass, and a warning only gates the next sensitive action.
-Headless runs have no `/permissions approve`, so a warned sensitive action stays blocked
-there. `--sandbox` remains the process boundary.
+instructions may pass, and the warning gates sensitive actions only.
+Headless runs cannot answer the prompt, so a warned sensitive action stays blocked there. `--sandbox` remains the process boundary.
 
 ## Findings
 
