@@ -2330,6 +2330,10 @@ fn help_lists_every_command_once() {
 async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
     use crate::ui::render::{Block, ToolStatus};
     let (_dir, mut app) = test_app().await;
+    if std::env::var_os("TOTALITY_TRANSCRIPT_CAPTURE").is_some() {
+        // Tests draw without color; captures show the real default palette.
+        app.theme = Theme::bundled("default");
+    }
     let mut blocks = vec![Block::user("Run the build and report the failure.")];
     blocks.extend((1..=14).map(|n| Block::assistant(format!("Build phase {n}"), None)));
     blocks.push(Block::tool(Some("call_0001".into()), "bash", "cargo test --workspace",

@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, BorderType, Borders, Clear, Paragraph};
 use ratatui_textarea::TextArea;
@@ -2143,6 +2143,8 @@ pub struct Scene<'a> {
     pub header: HeaderData,
     pub transcript: &'a Transcript,
     pub transcript_match: Option<usize>,
+    /// The lowercase search query, so only the matched text is marked.
+    pub transcript_query: String,
     pub input: &'a TextArea<'static>,
     pub debug_lines: Vec<String>,
     pub footer: FooterData,
@@ -2170,6 +2172,7 @@ impl<'a> Scene<'a> {
             header,
             transcript,
             transcript_match: None,
+            transcript_query: String::new(),
             input,
             debug_lines: Vec::new(),
             footer,
@@ -2309,9 +2312,12 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
             .and_then(|row| row.checked_sub(start))
             && let Some(line) = lines.get_mut(line)
         {
-            for span in &mut line.spans {
-                span.style = span.style.add_modifier(Modifier::REVERSED);
-            }
+            *line = highlight_match(
+                std::mem::take(line),
+                &scene.transcript_query,
+                Style::default().bg(theme.color(Role::Selection)),
+                theme.bold(Role::Accent).add_modifier(Modifier::REVERSED),
+            );
         }
         frame.render_widget(Paragraph::new(lines), rects.transcript);
         render_scroll_badge(frame, scene.transcript, rects.transcript, theme);
@@ -2580,6 +2586,71 @@ fn fit_description(description: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
+/// Mark the current search hit: a soft background on its line and the
+/// matched text itself in reverse accent, the way `less` and vim do. A match
+/// found only in folded output lands on the tool heading, which has no
+/// visible hit, so that whole line becomes the accent bar instead.
+fn highlight_match(line: Line<'static>, query: &str, row: Style, hit: Style) -> Line<'static> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let lower = text.to_lowercase();
+    // Lowercasing can change byte lengths; then offsets would not line up.
+    let hits: Vec<_> = if query.is_empty() || lower.len() != text.len() {
+        Vec::new()
+    } else {
+        lower
+            .match_indices(query)
+            .map(|(at, found)| at..at + found.len())
+            .collect()
+    };
+    if hits.is_empty() {
+        // One solid accent bar, rather than reversing each span's own color.
+        let mut line = line;
+        for span in &mut line.spans {
+            span.style = Style::default().patch(hit);
+        }
+        return line;
+    }
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for span in line.spans {
+        let content = span.content.as_ref();
+        let end = offset + content.len();
+        let mut cuts = vec![offset, end];
+        for range in &hits {
+            cuts.extend(
+                [range.start, range.end]
+                    .into_iter()
+                    .filter(|at| (offset..end).contains(at)),
+            );
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if from == to
+                || !content.is_char_boundary(from - offset)
+                || !content.is_char_boundary(to - offset)
+            {
+                continue;
+            }
+            let inside = hits
+                .iter()
+                .any(|range| range.start <= from && to <= range.end);
+            let style = span.style.patch(if inside { hit } else { row });
+            spans.push(Span::styled(
+                content[from - offset..to - offset].to_string(),
+                style,
+            ));
+        }
+        offset = end;
+    }
+    Line::from(spans).style(line.style.patch(row))
+}
+
 fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme) {
     if let ModalData::Settings(view) = modal {
         crate::ui::settings_view::render(frame, view, area, theme);
@@ -2625,6 +2696,30 @@ mod tests {
 
     fn joined(lines: &[Line<'static>]) -> String {
         crate::ui::lines_text(lines)
+    }
+
+    #[test]
+    fn search_highlight_marks_only_the_matched_text_across_spans() {
+        let row = Style::default().bg(ratatui::style::Color::Blue);
+        let hit = Style::default().add_modifier(Modifier::REVERSED);
+        let line = Line::from(vec![Span::raw("Bash "), Span::raw("cargo test --doc")]);
+        let marked = highlight_match(line, "bash cargo", row, hit);
+        let parts: Vec<_> = marked
+            .spans
+            .iter()
+            .map(|span| {
+                let reversed = span.style.add_modifier.contains(Modifier::REVERSED);
+                (span.content.as_ref(), reversed)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [("Bash ", true), ("cargo", true), (" test --doc", false)]
+        );
+        assert_eq!(marked.style.bg, Some(ratatui::style::Color::Blue));
+        // A heading matched only through folded output becomes one solid bar.
+        let heading = highlight_match(Line::raw("Bash cargo test"), "E0308", row, hit);
+        assert!(heading.spans.iter().all(|span| span.style == hit));
     }
 
     #[test]

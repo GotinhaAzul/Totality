@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 const MAX_QUERY_CHARS: usize = 200;
 
 pub(super) struct Search {
-    query: String,
+    pub(super) query: String,
     matches: Vec<(usize, bool)>,
     index: usize,
     origin: Viewport,

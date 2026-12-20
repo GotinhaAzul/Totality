@@ -1366,6 +1366,11 @@ impl App {
                         .transcript_search
                         .as_ref()
                         .and_then(transcript_search::Search::row),
+                    transcript_query: self
+                        .transcript_search
+                        .as_ref()
+                        .map(|search| search.query.to_lowercase())
+                        .unwrap_or_default(),
                     input,
                     debug_lines: debug_lines.clone(),
                     footer: footer.clone(),
