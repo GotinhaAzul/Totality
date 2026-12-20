@@ -7,7 +7,7 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-20
+## [0.6.5] - 2026-12-20
 
 ### Added
 
@@ -1010,8 +1010,8 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.7.0...HEAD
-[0.7.0]: https://github.com/GotinhaAzul/Totality/compare/v0.6.1...v0.7.0
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/GotinhaAzul/Totality/compare/v0.6.1...v0.6.5
 [0.6.1]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/GotinhaAzul/Totality/compare/v0.4.0...v0.5.0
