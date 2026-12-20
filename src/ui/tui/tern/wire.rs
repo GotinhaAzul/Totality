@@ -1,0 +1,343 @@
+//! Negotiation, bounded input, credit-based rendering and tty ownership.
+use super::*;
+use nix::poll::{PollFd, PollFlags, poll};
+use std::collections::HashSet;
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsFd;
+
+pub(super) const SF: &str = "totality";
+#[derive(Debug)]
+pub(super) struct Caps {
+    pub kinds: HashSet<String>,
+    pub features: HashSet<String>,
+    pub cols: u16,
+    pub reduce: bool,
+    pub limit: usize,
+    pub credits: u64,
+}
+fn strings(v: &Value) -> HashSet<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+fn reduce_motion(host: bool) -> bool {
+    host || std::env::var_os("TOTALITY_REDUCED_MOTION").is_some_and(|value| value == "1")
+}
+impl Caps {
+    fn from(v: &Value) -> Option<Self> {
+        if v["r"] != "hello" || v["v"] != 1 || v["term"] != "tern" {
+            return None;
+        }
+        let c = Self {
+            kinds: strings(&v["kinds"]),
+            features: strings(&v["features"]),
+            cols: v["cols"].as_u64().unwrap_or(80).clamp(20, 240) as u16,
+            reduce: reduce_motion(v["reduceMotion"].as_bool().unwrap_or(false)),
+            limit: v["apc"].as_u64().unwrap_or(65536).min(65536) as usize,
+            credits: v["credits"].as_u64().unwrap_or(2).min(8),
+        };
+        (c.valid() && c.limit >= 512 && c.credits > 0).then_some(c)
+    }
+    pub fn valid(&self) -> bool {
+        self.features.contains("dock")
+            && ["col", "text", "editor", "button"]
+                .iter()
+                .all(|k| self.kinds.contains(*k))
+    }
+    pub fn update(&mut self, e: &Value) {
+        match e["ev"].as_str() {
+            Some("resize") => {
+                if let Some(n) = e["cols"].as_u64() {
+                    self.cols = n.clamp(20, 240) as u16
+                }
+            }
+            Some("motion") => {
+                if let Some(v) = e["reduce"].as_bool().or(e["reduceMotion"].as_bool()) {
+                    self.reduce = reduce_motion(v)
+                }
+            }
+            Some("features") => {
+                if e["features"].is_array() {
+                    self.features = strings(&e["features"])
+                }
+                if e["kinds"].is_array() {
+                    self.kinds = strings(&e["kinds"])
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn read(dec: &mut input::Decoder, wait: u16) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut fd = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    match poll(&mut fd[..], wait) {
+        Ok(0) | Err(nix::errno::Errno::EINTR) => {
+            dec.idle();
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+        _ => {}
+    }
+    let mut b = [0; 16384];
+    let n = stdin.lock().read(&mut b)?;
+    if n == 0 {
+        bail!("terminal input closed")
+    }
+    dec.feed(&b[..n])
+}
+fn write_frame(verb: &str, value: &Value, limit: usize, tag: u64) -> Result<()> {
+    let body = serde_json::to_string(value)?;
+    let mut out = std::io::stdout().lock();
+    let mut offset = 0;
+    while offset < body.len() {
+        let mut end = (offset + limit).min(body.len());
+        while !body.is_char_boundary(end) {
+            end -= 1
+        }
+        write!(out, "\x1b_tsp;{verb}")?;
+        if body.len() > limit {
+            write!(out, ";c={tag}")?;
+            if end < body.len() {
+                write!(out, ";m=1")?
+            }
+        }
+        write!(out, ";{}\x1b\\", &body[offset..end])?;
+        offset = end;
+    }
+    out.flush()?;
+    Ok(())
+}
+pub(in crate::ui::tui) struct Wire {
+    pub(super) caps: Caps,
+    pub(super) parser: input::Decoder,
+    seq: u64,
+    ack: u64,
+    tag: u64,
+    doc: Vec<Value>,
+    focus: Option<String>,
+    raw: bool,
+    open: bool,
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = write_frame("x", &json!({"id":SF,"keep":false}), 65536, 0);
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\x1b[<u\x1b[?2004l");
+            let _ = out.flush();
+        }
+        if self.raw {
+            let _ = disable_raw_mode();
+        }
+    }
+}
+struct Raw(bool);
+impl Drop for Raw {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = disable_raw_mode();
+        }
+    }
+}
+pub(in crate::ui::tui) fn connect() -> Result<(Option<Wire>, Vec<Event>)> {
+    let env = |k| std::env::var(k).unwrap_or_default();
+    let mode = env("TOTALITY_UI");
+    let hint = env("TERM_PROGRAM").to_lowercase();
+    if mode == "classic"
+        || env("TERN_TSP") == "0"
+        || !env("TMUX").is_empty()
+        || !env("STY").is_empty()
+        || !env("ZELLIJ").is_empty()
+        || !(mode == "tern" || env("TERN_TSP") == "1" || matches!(&*hint, "tern" | "stencil"))
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return Ok((None, vec![]));
+    }
+    let mut raw = Raw(!crossterm::terminal::is_raw_mode_enabled()?);
+    enable_raw_mode()?;
+    let mut dec = input::Decoder::default();
+    write_frame(
+        "q",
+        &json!({"q":"hello","v":[1],"app":"Totality","ver":env!("CARGO_PKG_VERSION"),"features":["edit","undo","send"]}),
+        65536,
+        0,
+    )?;
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(b"\x1b[c")?;
+        out.flush()?;
+    }
+    let mut before = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < deadline {
+        read(&mut dec, 20)?;
+        while let Some(event) = dec.ready.pop_front() {
+            match event {
+                input::Input::Hello(v) => {
+                    if let Some(caps) = Caps::from(&v) {
+                        for key in before.drain(..).rev() {
+                            dec.ready.push_front(input::Input::Key(key))
+                        }
+                        let mut wire = Wire {
+                            caps,
+                            parser: dec,
+                            seq: 0,
+                            ack: 0,
+                            tag: 0,
+                            doc: vec![],
+                            focus: None,
+                            raw: raw.0,
+                            open: true,
+                        };
+                        raw.0 = false;
+                        let mut open = json!({"id":SF,"mode":"inline","title":"Totality","role":"totality","chat":true,"listen":true});
+                        if wire.caps.features.contains("font") {
+                            open["font"] = json!("sans")
+                        }
+                        wire.send("o", &open)?;
+                        {
+                            let mut out = std::io::stdout().lock();
+                            out.write_all(b"\x1b[?2004h\x1b[>1u")?;
+                            out.flush()?;
+                        }
+                        if wire.caps.features.contains("styles") {
+                            wire.send(
+                                "s",
+                                &json!({"sf":SF,"name":"totality","css":include_str!("theme.css")}),
+                            )?;
+                        }
+                        return Ok((Some(wire), vec![]));
+                    }
+                }
+                input::Input::Da1 => {
+                    before.extend(dec.ready.into_iter().filter_map(|e| {
+                        if let input::Input::Key(k) = e {
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    }));
+                    return Ok((None, before));
+                }
+                input::Input::Key(k) => before.push(k),
+                _ => {}
+            }
+        }
+    }
+    Ok((None, before))
+}
+impl Wire {
+    fn send(&mut self, k: &str, v: &Value) -> Result<()> {
+        self.tag += 1;
+        write_frame(k, v, self.caps.limit, self.tag)
+    }
+    pub fn poll(&mut self) -> Result<()> {
+        read(&mut self.parser, 0)
+    }
+    pub fn acknowledge(&mut self, e: &Value) {
+        if e["sf"] == SF
+            && let Some(s) = e["s"].as_u64()
+            && s <= self.seq
+        {
+            self.ack = self.ack.max(s)
+        }
+    }
+    pub(super) fn sequence(&self) -> u64 {
+        self.seq
+    }
+    pub(super) fn visible(&self, frame: u64) -> bool {
+        self.ack >= frame
+    }
+    pub fn available(&self) -> bool {
+        self.seq - self.ack < self.caps.credits
+    }
+    pub fn render(&mut self, new: Vec<Value>, focus: Option<String>) -> Result<()> {
+        if !self.available() {
+            return Ok(());
+        }
+        let mut ops = vec![];
+        reconcile(SF, &self.doc, &new, &mut ops);
+        if self.focus != focus || ops.iter().any(|v| v[0] == "add" && v[1] == "dock") {
+            ops.push(json!(["focus", focus]));
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.seq += 1;
+        self.send("f", &json!({"sf":SF,"s":self.seq,"ops":ops}))?;
+        self.doc = new;
+        self.focus = focus;
+        Ok(())
+    }
+}
+fn children(v: &Value) -> &[Value] {
+    v["c"].as_array().map_or(&[], Vec::as_slice)
+}
+fn id(v: &Value) -> &str {
+    v["id"].as_str().expect("static UI node id")
+}
+fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
+    use std::collections::HashMap;
+    let old_map: HashMap<_, _> = old.iter().map(|v| (id(v), v)).collect();
+    let new_map: HashMap<_, _> = new.iter().map(|v| (id(v), v)).collect();
+    for o in old {
+        if new_map.get(id(o)).is_none_or(|n| n["k"] != o["k"]) {
+            ops.push(json!(["del", id(o)]));
+        }
+    }
+    let mut next: Option<&str> = None;
+    let mut order: Vec<_> = old
+        .iter()
+        .filter(|o| new_map.get(id(o)).is_some_and(|n| n["k"] == o["k"]))
+        .map(id)
+        .collect();
+    for n in new.iter().rev() {
+        let i = id(n);
+        if let Some(o) = old_map.get(i).filter(|v| v["k"] == n["k"]) {
+            if o["p"] != n["p"] {
+                let mut p = n["p"].as_object().cloned().unwrap_or_default();
+                let oldp = o["p"].as_object();
+                p.retain(|k, v| oldp.and_then(|m| m.get(k)) != Some(v));
+                for k in oldp.into_iter().flatten().map(|(k, _)| k) {
+                    if n["p"].get(k).is_none() {
+                        p.insert(k.clone(), Value::Null);
+                    }
+                }
+                if let Some(s) = p.get("text").and_then(Value::as_str)
+                    && let Some(prev) = o["p"]["text"].as_str()
+                    && let Some(rest) = s.strip_prefix(prev)
+                    && !rest.is_empty()
+                    && n["k"] == "text"
+                {
+                    ops.push(json!(["text", i, "append", rest]));
+                    p.remove("text");
+                }
+                if !p.is_empty() {
+                    ops.push(json!(["set", i, p]));
+                }
+            }
+            let at = order.iter().position(|k| *k == i).unwrap();
+            if order.get(at + 1).copied() != next {
+                ops.push(json!(["move", i, parent, next]));
+                order.remove(at);
+                let at = next
+                    .and_then(|v| order.iter().position(|k| *k == v))
+                    .unwrap_or(order.len());
+                order.insert(at, i);
+            }
+            reconcile(i, children(o), children(n), ops);
+        } else {
+            ops.push(json!(["add", i, parent, next, n]));
+            let at = next
+                .and_then(|v| order.iter().position(|k| *k == v))
+                .unwrap_or(order.len());
+            order.insert(at, i);
+        }
+        next = Some(i);
+    }
+}

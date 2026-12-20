@@ -10,8 +10,6 @@ use super::*;
 /// shows as tearing over SSH).
 pub(super) const OUTPUT_BUFFER: usize = 256 * 1024;
 
-pub(super) type Tty = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
-
 pub(super) static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Set while another program owns the terminal; the input thread stops

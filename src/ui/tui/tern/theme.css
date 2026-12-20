@@ -1,0 +1,74 @@
+/* Surface-owned selectors only: a program sheet cannot address the region element.
+   The transcript remains under the host's Reader / Spine / Console setting. */
+.sf[data-role="tot.welcome"], .sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"] {
+  box-sizing: border-box;
+  width: min(100%, 800px);
+  min-width: 0;
+  margin-left: auto;
+  margin-right: auto;
+}
+.sf[data-role="tot.welcome"] {
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+  padding: 12px 8px 14px;
+  text-align: center;
+}
+/* Tern's empty-chat skin seats the dock over a welcome card. Keep the
+   semantic card, but not the decorative panel forced by reader skins. */
+.sf-card[data-role="tot.welcome"][data-chat-part="welcome"],
+.sf-card[data-role="tot.welcome"][data-chat-part="welcome"] > .sf-card-body {
+  background: transparent !important;
+  box-shadow: none !important;
+  border: 0 !important;
+  outline: none !important;
+}
+.sf-card[data-role="tot.welcome"][data-chat-part="welcome"] > .sf-card-body {
+  align-items: center; gap: 6px; padding: 0 !important;
+}
+.sf[data-role="tot.title-row"] { justify-content: center; align-items: center; gap: 10px; }
+.sf[data-role="tot.wordmark"] { color: var(--t1); font-size: 32px; font-weight: 700; line-height: 1.1; letter-spacing: -0.04em; }
+.sf[data-role="tot.orbit"], .sf[data-role="tot.orbit-still"] {
+  box-sizing: border-box; width: 29px; height: 29px; flex-shrink: 0; border-radius: 50%;
+  font-size: 0; line-height: 0;
+  background-color: light-dark(#27233d, #19182c);
+  border: 1px solid light-dark(#6a518e, #ac95d7);
+  box-shadow: inset -5px -1px 0 light-dark(#b37821, #e5b56a);
+}
+.sf[data-role="tot.orbit"] { animation: tot-eclipse-in 220ms ease-out 1; }
+@keyframes tot-eclipse-in {
+  from { opacity: 0.45; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0px); }
+}
+.sf[data-role="tot.eyebrow"] { color: var(--t2); font-size: 10px; line-height: 1.35; font-weight: 650; letter-spacing: 0.09em; }
+.sf[data-role="tot.subtitle"], .sf[data-role="tot.keys"], .sf[data-role="tot.scope"] { color: var(--t2); line-height: 1.4; }
+.sf[data-role="tot.lane"] { gap: 8px; padding: 0 8px 4px; }
+.sf[data-role="tot.composer"] { box-sizing: border-box; width: 100%; min-width: 0; padding: 10px 14px; gap: 10px; border-radius: 16px; border: 1px solid var(--l3); background-color: var(--sf-card-bg, var(--page)); }
+.sf[data-role="tot.editor"] { min-height: 44px; }
+.sf[data-role="tot.controls"] { flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 32px; max-width: 100%; }
+/* Tern adds a folder chip with the full path as its tooltip. Keep just the
+   leaf visible rather than printing a second copy or leaking long paths. */
+.sf[data-role="tot.controls"] .sf-place-dir, .sf[data-role="tot.controls"] .sf-place-sep { display: none; }
+.sf[data-role="tot.controls"] .sf-place-leaf { max-width: 18ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sf[data-role="tot.list"], .sf[data-role="tot.review"] {
+  box-sizing: border-box; min-width: 0; width: 100%; gap: 8px; padding: 12px 14px;
+  border: 1px solid var(--l3); border-radius: 13px; background-color: var(--sf-card-bg, var(--page));
+}
+.sf[data-role="tot.review"] { border-left: 3px solid var(--sf-c-warning); }
+.sf[data-role="tot.review-title"] { color: var(--t1); font-weight: 650; font-size: 19px; line-height: 1.2; }
+.sf[data-role="tot.subject"] { color: var(--t1); overflow-wrap: anywhere; line-height: 1.35; }
+.sf[data-role="tot.scope"] { font-size: 12px; overflow-wrap: anywhere; }
+.sf[data-role="tot.choices"] { gap: 4px; align-items: stretch; }
+.sf[data-role="tot.choice"] { align-self: stretch; justify-content: flex-start; min-height: 34px; text-align: left; padding: 5px 10px; }
+.sf[data-role="tot.choice"][data-mark="pick"] { border: 1px solid var(--sf-c-accent); font-weight: 650; }
+.sf[data-role="tot.keys"] { font-size: 12px; }
+.sf[data-role="tot.user"] { padding-left: 10px; border-left: 2px solid var(--sf-c-muted); }
+.sf[data-role="tot.assistant"] { padding-bottom: 4px; }
+@media (max-width: 600px) {
+  .sf[data-role="tot.lane"] { padding: 0 2px 2px; }
+  .sf[data-role="tot.welcome"] { margin-top: 4px; padding: 8px 4px; }
+  .sf[data-role="tot.composer"], .sf[data-role="tot.review"], .sf[data-role="tot.list"] { padding: 10px; }
+  .sf[data-role="tot.choice"], .sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 44px; }
+  .sf[data-role="tot.controls"] { gap: 4px; }
+}

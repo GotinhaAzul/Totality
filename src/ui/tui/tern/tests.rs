@@ -1,0 +1,305 @@
+use super::*;
+use crate::policy::{AskAnswer, AskRequest};
+fn pending(
+    subject: &str,
+    provenance: bool,
+) -> (
+    permission::PendingAsk,
+    tokio::sync::oneshot::Receiver<AskAnswer>,
+) {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    (
+        permission::PendingAsk {
+            provenance,
+            reply,
+            request: AskRequest {
+                tool: "write".into(),
+                subject: subject.into(),
+                preview: Some("plain preview".into()),
+                rule: None,
+                key: subject.into(),
+                call_id: subject.into(),
+                suggestion: None,
+                session_rule: None,
+            },
+        },
+        rx,
+    )
+}
+fn caps() -> wire::Caps {
+    wire::Caps {
+        kinds: [
+            "text", "button", "col", "editor", "row", "card", "spinner", "tool",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        features: ["dock"].into_iter().map(str::to_owned).collect(),
+        cols: 80,
+        credits: 2,
+        limit: 65536,
+        reduce: false,
+    }
+}
+#[test]
+fn fragmented_apc_and_clipboard_are_not_keys_and_pastes_are_not_events() {
+    let apc = b"\x1b_tsp;e;{\"sf\":\"totality\",\"ev\":\"action\",\"id\":\"button\"}\x1b\\";
+    let bytes = [
+        b"\x1b]52;c;SGk=\x07".as_slice(),
+        apc,
+        b"\x1b[200~",
+        apc,
+        b"\r\x1b[201~",
+        b"\x1b[?62;c",
+        b"a",
+        b"\x1b[97;1:3u",
+    ]
+    .concat();
+    for chunk in 1..=bytes.len() {
+        let mut d = input::Decoder::default();
+        for part in bytes.chunks(chunk) {
+            d.feed(part).unwrap()
+        }
+        assert!(matches!(d.ready.pop_front(),Some(Input::Host(e)) if e["id"]=="button"));
+        assert!(matches!(
+            d.ready.pop_front(),
+            Some(Input::Key(Event::Paste(_)))
+        ));
+        assert!(matches!(d.ready.pop_front(), Some(Input::Da1)));
+        assert!(
+            matches!(d.ready.pop_front(),Some(Input::Key(Event::Key(k))) if k.code==KeyCode::Char('a'))
+        );
+        assert!(d.ready.is_empty());
+    }
+}
+#[test]
+fn native_utf16_edits_validate_length_boundaries_and_new_caret() {
+    let mut i = InputState::new();
+    i.set_text("a😀b\nxy");
+    let e = |from, to, len, cursor, text| json!({"from":from,"to":to,"len":len,"cursor":cursor,"text":text});
+    assert!(!edit(&mut i, &e(2, 3, 7, 1, "z")));
+    assert!(!edit(&mut i, &e(1, 3, 6, 1, "z")));
+    assert!(!edit(&mut i, &e(1, 3, 7, 99, "z")));
+    assert!(edit(&mut i, &e(1, 3, 7, 2, "Z")));
+    assert_eq!(i.text(), "aZb\nxy");
+    assert_eq!(i.before_cursor(), "aZ");
+    assert!(edit(&mut i, &e(2, 4, 6, 2, "")));
+    assert_eq!(i.text(), "aZxy");
+}
+#[tokio::test]
+async fn stale_permission_click_or_send_cannot_answer_a_new_request() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.input.set_text("my draft");
+    let (a, rx) = pending("one.txt", true);
+    app.show_permission_request(a);
+    let first = app.overlay.ask_generation;
+    let (b, mut second) = pending("two.txt", true);
+    app.show_permission_request(b);
+    let current = app.overlay.ask_generation;
+    assert!(matches!(rx.await.unwrap(), AskAnswer::Deny));
+    let click = |id: String| json!({"sf":wire::SF,"id":id,"ev":"action","act":"answer"});
+    let pick = |g| view::opt_id(g, permission::Choice::AllowSession);
+    host(&mut app, &click(pick(first)), Some(current)).await;
+    host(&mut app, &click(pick(current)), Some(first)).await;
+    host(
+        &mut app,
+        &json!({"sf":wire::SF,"ev":"send","id":"editor","text":"/permissions yolo"}),
+        Some(current),
+    )
+    .await;
+    host(
+        &mut app,
+        &json!({"sf":"other","id":pick(current),"ev":"action","act":"answer"}),
+        Some(current),
+    )
+    .await;
+    assert!(second.try_recv().is_err());
+    assert_eq!(app.input.text(), "my draft");
+    let (doc, focus) = view::document(&app, &caps());
+    assert!(focus.is_none());
+    let doc = serde_json::to_string(&doc).unwrap();
+    assert!(doc.contains("two.txt"));
+    assert!(doc.contains("Allow this exact action for this session"));
+    host(&mut app, &click(pick(current)), Some(current)).await;
+    assert!(matches!(second.await.unwrap(), AskAnswer::AllowSession));
+    assert!(app.overlay.pending_ask.is_none());
+    let (plain, mut rx) = pending("three.txt", false);
+    app.show_permission_request(plain);
+    let gen_id = app.overlay.ask_generation;
+    host(&mut app, &click(pick(gen_id)), Some(gen_id)).await;
+    assert!(rx.try_recv().is_err());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert!(matches!(rx.await.unwrap(), AskAnswer::Deny));
+}
+#[tokio::test]
+async fn surface_uses_real_state_and_never_treats_output_as_markup() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.clear_view();
+    let c = caps();
+    let (doc, f) = view::document(&app, &c);
+    assert_eq!(f.as_deref(), Some("editor"));
+    let s = serde_json::to_string(&doc).unwrap();
+    assert!(s.contains("tot.wordmark"));
+    // Composer metadata lets Tern generate its own accessible workspace chip.
+    assert!(!s.contains("tot.workspace"));
+    app.transcript.set_session(vec![
+        render::Block::user("hello"),
+        render::Block::assistant("literal <img src=x> and \x1b]52;c;x\x07ok", None),
+    ]);
+    let (doc, _) = view::document(&app, &c);
+    let s = serde_json::to_string(&doc).unwrap();
+    assert!(!s.contains("tot.wordmark"));
+    assert!(s.contains("&lt;") || s.contains("literal <img src=x>"));
+    assert!(!s.contains("52;c;"));
+    assert!(s.contains("\"chatPart\":\"reply\""));
+}
+
+#[tokio::test]
+async fn retry_recovers_failed_prompt_without_sending_or_replacing_draft() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.set_session(vec![
+        render::Block::user("Summarize the fixture"),
+        render::Block::error("offline", "Model unavailable"),
+    ]);
+    let e = json!({"sf":wire::SF,"ev":"action","id":"retry","act":"retry"});
+    assert_eq!(view::retry_prompt(&app), Some("Summarize the fixture"));
+    host(&mut app, &e, None).await;
+    assert_eq!(app.input.text(), "Summarize the fixture");
+    assert!(!app.turn.turn_active);
+    app.input.set_text("my draft");
+    host(&mut app, &e, None).await;
+    assert_eq!(app.input.text(), "my draft");
+}
+
+fn find<'a>(tree: &'a [Value], id: &str) -> Option<&'a Value> {
+    for node in tree {
+        if node["id"] == id {
+            return Some(node);
+        }
+        if let Some(child) = node["c"].as_array().and_then(|kids| find(kids, id)) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn provenance_with_a_preexisting_draft_never_defaults_to_allow() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.input.set_text("keep this unfinished question");
+    let (a, rx) = pending("draft.md", true);
+    app.show_permission_request(a);
+    let (doc, _) = view::document(&app, &caps());
+    let no = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
+    assert_eq!(find(&doc, &no).unwrap()["p"]["mark"], "pick");
+    app.handle_key(press(KeyCode::Enter)).await;
+    assert!(matches!(rx.await.unwrap(), AskAnswer::Deny));
+    assert_eq!(app.input.text(), "keep this unfinished question");
+}
+
+#[tokio::test]
+async fn review_shows_one_diff_a_precise_scope_and_restores_the_audit_note() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let (mut a, _rx) = pending("file.md", false);
+    a.request.session_rule = Some(crate::policy::SessionRule::Edits { dir: String::new() });
+    app.transcript.set_session(vec![render::Block::tool(
+        Some(a.request.call_id.clone()),
+        "write",
+        "file.md",
+        render::ToolStatus::Running,
+        None,
+        "plain preview",
+        None,
+    )]);
+    app.show_permission_request(a);
+    let (doc, _) = view::document(&app, &caps());
+    let selected = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
+    assert_eq!(find(&doc, &selected).unwrap()["p"]["mark"], "pick");
+    assert!(
+        find(&doc, "review.scope").unwrap()["p"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("file changes in this project")
+    );
+    assert_eq!(
+        serde_json::to_string(&doc)
+            .unwrap()
+            .matches("plain preview")
+            .count(),
+        1
+    );
+    app.handle_key(press(KeyCode::Esc)).await;
+    let (doc, _) = view::document(&app, &caps());
+    assert!(find(&doc, "review").is_none());
+    assert!(
+        serde_json::to_string(&doc)
+            .unwrap()
+            .contains("permission · write")
+    );
+}
+
+#[tokio::test]
+async fn presentation_is_responsive_without_animation_when_motion_is_reduced() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.clear_view();
+    let mut c = caps();
+    let (wide, _) = view::document(&app, &c);
+    assert_eq!(find(&wide, "welcome").unwrap()["k"], "card");
+    assert_eq!(find(&wide, "orbit").unwrap()["p"]["role"], "tot.orbit");
+    let dock = find(&wide, "dock").unwrap();
+    assert!(
+        dock["c"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "composer")
+    );
+    c.update(&json!({"ev":"resize", "cols":38}));
+    c.update(&json!({"ev":"motion", "reduce":true}));
+    let (narrow, focus) = view::document(&app, &c);
+    assert_eq!(focus.as_deref(), Some("editor"));
+    assert_eq!(
+        find(&narrow, "orbit").unwrap()["p"]["role"],
+        "tot.orbit-still"
+    );
+    assert_eq!(c.cols, 38);
+    app.turn.turn_active = true;
+    let (active, _) = view::document(&app, &c);
+    assert!(find(&active, "stop").is_some());
+    assert!(find(&active, "pulse").is_none());
+}
+
+#[tokio::test]
+async fn native_mode_dialog_can_cancel_but_not_trigger_escalation() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.run_command("/permissions skip-ask").await;
+    host(
+        &mut app,
+        &json!({"sf":wire::SF,"ev":"action","act":"confirm","id":"keep-mode"}),
+        None,
+    )
+    .await;
+    assert!(app.overlay.pending_mode_confirm.is_some());
+    host(
+        &mut app,
+        &json!({"sf":wire::SF,"ev":"action","act":"cancel-mode","id":"keep-mode"}),
+        None,
+    )
+    .await;
+    assert!(app.overlay.pending_mode_confirm.is_none());
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        crate::policy::PermissionMode::Ask
+    );
+}
+
+#[tokio::test]
+async fn the_scope_of_a_session_grant_must_fit_before_approval_is_offered() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let (mut a, _rx) = pending("file.md", false);
+    a.request.session_rule = Some(crate::policy::SessionRule::Edits {
+        dir: "a".repeat(16001),
+    });
+    app.show_permission_request(a);
+    assert!(view::oversized_ask(&app));
+}

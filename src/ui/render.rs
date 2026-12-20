@@ -252,6 +252,30 @@ impl Transcript {
         }
     }
 
+    fn ordered_prefix<'a>(session: &'a [Block], extra: &'a [(usize, Block)]) -> Vec<&'a Block> {
+        let mut extra = extra.iter().peekable();
+        let mut ordered: Vec<&Block> = Vec::with_capacity(session.len() + extra.len());
+        for (index, block) in session.iter().enumerate() {
+            while let Some((_, note)) = extra.next_if(|(anchor, _)| *anchor <= index) {
+                ordered.push(note);
+            }
+            ordered.push(block);
+        }
+        ordered.extend(extra.map(|(_, note)| note));
+        ordered
+    }
+
+    /// The same source blocks as the terminal view, before cell layout.
+    #[cfg(unix)]
+    pub(super) fn surface_blocks(&self) -> Vec<&Block> {
+        let mut visible = Self::ordered_prefix(&self.session, &self.extra);
+        visible.extend(self.live_user.iter());
+        visible.extend(self.turn.iter());
+        visible.extend(self.live_assistant.iter());
+        visible.extend(self.queued.iter());
+        visible
+    }
+
     pub fn set_session(&mut self, blocks: Vec<Block>) {
         self.session = blocks;
         self.mark_dirty();
@@ -733,16 +757,7 @@ impl Transcript {
                 lines.extend(render_block(banner, width, theme, opts));
             }
             // Session blocks in order, with notes placed at their anchors.
-            let mut extra = self.extra.iter().peekable();
-            let mut ordered: Vec<&Block> =
-                Vec::with_capacity(self.session.len() + self.extra.len());
-            for (index, block) in self.session.iter().enumerate() {
-                while let Some((_, note)) = extra.next_if(|(anchor, _)| *anchor <= index) {
-                    ordered.push(note);
-                }
-                ordered.push(block);
-            }
-            ordered.extend(extra.map(|(_, note)| note));
+            let ordered = Self::ordered_prefix(&self.session, &self.extra);
             let mut previous: Option<&Block> = None;
             for block in &ordered {
                 if !lines.is_empty() && !groups_with(previous, block) {

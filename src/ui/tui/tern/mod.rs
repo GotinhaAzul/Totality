@@ -1,0 +1,271 @@
+//! Native Tern view onto the exact App the cell UI drives. No second agent,
+//! policy, history database, or wire-to-command dispatcher.
+use super::*;
+use input::Input;
+use serde_json::{Value, json};
+mod input;
+#[cfg(test)]
+mod tests;
+mod view;
+mod wire;
+
+pub(super) use wire::connect;
+pub(super) enum Exit {
+    Done,
+    Classic,
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+fn utf16_byte(s: &str, offset: usize) -> Option<usize> {
+    let mut at = 0;
+    for (i, ch) in s.char_indices() {
+        if at == offset {
+            return Some(i);
+        }
+        at += ch.len_utf16();
+        if at > offset {
+            return None;
+        }
+    }
+    (at == offset).then_some(s.len())
+}
+fn point(s: &str, at: usize) -> Option<ratatui_textarea::CursorMove> {
+    let before = s.get(..at)?;
+    let row = before.matches('\n').count().try_into().ok()?;
+    let col = before
+        .rsplit('\n')
+        .next()?
+        .chars()
+        .count()
+        .try_into()
+        .ok()?;
+    Some(ratatui_textarea::CursorMove::Jump(row, col))
+}
+fn edit(input: &mut InputState, e: &Value) -> bool {
+    let extract = |s: &str| e[s].as_u64().and_then(|n| usize::try_from(n).ok());
+    let Some((from, to, len, cursor, raw)) = extract("from")
+        .zip(extract("to"))
+        .zip(extract("len"))
+        .zip(extract("cursor"))
+        .zip(e["text"].as_str())
+        .map(|((((a, b), c), d), f)| (a, b, c, d, f))
+    else {
+        return false;
+    };
+    let old = input.text();
+    if input.has_collapsed_paste() || old.encode_utf16().count() != len || from > to {
+        return false;
+    }
+    let Some((a, b)) = utf16_byte(&old, from).zip(utf16_byte(&old, to)) else {
+        return false;
+    };
+    // Reject rather than adjusting an endpoint against control-stripped text.
+    let repl = crate::sanitize::paste(raw);
+    if repl.as_ref() != raw {
+        return false;
+    }
+    let mut next = old.clone();
+    next.replace_range(a..b, raw);
+    let Some(cpos) = utf16_byte(&next, cursor).and_then(|p| point(&next, p)) else {
+        return false;
+    };
+    if next != old {
+        let Some((left, right)) = point(&old, a).zip(point(&old, b)) else {
+            return false;
+        };
+        input.textarea.move_cursor(left);
+        if a != b {
+            input.textarea.start_selection();
+            input.textarea.move_cursor(right);
+        }
+        if !raw.is_empty() {
+            input.textarea.insert_str(raw);
+        } else if a != b {
+            input.textarea.delete_char();
+        }
+        input.textarea.cancel_selection();
+        input.reset_completion();
+    }
+    input.textarea.move_cursor(cpos);
+    true
+}
+async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
+    if e["sf"] != wire::SF {
+        return;
+    }
+    let Some(id) = e["id"].as_str() else { return };
+    let act = e["act"].as_str().unwrap_or("");
+    if e["ev"] == "action" && id == "stop" && act == "stop" && app.turn.turn_active {
+        app.cancel_turn();
+        return;
+    }
+    if let Some(req) = &app.overlay.pending_ask {
+        if req.reply.is_closed() || shown != Some(app.overlay.ask_generation) {
+            return;
+        }
+        if e["ev"] == "action"
+            && act == "answer"
+            && let Some((choice, _)) = app
+                .ask_choices()
+                .into_iter()
+                .find(|(c, _)| view::opt_id(app.overlay.ask_generation, *c) == id)
+        {
+            app.answer_choice(choice);
+        }
+        return;
+    }
+    if app.overlay.pending_mode_confirm.is_some() {
+        // Turning a guard off still needs the existing, explicit keyboard confirmation.
+        if e["ev"] == "action" && id == "keep-mode" && act == "cancel-mode" {
+            app.handle_mode_confirm(&press(KeyCode::Esc)).await;
+        }
+        return;
+    }
+    if app.overlay.modal.is_some() {
+        if e["ev"] != "action" {
+            return;
+        }
+        if id == "picker-close" && act == "close" {
+            app.handle_key(press(KeyCode::Esc)).await;
+            return;
+        }
+        if act == "choose"
+            && let Some((_, rows)) = view::picker_rows(app)
+            && let Some((i, ..)) = rows.iter().find(|(_, key, _, _)| key == id)
+        {
+            match &mut app.overlay.modal {
+                Some(ModalData::Sessions(v)) => v.selected = *i,
+                Some(ModalData::Picker(v)) => v.selected = *i,
+                _ => return,
+            }
+            app.handle_key(press(KeyCode::Enter)).await;
+        }
+        return;
+    }
+    if !view::simple(app) {
+        return;
+    }
+    match (e["ev"].as_str(), id, act) {
+        (Some("edit"), view::EDITOR, _) => {
+            edit(&mut app.input, e);
+        }
+        (Some("undo"), view::EDITOR, _) => {
+            app.input.undo();
+        }
+        (Some("send"), view::EDITOR, _)
+            if !app.turn.turn_active
+                && app.jobs.switching.is_none()
+                && app.header.logged_in
+                && app.input.is_empty() =>
+        {
+            if let Some(text) = e["text"].as_str()
+                && !text.trim().is_empty()
+                && text.len() <= 1024 * 1024
+            {
+                let s = crate::sanitize::paste(text);
+                app.input.set_text(&s);
+                // Programmatic send is not an approval/command shortcut.
+                if !s.trim_start().starts_with('/') {
+                    app.handle_key(press(KeyCode::Enter)).await;
+                }
+            }
+        }
+        (Some("action"), "submit", "submit") if !app.input.is_empty() => {
+            app.handle_key(press(KeyCode::Enter)).await
+        }
+        (Some("action"), "model", "models") => app.run_command("/model").await,
+        (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
+        (Some("action"), "history", "history") => app.open_history_search(),
+        (Some("action"), "retry", "retry") => {
+            if let Some(prompt) = view::retry_prompt(app).map(str::to_owned) {
+                app.input.set_text(&prompt);
+            }
+        }
+        _ => {}
+    }
+}
+pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
+    app.spawn_models_refresh();
+    let mut bg = app
+        .jobs
+        .bg_rx
+        .take()
+        .context("Tern background channel already in use")?;
+    let mut input_tick = tokio::time::interval(Duration::from_millis(16));
+    input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut signals = crate::platform::signal::Signals::new();
+    let mut dirty = true;
+    let mut shown = None;
+    loop {
+        if app.quit {
+            break;
+        }
+        if view::extended(app) || view::oversized_ask(app) || !wire.caps.valid() {
+            app.jobs.bg_rx = Some(bg);
+            return Ok(Exit::Classic);
+        }
+        if dirty && wire.available() {
+            let (doc, focus) = view::document(app, &wire.caps);
+            wire.render(doc, focus)?;
+            let next = app
+                .overlay
+                .pending_ask
+                .as_ref()
+                .map(|_| app.overlay.ask_generation);
+            if shown.map(|(g, _)| g) != next {
+                shown = next.map(|g| (g, wire.sequence()));
+            }
+            dirty = false;
+        }
+        let mut rx = app.turn.agent_rx.take();
+        let mut classic = false;
+        tokio::select! {
+            _=input_tick.tick()=>{
+                wire.poll()?;
+                for _ in 0..64{let Some(input)=wire.parser.ready.pop_front() else{break};
+                    // A decision is interactive only after the host has displayed it.
+                    let visible = shown.filter(|(_, frame)| wire.visible(*frame)).map(|(g, _)| g);
+                    match input{
+                        Input::Host(e) if e["ev"]=="ack"=>wire.acknowledge(&e),
+                        // A cosmetic parse warning is not an invalid document. A host
+                        // still renders the semantic controls without the dropped rule.
+                        Input::Host(e) if e["ev"]=="error" && e["sf"]==wire::SF && e["sheet"]=="totality" && e["op"].is_null() => {
+                            tracing::debug!("Tern skipped an unsupported Totality style declaration");
+                        }
+                        Input::Host(e) if e["ev"]=="error" && (e["sf"]==wire::SF || e["sf"].is_null())=>{classic=true;break},
+                        Input::Host(e) if matches!(e["ev"].as_str(),Some("theme"|"resize"|"features"|"motion"))=>{wire.caps.update(&e);dirty=true},
+                        Input::Host(e)=>{host(app,&e,visible).await;dirty=true;}
+                        Input::Key(Event::Key(k)) if alt_char(&k,'t') || ctrl_char(&k,'g')=>{classic=true;break}
+                        Input::Key(e)=>{
+                            if app.overlay.pending_ask.is_some() && visible != Some(app.overlay.ask_generation)
+                                && !matches!(&e, Event::Key(k) if k.code == KeyCode::Esc || ctrl_char(k,'c')) {continue}
+                            app.handle_event(e).await;dirty=true;
+                        }
+                        _=>{}
+                    }
+                    if app.quit || view::extended(app){break}
+                }
+            }
+            ev=async{if let Some(r)=&mut rx{r.recv().await}else{std::future::pending().await}}=>{
+                match ev{Some(e)=>app.handle_agent_event(e),None=>app.finish_turn(None)}
+                for _ in 0..1024{if !app.turn.turn_active{break}let Some(r)=rx.as_mut() else{break};let Ok(e)=r.try_recv() else{break};app.handle_agent_event(e);}
+                if !app.turn.turn_active{rx=None}dirty=true;
+            }
+            Some(e)=bg.recv()=>{app.handle_bg(e).await;dirty=true;}
+            _=clock.tick()=>{if app.on_tick(){dirty=true;}}
+            _=signals.recv()=>app.quit=true
+        }
+        if app.turn.agent_rx.is_none() {
+            app.turn.agent_rx = rx
+        }
+        if classic {
+            app.jobs.bg_rx = Some(bg);
+            return Ok(Exit::Classic);
+        }
+    }
+    Ok(Exit::Done)
+}
