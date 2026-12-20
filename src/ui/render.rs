@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, BorderType, Borders, Clear, Paragraph};
 use ratatui_textarea::TextArea;
@@ -140,6 +140,13 @@ impl Block {
     }
 }
 
+fn block_tool_id(block: &Block) -> Option<&str> {
+    match &block.kind {
+        BlockKind::Tool { call_id, .. } => call_id.as_deref(),
+        _ => None,
+    }
+}
+
 fn assistant_is_empty(block: &Block) -> bool {
     match &block.kind {
         BlockKind::Assistant { text, reasoning } => {
@@ -195,6 +202,8 @@ pub struct Transcript {
     built_theme: String,
     show_reasoning: bool,
     expand_tools: bool,
+    tool_expansion: HashMap<String, bool>,
+    tool_rows: Vec<(std::ops::Range<usize>, String)>,
     /// Something changed in the stable prefix (or layout), so everything is
     /// rebuilt.
     dirty: bool,
@@ -230,6 +239,8 @@ impl Transcript {
             built_theme: String::new(),
             show_reasoning,
             expand_tools: false,
+            tool_expansion: HashMap::new(),
+            tool_rows: Vec::new(),
             dirty: true,
             tail_dirty: true,
             scroll: 0,
@@ -263,8 +274,110 @@ impl Transcript {
     pub fn set_expand_tools(&mut self, expand: bool) {
         if self.expand_tools != expand {
             self.expand_tools = expand;
+            self.tool_expansion.clear();
             self.mark_dirty();
         }
+    }
+
+    /// Toggle the output of just the tool owning a rendered transcript line.
+    pub fn toggle_tool_on_line(&mut self, row: usize) -> Option<String> {
+        let id = self
+            .tool_rows
+            .iter()
+            .find(|(range, _)| range.contains(&row))?
+            .1
+            .clone();
+        self.toggle_tool(&id);
+        Some(id)
+    }
+
+    pub fn toggle_tool(&mut self, id: &str) {
+        let expanded = self
+            .tool_expansion
+            .get(id)
+            .copied()
+            .unwrap_or(self.expand_tools);
+        if expanded == self.expand_tools {
+            self.tool_expansion.insert(id.to_owned(), !expanded);
+        } else {
+            self.tool_expansion.remove(id);
+        }
+        let new_output = self.new_output;
+        self.mark_dirty();
+        self.new_output = new_output;
+    }
+
+    pub fn tool_range(&self, id: &str) -> Option<std::ops::Range<usize>> {
+        self.tool_rows
+            .iter()
+            .find(|(_, tool)| tool == id)
+            .map(|(range, _)| range.clone())
+    }
+
+    /// Search visible lines and the buffered preview of folded tool output.
+    /// A hidden-only match points to its tool's heading so it can be expanded.
+    pub fn search_rows(&self, query: &str) -> Vec<(usize, bool)> {
+        let mut matches: Vec<_> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.to_lowercase()
+                    .contains(query)
+                    .then_some((index, false))
+            })
+            .collect();
+        let previews: HashMap<&str, &str> = self
+            .session
+            .iter()
+            .chain(&self.turn)
+            .filter_map(|block| {
+                if let BlockKind::Tool {
+                    call_id: Some(id),
+                    preview,
+                    ..
+                } = &block.kind
+                {
+                    Some((id.as_str(), preview.as_str()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut hidden = Vec::new();
+        for (range, id) in &self.tool_rows {
+            let n = matches.partition_point(|(row, _)| *row < range.start);
+            if matches.get(n).is_some_and(|(row, _)| range.contains(row))
+                || self
+                    .tool_expansion
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.expand_tools)
+            {
+                continue;
+            }
+            if let Some(preview) = previews.get(id.as_str())
+                && crate::sanitize::display(preview)
+                    .to_lowercase()
+                    .contains(query)
+            {
+                hidden.push((range.start, true));
+            }
+        }
+        matches.extend(hidden);
+        matches.sort_unstable();
+        matches
+    }
+
+    /// Put a match near the middle without re-entering follow mode at the end.
+    pub fn reveal_line(&mut self, row: usize) {
+        self.follow = false;
+        self.scroll = row.saturating_sub(self.viewport / 2).min(self.max_scroll());
     }
 
     /// True while nothing but the banner would render.
@@ -284,6 +397,7 @@ impl Transcript {
         self.turn_session_notes.clear();
         self.live_user = None;
         self.live_assistant = None;
+        self.tool_expansion.clear();
         self.follow = true;
         self.new_output = false;
         self.scroll = 0;
@@ -584,7 +698,18 @@ impl Transcript {
             expand_tools: self.expand_tools,
             live: false,
         };
+        let tool_opts = |block: &Block| {
+            let expand_tools = block_tool_id(block)
+                .and_then(|id| self.tool_expansion.get(id))
+                .copied()
+                .unwrap_or(opts.expand_tools);
+            RenderOpts {
+                expand_tools,
+                ..opts
+            }
+        };
         if self.dirty {
+            self.tool_rows.clear();
             let mut lines = Vec::new();
             if let Some(banner) = &self.banner {
                 lines.extend(render_block(banner, width, theme, opts));
@@ -605,7 +730,11 @@ impl Transcript {
                 if !lines.is_empty() && !groups_with(previous, block) {
                     lines.push(Line::raw(""));
                 }
-                lines.extend(render_block(block, width, theme, opts));
+                let start = lines.len();
+                lines.extend(render_block(block, width, theme, tool_opts(block)));
+                if let Some(id) = block_tool_id(block) {
+                    self.tool_rows.push((start..lines.len(), id.to_owned()));
+                }
                 previous = Some(block);
             }
             self.prefix_last = previous.cloned();
@@ -615,6 +744,8 @@ impl Transcript {
             self.live_user_cache = None;
         } else {
             self.lines.truncate(self.prefix_len);
+            self.tool_rows
+                .retain(|(range, _)| range.start < self.prefix_len);
         }
 
         // The live user message precedes the turn's tool and text blocks.
@@ -635,9 +766,14 @@ impl Transcript {
         }
         self.turn_cache.resize(self.turn.len(), None);
         for (block, cached) in self.turn.iter().zip(self.turn_cache.iter_mut()) {
-            let rendered = cached.get_or_insert_with(|| render_block(block, width, theme, opts));
+            let rendered =
+                cached.get_or_insert_with(|| render_block(block, width, theme, tool_opts(block)));
             separate(&mut lines, previous, block);
+            let start = lines.len();
             lines.extend(rendered.iter().cloned());
+            if let Some(id) = block_tool_id(block) {
+                self.tool_rows.push((start..lines.len(), id.to_owned()));
+            }
             previous = Some(block);
         }
         if let Some(block) = &self.live_assistant {
@@ -668,6 +804,10 @@ impl Transcript {
         } else {
             self.scroll = self.scroll.min(self.max_scroll());
         }
+    }
+
+    pub fn width(&self) -> usize {
+        self.built_width
     }
 
     pub fn lines(&self) -> &[Line<'static>] {
@@ -2006,6 +2146,9 @@ pub struct ActivityData {
 pub struct Scene<'a> {
     pub header: HeaderData,
     pub transcript: &'a Transcript,
+    pub transcript_match: Option<usize>,
+    /// The lowercase search query, so only the matched text is marked.
+    pub transcript_query: String,
     pub input: &'a TextArea<'static>,
     pub debug_lines: Vec<String>,
     pub footer: FooterData,
@@ -2033,6 +2176,8 @@ impl<'a> Scene<'a> {
         Self {
             header,
             transcript,
+            transcript_match: None,
+            transcript_query: String::new(),
             input,
             debug_lines: Vec::new(),
             footer,
@@ -2168,7 +2313,20 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
         let all = scene.transcript.lines();
         let start = scroll.min(all.len());
         let end = (start + height).min(all.len());
-        frame.render_widget(Paragraph::new(all[start..end].to_vec()), rects.transcript);
+        let mut lines = all[start..end].to_vec();
+        if let Some(line) = scene
+            .transcript_match
+            .and_then(|row| row.checked_sub(start))
+            && let Some(line) = lines.get_mut(line)
+        {
+            *line = highlight_match(
+                std::mem::take(line),
+                &scene.transcript_query,
+                Style::default().bg(theme.color(Role::Selection)),
+                theme.bold(Role::Accent).add_modifier(Modifier::REVERSED),
+            );
+        }
+        frame.render_widget(Paragraph::new(lines), rects.transcript);
         render_scroll_badge(frame, scene.transcript, rects.transcript, theme);
     }
 
@@ -2476,6 +2634,71 @@ fn fit_description(description: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
+/// Mark the current search hit: a soft background on its line and the
+/// matched text itself in reverse accent, the way `less` and vim do. A match
+/// found only in folded output lands on the tool heading, which has no
+/// visible hit, so that whole line becomes the accent bar instead.
+fn highlight_match(line: Line<'static>, query: &str, row: Style, hit: Style) -> Line<'static> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let lower = text.to_lowercase();
+    // Lowercasing can change byte lengths; then offsets would not line up.
+    let hits: Vec<_> = if query.is_empty() || lower.len() != text.len() {
+        Vec::new()
+    } else {
+        lower
+            .match_indices(query)
+            .map(|(at, found)| at..at + found.len())
+            .collect()
+    };
+    if hits.is_empty() {
+        // One solid accent bar, rather than reversing each span's own color.
+        let mut line = line;
+        for span in &mut line.spans {
+            span.style = Style::default().patch(hit);
+        }
+        return line;
+    }
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for span in line.spans {
+        let content = span.content.as_ref();
+        let end = offset + content.len();
+        let mut cuts = vec![offset, end];
+        for range in &hits {
+            cuts.extend(
+                [range.start, range.end]
+                    .into_iter()
+                    .filter(|at| (offset..end).contains(at)),
+            );
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if from == to
+                || !content.is_char_boundary(from - offset)
+                || !content.is_char_boundary(to - offset)
+            {
+                continue;
+            }
+            let inside = hits
+                .iter()
+                .any(|range| range.start <= from && to <= range.end);
+            let style = span.style.patch(if inside { hit } else { row });
+            spans.push(Span::styled(
+                content[from - offset..to - offset].to_string(),
+                style,
+            ));
+        }
+        offset = end;
+    }
+    Line::from(spans).style(line.style.patch(row))
+}
+
 fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme) {
     if let ModalData::Settings(view) = modal {
         crate::ui::settings_view::render(frame, view, area, theme);
@@ -2521,6 +2744,30 @@ mod tests {
 
     fn joined(lines: &[Line<'static>]) -> String {
         crate::ui::lines_text(lines)
+    }
+
+    #[test]
+    fn search_highlight_marks_only_the_matched_text_across_spans() {
+        let row = Style::default().bg(ratatui::style::Color::Blue);
+        let hit = Style::default().add_modifier(Modifier::REVERSED);
+        let line = Line::from(vec![Span::raw("Bash "), Span::raw("cargo test --doc")]);
+        let marked = highlight_match(line, "bash cargo", row, hit);
+        let parts: Vec<_> = marked
+            .spans
+            .iter()
+            .map(|span| {
+                let reversed = span.style.add_modifier.contains(Modifier::REVERSED);
+                (span.content.as_ref(), reversed)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [("Bash ", true), ("cargo", true), (" test --doc", false)]
+        );
+        assert_eq!(marked.style.bg, Some(ratatui::style::Color::Blue));
+        // A heading matched only through folded output becomes one solid bar.
+        let heading = highlight_match(Line::raw("Bash cargo test"), "E0308", row, hit);
+        assert!(heading.spans.iter().all(|span| span.style == hit));
     }
 
     #[test]

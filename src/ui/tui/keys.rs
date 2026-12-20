@@ -28,6 +28,9 @@ impl App {
     /// hunk is open for editing, where the text itself is what is edited).
     pub(super) fn handle_paste(&mut self, text: &str) {
         let text = crate::sanitize::paste(text);
+        if self.paste_transcript_query(&text) {
+            return;
+        }
         if self.overlay.hunk_edit.is_some() {
             self.input.insert_text(&text);
             return;
@@ -101,7 +104,7 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.overlay.modal.is_some() {
+        if self.overlay.modal.is_some() || self.transcript_search.is_some() {
             return;
         }
         match mouse.kind {
@@ -147,6 +150,9 @@ impl App {
         }
         if self.overlay.hunk_edit.is_some() {
             self.handle_hunk_edit_key(key);
+            return;
+        }
+        if self.handle_transcript_search(&key) {
             return;
         }
         if self.handle_history_key(&key) {

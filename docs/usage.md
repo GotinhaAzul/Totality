@@ -203,6 +203,7 @@ The terminal interface is the default. It speaks in two voices: the model in Sko
 | `Ctrl+D` | quit when the input is empty |
 | `Up`/`Down` | walk prompt history from an empty prompt (keeps going while the recalled entry is unedited); otherwise cursor |
 | `Ctrl+R` | search prompt history; Enter puts the pick in the prompt |
+| `Alt+/` | find transcript text without touching the draft; Enter or Down goes forward, Shift+Enter or Up goes back, Tab or Ctrl+Enter keeps the position; Esc restores the view |
 | `Ctrl+G` | edit the prompt in `$VISUAL` / `$EDITOR` |
 | `Ctrl+U` / `Ctrl+W` / `Ctrl+K` | kill to line start / word / to line end |
 | `Ctrl+_` or `Ctrl+Z` | undo (`Ctrl+Shift+Z` or `Alt+Z` redo) |
@@ -214,6 +215,12 @@ The terminal interface is the default. It speaks in two voices: the model in Sko
 | `/` | slash-command completion |
 | `Tab` / `Shift+Tab` | complete commands, arguments, and paths; move back through choices |
 | Review: `a` / `r` / `e` | accept, reject, or edit the selected hunk (`A`/`R` all, `Enter` apply, `Esc` reject all) |
+
+Transcript search matches case-insensitive text in the active transcript.
+It also finds text in buffered tool previews that are folded; Ctrl+O while
+searching opens only the tool under the selected match. Outside search,
+Ctrl+O still toggles tool output globally. Search does not load archived
+full output or other branches.
 
 Tab completes the token at the cursor: commands, arguments (themes, profiles, skills, workflows, session ids, models, `/login` endpoints, `/help` topics, `/sec` subcommands), and file paths. Ambiguous matches first extend to their shared prefix, then open a picker. Once you select a command argument with the arrow keys, Enter submits the full command. Tab inserts the selected argument first if you want to review or edit it. Every command that chooses from a list — `/model`, `/profile`, `/theme` (with live preview), `/permissions`, `/skill`, `/workflow`, `/sec`, `/resume` — opens a filterable menu when run without an argument: type to filter, arrows to move, Enter to pick. Model and profile switches load in the background, so the TUI stays responsive while the server swaps models. `/theme <name>` and a confirmed theme picker selection apply the theme and write `[ui] theme` to the global config at once; moving through the preview writes nothing. `/theme save` re-writes the current theme and reports the path, and `Ctrl+T` saves `[ui] show_reasoning` the same way.
 
