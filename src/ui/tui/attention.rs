@@ -105,6 +105,36 @@ impl App {
                 false,
             ));
         }
+        // While a turn streams, workflow decisions wait. Once idle, their
+        // concrete review takes precedence over an advisory provenance notice.
+        if !self.turn.turn_active {
+            if let Ok(session) = core.session.lock() {
+                if crate::tools::git::pending(&session, "commit").is_some() {
+                    return Some(Attention::new(
+                        "Confirm commit",
+                        "drafted behind the preview gate",
+                        "Alt+D review decision",
+                        false,
+                    ));
+                }
+                if crate::tools::git::pending(&session, crate::tools::pr::ACTION).is_some() {
+                    return Some(Attention::new(
+                        "Confirm pull request",
+                        "drafted behind the preview gate",
+                        "Alt+D review decision",
+                        false,
+                    ));
+                }
+            }
+            if core.permissions.mode() == PermissionMode::Plan && !self.plan.is_empty() {
+                return Some(Attention::new(
+                    "Plan ready",
+                    format!("{} step(s)", self.plan.len()),
+                    "Alt+D review decision",
+                    false,
+                ));
+            }
+        }
         if let Ok(provenance) = core.provenance.lock()
             && let Some(warning) = provenance.pending()
         {
@@ -112,37 +142,6 @@ impl App {
                 "Untrusted instructions",
                 format!("seen in {}", warning.origin),
                 "review the warning; sensitive actions ask before running",
-                false,
-            ));
-        }
-        // Scanning the session is cheap but not free; while a turn streams,
-        // these can wait until it ends.
-        if self.turn.turn_active {
-            return None;
-        }
-        if let Ok(session) = core.session.lock() {
-            if crate::tools::git::pending(&session, "commit").is_some() {
-                return Some(Attention::new(
-                    "Confirm commit",
-                    "drafted behind the preview gate",
-                    "/commit confirm · /commit edit <msg> · /commit cancel",
-                    false,
-                ));
-            }
-            if crate::tools::git::pending(&session, crate::tools::pr::ACTION).is_some() {
-                return Some(Attention::new(
-                    "Confirm pull request",
-                    "drafted behind the preview gate",
-                    "/pr confirm · /pr cancel",
-                    false,
-                ));
-            }
-        }
-        if core.permissions.mode() == PermissionMode::Plan && !self.plan.is_empty() {
-            return Some(Attention::new(
-                "Plan ready",
-                format!("{} step(s)", self.plan.len()),
-                "/plan approve · /plan exit",
                 false,
             ));
         }

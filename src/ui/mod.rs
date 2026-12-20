@@ -2,6 +2,7 @@
 
 pub mod art;
 pub mod complete;
+pub mod decision;
 pub mod highlight;
 pub mod input;
 pub mod markdown;

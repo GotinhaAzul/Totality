@@ -54,6 +54,14 @@ impl App {
         if self.paste_transcript_query(&text) {
             return;
         }
+        if let Some(ModalData::Decision(view)) = &mut self.overlay.modal {
+            if !view.too_small.get()
+                && let Some(editor) = &mut view.editor
+            {
+                editor.insert_str(text.as_ref());
+            }
+            return;
+        }
         if self.overlay.hunk_edit.is_some() {
             self.input.insert_text(&text);
             return;
@@ -187,6 +195,9 @@ impl App {
         }
         if self.turn.turn_active && alt_char(&key, 'j') {
             self.submit_prompt(true).await;
+            return;
+        }
+        if alt_char(&key, 'd') && self.open_decision().await {
             return;
         }
         if self.handle_history_key(&key) {
@@ -565,6 +576,7 @@ impl App {
             ModalData::Tools(view) => self.handle_tools_key(view, &key),
             ModalData::HunkReview(view) => self.handle_review_key(view, &key),
             ModalData::Picker(view) => self.handle_picker_key(view, &key).await,
+            ModalData::Decision(view) => self.handle_decision_key(view, &key).await,
         };
 
         match flow {
