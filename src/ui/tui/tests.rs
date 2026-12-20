@@ -1921,6 +1921,10 @@ async fn unfinished_steers_are_restored_before_the_draft_without_auto_send() {
 #[tokio::test]
 async fn explicit_queue_routes_edits_and_removes_without_touching_the_draft() {
     let (_dir, mut app) = test_app().await;
+    if std::env::var_os("TOTALITY_QUEUE_CAPTURE_DIR").is_some() {
+        // Tests draw without color; captures show the real default palette.
+        app.theme = Theme::bundled("default");
+    }
     app.no_color = false;
     app.header.cwd = "demo-project".into();
     app.header.model = "local-model".into();
@@ -1982,7 +1986,7 @@ async fn explicit_queue_routes_edits_and_removes_without_touching_the_draft() {
     screen.frame(&mut app, "manage pending messages");
     let shown = screen.parser.screen().contents();
     assert!(
-        shown.contains("Pending messages") && shown.contains("Delete remove"),
+        shown.contains("Pending messages") && shown.contains("Del remove"),
         "{shown}"
     );
     save_queue_capture(&app, "manage");

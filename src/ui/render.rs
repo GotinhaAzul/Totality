@@ -488,14 +488,30 @@ impl Transcript {
         }
         self.queued_text = steering.to_vec();
         self.follow_up_text = follow_up.to_vec();
-        self.queued = steering
-            .iter()
-            .map(|text| Block::note("queued · this turn · Alt+Q", text.clone(), false))
-            .chain(
-                follow_up
+        // One note per destination, so several pending messages read as a
+        // list under a single header instead of a header per message.
+        let lane = |when: &str, texts: &[String]| {
+            let body = if texts.len() == 1 {
+                texts[0].clone()
+            } else {
+                texts
                     .iter()
-                    .map(|text| Block::note("queued · next turn · Alt+Q", text.clone(), false)),
-            )
+                    .enumerate()
+                    .map(|(index, text)| format!("{}. {}", index + 1, text.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let count = if texts.len() > 1 {
+                format!(" ({})", texts.len())
+            } else {
+                String::new()
+            };
+            Block::note(format!("queued · {when}{count} · Alt+Q"), body, false)
+        };
+        self.queued = [("this turn", steering), ("next turn", follow_up)]
+            .into_iter()
+            .filter(|(_, texts)| !texts.is_empty())
+            .map(|(when, texts)| lane(when, texts))
             .collect();
         self.mark_tail_dirty();
     }

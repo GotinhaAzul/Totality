@@ -91,7 +91,7 @@ impl App {
     pub(super) fn open_queue(&mut self) {
         let items = self.queue_items();
         let picker = PickerModal::new("queue", "Pending messages", items, "")
-            .with_subtitle("↑↓ select · Enter edit · Delete remove · Esc close");
+            .with_keys("Enter edit · Del remove · Esc close");
         self.open_picker(picker, "no pending messages");
     }
 

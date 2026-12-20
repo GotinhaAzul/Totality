@@ -496,6 +496,9 @@ pub struct PickerModal {
     pub title: String,
     /// Extra context for the title, for example the endpoint.
     pub subtitle: String,
+    /// Key hints for the title, replacing the default select/close hints
+    /// when the picker's keys do something other than choose a row.
+    pub keys: String,
     pub items: Vec<PickItem>,
     /// Label of the active choice, marked with `*` and preselected.
     pub current: String,
@@ -521,6 +524,7 @@ impl PickerModal {
             command: command.into(),
             title: title.into(),
             subtitle: String::new(),
+            keys: String::new(),
             items,
             current,
             filter: String::new(),
@@ -531,6 +535,11 @@ impl PickerModal {
 
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = subtitle.into();
+        self
+    }
+
+    pub fn with_keys(mut self, keys: impl Into<String>) -> Self {
+        self.keys = keys.into();
         self
     }
 
@@ -744,8 +753,13 @@ impl ModalData {
                 } else {
                     format!(" · {}", view.subtitle)
                 };
+                let keys = if view.keys.is_empty() {
+                    "Enter select · Esc close"
+                } else {
+                    view.keys.as_str()
+                };
                 format!(
-                    " {}{subtitle} · {shown}/{} · {filter} · ↑↓ move · Enter select · Esc close ",
+                    " {}{subtitle} · {shown}/{} · {filter} · ↑↓ move · {keys} ",
                     view.title,
                     view.items.len()
                 )
