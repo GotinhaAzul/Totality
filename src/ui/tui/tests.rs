@@ -613,7 +613,7 @@ async fn tab_completes_commands_arguments_and_paths() {
     assert_eq!(app.input.text(), "remember me");
 }
 
-async fn test_app() -> (tempfile::TempDir, App) {
+pub(super) async fn test_app() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
     let paths = project_paths(dir.path());
     let mut config = Config::builtin();

@@ -44,6 +44,8 @@ let an edit land on a file the model never read, will not let a turn end on "I
 ran the tests" without running them, and stops a run that is going in circles.
 A smaller local model, kept honest, gets real work done.
 
+**Using Stencil/Tern?** Open Totality with its [native Tern interface](docs/tern.md), or keep the classic TUI.
+
 ## Install
 
 Linux and macOS:

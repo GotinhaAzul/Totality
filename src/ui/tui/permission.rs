@@ -160,6 +160,7 @@ impl App {
             false,
         );
         self.transcript.scroll_end();
+        self.overlay.ask_generation = self.overlay.ask_generation.saturating_add(1);
         self.overlay.pending_ask = Some(pending);
         self.overlay.ask_ui = AskUi::default();
     }
@@ -196,9 +197,17 @@ impl App {
             } else {
                 Choice::DenyWithNote
             };
-            if let Some(index) = choices.iter().position(|(choice, _)| *choice == default) {
-                return index;
-            }
+            // Provenance gates never offer "deny with note". A preserved
+            // draft must not turn Enter into the first answer (Allow).
+            return choices
+                .iter()
+                .position(|(choice, _)| *choice == default)
+                .or_else(|| {
+                    choices
+                        .iter()
+                        .position(|(choice, _)| *choice == Choice::Deny)
+                })
+                .unwrap_or(0);
         }
         self.overlay
             .ask_ui
@@ -251,7 +260,7 @@ impl App {
         true
     }
 
-    fn answer_choice(&mut self, choice: Choice) {
+    pub(super) fn answer_choice(&mut self, choice: Choice) {
         let answer = match choice {
             Choice::Allow => AskAnswer::Allow,
             Choice::AllowSession => AskAnswer::AllowSession,

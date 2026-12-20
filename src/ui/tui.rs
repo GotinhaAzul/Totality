@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::{BufWriter, Stdout};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -60,6 +60,8 @@ mod review;
 mod settings;
 mod support;
 mod terminal;
+#[cfg(unix)]
+mod tern;
 #[cfg(test)]
 mod tests;
 mod transcript_search;
@@ -337,6 +339,27 @@ Start an OpenAI-compatible server, then:
 
 pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let mut app = App::new(runtime, options)?;
+    #[cfg(unix)]
+    let (session, early_keys) = tern::connect()?;
+    #[cfg(not(unix))]
+    let early_keys: Vec<Event> = Vec::new();
+    #[cfg(unix)]
+    if let Some(session) = session {
+        match tern::run(&mut app, session).await {
+            Ok(tern::Exit::Classic) => { /* Keep the live App and its gates. */ }
+            result => {
+                app.shutdown().await;
+                result?;
+                if let Some(message) = app.fatal.take() {
+                    bail!(message);
+                }
+                if let Some(summary) = app.exit_summary() {
+                    println!("{summary}");
+                }
+                return Ok(());
+            }
+        }
+    }
     let _guard = TerminalGuard::enter(app.config.ui.mouse)?;
     let backend = CrosstermBackend::new(BufWriter::with_capacity(OUTPUT_BUFFER, std::io::stdout()));
     let mut terminal = Terminal::new(backend).context("cannot initialize the terminal")?;
@@ -346,6 +369,9 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let _ = execute!(std::io::stdout(), Clear(ClearType::All));
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
+    for event in early_keys {
+        let _ = event_tx.send(event);
+    }
     std::thread::spawn(move || {
         loop {
             if INPUT_PAUSED.load(Ordering::SeqCst) {
@@ -479,7 +505,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
         }
     }
 
-    app.shutdown(&mut terminal).await;
+    app.shutdown().await;
     let fatal = app.fatal.take();
     let summary = app.exit_summary();
     drop(_guard);
@@ -556,6 +582,8 @@ struct Overlay {
     modal: Option<ModalData>,
     /// A permission question from the running turn, waiting for an answer.
     pending_ask: Option<permission::PendingAsk>,
+    /// Never reuse a pointer target across consecutive permission questions.
+    ask_generation: u64,
     /// Selection and timing for the open question.
     ask_ui: permission::AskUi,
     /// A level waiting for the one-key confirmation (`skip-ask`, `yolo`).
@@ -710,6 +738,7 @@ impl App {
             overlay: Overlay {
                 modal: None,
                 pending_ask: None,
+                ask_generation: 0,
                 ask_ui: permission::AskUi::default(),
                 pending_mode_confirm: None,
                 hunk_edit: None,
@@ -1255,7 +1284,7 @@ impl App {
 
     fn draw_frame<B>(&mut self, terminal: &mut Terminal<B>) -> Result<()>
     where
-        B: ratatui::backend::Backend + std::io::Write,
+        B: ratatui::backend::Backend,
         B::Error: Send + Sync + 'static,
     {
         // Pick up a size change now, so the layout below matches the frame.
@@ -2057,7 +2086,7 @@ impl App {
         }
     }
 
-    async fn shutdown(&mut self, _terminal: &mut Tty) {
+    async fn shutdown(&mut self) {
         if self.turn.turn_active {
             self.turn.turn_cancel.cancel();
             if let Some(core) = self.core() {
