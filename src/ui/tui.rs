@@ -51,6 +51,7 @@ use crate::workflows::{self, WorkflowSpec};
 mod attention;
 mod clipboard;
 mod commands;
+mod decisions;
 mod git_commands;
 mod keys;
 mod permission;

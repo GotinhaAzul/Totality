@@ -2324,3 +2324,254 @@ fn help_lists_every_command_once() {
     let names: Vec<String> = COMMANDS.iter().map(|c| format!("/{}", c.name)).collect();
     assert_eq!(listed, names, "{help}");
 }
+
+fn decision_key() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)
+}
+
+fn capture_decision(app: &mut App, name: &str) -> String {
+    let mut screen = EmulatedScreen::new(104, 32);
+    screen.frame(app, name);
+    let rendered = screen.parser.screen();
+    if let Some(dir) = std::env::var_os("TOT_DECISION_CAPTURE_DIR") {
+        let mut rows = Vec::new();
+        for row in 0..32 {
+            let mut cells = Vec::new();
+            for col in 0..104 {
+                let cell = rendered.cell(row, col).unwrap();
+                cells.push(serde_json::json!([
+                    cell.contents(),
+                    format!("{:?}", cell.fgcolor()),
+                    format!("{:?}", cell.bgcolor()),
+                    cell.bold(),
+                    cell.inverse()
+                ]));
+            }
+            rows.push(cells);
+        }
+        let file = std::path::PathBuf::from(dir).join(format!("{name}.json"));
+        std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
+    rendered.contents()
+}
+
+#[tokio::test]
+async fn contextual_plan_decision_shows_steps_and_keeps_draft() {
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/plan").await;
+    app.core()
+        .unwrap()
+        .session
+        .lock()
+        .unwrap()
+        .append(EntryKind::Custom(
+            crate::session::CustomData::new("todo-state").with(
+                "tasks",
+                serde_json::json!([
+                    "Find why a second save creates a duplicate.",
+                    "Adjust the write path and add a regression test.",
+                    "Run the project checks and review the diff."
+                ]),
+            ),
+        ))
+        .unwrap();
+    app.refresh_plan();
+    app.input.set_text("Follow-up draft I have not sent");
+    let dock = capture_decision(&mut app, "01-plan-dock");
+    assert!(dock.contains("Alt+D review decision"), "{dock}");
+
+    app.handle_key(decision_key()).await;
+    let panel = capture_decision(&mut app, "02-plan-review");
+    assert!(panel.contains("second save creates a duplicate"), "{panel}");
+    assert!(panel.contains("1. Keep reviewing"), "{panel}");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        crate::policy::PermissionMode::Plan
+    );
+    assert_eq!(app.input.text(), "Follow-up draft I have not sent");
+
+    app.handle_key(decision_key()).await;
+    capture_decision(&mut app, "02-plan-review");
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        crate::policy::PermissionMode::Ask
+    );
+    assert!(
+        !app.turn.turn_active,
+        "approve restores tools; it does not send a turn"
+    );
+    assert_eq!(app.input.text(), "Follow-up draft I have not sent");
+}
+
+fn seed_decision_repo(app: &App) -> std::path::PathBuf {
+    let cwd = app.cwd_path();
+    crate::tools::git::init_repo(&cwd);
+    assert!(crate::tools::git::git(&cwd, &["config", "core.hooksPath", ".git/no-hooks"]).ok);
+    assert!(crate::tools::git::git(&cwd, &["commit", "--allow-empty", "-qm", "Initial"]).ok);
+    std::fs::write(cwd.join("src-note.txt"), "Persist one entry per save.\n").unwrap();
+    assert!(crate::tools::git::git(&cwd, &["add", "src-note.txt"]).ok);
+    cwd
+}
+
+#[tokio::test]
+async fn contextual_commit_decision_edits_then_rechecks_the_index() {
+    if !crate::platform::testkit::git_available() {
+        return;
+    }
+    let (_dir, mut app) = test_app().await;
+    let cwd = seed_decision_repo(&app);
+    let before = crate::tools::git::head(&cwd);
+    app.run_command("/commit edit Fix duplicate saves").await;
+    app.input.set_text("This chat draft stays here");
+    app.handle_key(decision_key()).await;
+    let shot = capture_decision(&mut app, "03-commit-review");
+    assert!(
+        shot.contains("Local branch: main") && shot.contains("src-note.txt"),
+        "{shot}"
+    );
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    let edit = capture_decision(&mut app, "04-commit-editor");
+    assert!(edit.contains("Fix duplicate saves"), "{edit}");
+    app.handle_event(Event::Paste(" safely".into())).await;
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "This chat draft stays here");
+    assert_eq!(
+        crate::tools::git::head(&cwd),
+        before,
+        "saving the message does not commit"
+    );
+
+    app.handle_key(decision_key()).await;
+    let mut narrow = EmulatedScreen::new(32, 9);
+    narrow.frame(&mut app, "too small");
+    assert!(
+        narrow
+            .parser
+            .screen()
+            .contents()
+            .contains("Resize to review")
+    );
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(
+        app.overlay.modal.is_some(),
+        "invisible decision cannot be selected"
+    );
+    let edited = capture_decision(&mut app, "05-commit-edited");
+    assert!(edited.contains("safely"));
+    std::fs::write(cwd.join("src-note.txt"), "Staged content changed.\n").unwrap();
+    assert!(crate::tools::git::git(&cwd, &["add", "src-note.txt"]).ok);
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(crate::tools::git::head(&cwd), before);
+    assert!(app.transcript_text().contains("staged changes differ"));
+
+    app.run_command("/commit edit Fix duplicate saves").await;
+    app.handle_key(decision_key()).await;
+    capture_decision(&mut app, "03-commit-review");
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_ne!(
+        crate::tools::git::head(&cwd),
+        before,
+        "explicit choice commits the unchanged index"
+    );
+    assert_eq!(app.input.text(), "This chat draft stays here");
+}
+
+#[tokio::test]
+async fn contextual_pr_decisions_render_destination_and_cancel_without_dispatch() {
+    let (_dir, mut app) = test_app().await;
+    let action = crate::tools::pr::ACTION;
+    for (name, payload, expected) in [
+        (
+            "06-pr-review",
+            serde_json::json!({
+                "action": action, "op": "draft", "title": "Fix duplicate saves",
+                "branch": "fix/duplicate-saves", "base": "main", "remote": "origin",
+                "head": "fixture-never-push", "body": "Only one entry should survive a retry."
+            }),
+            "fix/duplicate-saves -> main (push to origin)",
+        ),
+        (
+            "07-comment-review",
+            serde_json::json!({
+                "action": action, "op": "comment", "number": "42", "body": "The regression test passes."
+            }),
+            "comment on PR #42",
+        ),
+    ] {
+        app.core()
+            .unwrap()
+            .session
+            .lock()
+            .unwrap()
+            .append(EntryKind::Custom(crate::session::CustomData {
+                kind: crate::tools::git::PENDING_KIND.into(),
+                payload: payload.as_object().unwrap().clone(),
+            }))
+            .unwrap();
+        app.handle_key(decision_key()).await;
+        let shot = capture_decision(&mut app, name);
+        assert!(shot.contains(expected), "{shot}");
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(
+            crate::tools::git::pending(&app.core().unwrap().session.lock().unwrap(), action)
+                .is_some()
+        );
+        app.handle_key(decision_key()).await;
+        capture_decision(&mut app, name);
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Down)).await;
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert!(
+            crate::tools::git::pending(&app.core().unwrap().session.lock().unwrap(), action)
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn contextual_decision_refuses_replaced_pending_action() {
+    let (_dir, mut app) = test_app().await;
+    let append = |app: &App, body: &str| {
+        app.core()
+            .unwrap()
+            .session
+            .lock()
+            .unwrap()
+            .append(EntryKind::Custom(
+                crate::session::CustomData::new(crate::tools::git::PENDING_KIND)
+                    .with("action", crate::tools::pr::ACTION)
+                    .with("op", "comment")
+                    .with("number", "42")
+                    .with("body", body),
+            ))
+            .unwrap();
+    };
+    append(&app, "Original comment.");
+    app.handle_key(decision_key()).await;
+    capture_decision(&mut app, "08-stale-review");
+    app.handle_key(key(KeyCode::Down)).await;
+    append(&app, "Replacement comment.");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.overlay.modal.is_none());
+    assert!(app.notice.as_ref().unwrap().0.contains("decision changed"));
+    assert_eq!(
+        crate::tools::git::pending(
+            &app.core().unwrap().session.lock().unwrap(),
+            crate::tools::pr::ACTION
+        )
+        .unwrap()
+        .get("body")
+        .unwrap(),
+        "Replacement comment."
+    );
+}

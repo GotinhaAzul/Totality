@@ -213,7 +213,10 @@ The terminal interface is the default. It speaks in two voices: the model in Sko
 | `Alt+E` | expand collapsed pastes back into the prompt |
 | `/` | slash-command completion |
 | `Tab` / `Shift+Tab` | complete commands, arguments, and paths; move back through choices |
+| `Alt+D` | open the pending plan, commit, or pull-request decision shown in the footer |
 | Review: `a` / `r` / `e` | accept, reject, or edit the selected hunk (`A`/`R` all, `Enter` apply, `Esc` reject all) |
+
+When the footer offers **Alt+D review decision**, open it to review the plan, staged commit, draft PR, or PR comment. The first choice only closes the panel and leaves the decision pending. Use **Up/Down** and **Enter** to choose, **Esc** to close, and **Page Up/Page Down** for long details. **Edit commit message** opens a separate editor: **Ctrl+S** updates the preview without creating a commit. Plan approval restores the prior tools without starting another model turn. Commit and PR choices keep the same validation and execution paths as the slash commands, which are still available.
 
 Tab completes the token at the cursor: commands, arguments (themes, profiles, skills, workflows, session ids, models, `/login` endpoints, `/help` topics, `/sec` subcommands), and file paths. Ambiguous matches first extend to their shared prefix, then open a picker. Every command that chooses from a list — `/model`, `/profile`, `/theme` (with live preview), `/permissions`, `/skill`, `/workflow`, `/sec`, `/resume` — opens a filterable menu when run without an argument: type to filter, arrows to move, Enter to pick. Model and profile switches load in the background, so the TUI stays responsive while the server swaps models. `/theme <name>` and a confirmed theme picker selection apply the theme and write `[ui] theme` to the global config at once; moving through the preview writes nothing. `/theme save` re-writes the current theme and reports the path, and `Ctrl+T` saves `[ui] show_reasoning` the same way.
 

@@ -5,9 +5,21 @@
 use super::*;
 
 impl App {
+    /// Edit the preview with literal multiline text, preserving any chat draft.
+    pub(super) async fn edit_pending_commit(&mut self, message: &str) {
+        self.command_commit_action("edit", message).await;
+    }
+
     /// `/commit`: show or draft the commit preview, replace its message, or
     /// approve it. The only path that commits under `[git] commit = "ask"`.
     pub(super) async fn command_commit(&mut self, rest: &str) {
+        let rest = rest.trim();
+        let (verb, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        self.command_commit_action(verb, &argument.trim().replace("\\n", "\n"))
+            .await;
+    }
+
+    async fn command_commit_action(&mut self, verb: &str, argument: &str) {
         let Some(runtime) = &self.runtime else {
             self.set_notice("not connected", Role::Warning);
             return;
@@ -15,11 +27,8 @@ impl App {
         let cwd = runtime.core.paths.cwd.clone();
         let session = runtime.session.clone();
         let subject_max = self.config.git.subject_max;
-        let rest = rest.trim().to_string();
-        let (verb, argument) = match rest.split_once(char::is_whitespace) {
-            Some((verb, argument)) => (verb.to_string(), argument.trim().to_string()),
-            None => (rest.clone(), String::new()),
-        };
+        let verb = verb.to_string();
+        let argument = argument.to_string();
         let outcome = tokio::task::spawn_blocking(move || {
             let mut session = match session.lock() {
                 Ok(session) => session,
@@ -30,12 +39,7 @@ impl App {
                 "" => git::show_or_draft_commit(&cwd, &mut session, subject_max),
                 "confirm" => git::confirm_commit(&cwd, &mut session, subject_max),
                 "edit" if argument.is_empty() => Err("/commit edit needs the new message".into()),
-                "edit" => git::record_commit_preview(
-                    &cwd,
-                    &mut session,
-                    &argument.replace("\\n", "\n"),
-                    subject_max,
-                ),
+                "edit" => git::record_commit_preview(&cwd, &mut session, &argument, subject_max),
                 "cancel" => match git::pending(&session, "commit") {
                     Some(_) => git::resolve(&mut session, "commit", "cancelled")
                         .map(|()| "commit preview dropped".to_string())
