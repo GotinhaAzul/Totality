@@ -1467,8 +1467,12 @@ async fn provenance_prompt_shows_exact_action_and_three_safe_choices() {
             provenance: true,
             reply,
         });
+        let capture = moves == 0 && use_capture_palette(&mut app);
         let mut screen = EmulatedScreen::new(100, 32);
         screen.frame(&mut app, "provenance request");
+        if capture {
+            capture_permission(&screen, "permission-provenance");
+        }
         let shown = screen.parser.screen().contents();
         assert!(
             shown.contains("Untrusted instructions from tool:read"),
@@ -1488,6 +1492,43 @@ async fn provenance_prompt_shows_exact_action_and_three_safe_choices() {
         app.handle_key(key(KeyCode::Enter)).await;
         assert_eq!(answer.await.unwrap(), expected);
     }
+}
+
+/// Tests draw without color; with `TOTALITY_PERMISSION_CAPTURE` set the
+/// capture uses the real default palette.
+fn use_capture_palette(app: &mut App) -> bool {
+    let capture = std::env::var_os("TOTALITY_PERMISSION_CAPTURE").is_some();
+    if capture {
+        app.theme = Theme::bundled("default");
+    }
+    capture
+}
+
+/// Write the emulated screen's cells as JSON for rasterizing into the docs.
+fn capture_permission(screen: &EmulatedScreen, name: &str) {
+    let Some(directory) = std::env::var_os("TOTALITY_PERMISSION_CAPTURE") else {
+        return;
+    };
+    let screen = screen.parser.screen();
+    let (height, width) = screen.size();
+    let rows: Vec<_> = (0..height.get())
+        .map(|y| {
+            (0..width.get())
+                .map(|x| {
+                    let cell = screen.cell(y, x).unwrap();
+                    serde_json::json!([
+                        cell.contents(),
+                        format!("{:?}", cell.fgcolor()),
+                        format!("{:?}", cell.bgcolor()),
+                        cell.bold(),
+                        cell.inverse()
+                    ])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let output = std::path::PathBuf::from(directory).join(format!("{name}.json"));
+    std::fs::write(output, serde_json::to_vec(&rows).unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -1539,8 +1580,12 @@ async fn a_pending_question_takes_over_the_bottom_of_the_screen() {
     assert_eq!(footer.hints, activity.meta);
     assert!(app.window_title().contains("needs you: approve command"));
 
+    let capture = use_capture_palette(&mut app);
     let mut screen = EmulatedScreen::new(100, 30);
     screen.frame(&mut app, "question pending");
+    if capture {
+        capture_permission(&screen, "permission-command");
+    }
     let shown = screen.parser.screen().contents();
     assert!(shown.contains("Needs you: Approve command"), "{shown}");
     assert!(shown.contains("WAITING FOR YOU"), "{shown}");

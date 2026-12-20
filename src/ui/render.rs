@@ -2193,19 +2193,43 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
     }
 
     if rects.permission.height > 0 {
-        let rows = scene
-            .permission_choices
-            .iter()
-            .map(|(label, selected)| {
-                let marker = if *selected { "▸ " } else { "  " };
-                let role = if *selected { Role::Accent } else { Role::Fg };
-                Line::styled(
-                    clip_end(&format!("{marker}{label}"), rects.permission.width as usize),
-                    theme.style(role),
+        // Muted numbers, and the selection as a full-width bar, matching
+        // the pickers so the answer under the cursor is unmistakable.
+        let width = rects.permission.width as usize;
+        for (index, (label, selected)) in scene.permission_choices.iter().enumerate() {
+            let y = rects.permission.y + index as u16;
+            if y >= rects.permission.bottom() {
+                break;
+            }
+            let (number, text) = label
+                .split_once(". ")
+                .map(|(number, text)| (format!("{number}. "), text))
+                .unwrap_or_default();
+            let text = clip_end(text, width.saturating_sub(3 + number.len()));
+            let (line, style) = if *selected {
+                (
+                    Line::from(vec![
+                        Span::styled(" ▸ ", theme.bold(Role::Accent)),
+                        Span::styled(number, theme.bold(Role::Accent)),
+                        Span::styled(text, theme.bold(Role::Accent)),
+                    ]),
+                    ratatui::style::Style::default().bg(theme.color(Role::Selection)),
                 )
-            })
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(rows), rects.permission);
+            } else {
+                (
+                    Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(number, theme.style(Role::Muted)),
+                        Span::styled(text, theme.style(Role::Fg)),
+                    ]),
+                    ratatui::style::Style::default(),
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(line).style(style),
+                Rect::new(rects.permission.x, y, rects.permission.width, 1),
+            );
+        }
     }
 
     if rects.input.height > 0 {
