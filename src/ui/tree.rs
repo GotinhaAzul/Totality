@@ -20,6 +20,8 @@ pub struct TreeRow {
     pub prefix: String,
     pub role: char,
     pub preview: String,
+    pub label: Option<String>,
+    search_text: String,
     pub ts: Option<DateTime<Utc>>,
     /// Rough token estimate for the entry and its folded tool results.
     pub tokens: u64,
@@ -48,7 +50,38 @@ pub struct TreeView {
     pub rows: Vec<TreeRow>,
     pub selected: usize,
     pub scroll: usize,
+    all_rows: Vec<TreeRow>,
+    pub filter: TreeFilter,
+    pub query: String,
+    pub editor: Option<TreeEditor>,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TreeFilter {
+    #[default]
+    All,
+    Messages,
+    Labeled,
+}
+
+impl TreeFilter {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Messages => "Messages",
+            Self::Labeled => "Labeled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TreeEditor {
+    Search { prior: String },
+    Label { id: String, draft: String },
+}
+
+pub const MAX_LABEL_CHARS: usize = 64;
+pub const MAX_QUERY_CHARS: usize = 128;
 
 impl TreeView {
     pub fn new(session: &Session) -> Self {
@@ -68,13 +101,34 @@ impl TreeView {
             .map(|entry| entry.id.clone());
         // One pass over the entries; `SessionTree::children` scans them all.
         let mut children: HashMap<&str, Vec<&Entry>> = HashMap::new();
+        let mut labels = HashMap::new();
         for entry in tree.entries() {
+            if let EntryKind::Custom(data) = &entry.kind
+                && entry.is_tree_label()
+            {
+                if let Some(target) = data.payload.get("entry").and_then(|value| value.as_str()) {
+                    let label = data.payload.get("label").and_then(|value| value.as_str());
+                    if let Some(label) = label {
+                        labels.insert(
+                            target,
+                            crate::sanitize::display(label)
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    } else {
+                        labels.remove(target);
+                    }
+                }
+                continue;
+            }
             if let (Some(parent), false) = (entry.parent.as_deref(), entry.is_checkout()) {
                 children.entry(parent).or_default().push(entry);
             }
         }
         let ctx = Walk {
             tree,
+            labels,
             children,
             active: active_row.as_deref(),
             on_path: &on_path,
@@ -91,10 +145,61 @@ impl TreeView {
         ctx.walk_children(&roots, 0, "", &mut rows);
         let selected = rows.iter().position(|row| row.active).unwrap_or(0);
         TreeView {
+            all_rows: rows.clone(),
             rows,
             selected,
-            scroll: 0,
+            ..Self::default()
         }
+    }
+
+    pub fn cycle_filter(&mut self, reverse: bool) {
+        use TreeFilter::*;
+        self.filter = match (self.filter, reverse) {
+            (All, false) | (Labeled, true) => Messages,
+            (Messages, false) | (All, true) => Labeled,
+            _ => All,
+        };
+        self.refresh_rows();
+    }
+
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.refresh_rows();
+    }
+
+    pub fn set_label(&mut self, id: &str, label: Option<String>) {
+        if let Some(row) = self.all_rows.iter_mut().find(|row| row.id == id) {
+            row.label = label;
+        }
+        self.refresh_rows();
+    }
+
+    fn refresh_rows(&mut self) {
+        let selected_id = self.selected_row().map(|row| row.id.clone());
+        let query = self.query.trim().to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        self.rows = self
+            .all_rows
+            .iter()
+            .filter(|row| {
+                match self.filter {
+                    TreeFilter::Messages if !matches!(row.role, 'U' | 'A') => return false,
+                    TreeFilter::Labeled if row.label.is_none() => return false,
+                    _ => {}
+                }
+                let label = row.label.as_deref().unwrap_or("").to_lowercase();
+                words.iter().all(|word| {
+                    row.search_text.contains(word) || label.contains(word) || row.id.contains(word)
+                })
+            })
+            .cloned()
+            .collect();
+        self.selected = selected_id
+            .as_deref()
+            .and_then(|id| self.rows.iter().position(|row| row.id == id))
+            .or_else(|| self.rows.iter().position(|row| row.active))
+            .unwrap_or(0);
+        self.scroll = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -218,6 +323,7 @@ fn is_displayed(entry: &Entry) -> bool {
 
 struct Walk<'a> {
     tree: &'a SessionTree,
+    labels: HashMap<&'a str, String>,
     children: HashMap<&'a str, Vec<&'a Entry>>,
     active: Option<&'a str>,
     on_path: &'a HashSet<&'a str>,
@@ -298,6 +404,8 @@ impl<'a> Walk<'a> {
             prefix: prefix.to_string(),
             role: entry.role_char(),
             preview: entry.preview(72),
+            label: self.labels.get(entry.id.as_str()).cloned(),
+            search_text: entry.preview(1024).to_lowercase(),
             ts: Some(entry.ts),
             tokens: estimate_tokens(entry) + folded,
             tools,

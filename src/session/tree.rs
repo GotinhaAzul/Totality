@@ -62,7 +62,8 @@ impl SessionTree {
 
     pub fn push(&mut self, entry: Entry) {
         let index = self.entries.len();
-        if matches!(entry.kind, EntryKind::Custom(_) | EntryKind::ToolResult(_))
+        if !entry.is_tree_label()
+            && matches!(entry.kind, EntryKind::Custom(_) | EntryKind::ToolResult(_))
             && let Some(parent) = entry.parent.as_ref().and_then(|id| self.index.get(id))
         {
             self.batch_child[*parent] = match self.batch_child[*parent] {
@@ -112,13 +113,21 @@ impl SessionTree {
 
     /// Last non-checkout entry in the file.
     pub fn last_entry(&self) -> Option<&Entry> {
-        self.entries.iter().rev().find(|e| !e.is_checkout())
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| !e.is_checkout() && !e.is_tree_label())
     }
 
     /// The active leaf: the target of a trailing checkout, else the last
     /// non-checkout entry.
     pub fn active_leaf_id(&self) -> Option<String> {
-        match self.entries.last() {
+        match self
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| !entry.is_tree_label())
+        {
             Some(entry) if entry.is_checkout() => {
                 let mut cursor = entry;
                 let mut guard = 0;

@@ -1838,6 +1838,131 @@ async fn tree_opens_on_a_session_that_starts_with_a_hidden_record() {
 }
 
 #[tokio::test]
+async fn tree_search_and_labels_are_local_and_do_not_move_or_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["m"]).await;
+    config.model.model = "m".into();
+    let runtime = app::create_runtime(config, project_paths(dir.path()), RuntimeOptions::default())
+        .await
+        .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    if std::env::var_os("TOTALITY_TREE_CAPTURE").is_some() {
+        // Tests draw without color; captures show the real default palette.
+        app.theme = Theme::bundled("default");
+    }
+    app.input.set_text("keep my composer draft");
+    let (first, reply, _) = seed_navigation_session(&app);
+    let original_leaf = leaf(&app);
+    app.run_command("/tree").await;
+    let mut terminal = EmulatedScreen::new(110, 27);
+    terminal.frame(&mut app, "tree before search");
+    capture_tree_ui(&terminal, "tree-all");
+    app.handle_modal_key(key(KeyCode::Char('/'))).await;
+    for ch in "FIRST turn".chars() {
+        app.handle_modal_key(key(KeyCode::Char(ch))).await;
+    }
+    terminal.frame(&mut app, "tree with live search");
+    capture_tree_ui(&terminal, "tree-search");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert_eq!(leaf(&app), original_leaf);
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("search Enter should not move the conversation")
+    };
+    assert_eq!(view.rows.len(), 1);
+    assert_eq!(view.selected_row().unwrap().id, first);
+    app.handle_modal_key(key(KeyCode::Char('L'))).await;
+    app.handle_paste("Before migration");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert_eq!(
+        leaf(&app),
+        original_leaf,
+        "saving a label never moves the active leaf"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.cwd_path().join("a.txt")).unwrap(),
+        "changed\n"
+    );
+    let path = session_of(&app).path.clone().unwrap();
+    // The running app still holds the original session's file lock.
+    let snapshot = dir.path().join("tree-label-test-reopen.jsonl");
+    std::fs::copy(path, &snapshot).unwrap();
+    let reopened = crate::session::Session::open(&snapshot).unwrap();
+    assert_eq!(
+        reopened.active_leaf_id().as_deref(),
+        Some(original_leaf.as_str())
+    );
+    let mut reopened_tree = crate::ui::tree::TreeView::new(&reopened);
+    reopened_tree.set_query("migration".into());
+    assert_eq!(reopened_tree.selected_row().unwrap().id, first);
+    assert_eq!(
+        reopened_tree.selected_row().unwrap().label.as_deref(),
+        Some("Before migration")
+    );
+
+    app.handle_modal_key(key(KeyCode::Char('/'))).await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.handle_modal_key(key(KeyCode::Tab)).await;
+    app.handle_modal_key(key(KeyCode::Tab)).await;
+    terminal.frame(&mut app, "labeled checkpoints");
+    capture_tree_ui(&terminal, "tree-labeled");
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("tree closed")
+    };
+    assert_eq!(view.filter, crate::ui::tree::TreeFilter::Labeled);
+    assert_eq!(view.rows.len(), 1);
+    assert_eq!(view.selected_row().unwrap().id, first);
+    app.handle_modal_key(key(KeyCode::Char('L'))).await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("tree closed")
+    };
+    assert!(view.rows.is_empty());
+    app.handle_modal_key(key(KeyCode::Char('r'))).await;
+    assert_eq!(leaf(&app), original_leaf);
+    app.handle_modal_key(key(KeyCode::Tab)).await;
+    app.handle_modal_key(key(KeyCode::Char('/'))).await;
+    for ch in "ok".chars() {
+        app.handle_modal_key(key(KeyCode::Char(ch))).await;
+    }
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(leaf(&app), reply);
+    assert_eq!(app.input.text(), "keep my composer draft");
+}
+
+fn capture_tree_ui(screen: &EmulatedScreen, name: &str) {
+    let Some(directory) = std::env::var_os("TOTALITY_TREE_CAPTURE") else {
+        return;
+    };
+    let screen = screen.parser.screen();
+    let (height, width) = screen.size();
+    let rows: Vec<_> = (0..height.get())
+        .map(|y| {
+            (0..width.get())
+                .map(|x| {
+                    let cell = screen.cell(y, x).unwrap();
+                    serde_json::json!([
+                        cell.contents(),
+                        format!("{:?}", cell.fgcolor()),
+                        format!("{:?}", cell.bgcolor()),
+                        cell.bold(),
+                        cell.inverse()
+                    ])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let output = std::path::PathBuf::from(directory).join(format!("{name}.json"));
+    std::fs::write(output, serde_json::to_vec(&rows).unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn rewind_picker_does_not_promise_writes_that_were_undone() {
     let (_dir, mut app) = test_app().await;
     seed_navigation_session(&app);

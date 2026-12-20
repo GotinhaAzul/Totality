@@ -905,6 +905,35 @@ impl App {
         }
     }
 
+    /// Save an annotation without checking anything out or touching files.
+    pub(super) fn tree_label(&mut self, id: &str, draft: &str) -> anyhow::Result<Option<String>> {
+        let core = self.core().ok_or_else(|| anyhow::anyhow!("no session"))?;
+        let mut session = core
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session is unavailable"))?;
+        anyhow::ensure!(
+            session.tree.get(id).is_some(),
+            "tree entry is no longer available"
+        );
+        let label: String = crate::sanitize::display(draft)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(crate::ui::tree::MAX_LABEL_CHARS)
+            .collect();
+        let label = (!label.is_empty()).then_some(label);
+        session.append(EntryKind::Custom(
+            crate::session::CustomData::new("tree-label")
+                .with("entry", id)
+                .with("label", label.clone()),
+        ))?;
+        session.fsync()?;
+        Ok(label)
+    }
+
     /// Choose a `/tree` row: move the conversation there, and with
     /// `Some(force)` restore the harness-written files too. A user message
     /// row goes to just before it and puts its text back in an empty prompt.
