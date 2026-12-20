@@ -183,6 +183,7 @@ pub struct Transcript {
     /// Messages queued for the running turn, shown after it until delivered.
     queued: Vec<Block>,
     queued_text: Vec<String>,
+    follow_up_text: Vec<String>,
     /// Wrapped lines: the stable prefix (banner, session, notes) followed by
     /// the live turn. Only the turn is rebuilt while a reply streams.
     lines: Vec<Line<'static>>,
@@ -229,6 +230,7 @@ impl Transcript {
             live_assistant: None,
             queued: Vec::new(),
             queued_text: Vec::new(),
+            follow_up_text: Vec::new(),
             lines: Vec::new(),
             prefix_len: 0,
             prefix_last: None,
@@ -593,21 +595,37 @@ impl Transcript {
         self.mark_tail_dirty();
     }
 
-    /// Show the messages waiting for the next step of the running turn.
-    pub fn set_queued(&mut self, queued: &[String]) {
-        if self.queued_text == queued {
+    /// Show unsent instructions and their two separate destinations.
+    pub fn set_queued(&mut self, steering: &[String], follow_up: &[String]) {
+        if self.queued_text == steering && self.follow_up_text == follow_up {
             return;
         }
-        self.queued_text = queued.to_vec();
-        self.queued = queued
-            .iter()
-            .map(|text| {
-                Block::note(
-                    "queued · sent after the current step · Up edits",
-                    text.clone(),
-                    false,
-                )
-            })
+        self.queued_text = steering.to_vec();
+        self.follow_up_text = follow_up.to_vec();
+        // One note per destination, so several pending messages read as a
+        // list under a single header instead of a header per message.
+        let lane = |when: &str, texts: &[String]| {
+            let body = if texts.len() == 1 {
+                texts[0].clone()
+            } else {
+                texts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| format!("{}. {}", index + 1, text.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let count = if texts.len() > 1 {
+                format!(" ({})", texts.len())
+            } else {
+                String::new()
+            };
+            Block::note(format!("queued · {when}{count} · Alt+Q"), body, false)
+        };
+        self.queued = [("this turn", steering), ("next turn", follow_up)]
+            .into_iter()
+            .filter(|(_, texts)| !texts.is_empty())
+            .map(|(when, texts)| lane(when, texts))
             .collect();
         self.mark_tail_dirty();
     }

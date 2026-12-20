@@ -175,7 +175,18 @@ impl App {
             self.handle_hunk_edit_key(key);
             return;
         }
+        if self.handle_queue_edit_key(key) {
+            return;
+        }
         if self.handle_transcript_search(&key) {
+            return;
+        }
+        if alt_char(&key, 'q') && self.turn.turn_active && self.overlay.pending_ask.is_none() {
+            self.open_queue();
+            return;
+        }
+        if self.turn.turn_active && alt_char(&key, 'j') {
+            self.submit_prompt(true).await;
             return;
         }
         if self.handle_history_key(&key) {
@@ -385,7 +396,8 @@ impl App {
                 if shift(&key) || alt(&key) {
                     self.input.insert_newline();
                 } else {
-                    self.submit_prompt().await;
+                    self.submit_prompt(self.turn.turn_active && ctrl(&key))
+                        .await;
                 }
             }
             KeyCode::Up | KeyCode::Down => self.handle_completion_or_history(key),
@@ -441,7 +453,14 @@ impl App {
     }
 
     /// Enter with no modifiers: complete a partial command, then run or send.
-    async fn submit_prompt(&mut self) {
+    async fn submit_prompt(&mut self, follow_up: bool) {
+        if follow_up && self.overlay.pending_ask.is_some() {
+            return;
+        }
+        if follow_up && self.input.expanded_text().trim_start().starts_with('/') {
+            self.set_notice("commands are not queued · draft kept", Role::Warning);
+            return;
+        }
         // A partial command or argument runs as its highlighted
         // completion: `/the dr` + Enter runs `/theme dracula`.
         if let Some(completion) = self.current_completion()
@@ -492,7 +511,11 @@ impl App {
                 if trimmed.starts_with('/') {
                     self.run_command(&trimmed).await;
                 } else if self.turn.turn_active && !trimmed.is_empty() {
-                    self.queue_message(text);
+                    if follow_up {
+                        self.queue_follow_up(text);
+                    } else {
+                        self.queue_message(text);
+                    }
                 } else if !trimmed.is_empty() {
                     self.start_turn(text);
                 }
@@ -746,6 +769,13 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::BackTab => view.move_by(-1),
             KeyCode::Down | KeyCode::Tab => view.move_by(1),
+            KeyCode::Delete if view.command == "queue" => {
+                if let Some(action) = view.selected_item().map(|item| item.action.clone()) {
+                    self.remove_queued(action);
+                    self.open_queue_after_removal();
+                    return Some(ModalFlow::Consumed);
+                }
+            }
             KeyCode::Enter => {
                 let picked = view.selected_item().map(|item| item.action.clone());
                 self.overlay.settings_return = view.command.starts_with("settings")
@@ -792,6 +822,7 @@ impl App {
                 self.restore_previewed_theme();
                 self.input.fill_history_entry(&text);
             }
+            action @ PickAction::EditQueue { .. } => self.begin_queue_edit(action),
         }
     }
 }
