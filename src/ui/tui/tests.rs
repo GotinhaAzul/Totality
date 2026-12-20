@@ -1469,7 +1469,10 @@ async fn an_idle_footer_folds_away() {
     app.turn.turn_done = true;
     assert!(app.footer().is_empty(), "{:?}", app.footer());
     app.turn.turn_active = true;
-    assert!(app.footer().is_empty(), "{:?}", app.footer());
+    assert_eq!(
+        app.footer().hints,
+        "Enter steer · Alt+J next turn · Alt+Q queue"
+    );
 }
 
 #[test]
@@ -1913,6 +1916,149 @@ async fn unfinished_steers_are_restored_before_the_draft_without_auto_send() {
         assert!(!app.turn.turn_active);
         assert!(app.core().unwrap().queued_steering().is_empty());
     }
+}
+
+#[tokio::test]
+async fn explicit_queue_routes_edits_and_removes_without_touching_the_draft() {
+    let (_dir, mut app) = test_app().await;
+    app.no_color = false;
+    app.header.cwd = "demo-project".into();
+    app.header.model = "local-model".into();
+    app.turn.turn_active = true;
+    app.turn.turn_started = Some(Instant::now());
+    app.transcript.begin_turn("Fix the test runner timeout.");
+    let enter = key(KeyCode::Enter);
+    let next = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT);
+    let picker = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+
+    app.input.set_text("Use the existing integration fixture.");
+    app.handle_key(enter).await;
+    app.input.set_text("Then update the usage guide.");
+    app.handle_key(next).await;
+    app.input.set_text("Save the benchmark output.");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+        .await;
+    assert_eq!(
+        app.core().unwrap().queued_steering(),
+        ["Use the existing integration fixture."]
+    );
+    let mut screen = EmulatedScreen::new(94, 23);
+    app.transcript.scroll_end();
+    screen.frame(&mut app, "both queue destinations");
+    let shown = screen.parser.screen().contents();
+    assert!(
+        shown.contains("queued · this turn") && shown.contains("queued · next turn"),
+        "{shown}"
+    );
+    save_queue_capture(&app, "destinations");
+
+    app.input.set_text("Work-in-progress draft");
+    let (reply, answered) = tokio::sync::oneshot::channel();
+    app.show_permission_request(permission::PendingAsk {
+        request: crate::policy::AskRequest {
+            tool: "bash".into(),
+            subject: "cargo test".into(),
+            preview: None,
+            rule: None,
+            key: String::new(),
+            call_id: String::new(),
+            suggestion: None,
+            session_rule: None,
+        },
+        reply,
+    });
+    app.handle_key(picker).await;
+    app.handle_key(next).await;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+        .await;
+    assert!(app.overlay.modal.is_none() && app.overlay.pending_ask.is_some());
+    assert_eq!(app.input.text(), "Work-in-progress draft");
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(matches!(
+        answered.await.unwrap(),
+        crate::policy::AskAnswer::Deny
+    ));
+    app.handle_key(picker).await;
+    screen.frame(&mut app, "manage pending messages");
+    let shown = screen.parser.screen().contents();
+    assert!(
+        shown.contains("Pending messages") && shown.contains("Delete remove"),
+        "{shown}"
+    );
+    save_queue_capture(&app, "manage");
+
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(enter).await;
+    assert_eq!(app.input.text(), "Then update the usage guide.");
+    app.input
+        .set_text("Update the usage guide with a real example.");
+    app.handle_key(enter).await;
+    assert_eq!(app.input.text(), "Work-in-progress draft");
+
+    app.handle_key(picker).await;
+    app.handle_key(key(KeyCode::Delete)).await;
+    assert!(app.core().unwrap().queued_steering().is_empty());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.turn.turn_active && !app.turn.cancelling);
+    assert_eq!(app.input.text(), "Work-in-progress draft");
+
+    app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Cancelled)));
+    assert_eq!(
+        app.input.text(),
+        "Update the usage guide with a real example.\n\nSave the benchmark output.\n\nWork-in-progress draft"
+    );
+    assert!(!app.turn.turn_active);
+}
+
+#[tokio::test]
+async fn follow_ups_go_to_separate_turns_and_never_dispatch_slash_commands() {
+    let (_dir, mut app) = test_app().await;
+    app.turn.turn_active = true;
+    let next = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT);
+    app.input.set_text("/pr confirm");
+    app.handle_key(next).await;
+    assert_eq!(app.input.text(), "/pr confirm");
+    assert!(!app.transcript_text().contains("queued"));
+    for text in ["first later task", "second later task"] {
+        app.input.set_text(text);
+        app.handle_key(next).await;
+    }
+    assert!(app.core().unwrap().take_steering().is_empty());
+    app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Done)));
+    assert!(app.turn.turn_active);
+    assert!(app.transcript_text().contains("first later task"));
+    let second = app.transcript_text();
+    assert!(
+        second.contains("queued · next turn") && second.contains("second later task"),
+        "{second}"
+    );
+    // Finish the first follow-up synthetically while its mock provider remains
+    // isolated; the second starts only now rather than joining its model input.
+    app.turn.agent_task.as_ref().unwrap().abort();
+    app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Done)));
+    assert!(app.turn.turn_active);
+    assert!(!app.transcript_text().contains("queued · next turn"));
+    assert!(app.transcript_text().contains("second later task"));
+    app.turn.agent_task.as_ref().unwrap().abort();
+}
+
+fn save_queue_capture(app: &App, name: &str) {
+    let Some(dir) = std::env::var_os("TOTALITY_QUEUE_CAPTURE_DIR") else {
+        return;
+    };
+    let frame = app.last_frame.as_ref().expect("drawn queue frame");
+    let rows: Vec<_> = (0..frame.area.height)
+        .map(|y| {
+            (0..frame.area.width)
+                .map(|x| {
+                    let cell = &frame[(x, y)];
+                    serde_json::json!([cell.symbol(), cell.fg.to_string(), cell.bg.to_string()])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let file = std::path::PathBuf::from(dir).join(format!("queue-{name}.json"));
+    std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
 }
 
 async fn next_init(app: &mut App) {

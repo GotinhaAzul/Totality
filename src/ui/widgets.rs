@@ -458,6 +458,11 @@ pub enum PickAction {
     /// Put this text in the prompt so the user can finish it, for example
     /// `/sec scope add `.
     Fill(String),
+    EditQueue {
+        follow_up: bool,
+        index: usize,
+        expected: String,
+    },
 }
 
 /// One row of a [`PickerModal`].

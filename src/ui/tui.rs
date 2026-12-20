@@ -54,6 +54,7 @@ mod commands;
 mod git_commands;
 mod keys;
 mod permission;
+mod queue;
 mod review;
 mod settings;
 mod support;
@@ -580,6 +581,7 @@ struct App {
     header: HeaderData,
     transcript: Transcript,
     input: InputState,
+    queue: queue::QueueState,
     turn: TurnState,
     telemetry: Telemetry,
     completion: CompletionState,
@@ -667,6 +669,7 @@ impl App {
             header,
             transcript: Transcript::new(false),
             input: InputState::new(),
+            queue: queue::QueueState::default(),
             turn: TurnState {
                 agent_rx: None,
                 agent_task: None,
@@ -878,7 +881,10 @@ impl App {
                     view.replace_items(model_items(&models));
                 }
             }
-            BgEvent::Permission(pending) => self.show_permission_request(pending),
+            BgEvent::Permission(pending) => {
+                self.close_queue_for_turn_control();
+                self.show_permission_request(pending);
+            }
             BgEvent::Init(proposal) => self.show_init_proposal(proposal),
             BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
             BgEvent::Rebuilt { switch, result } => {
@@ -1279,8 +1285,10 @@ impl App {
                 "↑↓ Enter answer · or type a message to deny and tell the model"
             } else if blocked {
                 "keys answer the question above · the agent waits for you"
+            } else if self.queue.is_editing() {
+                "editing queue · Enter saves · Esc cancels"
             } else if busy {
-                "Enter queues a message · Esc interrupts"
+                "Enter: steer now · Alt+J: next turn · Alt+Q: queue"
             } else if self.jobs.switching.is_some() {
                 "type ahead · Enter sends when ready"
             } else {
@@ -1385,7 +1393,13 @@ impl App {
             None => (None, Role::Warning),
         };
         FooterData {
-            hints: String::new(),
+            hints: if self.queue.is_editing() {
+                "Enter save · Esc cancel edit".into()
+            } else if self.turn.turn_active {
+                "Enter steer · Alt+J next turn · Alt+Q queue".into()
+            } else {
+                String::new()
+            },
             hints_role: Role::Muted,
             status,
             status_role,
@@ -1709,40 +1723,6 @@ impl App {
         self.turn.agent_task = Some(crate::agent::spawn_turn(core, text, tx, token));
     }
 
-    /// Mirror the core's undelivered messages in the transcript.
-    fn sync_queue(&mut self) {
-        let queued = self
-            .core()
-            .map(|core| core.queued_steering())
-            .unwrap_or_default();
-        self.transcript.set_queued(&queued);
-    }
-
-    /// Enter during a turn: queue the message for the next step instead of
-    /// refusing it.
-    fn queue_message(&mut self, text: String) {
-        let Some(core) = self.core().cloned() else {
-            return;
-        };
-        core.steer(text);
-        self.sync_queue();
-        self.set_notice(
-            "queued: the model sees it after the current step · Up takes it back · Esc cancels the turn",
-            Role::Muted,
-        );
-    }
-
-    /// Up on an empty prompt during a turn: the newest queued message comes
-    /// back for editing.
-    fn unqueue_message(&mut self) -> bool {
-        let Some(text) = self.core().and_then(|core| core.unqueue_last()) else {
-            return false;
-        };
-        self.input.set_text(&text);
-        self.sync_queue();
-        true
-    }
-
     fn cancel_turn(&mut self) {
         if !self.turn.turn_active {
             return;
@@ -1752,6 +1732,7 @@ impl App {
     }
 
     fn finish_turn(&mut self, outcome: Option<TurnOutcome>) {
+        self.close_queue_for_turn_control();
         // An unanswered question dies with its turn.
         if let Some(pending) = self.overlay.pending_ask.take() {
             let _ = pending.reply.send(crate::policy::AskAnswer::Deny);
@@ -1774,7 +1755,7 @@ impl App {
             .core()
             .map(|core| core.take_steering())
             .unwrap_or_default();
-        self.transcript.set_queued(&[]);
+        self.transcript.set_queued(&[], &[]);
         // Also syncs the session file.
         self.refresh_session_blocks();
         // Tools may have created or removed files; refresh `@` suggestions.
@@ -1837,25 +1818,7 @@ impl App {
                 self.set_notice("agent task ended unexpectedly", Role::Error);
             }
         }
-        if leftover.is_empty() {
-            return;
-        }
-        let text = leftover.join("\n\n");
-        if finished_cleanly {
-            self.start_turn(text);
-        } else {
-            let draft = self.input.expanded_text();
-            let restored = if draft.trim().is_empty() {
-                text
-            } else {
-                format!("{text}\n\n{draft}")
-            };
-            self.input.set_text(&restored);
-            self.set_notice(
-                "the turn ended before your queued message was sent; it is back in the prompt",
-                Role::Warning,
-            );
-        }
+        self.finish_queue(leftover, finished_cleanly);
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
@@ -1996,6 +1959,7 @@ impl App {
                 self.set_notice(message, Role::Muted);
             }
             AgentEvent::HunkReview { id, hunks } => {
+                self.close_queue_for_turn_control();
                 self.overlay.hunk_edit = None;
                 self.overlay.modal = Some(ModalData::HunkReview(HunkReviewModal::new(id, hunks)));
                 self.set_notice(
