@@ -60,6 +60,7 @@ mod support;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod transcript_search;
 
 use support::*;
 use terminal::*;
@@ -210,7 +211,7 @@ Keys: Enter send · Shift+Enter / Ctrl+J newline · Esc interrupt or dismiss
 Tab complete commands, arguments, and paths · Shift+Tab previous choice
 @path in a prompt attaches that file for the model · a large paste shows as
 [Pasted text #1 +N lines] and is sent in full; Alt+E expands it for editing
-Ctrl+T show thinking · Ctrl+O expand tool output · Alt+P toggle the plan
+Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · Alt+P toggle the plan
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
 Ctrl+U clear to line start · Ctrl+W/Ctrl+K kill word/to end · Ctrl+_ or Ctrl+Z undo · Alt+Z redo
 Ctrl+L redraw the screen (if it ever looks garbled)
@@ -579,6 +580,7 @@ struct App {
     no_color: bool,
     header: HeaderData,
     transcript: Transcript,
+    transcript_search: Option<transcript_search::Search>,
     input: InputState,
     turn: TurnState,
     telemetry: Telemetry,
@@ -666,6 +668,7 @@ impl App {
             no_color: false,
             header,
             transcript: Transcript::new(false),
+            transcript_search: None,
             input: InputState::new(),
             turn: TurnState {
                 agent_rx: None,
@@ -1287,7 +1290,18 @@ impl App {
                 "ask anything · / for commands"
             });
         let text_width = size.width.saturating_sub(render::PROMPT_WIDTH + 1) as usize;
-        let footer = self.footer();
+        // Do not let hidden search controls compete with a permission or modal.
+        if self.overlay.pending_ask.is_some()
+            || self.overlay.pending_mode_confirm.is_some()
+            || self.overlay.modal.is_some()
+            || self.overlay.hunk_edit.is_some()
+        {
+            self.cancel_transcript_search();
+        }
+        let mut footer = self.footer();
+        if self.transcript_search.is_some() {
+            footer.notice = Some(String::new());
+        }
         let rects = render::split_with(
             Rect::new(0, 0, size.width, size.height),
             render::LayoutSpec {
@@ -1301,13 +1315,26 @@ impl App {
         self.transcript
             .set_viewport(rects.transcript.height as usize);
         let show_reasoning = self.config.ui.show_reasoning;
+        let transcript_changed =
+            self.transcript.is_dirty() || self.last_width != self.transcript.width();
         self.transcript
             .prepare(self.last_width, &self.theme, show_reasoning);
+        self.refresh_transcript_search(transcript_changed);
+        if let Some(search) = &self.transcript_search {
+            footer.notice = Some(search.footer());
+            footer.notice_role = Role::Accent;
+            footer.hints.clear();
+            footer.status.clear();
+        }
         self.input.apply_theme(&self.theme);
         self.input
             .fit_viewport(text_width as u16, rects.input.height.saturating_sub(2));
 
-        let completion = self.current_completion();
+        let completion = if self.transcript_search.is_none() {
+            self.current_completion()
+        } else {
+            None
+        };
         let completion_title = completion
             .as_ref()
             .map(|completion| completion.kind.title())
@@ -1335,6 +1362,10 @@ impl App {
                 let scene = render::Scene {
                     header: header.clone(),
                     transcript,
+                    transcript_match: self
+                        .transcript_search
+                        .as_ref()
+                        .and_then(transcript_search::Search::row),
                     input,
                     debug_lines: debug_lines.clone(),
                     footer: footer.clone(),
@@ -1347,6 +1378,15 @@ impl App {
                     busy,
                 };
                 render::draw(frame, &scene, &self.theme);
+                if let Some(search) = &self.transcript_search
+                    && rects.footer.height > 0
+                    && rects.footer.width > 0
+                {
+                    frame.set_cursor_position((
+                        rects.footer.x + search.cursor_x().min(rects.footer.width - 1),
+                        rects.footer.y,
+                    ));
+                }
             })
             .context("cannot draw the TUI")?;
         #[cfg(test)]

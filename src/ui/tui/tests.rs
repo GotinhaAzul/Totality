@@ -2324,3 +2324,171 @@ fn help_lists_every_command_once() {
     let names: Vec<String> = COMMANDS.iter().map(|c| format!("/{}", c.name)).collect();
     assert_eq!(listed, names, "{help}");
 }
+
+/// A fixture rendered once per keypress, through the actual crossterm backend.
+#[tokio::test]
+async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
+    use crate::ui::render::{Block, ToolStatus};
+    let (_dir, mut app) = test_app().await;
+    let mut blocks = vec![Block::user("Run the build and report the failure.")];
+    blocks.extend((1..=14).map(|n| Block::assistant(format!("Build phase {n}"), None)));
+    blocks.push(Block::tool(Some("call_0001".into()), "bash", "cargo test --workspace",
+        ToolStatus::Error, Some(645),
+        "Compiling totality\nrunning 147 tests\nchecking integration fixtures\nresolving dependency graph\nreading diagnostic context\nprinting compiler span\nerror[E0308]: expected u32, found String\ncomplete compiler trace",
+        None));
+    blocks.push(Block::tool(Some("call_0002".into()), "bash", "cargo test --doc",
+        ToolStatus::Ok, Some(222),
+        "test doctest_01 ... ok\ntest doctest_02 ... ok\ntest doctest_03 ... ok\nunrelated folded tail",
+        None));
+    blocks.extend((15..=30).map(|n| Block::assistant(format!("Build recap item {n}"), None)));
+    app.transcript.set_session(blocks);
+    let draft = "After that, summarize what changed.";
+    app.input.set_text(draft);
+    let enter = key(KeyCode::Enter);
+    let find = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT);
+    let prev = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    let confirm = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    let expand = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let mut screen = EmulatedScreen::new(112, 23);
+    screen.frame(&mut app, "before opening search");
+    app.transcript.scroll_up(4);
+    screen.frame(&mut app, "before search at a non-tail scroll");
+    let origin = app.transcript.scroll;
+    let initial = screen.parser.screen().contents();
+    assert!(!app.transcript.follow);
+    app.handle_key(find).await;
+    for ch in "cargo test".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).await;
+    }
+    screen.frame(&mut app, "find command from a working draft");
+    let first = app
+        .transcript_search
+        .as_ref()
+        .and_then(transcript_search::Search::row)
+        .unwrap();
+    assert!(screen.parser.screen().contents().contains("[1/2]"));
+    capture_transcript_search(&screen, "find-command");
+    app.handle_key(expand).await;
+    screen.frame(&mut app, "expand the command whose heading matched");
+    assert!(
+        app.transcript
+            .lines()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.content.contains("expected u32, found String"))
+    );
+
+    app.handle_key(enter).await;
+    screen.frame(&mut app, "next occurrence");
+    let second = app
+        .transcript_search
+        .as_ref()
+        .and_then(transcript_search::Search::row)
+        .unwrap();
+    assert!(second > first);
+    app.handle_key(prev).await;
+    screen.frame(&mut app, "previous occurrence");
+    assert_eq!(
+        app.transcript_search
+            .as_ref()
+            .and_then(transcript_search::Search::row),
+        Some(first)
+    );
+    app.handle_key(key(KeyCode::Esc)).await;
+    screen.frame(&mut app, "Esc restores original snapshot");
+    assert_eq!(app.transcript.scroll, origin);
+    assert!(!app.transcript.follow);
+    assert_eq!(app.input.text(), draft);
+    // A real terminal may retain styled blank cells outside the text. The
+    // visible transcript and its viewport must still be the same.
+    assert_eq!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>(),
+        initial.lines().map(str::trim_end).collect::<Vec<_>>()
+    );
+
+    app.handle_key(find).await;
+    app.handle_event(Event::Paste("ERROR[E0308]".into())).await;
+    screen.frame(&mut app, "error inside a folded tool matches the heading");
+    let contents = screen.parser.screen().contents();
+    assert!(contents.contains("[1/1 · folded]"), "{contents}");
+    assert!(!contents.contains("expected u32"));
+    capture_transcript_search(&screen, "folded-match");
+    app.handle_key(expand).await;
+    screen.frame(&mut app, "expand only the matched tool");
+    let contents = screen.parser.screen().contents();
+    assert!(
+        contents.contains("expected u32, found String"),
+        "{contents}"
+    );
+    assert!(
+        !app.transcript
+            .lines()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.content.contains("unrelated folded tail"))
+    );
+    capture_transcript_search(&screen, "expanded-match");
+    let target = app.transcript.scroll;
+    app.handle_key(confirm).await;
+    screen.frame(&mut app, "confirm retains the found viewport");
+    assert!(app.transcript_search.is_none());
+    assert_eq!(app.transcript.scroll, target);
+    assert_eq!(app.input.text(), draft);
+    // An immediate confirmation after a pasted query is still an input
+    // batch, not necessarily two painted frames.
+    app.handle_key(find).await;
+    app.handle_event(Event::Paste("Build phase 1".into())).await;
+    app.handle_key(key(KeyCode::Tab)).await;
+    assert!(app.transcript_search.is_none());
+    assert_eq!(app.input.text(), draft);
+    assert_ne!(app.transcript.scroll, target);
+    assert!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .contains("expected u32, found String")
+    );
+}
+
+fn capture_transcript_search(screen: &EmulatedScreen, name: &str) {
+    let Some(dir) = std::env::var_os("TOTALITY_TRANSCRIPT_CAPTURE") else {
+        return;
+    };
+    let screen = screen.parser.screen();
+    let (rows, columns) = screen.size();
+    fn color(color: vt100::Color) -> serde_json::Value {
+        match color {
+            vt100::Color::Default => serde_json::Value::Null,
+            vt100::Color::Idx(i) => serde_json::json!(i),
+            vt100::Color::Rgb(r, g, b) => serde_json::json!([r, g, b]),
+        }
+    }
+    let cells: Vec<_> = (0..rows.get())
+        .map(|row| {
+            (0..columns.get())
+                .map(|column| {
+                    let cell = screen.cell(row, column).unwrap();
+                    serde_json::json!([
+                        cell.contents(),
+                        color(cell.fgcolor()),
+                        color(cell.bgcolor()),
+                        cell.bold(),
+                        cell.inverse()
+                    ])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    std::fs::write(
+        std::path::Path::new(&dir).join(format!("{name}.json")),
+        serde_json::to_vec(&cells).unwrap(),
+    )
+    .unwrap();
+}
