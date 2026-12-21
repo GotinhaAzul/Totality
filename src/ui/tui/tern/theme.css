@@ -1,56 +1,96 @@
-/* Surface-owned selectors only: a program sheet cannot address the region element.
-   The transcript remains under the host's Reader / Spine / Console setting. */
-.sf[data-role="tot.welcome"], .sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"] {
-  box-sizing: border-box;
-  width: min(100%, 800px);
-  min-width: 0;
-  margin-left: auto;
-  margin-right: auto;
+/* One readable measure for the launch, chat rail and live approval/draft.
+   The host still owns the scroll/follow behavior and Reader/Spine/Console. */
+.sf[data-role="tot.welcome"][data-chat-part="welcome"],
+.sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"],
+.sf[data-role="tot.transcript-head"], .sf[data-role="tot.user"], .sf[data-role="tot.assistant"],
+.sf[data-role="tot.message"], .sf[data-role="tot.tool"], .sf[data-role="tot.summary"] {
+  width: 100% !important; max-width: 748px !important; min-width: 0; box-sizing: border-box;
+  margin-left: auto !important; margin-right: auto !important;
 }
-.sf[data-role="tot.welcome"] {
-  align-items: center;
-  gap: 6px;
-  margin-top: 14px;
-  padding: 12px 8px 14px;
-  text-align: center;
-}
-/* Tern's empty-chat skin seats the dock over a welcome card. Keep the
-   semantic card, but not the decorative panel forced by reader skins. */
 .sf-card[data-role="tot.welcome"][data-chat-part="welcome"],
 .sf-card[data-role="tot.welcome"][data-chat-part="welcome"] > .sf-card-body {
-  background: transparent !important;
-  box-shadow: none !important;
-  border: 0 !important;
-  outline: none !important;
+  padding: 0 !important; background: transparent !important;
+  border: 0 !important; outline: none !important; box-shadow: none !important; align-items: stretch; gap: 0;
 }
-.sf-card[data-role="tot.welcome"][data-chat-part="welcome"] > .sf-card-body {
-  align-items: center; gap: 6px; padding: 0 !important;
+.sf[data-role="tot.hero"], .sf[data-role="tot.hero-still"] {
+  box-sizing: border-box; width: 100%; min-width: 0; align-items: center; justify-content: space-between; gap: 20px;
+  padding: 16px 24px; border-radius: 18px; border: 1px solid #464356;
+  background: linear-gradient(108deg, #141524 0%, #262138 55%, #383044 100%);
 }
-.sf[data-role="tot.title-row"] { justify-content: center; align-items: center; gap: 10px; }
-.sf[data-role="tot.wordmark"] { color: var(--t1); font-size: 32px; font-weight: 700; line-height: 1.1; letter-spacing: -0.04em; }
+.sf[data-role="tot.intro-copy"] { min-width: 0; align-items: flex-start; gap: 2px; }
+.sf[data-role="tot.kicker"] { color: #e5ba81; font-size: 10px; font-weight: 650; letter-spacing: 0.12em; }
+.sf[data-role="tot.wordmark"] { color: #faf6ef; font-size: 40px; line-height: 1.08; font-weight: 700; letter-spacing: -0.05em; }
+.sf[data-role="tot.subtitle"] { color: #d4cbdc; font-size: 14px; line-height: 1.4; }
 .sf[data-role="tot.orbit"], .sf[data-role="tot.orbit-still"] {
-  box-sizing: border-box; width: 29px; height: 29px; flex-shrink: 0; border-radius: 50%;
-  font-size: 0; line-height: 0;
-  background-color: light-dark(#27233d, #19182c);
-  border: 1px solid light-dark(#6a518e, #ac95d7);
-  box-shadow: inset -5px -1px 0 light-dark(#b37821, #e5b56a);
+  box-sizing: border-box; position: relative; width: 188px; height: 100px; flex-shrink: 0;
 }
-.sf[data-role="tot.orbit"] { animation: tot-eclipse-in 220ms ease-out 1; }
-@keyframes tot-eclipse-in {
-  from { opacity: 0.45; transform: translateY(3px); }
-  to { opacity: 1; transform: translateY(0px); }
+.sf[data-role="tot.orbit-track"], .sf[data-role="tot.orbit-axis"] {
+  position: absolute; left: 2%; top: 29%; width: 96%; height: 43%;
+  border: 1px solid #655574; border-radius: 50%; transform: rotate(-17deg);
 }
-.sf[data-role="tot.eyebrow"] { color: var(--t2); font-size: 10px; line-height: 1.35; font-weight: 650; letter-spacing: 0.09em; }
-.sf[data-role="tot.subtitle"], .sf[data-role="tot.keys"], .sf[data-role="tot.scope"] { color: var(--t2); line-height: 1.4; }
-.sf[data-role="tot.lane"] { gap: 8px; padding: 0 8px 4px; }
-.sf[data-role="tot.composer"] { box-sizing: border-box; width: 100%; min-width: 0; padding: 10px 14px; gap: 10px; border-radius: 16px; border: 1px solid var(--l3); background-color: var(--sf-card-bg, var(--page)); }
-.sf[data-role="tot.editor"] { min-height: 44px; }
-.sf[data-role="tot.controls"] { flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 32px; max-width: 100%; }
-/* Tern adds a folder chip with the full path as its tooltip. Keep just the
-   leaf visible rather than printing a second copy or leaking long paths. */
+.sf[data-role="tot.orbit-axis"] { top: 48%; left: 8%; width: 84%; height: 1px; border: 0; background: #433c51; transform: rotate(16deg); }
+.sf[data-role="tot.orbit-sun"], .sf[data-role="tot.orbit-moon"] {
+  position: absolute; width: 64px; height: 64px; left: 50%; top: 50%; margin-left: -32px;
+  margin-top: -32px; border-radius: 50%; box-sizing: border-box;
+}
+.sf[data-role="tot.orbit-sun"] {
+  background: linear-gradient(135deg, #ffefae, #efaa5f 63%, #cf7f70);
+  box-shadow: 0 0 20px #c8895c77, 0 0 4px #f1c988;
+}
+.sf[data-role="tot.orbit-moon"] {
+  background: linear-gradient(130deg, #373342, #171624 62%); border: 1px solid #564658;
+  transform: translate(-5px,1px) scale(.97);
+}
+.sf[data-role="tot.orbit-stars"] {
+  position: absolute; left: 12%; top: 26%; width: 3px; height: 3px; border-radius: 50%;
+  background: #dabe96; box-shadow: 9px 38px 0 #9f909f, 104px -6px 0 #a594a6, 116px 27px 0 #ecd3a4;
+}
+.sf[data-role="tot.orbit-track"], .sf[data-role="tot.orbit-axis"], .sf[data-role="tot.orbit-sun"], .sf[data-role="tot.orbit-moon"], .sf[data-role="tot.orbit-stars"], .sf[data-role="tot.spring"] { color: transparent; font-size: 0; line-height: 0; }
+/* A single eclipse crossing. Focus, actions and text are readable in frame one.
+   No late mount, perpetual animation, animation on a token, or timer traffic. */
+.sf[data-role="tot.orbit"] .sf[data-role="tot.orbit-moon"] { animation: tot-cross 560ms cubic-bezier(.2,.68,.2,1) 1 both; }
+.sf[data-role="tot.hero"] .sf[data-role="tot.intro-copy"] { animation: tot-arrive 320ms ease-out 1 both; }
+@keyframes tot-cross {
+  from { transform: translate(-34px,3px) scale(.91); }
+  to { transform: translate(-5px,1px) scale(.97); }
+}
+@keyframes tot-arrive {
+  from { opacity: .72; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.sf[data-role="tot.transcript-head"] {
+  gap: 8px; align-items: center; padding: 8px 2px 12px; border-bottom: 1px solid var(--l3);
+}
+.sf[data-role="tot.log-mark"] { flex-shrink: 0; color: light-dark(#825315,#e9bd80); font-size: 23px; line-height: 1; }
+.sf[data-role="tot.log-name"] { color: var(--t1); font-size: 18px; line-height: 1.2; font-weight: 700; letter-spacing: -.03em; }
+.sf[data-role="tot.log-label"], .sf[data-role="tot.eyebrow"] { color: var(--t2); font-size: 11px; font-weight: 650; letter-spacing: .07em; }
+.sf[data-role="tot.log-label"] { margin-left: auto; }
+.sf[data-role="tot.user"] { border-left: 2px solid light-dark(#936737,#cda371); border-radius: 4px; background: light-dark(#f1ece4,#302b2a); padding: 9px 14px; gap: 4px; }
+.sf[data-role="tot.assistant"], .sf[data-role="tot.message"] { gap: 5px; padding: 2px 4px; }
+.sf[data-role="tot.assistant"] .sf[data-role="tot.eyebrow"] { color: light-dark(#754c28,#e1bb8c); }
+.sf[data-role="tot.body"] { color: var(--t1); font-size: 15px; line-height: 1.5; overflow-wrap: anywhere; }
+.sf[data-role="tot.summary"] { font-size: 12px; color: var(--t2); padding: 6px 4px; }
+.sf[data-role="tot.lane"] { gap: 6px; padding-bottom: 3px; }
+.sf[data-role="tot.notice"] { font-size: 12px; color: var(--t2); padding: 3px 8px; border-left: 2px solid light-dark(#996831,#cda371); }
+.sf[data-role="tot.composer"] { padding: 12px 15px 10px; gap: 8px; border-radius: 16px; border: 1px solid var(--l3); background-color: var(--sf-card-bg, var(--page)); }
+.sf[data-role="tot.editor"] { min-height: 48px; min-width: 0; padding: 4px 6px; background: transparent; }
+.sf[data-role="tot.controls"], .sf[data-role="tot.controls-compact"], .sf[data-role="tot.nav"] {
+  min-width: 0; align-items: center; gap: 5px;
+}
+.sf[data-role="tot.controls"], .sf[data-role="tot.controls-compact"] { width: 100%; }
+.sf[data-role="tot.controls-compact"] { flex-wrap: wrap; }
+.sf[data-role="tot.controls-compact"] .sf[data-role="tot.nav"] { order: 4; width: 100%; }
+.sf[data-role="tot.spring"] { flex: 1; min-width: 0; }
+.sf[data-role="tot.nav"] { flex-shrink: 0; }
+.sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] {
+  min-height: 32px; max-width: 100%; border-radius: 8px;
+}
+.sf[data-role="tot.model"] { font-weight: 650; }
+.sf[data-role="tot.submit"] { order: 3; min-width: 58px; }
+.sf[data-role="tot.controls"] .sf-caption, .sf[data-role="tot.controls-compact"] .sf-caption { display: none; }
+.sf[data-role="tot.controls"] .sf-place { max-width: 100px; }
 .sf[data-role="tot.controls"] .sf-place-dir, .sf[data-role="tot.controls"] .sf-place-sep { display: none; }
-.sf[data-role="tot.controls"] .sf-place-leaf { max-width: 18ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sf[data-role="tot.controls"] .sf-place-leaf { max-width: 84px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sf[data-role="tot.list"], .sf[data-role="tot.review"] {
   box-sizing: border-box; min-width: 0; width: 100%; gap: 8px; padding: 12px 14px;
   border: 1px solid var(--l3); border-radius: 13px; background-color: var(--sf-card-bg, var(--page));
@@ -63,12 +103,27 @@
 .sf[data-role="tot.choice"] { align-self: stretch; justify-content: flex-start; min-height: 34px; text-align: left; padding: 5px 10px; }
 .sf[data-role="tot.choice"][data-mark="pick"] { border: 1px solid var(--sf-c-accent); font-weight: 650; }
 .sf[data-role="tot.keys"] { font-size: 12px; }
-.sf[data-role="tot.user"] { padding-left: 10px; border-left: 2px solid var(--sf-c-muted); }
-.sf[data-role="tot.assistant"] { padding-bottom: 4px; }
-@media (max-width: 600px) {
-  .sf[data-role="tot.lane"] { padding: 0 2px 2px; }
-  .sf[data-role="tot.welcome"] { margin-top: 4px; padding: 8px 4px; }
-  .sf[data-role="tot.composer"], .sf[data-role="tot.review"], .sf[data-role="tot.list"] { padding: 10px; }
-  .sf[data-role="tot.choice"], .sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 44px; }
-  .sf[data-role="tot.controls"] { gap: 4px; }
+/* Size from the actual TSP pane (columns × cell width), not from the
+   window: a narrow split in a wide desktop is just as narrow. Only the dock
+   lacks the host's 16px inset on each side of the transcript. */
+.sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"] {
+  width: calc(100% - 32px) !important;
 }
+.sf[data-mark="compact"] .sf[data-role="tot.hero"], .sf[data-mark="compact"] .sf[data-role="tot.hero-still"] { padding: 13px 12px; gap: 10px; }
+.sf[data-mark="compact"] .sf[data-role="tot.orbit"], .sf[data-mark="compact"] .sf[data-role="tot.orbit-still"] { width: 99px; height: 82px; }
+.sf[data-mark="compact"] .sf[data-role="tot.wordmark"] { font-size: 32px; }
+.sf[data-mark="compact"] .sf[data-role="tot.kicker"] { font-size: 9px; }
+.sf[data-mark="compact"][data-role="tot.composer"], .sf[data-mark="compact"] .sf[data-role="tot.review"], .sf[data-mark="compact"] .sf[data-role="tot.list"] { padding: 10px; }
+.sf[data-mark="compact"] .sf[data-role="tot.choice"], .sf[data-mark="compact"] .sf[data-role="tot.control"],
+.sf[data-mark="compact"] .sf[data-role="tot.model"], .sf[data-mark="compact"] .sf[data-role="tot.submit"] { min-height: 44px; }
+/* Keep keyboard focus visible without the large terminal-blue box. The active
+   action follows the eclipse accent; disabled and focused remain distinct. */
+.sf.sf-editor[data-role="tot.editor"] { font-family: sans-serif; font-size: 15px; color: var(--t1); border: 1px solid transparent; border-radius: 7px; }
+.sf.sf-editor.focused[data-role="tot.editor"] { border-color: light-dark(#bd9a6b,#998062); outline: none; box-shadow: none; }
+.sf.sf-button[data-role="tot.submit"] { background: light-dark(#624533,#e0bb89); color: light-dark(#fff8ed,#251d19); border: 1px solid transparent; font-weight: 650; }
+.sf.sf-button.disabled[data-role="tot.submit"] { background: light-dark(#e9e5e0,#363137); color: light-dark(#726960,#a89d98); opacity: 1; }
+.sf.sf-button[data-role="tot.control"] { background: transparent; border: 1px solid var(--l3); }
+.sf.sf-button[data-role="tot.control"]:hover { background: var(--l2); }
+/* Decorative leaves must not paint beyond the welcome panel at phone width. */
+.sf[data-role="tot.hero"], .sf[data-role="tot.hero-still"] { overflow: hidden; }
+.sf[data-mark="compact"] .sf[data-role="tot.orbit-stars"] { box-shadow: 8px 31px 0 #9f909f, 70px -5px 0 #a594a6, 71px 19px 0 #ecd3a4; }

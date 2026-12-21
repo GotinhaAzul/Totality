@@ -54,6 +54,76 @@ fn finger(value: impl Hash) -> u64 {
     value.hash(&mut h);
     h.finish()
 }
+// All four layers are small, immutable, surface-owned shapes. No image to
+// fetch, timer to tick, bitmap to upload or artwork change while typing.
+fn mark(c: &wire::Caps) -> Value {
+    let role = if c.reduce {
+        "tot.orbit-still"
+    } else {
+        "tot.orbit"
+    };
+    if !c.features.contains("styles") {
+        return txt("orbit", "◒", role, "accent");
+    }
+    // Empty layout nodes are elided by the native renderer. A text leaf is a
+    // paintable, inert primitive; its marker is hidden by the scoped sheet.
+    let r = |id: &str| {
+        txt(
+            &format!("orbit.{id}"),
+            "·",
+            &format!("tot.orbit-{id}"),
+            "neutral",
+        )
+    };
+    wrap(
+        "orbit",
+        json!({"role":if c.reduce {"tot.orbit-still"}else{"tot.orbit"},"aria":"Solar eclipse"}),
+        vec![r("track"), r("axis"), r("sun"), r("moon"), r("stars")],
+    )
+}
+fn welcome(c: &wire::Caps) -> Value {
+    let copy = wrap(
+        "intro.copy",
+        json!({"role":"tot.intro-copy","gap":"none"}),
+        vec![
+            txt("issue", "LOCAL CODING WORKBENCH", "tot.kicker", "muted"),
+            txt("brand", "Totality", "tot.wordmark", "neutral"),
+            txt("subtitle", "Code where you work.", "tot.subtitle", "muted"),
+        ],
+    );
+    node(
+        "welcome",
+        kind(c, "card", "col"),
+        json!({"role":"tot.welcome","mark":c.layout_mark(),"chatPart":"welcome","variant":"bare","gap":"none"}),
+        vec![node(
+            "welcome.brand",
+            kind(c, "row", "col"),
+            json!({"role":if c.reduce {"tot.hero-still"}else{"tot.hero"},"align":"center","gap":"none"}),
+            vec![copy, mark(c)],
+        )],
+    )
+}
+fn transcript_head(c: &wire::Caps) -> Value {
+    node(
+        "transcript.head",
+        kind(c, "row", "col"),
+        json!({"role":"tot.transcript-head","align":"center","gap":"sm"}),
+        vec![
+            txt("log.glyph", "◒", "tot.log-mark", "accent"),
+            txt("log.name", "Totality", "tot.log-name", "neutral"),
+            txt("log.tag", "SESSION LOG", "tot.log-label", "muted"),
+        ],
+    )
+}
+fn model_label(s: &str, compact: bool) -> String {
+    let limit = if compact { 14 } else { 32 };
+    let mut chars = s.chars();
+    let mut label: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        label.push('…');
+    }
+    label
+}
 fn text_part(id: &str, label: &str, body: &str, part: &str) -> Value {
     wrap(
         id,
@@ -67,9 +137,9 @@ fn text_part(id: &str, label: &str, body: &str, part: &str) -> Value {
 fn block(index: usize, b: &BlockKind, c: &wire::Caps, reviewing: Option<&str>) -> Option<Value> {
     let id = format!("msg{index}");
     Some(match b {
-        BlockKind::User(s) => text_part(&id, "YOU", s, "prompt"),
+        BlockKind::User(s) => text_part(&id, "You", s, "prompt"),
         BlockKind::Assistant { text, .. } if !text.is_empty() => {
-            text_part(&id, "TOTALITY", text, "reply")
+            text_part(&id, "Totality", text, "reply")
         }
         BlockKind::Tool {
             name,
@@ -91,7 +161,7 @@ fn block(index: usize, b: &BlockKind, c: &wire::Caps, reviewing: Option<&str>) -
                 node(
                     &id,
                     "tool",
-                    json!({"name":plain(name),"title":plain(name),"target":plain(summary),"status":state,"collapsible":true,"collapsed":true,"meta":[word]}),
+                    json!({"role":"tot.tool","name":plain(name),"title":plain(name),"target":plain(summary),"status":state,"collapsible":true,"collapsed":true,"meta":[word]}),
                     (!review_owns_preview && !preview.is_empty())
                         .then(|| txt(&format!("{id}.out"), preview, "tot.output", "muted"))
                         .into_iter()
@@ -343,38 +413,13 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
             BlockKind::User(_) | BlockKind::Assistant { .. } | BlockKind::Tool { .. }
         )
     });
-    if !conversational {
-        let mut orbit = txt(
-            "orbit",
-            "◐",
-            if c.reduce {
-                "tot.orbit-still"
-            } else {
-                "tot.orbit"
-            },
-            "accent",
-        );
-        orbit["p"]["aria"] = json!("Totality eclipse");
-        // The floating chat seat is a semantic capability: only a card
-        // directly under main can anchor Tern's composer over its empty state.
-        main.push(node(
-            "welcome", kind(c, "card", "col"),
-            json!({"role":"tot.welcome","chatPart":"welcome","variant":"bare","inset":true,"align":"center","gap":"sm"}),
-            vec![
-                node(
-                    "welcome.brand",
-                    kind(c, "row", "col"),
-                    json!({"role":"tot.title-row","align":"center","gap":"sm"}),
-                    vec![orbit, txt("brand", "Totality", "tot.wordmark", "neutral")],
-                ),
-                txt(
-                    "subtitle",
-                    "A local coding partner for this workspace.",
-                    "tot.subtitle",
-                    "muted",
-                ),
-            ],
-        ));
+    if conversational {
+        // A real first transcript item, not a tall spacer or an overlay.
+        // Keep its ID stable for the entire session; never re-seat the draft
+        // or force scroll-to-start while tokens are streaming.
+        main.insert(0, transcript_head(c));
+    } else {
+        main.insert(0, welcome(c));
     }
     let gate = pending_note(app);
     let hidden = gate.as_ref().and_then(|(t, v)| {
@@ -506,10 +551,14 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
         && let Some((s, _, _)) = &app.notice
     {
         dock.push(txt("notice", s, "tot.notice", "muted"));
+    } else if !conversational && idle && !app.header.trust {
+        // The idle status timer should neither suppress the actual restriction
+        // nor move a centered editor while the user starts typing.
+        dock.push(txt("notice", UNTRUSTED_NOTICE, "tot.notice", "muted"));
     }
     let mut composer = vec![];
     if editable {
-        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else{"What are we building?"},"aria":"Message Totality","sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
+        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else if conversational{"Continue the conversation…"}else{"Ask about this workspace, or describe a change…"},"aria":"Message Totality","sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
         if let Some(co) = app.current_completion() {
             let mut hints = vec![];
             let selected = app
@@ -538,47 +587,62 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
                 ));
             }
         }
-        let mut model = btn(
-            "model",
-            if app.header.logged_in {
-                &app.header.model
-            } else {
-                "Choose model"
-            },
-            "models",
-        );
+        let compact = c.compact();
+        let label = if app.header.logged_in {
+            app.header.model.as_str()
+        } else {
+            "Choose model"
+        };
+        let mut model = btn("model", &model_label(label, compact), "models");
         model["p"]["composerPart"] = json!("model");
         model["p"]["role"] = json!("tot.model");
-        model["p"]["title"] = json!("Choose a model");
-        let mut bar = vec![
-            model,
+        model["p"]["title"] = json!(plain(&format!("Choose model · {label}")));
+        model["p"]["aria"] = json!(plain(&format!("Choose model: {label}")));
+        let mut navigation = vec![
             btn("sessions", "Sessions", "sessions"),
             btn("history", "History", "history"),
         ];
         if retry_prompt(app).is_some() {
-            bar.push(btn("retry", "Edit and retry", "retry"));
+            navigation.push(btn("retry", "Edit and retry", "retry"));
         }
-        if !app.input.is_empty() {
-            let mut send = btn("submit", if active { "Steer" } else { "Send" }, "submit");
-            send["p"]["role"] = json!("tot.submit");
-            send["p"]["variant"] = json!("primary");
-            bar.push(send);
+        // Reserve the action's hitbox even with an empty draft. The first
+        // character must not reflow the toolbar under the user's pointer.
+        let mut send = btn("submit", if active { "Steer" } else { "Send" }, "submit");
+        send["p"]["role"] = json!("tot.submit");
+        send["p"]["variant"] = json!("primary");
+        send["p"]["disabled"] = json!(app.input.is_empty());
+        let mut bar = vec![
+            model,
+            node(
+                "navigation",
+                kind(c, "row", "col"),
+                json!({"role":"tot.nav"}),
+                navigation,
+            ),
+        ];
+        if c.features.contains("styles") {
+            bar.push(txt("bar.spring", "·", "tot.spring", "muted"));
         }
-        composer.push(node(
-            "bar",
-            kind(c, "row", "col"),
-            json!({"composerPart":"bar","responsive":true,"role":"tot.controls"}),
-            bar,
-        ));
+        bar.push(send);
+        // Host captions are for folded composers; a compact pane gets an
+        // explicit second row, never an overflowing or hidden action.
+        composer.push(node("bar", kind(c,"row","col"),json!({
+            "composerPart":"bar","responsive":false,"role":if compact {"tot.controls-compact"} else {"tot.controls"},
+            "hostChips":if compact {vec![]} else {vec!["place"]}
+        }),bar));
     }
     let mut dock_root = vec![];
     if !dock.is_empty() {
-        dock_root.push(wrap("lane", json!({"role":"tot.lane","gap":"sm"}), dock));
+        dock_root.push(wrap(
+            "lane",
+            json!({"role":"tot.lane","mark":c.layout_mark(),"gap":"sm"}),
+            dock,
+        ));
     }
     if !composer.is_empty() {
         dock_root.push(wrap(
             "composer",
-            json!({"composerPart":"composer","role":"tot.composer","folded":false}),
+            json!({"composerPart":"composer","role":"tot.composer","mark":c.layout_mark(),"folded":false}),
             composer,
         ));
     }
