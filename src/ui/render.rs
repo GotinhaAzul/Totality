@@ -281,6 +281,10 @@ impl Transcript {
         self.mark_dirty();
     }
 
+    pub fn shows_reasoning(&self) -> bool {
+        self.show_reasoning
+    }
+
     pub fn set_show_reasoning(&mut self, show: bool) {
         if self.show_reasoning != show {
             self.show_reasoning = show;
@@ -1769,7 +1773,7 @@ fn quiet_when_collapsed(name: &str) -> bool {
     matches!(name, "read" | "recall" | "skill" | "todo")
 }
 
-fn looks_like_diff(preview: &str) -> bool {
+pub(crate) fn looks_like_diff(preview: &str) -> bool {
     let multi = preview.lines().nth(1).is_some();
     preview.lines().take(6).any(|line| {
         line.starts_with("@@")

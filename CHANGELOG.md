@@ -7,6 +7,20 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Changed
+
+- The native Tern interface is drawn with Tern's own chat, Markdown, step,
+  list and diff views: messages and Markdown replies, a step card per tool
+  call with live timer and streamed output, a native permission list whose
+  highlighted row is what Enter takes, starter prompts and a context meter.
+  A working row names what the harness is doing right now. Motion is short,
+  and stops under reduced motion. See [Totality in Tern](docs/tern.md).
+
+### Fixed
+
+- Narrow Tern panes on HiDPI displays now get the compact composer; the
+  pane's cell size is reported in device pixels.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added
