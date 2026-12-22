@@ -135,8 +135,8 @@ Tool-call ids:
 - The session never stores an engine id. `agent/calls.rs` (`CallLedger`)
   assigns `call_0001`, `call_0002`, ... in arrival order, continuing after the
   highest internal id anywhere in the session tree, so ids are unique and
-  sortable across turns, branches and compaction. The engine id is mapped to
-  the internal id for the current request only.
+  sortable across turns, branches and compaction. The engine id is dropped
+  when the stream ends.
 - Before each request the replayed history must have exactly one result per
   call and one call per result; otherwise the turn fails with a typed error
   (`tool_result_missing`, `tool_result_duplicate`, `tool_result_orphan`,
@@ -1503,9 +1503,14 @@ Theme files are TOML with semantic tokens. Users can add themes to
 
 ### 7.6 Rust library
 
-The crate has a `lib.rs` and exposes `Harness`, `Provider`, `Tool`, `Stage`, and
-`SessionStore` for embedding and forking. No API stability promise before 1.0.
-Feature flags: `coding`, `security`, `lsp`. The binary is a thin wrapper.
+The crate has a `lib.rs` and re-exports `Core`, `run_turn`, `Config`, `Paths`,
+`Provider`, `Session`, `Tool`, and `ToolRegistry` for embedding and forking. No
+API stability promise before 1.0. The binary is a thin wrapper.
+
+A module is `pub` only when `main.rs` or an integration test needs it;
+everything else is private or `pub(crate)`. That keeps the compiler's dead-code
+check working: in a library crate, an unused item in a public module is never
+reported.
 
 ### 7.7 Lifecycle hooks
 

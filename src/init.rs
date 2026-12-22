@@ -25,7 +25,7 @@
 //! and run through the permission policy on every verify, like any command.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -150,7 +150,6 @@ impl ProposedStep {
 /// Everything read from the workspace before the model is asked.
 #[derive(Debug, Clone, Default)]
 pub struct Gathered {
-    pub cwd: PathBuf,
     pub files: Vec<SourceFile>,
     /// Top-level entries, directories with a trailing `/`.
     pub listing: Vec<String>,
@@ -194,7 +193,6 @@ impl Gathered {
 /// Read the workspace. Pure file reads: nothing is executed.
 pub fn gather(cwd: &Path) -> Gathered {
     let mut gathered = Gathered {
-        cwd: cwd.to_path_buf(),
         detected: detect_verify_steps(cwd),
         ..Gathered::default()
     };

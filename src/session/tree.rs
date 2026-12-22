@@ -106,11 +106,6 @@ impl SessionTree {
             .find(|e| matches!(e.kind, EntryKind::Session(_)))
     }
 
-    /// Last checkout marker on the file, if any.
-    pub fn last_checkout(&self) -> Option<&Entry> {
-        self.entries.iter().rev().find(|e| e.is_checkout())
-    }
-
     /// Last non-checkout entry in the file.
     pub fn last_entry(&self) -> Option<&Entry> {
         self.entries
@@ -143,10 +138,6 @@ impl SessionTree {
             Some(entry) => Some(entry.id.clone()),
             None => None,
         }
-    }
-
-    pub fn active_leaf(&self) -> Option<&Entry> {
-        self.active_leaf_id().and_then(|id| self.get(&id))
     }
 
     /// Walk the branch backwards without materializing the summarized prefix.

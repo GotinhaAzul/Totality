@@ -509,6 +509,7 @@ fn a_session_start_hook_after_compaction_shares_the_summary_turn() {
             thread_id: None,
             keep_from: None,
             sources: Vec::new(),
+            note: None,
         }))
         .unwrap();
     hook_context(&mut session, "session_start", "configured after compaction");

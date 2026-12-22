@@ -242,7 +242,6 @@ pub struct Verification {
 /// One executed step, ready to become an engagement evidence entry.
 #[derive(Debug, Clone)]
 pub struct StepRecord {
-    pub step_id: String,
     pub command: String,
     pub target: String,
     pub started: DateTime<Utc>,
@@ -883,7 +882,6 @@ async fn execute_shell(
             error: error.clone(),
         }),
         record: Some(StepRecord {
-            step_id: step.id.clone(),
             command: command.into(),
             target: opts.target.clone(),
             started,
@@ -969,7 +967,6 @@ fn failed_execution(
             error: Some(error.clone()),
         }),
         record: Some(StepRecord {
-            step_id: step.id.clone(),
             command,
             target: opts.target.clone(),
             started,
@@ -1192,7 +1189,6 @@ async fn execute_http(
             error: error.clone(),
         }),
         record: Some(StepRecord {
-            step_id: step.id.clone(),
             command: format!("{} {}", method.as_str(), parsed),
             target: opts.target.clone(),
             started,

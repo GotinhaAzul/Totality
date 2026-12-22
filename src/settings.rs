@@ -82,14 +82,6 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// The `[section]` heading this key lives under, or `general`.
-    pub fn section(&self) -> &'static str {
-        match self.key.split_once('.') {
-            Some((section, _)) => section,
-            None => "general",
-        }
-    }
-
     /// Whether the value may be a secret and the file should stay private.
     pub fn is_secret(&self) -> bool {
         self.kind == Kind::Secret

@@ -14,6 +14,14 @@ release may change defaults when the change is called out below.
   fails, or carries an instruction pattern is dropped. Turn it off with
   `[budgets] compaction_notes = false`.
 
+### Changed
+
+- Library modules that nothing outside the crate used are now private, so the
+  compiler reports dead code in them. Embedders can still reach the types
+  re-exported from the crate root.
+- `tot doctor` no longer writes `doctor-cache.json`, which nothing read. An
+  existing file in the data directory can be deleted.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added
