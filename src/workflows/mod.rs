@@ -8,8 +8,8 @@
 //! Bundled specifications are installed by default and can be overridden by
 //! global or trusted project workflow files of the same name.
 
-pub mod engine;
-pub mod runner;
+pub(crate) mod engine;
+pub(crate) mod runner;
 
 use std::path::Path;
 use std::sync::LazyLock;

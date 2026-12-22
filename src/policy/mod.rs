@@ -10,9 +10,9 @@
 //! Evaluation is pure ([`Policy::decide`]); the agent loop resolves an `Ask`
 //! through the frontend (see `agent::authorize`).
 
-pub mod command;
+pub(crate) mod command;
 pub mod remember;
-pub mod session;
+pub(crate) mod session;
 
 pub use session::SessionRule;
 

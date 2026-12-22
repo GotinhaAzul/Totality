@@ -4,7 +4,6 @@
 //! chat completion and never loads a model. Unknown engines fall back to
 //! conservative `generic` defaults and list the probes that failed.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -773,34 +772,6 @@ fn collect_notices(
     (warnings, fixes)
 }
 
-/// Cache key for a manifest: API base, model, and build string. Probes depend
-/// on all three; an engine upgrade invalidates the entry through `build`.
-pub fn cache_key(provider: &dyn Provider, manifest: &DoctorManifest) -> String {
-    format!(
-        "{}|{}|{}",
-        endpoint_urls(provider.endpoint()).api,
-        provider.model().trim(),
-        manifest.build.as_deref().unwrap_or("")
-    )
-}
-
-/// Read a cached manifest. A missing or corrupt file is a cache miss.
-pub fn load_cached(path: &Path, key: &str) -> Option<DoctorManifest> {
-    let bytes = std::fs::read(path).ok()?;
-    let cache: BTreeMap<String, DoctorManifest> = serde_json::from_slice(&bytes).ok()?;
-    cache.get(key).cloned()
-}
-
-/// Store a manifest in the JSON map at `path`, creating parent directories.
-pub fn store_cached(path: &Path, key: &str, manifest: &DoctorManifest) -> std::io::Result<()> {
-    let mut cache: BTreeMap<String, DoctorManifest> = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    cache.insert(key.to_string(), manifest.clone());
-    crate::json_store::write_json(path, &cache)
-}
-
 /// Context warnings and the clamp fix for a configured window. Pure so the
 /// wording and the named flag are testable without a server.
 fn context_notices(
@@ -1218,22 +1189,6 @@ mod tests {
                 .any(|warning| warning.contains("default 4096"))
         );
         assert_eq!(suggested_window(0, &context), 32_768);
-    }
-
-    #[test]
-    fn cache_round_trips_a_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("doctor-cache.json");
-        let manifest = sample_manifest();
-        let provider = NoProbe;
-        let key = cache_key(&provider, &manifest);
-
-        assert!(load_cached(&path, &key).is_none());
-        store_cached(&path, &key, &manifest).unwrap();
-        let loaded = load_cached(&path, &key).expect("cached manifest");
-        assert_eq!(loaded.engine, "llama.cpp");
-        assert_eq!(loaded.context, manifest.context);
-        assert!(load_cached(&path, "other key").is_none());
     }
 
     struct NoProbe;

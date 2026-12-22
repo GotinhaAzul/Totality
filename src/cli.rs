@@ -1415,11 +1415,6 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
             println!("fix: {line}");
         }
     }
-    let key = crate::doctor::cache_key(&provider, &manifest);
-    let path = paths.data_dir.join("doctor-cache.json");
-    if let Err(error) = crate::doctor::store_cached(&path, &key, &manifest) {
-        tracing::warn!(%error, "cannot write the doctor cache");
-    }
     Ok(0)
 }
 
@@ -1589,7 +1584,6 @@ fn skill_add(paths: &Paths, source: &str, force: bool) -> Result<i32> {
             manager::Action::Installed => "installed",
             manager::Action::Updated => "updated",
             manager::Action::UpToDate => "unchanged",
-            manager::Action::FrozenVerified => "verified",
         },
         report.name,
         report.path.display(),
@@ -1632,7 +1626,6 @@ fn skill_update(paths: &Paths, name: Option<&str>, force: bool, frozen: bool) ->
                 manager::Action::Installed => "installed",
                 manager::Action::Updated => "updated",
                 manager::Action::UpToDate => "up to date",
-                manager::Action::FrozenVerified => "verified",
             },
             report.name,
             if let Some(commit) = &report.resolved_commit {
