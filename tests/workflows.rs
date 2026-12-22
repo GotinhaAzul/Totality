@@ -251,6 +251,46 @@ async fn workflow_retry_discards_partial_text_from_output_and_journal() {
 }
 
 #[tokio::test]
+async fn startup_warnings_reach_stderr_for_workflow_run() {
+    for json_mode in [false, true] {
+        let (base, _fake) = spawn_endpoint().await;
+        let env = env();
+        std::fs::write(
+            env.config_dir.join("config.toml"),
+            "[mcp.broken]\ncommand = \"/nonexistent/mcp-server\"\n",
+        )
+        .unwrap();
+        write_workflow(
+            &env,
+            "answer",
+            "name = \"answer\"\n[[step]]\nid = \"answer\"\nprompt = \"Answer.\"\n",
+        );
+        let mut args = vec![
+            "--endpoint",
+            &base,
+            "--model",
+            "test-model",
+            "workflow",
+            "run",
+            "answer",
+        ];
+        if json_mode {
+            args.push("--json");
+        }
+        let output = run(&env, &args, "").await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("`broken` is unavailable").count(),
+            1,
+            "{stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("unavailable"), "{stdout}");
+    }
+}
+
+#[tokio::test]
 async fn accepting_an_approval_records_the_decision() {
     let env = env();
     write_workflow(&env, "guard", GUARD);
