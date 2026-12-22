@@ -32,6 +32,11 @@ release may change defaults when the change is called out below.
   such as an MCP server that failed to start or a prompt too large for the
   context window. Only the TUI showed them before.
 
+### Fixed
+
+- `/new` in a session nobody has used yet no longer leaves an extra empty
+  session file behind.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added
