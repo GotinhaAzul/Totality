@@ -293,7 +293,8 @@ States: `Idle`, `AssembleContext`, `Compact`, `StreamModel`, `ToolBatch`,
 2. Assemble context from the active branch, including the cached repository
    brief in the system prompt. The stable profile prompt, tool index, and
    project instructions come first; volatile session facts (working directory,
-   profile name) sit at the tail so the engine can reuse its prefix cache.
+   profile name) and the repository map, whose line numbers change with every
+   edit, sit at the tail so the engine can reuse its prefix cache.
 3. If the prompt budget is exceeded, write a compaction entry and rebuild. A
    `cache-boundary` entry records the reused prefix and the suffix that must
    re-prefill.
@@ -960,7 +961,9 @@ form. `tot doctor` prints both sizes.
   whitespace drift on whole lines when exactly one window fits. The result says
   which fallback matched. Indentation is never normalized.
 - `grep` searches an invalid regex as literal text and says so, instead of
-  failing the call.
+  failing the call. It names binary files it could not search. Image, audio,
+  video, and font files are passed over silently in a directory search, and
+  reported when `path` or `glob` selects them.
 - `undo` reverts the harness's own changes without git. Before `edit`,
   `patch`, or `write` change a file, its previous text goes to the session
   artifact store; the change's `fs-change` entry records the snapshot id (or

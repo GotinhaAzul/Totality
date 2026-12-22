@@ -1087,9 +1087,33 @@ async fn new_and_resume_switch_sessions() {
     let session_path = |app: &App| session_of(app).path.clone().unwrap();
     let first = session_path(&app);
 
-    // /new on an untouched session does not litter another file.
+    // /new on an untouched session does not litter another file, whatever
+    // startup recorded about the server and the run.
+    for kind in ["tool-probe", "context-window", "sandbox"] {
+        session_of(&app)
+            .append(EntryKind::Custom(crate::session::CustomData::new(kind)))
+            .unwrap();
+    }
+    session_of(&app)
+        .append(EntryKind::Custom(
+            crate::session::CustomData::new("permission-mode")
+                .with("mode", "yolo")
+                .with("source", "--yolo"),
+        ))
+        .unwrap();
     app.command_new().await;
     assert_eq!(session_path(&app), first);
+
+    // State the user set up counts as use even before the first message,
+    // including a permission mode changed with /permissions or /plan.
+    session_of(&app)
+        .append(EntryKind::Custom(
+            crate::session::CustomData::new("permission-mode")
+                .with("mode", "yolo")
+                .with("source", "/permissions"),
+        ))
+        .unwrap();
+    assert!(!session_of(&app).is_untouched());
 
     session_of(&app)
         .append(EntryKind::User(UserData {

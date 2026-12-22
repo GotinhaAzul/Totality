@@ -273,6 +273,34 @@ fn env() -> Env {
     }
 }
 
+#[tokio::test]
+async fn startup_warnings_reach_stderr_without_the_tui() {
+    for json in [false, true] {
+        let (base, _fake) = spawn().await;
+        let env = env();
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(
+            env.config_dir.join("config.toml"),
+            "[mcp.broken]\ncommand = \"/nonexistent/mcp-server\"\n",
+        )
+        .unwrap();
+        let mut args = vec!["--print", "hello"];
+        if json {
+            args.push("--json");
+        }
+        let output = run_tot(&env, &base, &args).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("`broken` is unavailable").count(),
+            1,
+            "{stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("unavailable"), "{stdout}");
+    }
+}
+
 async fn run_tot(env: &Env, base: &str, extra: &[&str]) -> std::process::Output {
     run_tot_with_session(env, base, extra, false).await
 }

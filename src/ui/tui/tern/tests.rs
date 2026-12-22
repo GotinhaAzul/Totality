@@ -36,6 +36,7 @@ fn caps() -> wire::Caps {
         .collect(),
         features: ["dock"].into_iter().map(str::to_owned).collect(),
         cols: 80,
+        cell_width: 8.0,
         credits: 2,
         limit: 65536,
         reduce: false,
@@ -263,6 +264,10 @@ async fn presentation_is_responsive_without_animation_when_motion_is_reduced() {
         "tot.orbit-still"
     );
     assert_eq!(c.cols, 38);
+    c.update(&json!({"ev":"resize","cols":66,"cell":{"w":8.0}}));
+    assert!(c.compact()); // narrow physical split, even in a wide window
+    c.update(&json!({"ev":"resize","cols":66,"cell":{"w":11.0}}));
+    assert!(!c.compact());
     app.turn.turn_active = true;
     let (active, _) = view::document(&app, &c);
     assert!(find(&active, "stop").is_some());
@@ -302,4 +307,132 @@ async fn the_scope_of_a_session_grant_must_fit_before_approval_is_offered() {
     });
     app.show_permission_request(a);
     assert!(view::oversized_ask(&app));
+}
+
+#[tokio::test]
+async fn launch_stays_mounted_while_typing_and_across_a_resize() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.clear_view();
+    let mut c = caps();
+    c.features.insert("styles".into());
+    let (wide, _) = view::document(&app, &c);
+    assert!(find(&wide, "orbit.moon").is_some());
+    assert_eq!(find(&wide, "submit").unwrap()["p"]["disabled"], true);
+    app.input.set_text("look around");
+    let (draft, focus) = view::document(&app, &c);
+    assert_eq!(find(&draft, "welcome"), find(&wide, "welcome"));
+    assert_eq!(find(&draft, "submit").unwrap()["p"]["disabled"], false);
+    assert_eq!(focus.as_deref(), Some("editor"));
+    c.update(&json!({"ev":"resize","cols":38}));
+    c.update(&json!({"ev":"motion","reduce":true}));
+    let (compact, focus) = view::document(&app, &c);
+    assert_eq!(find(&compact, "bar").unwrap()["p"]["hostChips"], json!([]));
+    assert_eq!(find(&compact, "navigation"), find(&wide, "navigation"));
+    assert_eq!(
+        find(&compact, "welcome.brand").unwrap()["p"]["role"],
+        "tot.hero-still"
+    );
+    assert_eq!(
+        find(&compact, "editor").unwrap()["p"]["text"],
+        "look around"
+    );
+    assert_eq!(focus.as_deref(), Some("editor"));
+    app.transcript.set_session(vec![
+        render::Block::user("a"),
+        render::Block::assistant("b", None),
+    ]);
+    let (log, _) = view::document(&app, &c);
+    let main = find(&log, "main").unwrap();
+    assert_eq!(main["c"][0]["p"]["chatPart"], "prompt");
+    assert_eq!(main["c"][1]["p"]["chatPart"], "reply");
+    assert!(find(&log, "welcome").is_none());
+}
+
+fn rich() -> wire::Caps {
+    let mut c = caps();
+    for k in [
+        "message",
+        "md",
+        "avatar",
+        "section",
+        "list",
+        "item",
+        "suggestions",
+        "shimmer",
+        "elapsed",
+        "icon",
+        "diff",
+        "code",
+        "rule",
+    ] {
+        c.kinds.insert(k.into());
+    }
+    c.features.insert("styles".into());
+    c
+}
+
+#[tokio::test]
+async fn host_kinds_draw_markdown_inertly_and_fall_back_to_text() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.set_session(vec![
+        render::Block::user("hi"),
+        render::Block::assistant("**bold** ![x](https://e.test/a.png) <img src=y>", None),
+    ]);
+    let (doc, _) = view::document(&app, &rich());
+    let reply = find(&doc, "msg1").unwrap();
+    assert_eq!(reply["k"], "message");
+    assert_eq!(find(&doc, "msg0").unwrap()["p"]["side"], "end");
+    let body = find(&doc, "msg1.body").unwrap();
+    assert_eq!(body["k"], "md");
+    assert_eq!(body["p"]["run"], false);
+    let text = body["p"]["text"].as_str().unwrap();
+    assert!(text.contains("**bold**"));
+    assert!(text.contains("\\![x]") && text.contains("&lt;img"));
+    // A host without the chat kinds still gets every word as plain text.
+    let (plain, _) = view::document(&app, &caps());
+    assert_eq!(find(&plain, "msg1").unwrap()["k"], "col");
+}
+
+#[tokio::test]
+async fn starters_fill_an_empty_draft_but_never_send_or_replace() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.clear_view();
+    let (doc, _) = view::document(&app, &rich());
+    assert_eq!(find(&doc, view::STARTERS).unwrap()["k"], "suggestions");
+    let pick = json!({"sf":wire::SF,"ev":"activate","id":view::STARTERS,"item":"bug"});
+    host(&mut app, &pick, None).await;
+    assert_eq!(app.input.text(), "Find a bug and propose a fix");
+    assert!(!app.turn.turn_active);
+    app.input.set_text("mine");
+    host(&mut app, &pick, None).await;
+    assert_eq!(app.input.text(), "mine");
+}
+
+#[tokio::test]
+async fn the_working_row_names_the_running_call_and_its_selected_answer_is_enter() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.turn.turn_active = true;
+    app.turn.turn_started = Some(Instant::now());
+    app.turn.running_tools.push(super::super::RunningTool {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "cargo test".into(),
+        started: Instant::now(),
+    });
+    let c = rich();
+    let (doc, _) = view::document(&app, &c);
+    assert_eq!(find(&doc, "state").unwrap()["p"]["text"], "Run cargo test");
+    assert_eq!(find(&doc, "state").unwrap()["k"], "shimmer");
+    assert_eq!(find(&doc, "mini").unwrap()["p"]["role"], "tot.mini");
+    assert_eq!(find(&doc, "work.time").unwrap()["k"], "elapsed");
+    // A decision stills the motion and uses the native list, whose highlighted
+    // row is the fail-closed default that Enter takes.
+    let (a, _rx) = pending("file.md", false);
+    app.show_permission_request(a);
+    let (doc, _) = view::document(&app, &c);
+    assert_eq!(find(&doc, "mini").unwrap()["p"]["role"], "tot.mini-still");
+    let no = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
+    assert_eq!(find(&doc, "answers").unwrap()["p"]["selected"], no);
+    assert_eq!(find(&doc, &no).unwrap()["p"]["hint"], json!(["enter"]));
+    assert_eq!(find(&doc, &no).unwrap()["p"]["actions"]["click"], "answer");
 }

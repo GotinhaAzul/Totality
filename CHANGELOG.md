@@ -21,6 +21,28 @@ release may change defaults when the change is called out below.
   re-exported from the crate root.
 - `tot doctor` no longer writes `doctor-cache.json`, which nothing read. An
   existing file in the data directory can be deleted.
+- The native Tern interface is drawn with Tern's own chat, Markdown, step,
+  list and diff views: messages and Markdown replies, a step card per tool
+  call with live timer and streamed output, a native permission list whose
+  highlighted row is what Enter takes, starter prompts and a context meter.
+  A working row names what the harness is doing right now. Motion is short,
+  and stops under reduced motion. See [Totality in Tern](docs/tern.md).
+
+### Fixed
+
+- Narrow Tern panes on HiDPI displays now get the compact composer; the
+  pane's cell size is reported in device pixels.
+
+### Fixed
+
+- `tot --print` and `tot workflow run` now print startup warnings to stderr,
+  such as an MCP server that failed to start or a prompt too large for the
+  context window. Only the TUI showed them before.
+
+### Fixed
+
+- `/new` in a session nobody has used yet no longer leaves an extra empty
+  session file behind.
 
 ## [0.6.5] - 2026-12-20
 
