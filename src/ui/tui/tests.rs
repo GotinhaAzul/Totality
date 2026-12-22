@@ -1094,14 +1094,24 @@ async fn new_and_resume_switch_sessions() {
             .append(EntryKind::Custom(crate::session::CustomData::new(kind)))
             .unwrap();
     }
+    session_of(&app)
+        .append(EntryKind::Custom(
+            crate::session::CustomData::new("permission-mode")
+                .with("mode", "yolo")
+                .with("source", "--yolo"),
+        ))
+        .unwrap();
     app.command_new().await;
     assert_eq!(session_path(&app), first);
 
-    // State the user set up counts as use even before the first message.
+    // State the user set up counts as use even before the first message,
+    // including a permission mode changed with /permissions or /plan.
     session_of(&app)
-        .append(EntryKind::Custom(crate::session::CustomData::new(
-            "todo-state",
-        )))
+        .append(EntryKind::Custom(
+            crate::session::CustomData::new("permission-mode")
+                .with("mode", "yolo")
+                .with("source", "/permissions"),
+        ))
         .unwrap();
     assert!(!session_of(&app).is_untouched());
 

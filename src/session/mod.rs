@@ -133,7 +133,6 @@ pub struct Session {
 /// Custom entries written while a runtime starts, before any user action.
 const STARTUP_ENTRIES: &[&str] = &[
     "context-window",
-    "permission-mode",
     "permissions",
     "profile-change",
     "redaction",
@@ -142,6 +141,20 @@ const STARTUP_ENTRIES: &[&str] = &[
     "tool-schemas",
 ];
 
+/// Whether `data` is one of the entries a runtime writes while opening a
+/// session, rather than a later user action. `permission-mode` is shared with
+/// `/permissions` and `/plan`; only the startup CLI flags have a `--` source.
+fn is_startup_entry(data: &CustomData) -> bool {
+    match data.kind.as_str() {
+        "permission-mode" => data
+            .payload
+            .get("source")
+            .and_then(|source| source.as_str())
+            .is_some_and(|source| source.starts_with("--")),
+        kind => STARTUP_ENTRIES.contains(&kind),
+    }
+}
+
 impl Session {
     /// Whether nothing happened since the session opened: it holds only its
     /// header and what startup records about the run. Any other entry, an
@@ -149,7 +162,7 @@ impl Session {
     pub fn is_untouched(&self) -> bool {
         self.tree.entries().iter().all(|entry| match &entry.kind {
             EntryKind::Session(_) => true,
-            EntryKind::Custom(data) => STARTUP_ENTRIES.contains(&data.kind.as_str()),
+            EntryKind::Custom(data) => is_startup_entry(data),
             _ => false,
         })
     }
