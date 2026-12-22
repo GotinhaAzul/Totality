@@ -59,14 +59,28 @@ fn inert_markdown(s: &str) -> String {
             out.push_str(line);
             continue;
         }
-        let mut code = false;
         let mut rest = line;
         while let Some(ch) = rest.chars().next() {
             if ch == '`' {
-                code = !code;
-            } else if !code && ch == '!' && rest[1..].starts_with('[') {
-                out.push('\\');
-            } else if !code && ch == '<' {
+                if let Some(end) = code_span_len(rest) {
+                    out.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
+                }
+            } else if ch == '!' && rest[1..].starts_with('[') {
+                // Escape an image marker only when the preceding backslash
+                // run is even; adding one to an already escaped `\![` would
+                // pair the backslashes and turn the image back on.
+                let escapes = out
+                    .as_bytes()
+                    .iter()
+                    .rev()
+                    .take_while(|byte| **byte == b'\\')
+                    .count();
+                if escapes % 2 == 0 {
+                    out.push('\\');
+                }
+            } else if ch == '<' {
                 let after = rest[1..].trim_start_matches('/');
                 if TAGS.iter().any(|t| {
                     after.len() >= t.len()
@@ -83,6 +97,32 @@ fn inert_markdown(s: &str) -> String {
         }
     }
     out
+}
+
+/// Byte length of a complete inline code span at the start of `rest`, or
+/// `None` when the backtick run has no matching closing run. An unmatched
+/// backtick is literal text and must not turn the rest of the line into code.
+fn code_span_len(rest: &str) -> Option<usize> {
+    let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
+    if ticks == 0 {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut index = ticks;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'`' {
+                index += 1;
+            }
+            if index - start == ticks {
+                return Some(index);
+            }
+        } else {
+            index += rest[index..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
 }
 fn node(id: &str, k: &str, p: Value, c: Vec<Value>) -> Value {
     let mut v = json!({"id":id,"k":k,"p":p});
@@ -1321,5 +1361,19 @@ mod inert_tests {
         assert!(s.contains("&lt;/video>"));
         assert!(s.contains("`![k](z)`"));
         assert!(s.contains("\n<img src=q>\n"));
+    }
+
+    #[test]
+    fn an_unmatched_backtick_does_not_disable_escaping() {
+        let s = inert_markdown("`oops ![x](https://example.org/image.png)");
+        assert!(s.contains(r"\![x](https://example.org/image.png)"), "{s}");
+    }
+
+    #[test]
+    fn escaped_images_keep_odd_backslash_parity() {
+        let s =
+            inert_markdown(r"\![x](https://example.org/a.png) \\![y](https://example.org/b.png)");
+        assert!(s.contains(r"\![x](https://example.org/a.png)"), "{s}");
+        assert!(s.contains(r"\\\![y](https://example.org/b.png)"), "{s}");
     }
 }
