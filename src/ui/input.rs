@@ -206,14 +206,6 @@ impl InputState {
         changed
     }
 
-    pub fn take(&mut self) -> String {
-        let text = self.expanded_text();
-        self.textarea.clear();
-        self.pastes.clear();
-        self.reset_completion();
-        text
-    }
-
     pub fn set_text(&mut self, text: &str) {
         self.pastes.clear();
         self.textarea.clear();
@@ -487,10 +479,6 @@ impl InputState {
 
     pub fn undo(&mut self) -> bool {
         self.textarea.undo()
-    }
-
-    pub fn redo(&mut self) -> bool {
-        self.textarea.redo()
     }
 
     /// The prompt text before the cursor, which completion works on.

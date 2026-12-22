@@ -1,10 +1,10 @@
 //! Session state: append-only JSONL tree, artifacts, export.
 
-pub mod artifact;
-pub mod entry;
+pub(crate) mod artifact;
+pub(crate) mod entry;
 pub mod rewind;
-pub mod store;
-pub mod tree;
+pub(crate) mod store;
+pub(crate) mod tree;
 pub(crate) mod verification;
 
 use std::io::BufRead as _;

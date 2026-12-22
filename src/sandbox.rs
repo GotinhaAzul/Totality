@@ -288,24 +288,6 @@ impl Sandbox {
     }
 }
 
-/// Report which backend `mode` would use without constructing a sandbox.
-///
-/// With `Off` the answer is informational (what `--sandbox` would pick) and
-/// only fails when neither backend is installed.
-pub fn detect(mode: SandboxMode, workspace: &Path) -> Result<SandboxBackend, String> {
-    if mode == SandboxMode::Off {
-        if bwrap_path().is_some() {
-            return Ok(SandboxBackend::Bubblewrap);
-        }
-        if landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) {
-            return Ok(SandboxBackend::Landlock);
-        }
-        return Err(no_backend_error());
-    }
-    let _ = resolve_workspace(mode, workspace)?;
-    detect_backend().map(|(backend, _)| backend)
-}
-
 fn no_backend_error() -> String {
     #[cfg(target_os = "linux")]
     {

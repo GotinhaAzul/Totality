@@ -1,7 +1,7 @@
 //! Context assembly from a session branch, token estimate, state block.
 
-pub mod archive;
-pub mod budget;
+pub(crate) mod archive;
+pub(crate) mod budget;
 pub mod compact;
 
 use crate::provider::{ChatMessage, ImageData, ToolCall};

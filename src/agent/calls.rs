@@ -8,8 +8,6 @@
 //! session history, so replay pairs a call with exactly one result even after
 //! compaction.
 
-use std::collections::BTreeMap;
-
 use crate::session::{Entry, EntryKind, Session};
 
 /// Allocate internal call ids. One ledger lives for a turn; ids are derived
@@ -18,16 +16,11 @@ use crate::session::{Entry, EntryKind, Session};
 #[derive(Debug, Clone)]
 pub struct CallLedger {
     next: u64,
-    /// Engine id → internal id for the current request. Never persisted.
-    engine_ids: BTreeMap<String, String>,
 }
 
 impl Default for CallLedger {
     fn default() -> Self {
-        Self {
-            next: 1,
-            engine_ids: BTreeMap::new(),
-        }
+        Self { next: 1 }
     }
 }
 
@@ -45,7 +38,6 @@ impl CallLedger {
             .unwrap_or(0);
         Self {
             next: highest.saturating_add(1),
-            engine_ids: BTreeMap::new(),
         }
     }
 
@@ -54,37 +46,6 @@ impl CallLedger {
         let id = format!("call_{:04}", self.next);
         self.next = self.next.saturating_add(1);
         id
-    }
-
-    /// Remember which engine id produced which internal id for this request.
-    pub fn map_engine_id(&mut self, engine_id: &str, internal_id: &str) {
-        let engine_id = engine_id.trim();
-        if !engine_id.is_empty() {
-            self.engine_ids
-                .insert(engine_id.to_string(), internal_id.to_string());
-        }
-    }
-
-    pub fn internal_for(&self, engine_id: &str) -> Option<&str> {
-        self.engine_ids.get(engine_id).map(String::as_str)
-    }
-
-    pub fn engine_for(&self, internal_id: &str) -> Option<&str> {
-        self.engine_ids
-            .iter()
-            .find_map(|(engine, internal)| (internal == internal_id).then_some(engine.as_str()))
-    }
-
-    /// Advance past an id already present in history.
-    pub fn observe(&mut self, id: &str) {
-        if let Some(number) = internal_number(id) {
-            self.next = self.next.max(number.saturating_add(1));
-        }
-    }
-
-    /// Number of ids handed out by this ledger.
-    pub fn issued(&self) -> u64 {
-        self.next.saturating_sub(1)
     }
 }
 
@@ -155,7 +116,6 @@ mod tests {
         let mut ledger = CallLedger::default();
         assert_eq!(ledger.next_id(), "call_0001");
         assert_eq!(ledger.next_id(), "call_0002");
-        assert_eq!(ledger.issued(), 2);
     }
 
     #[test]
@@ -179,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_ids_are_mapped_but_never_continued() {
+    fn engine_ids_are_never_continued() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
         session
@@ -194,8 +154,5 @@ mod tests {
             "call_0001",
             "foreign ids must not move the internal sequence"
         );
-        ledger.map_engine_id("call_1", "call_0001");
-        assert_eq!(ledger.internal_for("call_1"), Some("call_0001"));
-        assert_eq!(ledger.engine_for("call_0001"), Some("call_1"));
     }
 }

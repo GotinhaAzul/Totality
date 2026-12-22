@@ -96,7 +96,6 @@ impl Manifest {
 pub struct LoadedManifest {
     pub manifest: Manifest,
     pub schema: Value,
-    pub manifest_dir: PathBuf,
 }
 
 /// Read, parse, and validate one manifest file and its schema.
@@ -131,11 +130,7 @@ pub fn load_file(path: &Path) -> Result<LoadedManifest> {
         )
     })?;
 
-    Ok(LoadedManifest {
-        manifest,
-        schema,
-        manifest_dir,
-    })
+    Ok(LoadedManifest { manifest, schema })
 }
 
 fn resolve_schema_path(manifest_dir: &Path, input_schema: &str) -> Result<PathBuf> {
@@ -265,7 +260,6 @@ input_schema = "demo.schema.json"
         let loaded = load_file(&dir.path().join("semgrep.toml")).unwrap();
         assert_eq!(loaded.manifest.name, "semgrep");
         assert_eq!(loaded.schema["type"], "object");
-        assert_eq!(loaded.manifest_dir, dir.path());
     }
 
     #[test]

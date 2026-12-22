@@ -41,9 +41,7 @@ const MAX_MESSAGE_CHARS: usize = 300;
 pub struct CompiledRule {
     pub id: String,
     pub title: String,
-    pub description: String,
     pub level: Severity,
-    pub source: String,
     selections: BTreeMap<String, Selection>,
     condition: Condition,
 }
@@ -100,7 +98,6 @@ pub struct Hit {
     pub level: Severity,
     pub source: String,
     pub line: usize,
-    pub matched: Vec<String>,
     pub message: String,
 }
 
@@ -166,7 +163,7 @@ impl RuleSet {
                 if value.is_null() {
                     continue;
                 }
-                match compile_rule(value, &file) {
+                match compile_rule(value) {
                     Ok(rule) => set.rules.push(rule),
                     Err(error) => set.errors.push(format!("{}: {error}", file.display())),
                 }
@@ -248,14 +245,13 @@ pub fn run(
                 _ => serde_json::json!({"message": line, "line": line}),
             };
             for rule in rules {
-                if let Some(matched) = rule.matches(&record, line) {
+                if rule.matches(&record, line) {
                     hits.push(Hit {
                         rule_id: rule.id.clone(),
                         title: rule.title.clone(),
                         level: rule.level,
                         source: source.clone(),
                         line: index + 1,
-                        matched,
                         message: clip(line.trim(), MAX_MESSAGE_CHARS),
                     });
                     if hits.len() >= limit {
@@ -269,79 +265,52 @@ pub fn run(
 }
 
 impl CompiledRule {
-    fn matches(&self, record: &serde_json::Value, raw: &str) -> Option<Vec<String>> {
-        let mut matched = BTreeMap::new();
-        let mut details = Vec::new();
-        for (name, selection) in &self.selections {
-            let hit = selection.matches(record, raw);
-            if let Some(fields) = &hit {
-                details.extend(fields.iter().cloned());
-            }
-            matched.insert(name.clone(), hit.is_some());
-        }
-        if self.condition.eval(&matched) {
-            details.sort();
-            details.dedup();
-            details.truncate(8);
-            Some(details)
-        } else {
-            None
-        }
+    fn matches(&self, record: &serde_json::Value, raw: &str) -> bool {
+        let selected = self
+            .selections
+            .iter()
+            .map(|(name, selection)| (name.clone(), selection.matches(record, raw)))
+            .collect();
+        self.condition.eval(&selected)
     }
 }
 
 impl Selection {
-    fn matches(&self, record: &serde_json::Value, raw: &str) -> Option<Vec<String>> {
+    fn matches(&self, record: &serde_json::Value, raw: &str) -> bool {
         match self {
-            Selection::All(fields) => {
-                let mut matched = Vec::new();
-                for field in fields {
-                    matched.extend(field.matches(record)?);
-                }
-                Some(matched)
-            }
-            Selection::AnyOf(maps) => maps.iter().find_map(|fields| {
-                let mut matched = Vec::new();
-                for field in fields {
-                    matched.extend(field.matches(record)?);
-                }
-                Some(matched)
-            }),
+            Selection::All(fields) => fields.iter().all(|field| field.matches(record)),
+            Selection::AnyOf(maps) => maps
+                .iter()
+                .any(|fields| fields.iter().all(|field| field.matches(record))),
             Selection::Keywords(keywords) => {
                 let lower = raw.to_lowercase();
                 keywords
                     .iter()
-                    .find(|keyword| lower.contains(&keyword.to_lowercase()))
-                    .map(|_| vec!["keyword".to_string()])
+                    .any(|keyword| lower.contains(&keyword.to_lowercase()))
             }
         }
     }
 }
 
 impl FieldMatch {
-    fn matches(&self, record: &serde_json::Value) -> Option<Vec<String>> {
+    fn matches(&self, record: &serde_json::Value) -> bool {
         let values = values_at(record, &self.field);
         if let MatchKind::Exists(expected) = &self.kind {
-            let present = !values.is_empty();
-            return (present == *expected).then(|| vec![self.field.clone()]);
+            return values.is_empty() != *expected;
         }
         if values.is_empty() {
-            return None;
+            return false;
         }
-        let matched = if self.all {
-            self.values.iter().all(|expected| {
-                values
-                    .iter()
-                    .any(|value| self.matches_value(value, expected))
-            })
-        } else {
-            self.values.iter().any(|expected| {
-                values
-                    .iter()
-                    .any(|value| self.matches_value(value, expected))
-            })
+        let present = |expected: &String| {
+            values
+                .iter()
+                .any(|value| self.matches_value(value, expected))
         };
-        matched.then(|| vec![self.field.clone()])
+        if self.all {
+            self.values.iter().all(present)
+        } else {
+            self.values.iter().any(present)
+        }
     }
 
     fn matches_value(&self, value: &str, expected: &str) -> bool {
@@ -432,7 +401,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
-fn compile_rule(value: Yaml, path: &Path) -> Result<CompiledRule, String> {
+fn compile_rule(value: Yaml) -> Result<CompiledRule, String> {
     let mapping = value
         .as_mapping()
         .ok_or_else(|| "rule is not a YAML mapping".to_string())?;
@@ -442,7 +411,6 @@ fn compile_rule(value: Yaml, path: &Path) -> Result<CompiledRule, String> {
     let id = yaml_string(yaml_get(mapping, "id"))
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| slug(&title));
-    let description = yaml_string(yaml_get(mapping, "description")).unwrap_or_default();
     let level = match yaml_string(yaml_get(mapping, "level")) {
         Some(level) => level
             .parse::<Severity>()
@@ -474,9 +442,7 @@ fn compile_rule(value: Yaml, path: &Path) -> Result<CompiledRule, String> {
     Ok(CompiledRule {
         id,
         title,
-        description,
         level,
-        source: path.display().to_string(),
         selections,
         condition,
     })
@@ -928,7 +894,7 @@ mod tests {
 
     fn rule(yaml: &str) -> CompiledRule {
         let value: Yaml = serde_yaml::from_str(yaml).unwrap();
-        compile_rule(value, Path::new("rule.yml")).unwrap()
+        compile_rule(value).unwrap()
     }
 
     #[test]
@@ -936,15 +902,9 @@ mod tests {
         let rule = rule(
             "title: Curl shell\nlevel: high\ndetection:\n  selection:\n    message|contains:\n      - curl\n      - wget\n  condition: selection\n",
         );
-        assert!(
-            rule.matches(&json!({"message": "curl http://x"}), "")
-                .is_some()
-        );
-        assert!(
-            rule.matches(&json!({"message": "wget http://x"}), "")
-                .is_some()
-        );
-        assert!(rule.matches(&json!({"message": "ls"}), "").is_none());
+        assert!(rule.matches(&json!({"message": "curl http://x"}), ""));
+        assert!(rule.matches(&json!({"message": "wget http://x"}), ""));
+        assert!(!rule.matches(&json!({"message": "ls"}), ""));
     }
 
     #[test]
@@ -952,14 +912,8 @@ mod tests {
         let rule = rule(
             "title: t\nlevel: low\ndetection:\n  selection:\n    message|contains: evil\n  filter:\n    user: root\n  condition: selection and not filter\n",
         );
-        assert!(
-            rule.matches(&json!({"message": "evil", "user": "alice"}), "")
-                .is_some()
-        );
-        assert!(
-            rule.matches(&json!({"message": "evil", "user": "root"}), "")
-                .is_none()
-        );
+        assert!(rule.matches(&json!({"message": "evil", "user": "alice"}), ""));
+        assert!(!rule.matches(&json!({"message": "evil", "user": "root"}), ""));
     }
 
     #[test]
@@ -967,19 +921,19 @@ mod tests {
         let all_rule = rule(
             "title: t\ndetection:\n  one:\n    a: 1\n  two:\n    b: 2\n  condition: all of them\n",
         );
-        assert!(all_rule.matches(&json!({"a": 1, "b": 2}), "").is_some());
-        assert!(all_rule.matches(&json!({"a": 1}), "").is_none());
+        assert!(all_rule.matches(&json!({"a": 1, "b": 2}), ""));
+        assert!(!all_rule.matches(&json!({"a": 1}), ""));
         let any_rule = rule(
             "title: t\ndetection:\n  one:\n    a: 1\n  two:\n    b: 2\n  condition: 1 of them\n",
         );
-        assert!(any_rule.matches(&json!({"a": 1}), "").is_some());
+        assert!(any_rule.matches(&json!({"a": 1}), ""));
     }
 
     #[test]
     fn keyword_selections_match_raw_text() {
         let rule =
             rule("title: t\ndetection:\n  keywords:\n    - evil.exe\n  condition: keywords\n");
-        assert!(rule.matches(&json!({}), "cmd /c evil.exe").is_some());
+        assert!(rule.matches(&json!({}), "cmd /c evil.exe"));
     }
 
     #[test]
@@ -988,7 +942,7 @@ mod tests {
             "title: t\ndetection:\n  selection:\n    a: 1\n  condition: missing\n",
         )
         .unwrap();
-        assert!(compile_rule(value, Path::new("r.yml")).is_err());
+        assert!(compile_rule(value).is_err());
     }
 
     #[test]

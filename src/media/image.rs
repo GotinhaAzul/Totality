@@ -100,8 +100,6 @@ pub struct LoadedImage {
     pub height: u32,
     /// The bytes to store and send (metadata stripped unless kept).
     pub bytes: Vec<u8>,
-    /// Bytes removed by metadata stripping.
-    pub stripped: usize,
 }
 
 impl LoadedImage {
@@ -139,18 +137,6 @@ impl std::fmt::Display for ImageError {
                 write!(f, "not a PNG, JPEG, or WebP image (checked by content)")
             }
             ImageError::Malformed(what) => write!(f, "the image is malformed: {what}"),
-        }
-    }
-}
-
-impl ImageError {
-    /// Stable error code for tool results.
-    pub fn code(&self) -> &'static str {
-        match self {
-            ImageError::Io(_) => "READ_FAILED",
-            ImageError::TooLarge { .. } => "FILE_TOO_LARGE",
-            ImageError::NotAnImage => "NOT_AN_IMAGE",
-            ImageError::Malformed(_) => "IMAGE_MALFORMED",
         }
     }
 }
@@ -193,7 +179,6 @@ pub fn from_bytes(
     if width == 0 || height == 0 {
         return Err(ImageError::Malformed("zero width or height"));
     }
-    let original = raw.len();
     let bytes = if keep_metadata {
         raw
     } else {
@@ -203,7 +188,6 @@ pub fn from_bytes(
         format,
         width,
         height,
-        stripped: original.saturating_sub(bytes.len()),
         bytes,
     })
 }
@@ -582,9 +566,8 @@ mod tests {
 
         let image = load(&big, 1 << 20, false).unwrap();
         assert_eq!((image.width, image.height), (3, 2));
-        assert!(image.stripped > 0);
+        assert!(!contains(&image.bytes, b"secret person"));
         let kept = load(&big, 1 << 20, true).unwrap();
-        assert_eq!(kept.stripped, 0);
         assert!(contains(&kept.bytes, b"secret person"));
     }
 
