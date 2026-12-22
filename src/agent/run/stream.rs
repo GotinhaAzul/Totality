@@ -362,7 +362,7 @@ impl super::turn::TurnState<'_> {
                 "limit": signal.limit,
             }),
         );
-        if self.queue_work_recovery("the provider truncated the prompt") {
+        if self.queue_work_recovery(super::turn::TRUNCATED_CAUSE) {
             return Step::Restart;
         }
         append_error(&core.session, "context_truncated", &message, false);

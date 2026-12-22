@@ -386,6 +386,21 @@ impl TextLoopGuard {
     }
 }
 
+/// Whether most of `text` already appears in `earlier`, by word n-grams or by
+/// whole sentences. Sentences matter for a reply the repetition guard cut to
+/// one copy of its loop: two copies of it share few n-grams across the seam.
+pub fn mostly_repeats(text: &str, earlier: &str) -> bool {
+    let contained = |parts: Vec<u64>, known: Vec<u64>| {
+        let known: std::collections::HashSet<u64> = known.into_iter().collect();
+        let hits = parts.iter().filter(|part| known.contains(part)).count();
+        !parts.is_empty() && hits as f64 >= parts.len() as f64 * TEXT_LOOP_CONTAINMENT
+    };
+    contained(
+        gram_hashes(&normalized_words(text)),
+        gram_hashes(&normalized_words(earlier)),
+    ) || contained(decision_phrases(text), decision_phrases(earlier))
+}
+
 /// Lowercase alphanumeric runs: case, punctuation, and whitespace noise cannot
 /// hide a repeated plan.
 fn normalized_words(text: &str) -> Vec<String> {

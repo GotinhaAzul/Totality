@@ -1107,6 +1107,7 @@ mod tests {
                 thread_id: None,
                 keep_from,
                 sources: Vec::new(),
+                note: None,
             }),
         );
     }
@@ -1759,6 +1760,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         let budget = TokenBudget::new(32768, 4096);

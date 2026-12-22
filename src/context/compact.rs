@@ -1,4 +1,5 @@
-//! Deterministic compaction: built from session entries, never the model.
+//! Compaction summaries, built from session entries. The one part a model
+//! writes is the optional findings note, which is labelled as such.
 
 use crate::context::budget::TokenBudget;
 use crate::session::{CompactionSource, CustomData, Entry, EntryKind, Session, ToolResultData};
@@ -11,6 +12,9 @@ pub const COMPACTION_BUDGET_MIN_CHARS: usize = 1200;
 /// A summary may never take more than this share of the usable prompt.
 pub const COMPACTION_MAX_PERCENT: usize = 40;
 pub const LAST_INSTRUCTION_CHARS: usize = 600;
+/// Upper bound for the findings note. It comes on top of the summary target,
+/// so a note never displaces recorded facts.
+pub const NOTE_MAX_CHARS: usize = 1500;
 /// Share of the usable prompt (percent) an automatic compaction may keep as
 /// the verbatim recent exchange.
 pub const TAIL_MAX_PERCENT: usize = 20;
@@ -75,6 +79,8 @@ pub struct CompactionSummary {
     pub tokens_before: u64,
     /// The entry and call behind each action the summary cites.
     pub sources: Vec<CompactionSource>,
+    /// The findings note the summary shows, new or carried.
+    pub note: Option<String>,
 }
 
 #[derive(Default)]
@@ -151,15 +157,20 @@ pub fn build_summary(
     findings: Option<&FindingSummary>,
     budget: impl Into<SummaryBudget>,
 ) -> CompactionSummary {
-    build_summary_keeping(session, findings, budget, None)
+    build_summary_keeping(session, findings, None, budget, None)
 }
 
 /// Build a compaction summary for a compaction that keeps the entries from
 /// `keep_from` verbatim. Actions and the last instruction come only from
 /// before the kept range: the model sees the rest as they were.
+///
+/// `note` is what the model wrote about its findings for this compaction.
+/// Without one, the note of the previous compaction is carried forward: the
+/// entries it was written from are gone from the context.
 pub fn build_summary_keeping(
     session: &Session,
     findings: Option<&FindingSummary>,
+    note: Option<&str>,
     budget: impl Into<SummaryBudget>,
     keep_from: Option<&str>,
 ) -> CompactionSummary {
@@ -170,6 +181,11 @@ pub fn build_summary_keeping(
     let latest = branch
         .iter()
         .rposition(|entry| user_instruction(entry).is_some());
+    let carried = branch.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::Compaction(compaction) => Some(compaction.note.as_deref()),
+        _ => None,
+    });
+    let shown_note = note.or(carried.flatten());
     let task_start = latest.unwrap_or(0);
     let current = &branch[task_start..];
     let thread = thread_info(session, current);
@@ -182,6 +198,8 @@ pub fn build_summary_keeping(
     let observation = summarized_task
         .iter()
         .rev()
+        // A reply the repetition guard stopped would restart the loop.
+        .filter(|entry| entry.replay_in_compacted_tail())
         .filter_map(|entry| entry.assistant())
         .filter_map(|a| a.content.as_deref())
         .map(crate::agent::output::strip_reasoning_markup)
@@ -326,7 +344,9 @@ pub fn build_summary_keeping(
             if !failed_reads.is_empty() {
                 out.push_str(&format!("\nread (failed): {}\n", failed_reads.join(", ")));
             }
-            if let Some(observation) = &observation {
+            if note.is_none()
+                && let Some(observation) = &observation
+            {
                 out.push_str(&format!(
                     "prior assistant observation (unverified): {observation}\n"
                 ));
@@ -393,6 +413,24 @@ pub fn build_summary_keeping(
     if summary.chars().count() > budget.max_chars {
         summary = one_line(&summary, budget.max_chars);
     }
+    // Fit the recorded summary first, then add the note on top only where
+    // the hard ceiling still has room. A note never displaces facts or
+    // actions; if it cannot fit whole it is left out of this summary.
+    let heading = if note.is_some() {
+        "## Findings note (written by the model, unverified)"
+    } else {
+        "## Findings note (written by the model before an earlier compaction, unverified)"
+    };
+    let included_note = shown_note.filter(|text| {
+        let block = 1 + heading.chars().count() + 1 + text.chars().count();
+        summary.chars().count() + block <= budget.max_chars
+    });
+    if let Some(text) = included_note {
+        summary.push('\n');
+        summary.push_str(heading);
+        summary.push('\n');
+        summary.push_str(text);
+    }
 
     if summary
         .lines()
@@ -411,6 +449,7 @@ pub fn build_summary_keeping(
         summary,
         tokens_before,
         sources,
+        note: included_note.map(str::to_string),
     }
 }
 
@@ -761,7 +800,9 @@ fn last_actions(
     branch: &[&Entry],
     digests: &mut SummaryDigests,
 ) -> (Vec<String>, Vec<CompactionSource>) {
-    let mut actions = Vec::new();
+    // Each line with its entry and how often it occurred. A run stuck on one
+    // call would otherwise fill the list with it and show it as the pattern.
+    let mut actions: Vec<(String, &str, usize)> = Vec::new();
     let mut sources = Vec::new();
     let cwd = session
         .header()
@@ -801,14 +842,17 @@ fn last_actions(
             .unwrap_or("");
         let status = if result.is_error { "error" } else { "ok" };
         let line = format!(
-            "{}({}) -> {} {} [{}]",
+            "{}({}) -> {} {}",
             call.name,
             one_line(argument, 60),
             status,
             one_line(outcome_line(&call.name, result), 100),
-            entry.id
         );
-        actions.push(line);
+        if let Some((_, _, times)) = actions.iter_mut().find(|(known, _, _)| *known == line) {
+            *times += 1;
+            continue;
+        }
+        actions.push((line, &entry.id, 1));
         let path = call
             .arguments
             .get("path")
@@ -824,6 +868,13 @@ fn last_actions(
             sha256,
         });
     }
+    let actions = actions
+        .into_iter()
+        .map(|(line, entry, times)| match times {
+            1 => format!("{line} [{entry}]"),
+            _ => format!("{line} (x{times}) [{entry}]"),
+        })
+        .collect();
     (actions, sources)
 }
 
@@ -1065,6 +1116,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: summary.sources.clone(),
+                note: None,
             }))
             .unwrap();
 
@@ -1150,6 +1202,70 @@ mod tests {
             "{}",
             summary.summary
         );
+    }
+
+    #[test]
+    fn a_note_uses_spare_room_and_never_displaces_recorded_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        assert!(full.contains("## Last actions"), "{full}");
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars + 20,
+            max_chars: chars + 2000,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert!(summary.summary.starts_with(&full), "{}", summary.summary);
+        assert!(summary.summary.ends_with(note), "{}", summary.summary);
+        assert_eq!(summary.note.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn a_note_is_left_out_at_the_hard_ceiling_without_losing_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars,
+            max_chars: chars + 20,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert_eq!(summary.summary, full);
+        assert!(summary.summary.chars().count() <= limits.max_chars);
+        assert!(!summary.summary.contains("## Findings note"));
+        assert_eq!(summary.note, None);
     }
 
     #[test]
@@ -1319,6 +1435,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         // One large step since the compaction: keep its output verbatim.
@@ -1418,7 +1535,7 @@ mod tests {
         assert!(!summary.contains("WIREFRAME"), "{summary}");
         assert!(!summary.contains("OLD_TODO"), "{summary}");
 
-        let kept = build_summary_keeping(&session, None, 4500, Some(&latest)).summary;
+        let kept = build_summary_keeping(&session, None, None, 4500, Some(&latest)).summary;
         assert!(!kept.contains("## Last instruction"), "{kept}");
         assert!(kept.contains(&brief), "{kept}");
         assert!(kept.contains("Also include operating costs."), "{kept}");
@@ -1480,6 +1597,57 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_action_is_one_line_with_its_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        session
+            .append(EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: "check it".into(),
+            }))
+            .unwrap();
+        for (id, command) in [
+            ("c1", "cargo build"),
+            ("c2", "cargo test"),
+            ("c3", "cargo test"),
+            ("c4", "cargo test"),
+        ] {
+            session
+                .append(EntryKind::Assistant(AssistantData {
+                    content: None,
+                    reasoning: None,
+                    tool_calls: Some(vec![crate::session::ToolCall {
+                        id: id.into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": command}),
+                    }]),
+                    usage: None,
+                    stop_reason: None,
+                }))
+                .unwrap();
+            session
+                .append(EntryKind::ToolResult(ToolResultData {
+                    call_id: id.into(),
+                    content: "1 failed".into(),
+                    is_error: true,
+                    details: None,
+                    artifact: None,
+                }))
+                .unwrap();
+        }
+        let summary = build_summary(&session, None, 4000).summary;
+        assert_eq!(summary.matches("bash(cargo test)").count(), 1, "{summary}");
+        assert!(
+            summary.contains("bash(cargo test) -> error 1 failed (x3) ["),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("bash(cargo build) -> error 1 failed ["),
+            "{summary}"
+        );
+    }
+
+    #[test]
     fn a_kept_tail_is_not_repeated_in_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
@@ -1487,7 +1655,7 @@ mod tests {
         step(&mut session, "call_1", "cargo build", "built");
         let user_entry = user(&mut session, "now run the tests");
         let kept = step(&mut session, "call_2", "cargo test", "2 failed");
-        let summary = build_summary_keeping(&session, None, 4000, Some(&kept));
+        let summary = build_summary_keeping(&session, None, None, 4000, Some(&kept));
         let text = &summary.summary;
         assert!(text.contains("## Recent exchange"), "{text}");
         assert!(text.contains("bash(cargo build)"), "{text}");
@@ -1496,7 +1664,7 @@ mod tests {
         assert!(text.contains("now run the tests"), "{text}");
 
         // An instruction inside the tail is shown there, not in the summary.
-        let summary = build_summary_keeping(&session, None, 4000, Some(&user_entry));
+        let summary = build_summary_keeping(&session, None, None, 4000, Some(&user_entry));
         assert!(
             !summary.summary.contains("## Last instruction"),
             "{}",
@@ -1519,7 +1687,7 @@ mod tests {
         }
         // Keep a tail with no user entry, as a long single agentic turn does.
         let keep = step(&mut session, "c9", "cargo build", "ok");
-        let summary = build_summary_keeping(&session, None, 10_000, Some(&keep));
+        let summary = build_summary_keeping(&session, None, None, 10_000, Some(&keep));
         assert!(
             summary.summary.contains(brief.trim()),
             "the instruction must survive verbatim: {}",
@@ -1529,6 +1697,7 @@ mod tests {
         // A tight budget still clips it rather than overflow.
         let tight = build_summary_keeping(
             &session,
+            None,
             None,
             SummaryBudget {
                 target_chars: 900,

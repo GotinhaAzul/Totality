@@ -441,6 +441,7 @@ fn state_block_after_compaction_leaves_the_head_byte_identical() {
             thread_id: None,
             keep_from: None,
             sources: Vec::new(),
+            note: None,
         }))
         .unwrap();
     session
@@ -511,6 +512,7 @@ fn a_compaction_leaves_the_system_block_byte_identical() {
                 thread_id: None,
                 keep_from: keep_from.filter(|_| keep_tail),
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         let after = assemble("system", &session, Some("STATE"), &budget);
@@ -534,6 +536,7 @@ fn a_session_start_hook_after_compaction_shares_the_summary_turn() {
             thread_id: None,
             keep_from: None,
             sources: Vec::new(),
+            note: None,
         }))
         .unwrap();
     hook_context(&mut session, "session_start", "configured after compaction");

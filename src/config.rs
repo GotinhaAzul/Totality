@@ -1204,6 +1204,9 @@ impl HookOnError {
 pub struct BudgetConfig {
     /// Compact and resume after a model cut-off or a detected loop.
     pub keep_work_going: bool,
+    /// Ask the model for a short findings note before an automatic
+    /// compaction.
+    pub compaction_notes: bool,
     /// Tool-call checkpoint interval. A checkpoint renews when the run made
     /// progress since the last one (a file change, a passing verify, or a
     /// new result).
@@ -1232,6 +1235,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             keep_work_going: false,
+            compaction_notes: true,
             max_tool_calls: 120,
             max_model_calls: 40,
             max_wall_minutes: 30,

@@ -683,6 +683,7 @@ pub(super) struct Compacted {
 pub(super) fn compact_session(
     session: &crate::tools::SessionHandle,
     findings: Option<&FindingSummary>,
+    note: Option<&str>,
     reason: &str,
     budget: &TokenBudget,
     keep_tail: bool,
@@ -694,6 +695,7 @@ pub(super) fn compact_session(
     let summary = build_summary_keeping(
         &session,
         findings,
+        note,
         summary_budget(budget),
         keep_from.as_deref(),
     );
@@ -714,6 +716,7 @@ pub(super) fn compact_session(
         thread_id,
         keep_from: keep_from.clone(),
         sources: summary.sources.clone(),
+        note: summary.note.clone(),
     }))?;
     // No fsync here: compaction runs inside a turn and the turn end fsyncs
     // once, so a turn that compacts costs one fsync, not one per compaction.

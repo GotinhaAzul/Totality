@@ -394,6 +394,12 @@ pub const SETTINGS: &[Setting] = &[
         "Keep work going: compact and resume after a model cut-off or loop",
     ),
     s(
+        "budgets.compaction_notes",
+        Kind::Bool,
+        Rebuild,
+        "ask the model for a short findings note before an automatic compaction",
+    ),
+    s(
         "budgets.max_tool_calls",
         COUNT,
         Rebuild,

@@ -30,6 +30,7 @@ use crate::agent::limits::{BudgetCheck, RunProgress, StopReason};
 /// of (and without resetting) the normal tool permissions and limits.
 const MAX_KEEP_WORK_RECOVERIES: u8 = 2;
 pub(super) const REPETITION_CAUSE: &str = "the model began repeating itself";
+pub(super) const TRUNCATED_CAUSE: &str = "the provider truncated the prompt";
 
 #[derive(Clone, Copy)]
 pub(super) enum CompactionTrigger {
@@ -80,6 +81,8 @@ pub(super) struct TurnState<'a> {
     /// Force a tail-less compaction on the next request.
     pub(super) pending_compaction: Option<CompactionTrigger>,
     keep_work_recoveries: u8,
+    /// Findings notes that failed this turn.
+    pub(super) note_failures: u8,
     pub(super) cache_watch: CacheWatch,
     pub(super) call_ledger: CallLedger,
     replay_pair_check: context::ReplayPairCheck,
@@ -154,6 +157,7 @@ impl<'a> TurnState<'a> {
             read_available: core.surface.tools.iter().any(|tool| tool.name() == "read"),
             pending_compaction: None,
             keep_work_recoveries: 0,
+            note_failures: 0,
             cache_watch: CacheWatch::default(),
             call_ledger: CallLedger::from_session(&core.session.lock().expect("session lock")),
             replay_pair_check: context::ReplayPairCheck::default(),
@@ -344,11 +348,16 @@ impl<'a> TurnState<'a> {
         if trigger.is_some() && self.cancel.is_cancelled() {
             return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
+        let note = self.findings_note(assembled, trigger).await;
+        if self.cancel.is_cancelled() {
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+        }
         let system_before_compaction = leading_system(assembled).to_string();
         let chars_before = conversation_chars(assembled);
         let mut result = compact_session(
             &self.core.session,
             findings,
+            note.as_deref(),
             reason,
             &self.budget,
             trigger.is_none()
@@ -387,7 +396,14 @@ impl<'a> TurnState<'a> {
                     .budget
                     .exceeds_compaction_threshold(assembled.estimated_tokens)
             {
-                result = compact_session(&self.core.session, findings, reason, &self.budget, false);
+                result = compact_session(
+                    &self.core.session,
+                    findings,
+                    note.as_deref(),
+                    reason,
+                    &self.budget,
+                    false,
+                );
                 if result.is_ok() {
                     crate::hooks::record_contexts(
                         &hook_env(self.core),
@@ -527,20 +543,41 @@ impl<'a> TurnState<'a> {
         assembled: &crate::context::AssembledContext,
     ) -> Step<ChatRequest> {
         let core = self.core;
+        self.request_prefix = Some(context::prompt_prefix(
+            leading_system(assembled),
+            &core.surface.tool_specs_json,
+        ));
+        let request = match self.chat_request(assembled.messages.clone(), self.force_thinking_off) {
+            Step::Next(request) => request,
+            Step::Restart => return Step::Restart,
+            Step::Done(outcome) => return Step::Done(outcome),
+        };
+        self.progress.model_call_started();
+        let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));
+        let _ = self.tx.send(AgentEvent::Context {
+            used: assembled.estimated_tokens,
+            window: self.budget.context_window,
+        });
+        Step::Next(request)
+    }
+
+    /// A request for `messages` with the turn's tools, samplers and profile.
+    /// `thinking_off` merges in the profile's thinking control, if it has one.
+    pub(super) fn chat_request(
+        &self,
+        mut messages: Vec<ChatMessage>,
+        thinking_off: bool,
+    ) -> Step<ChatRequest> {
+        let core = self.core;
         // Pixels go only to a model with vision input on an allowed endpoint;
         // anything else sees a placeholder (for example after a switch to a
         // text-only model mid-session).
-        let mut messages = assembled.messages.clone();
         if !core.services.vision.native {
             ChatMessage::strip_images(&mut messages, "the current model has no vision input");
         } else if let Some(reason) = &core.services.vision.blocked {
             ChatMessage::strip_images(&mut messages, reason);
         }
-        self.request_prefix = Some(context::prompt_prefix(
-            leading_system(assembled),
-            &core.surface.tool_specs_json,
-        ));
-        let extra_body = if self.force_thinking_off {
+        let extra_body = if thinking_off {
             match core.model.model_profile.request_extra_body_thinking_off() {
                 Some(body) => Some(body),
                 None => match core
@@ -566,7 +603,7 @@ impl<'a> TurnState<'a> {
                 }
             }
         };
-        let request = ChatRequest {
+        Step::Next(ChatRequest {
             model: core.model.provider.model().to_string(),
             messages,
             tools: core.surface.tool_specs.clone(),
@@ -590,14 +627,7 @@ impl<'a> TurnState<'a> {
             extra_body,
             include_usage: true,
             reasoning_field: core.model.model_profile.reasoning_field.clone(),
-        };
-        self.progress.model_call_started();
-        let _ = self.tx.send(AgentEvent::State(AgentState::StreamModel));
-        let _ = self.tx.send(AgentEvent::Context {
-            used: assembled.estimated_tokens,
-            window: self.budget.context_window,
-        });
-        Step::Next(request)
+        })
     }
 
     /// The turn facts since its opening message.
@@ -768,6 +798,7 @@ impl<'a> TurnState<'a> {
             match compact_session(
                 &core.session,
                 findings.as_ref(),
+                None,
                 "thread_split",
                 &self.budget,
                 false,

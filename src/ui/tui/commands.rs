@@ -1430,6 +1430,7 @@ impl App {
                     thread_id: None,
                     keep_from: None,
                     sources: summary.sources.clone(),
+                    note: summary.note.clone(),
                 }))
                 .map(|_| summary.tokens_before);
             let _ = session.fsync();
