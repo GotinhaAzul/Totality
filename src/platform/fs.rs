@@ -61,6 +61,7 @@ pub fn apply_private_mode(options: &mut OpenOptions) {
 }
 
 /// Open options for a new file that will hold sensitive data.
+#[cfg(not(windows))]
 pub fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

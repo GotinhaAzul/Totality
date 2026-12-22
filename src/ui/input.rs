@@ -477,6 +477,8 @@ impl InputState {
         self.reset_completion();
     }
 
+    /// Undo the last edit. Only the Tern frontend, which is Unix-only, calls it.
+    #[cfg(unix)]
     pub fn undo(&mut self) -> bool {
         self.textarea.undo()
     }

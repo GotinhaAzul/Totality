@@ -32,6 +32,7 @@ use crate::config::SandboxMode;
 
 /// Landlock ABI that can deny TCP network access. Older ABIs cannot close the
 /// network, so the fallback refuses to run rather than leave it open.
+#[cfg(target_os = "linux")]
 const MIN_LANDLOCK_ABI: i32 = 4;
 
 /// Fixed descriptor bwrap reads the seccomp program from. `dup2` in the child
@@ -365,11 +366,6 @@ fn bwrap_path() -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn bwrap_path() -> Option<PathBuf> {
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -449,11 +445,6 @@ fn landlock_abi() -> Option<i32> {
         )
     };
     (version >= 1).then_some(version as i32)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn landlock_abi() -> Option<i32> {
-    None
 }
 
 #[cfg(target_os = "linux")]
