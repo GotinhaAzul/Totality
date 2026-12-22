@@ -7,6 +7,12 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `tot --print` and `tot workflow run` now print startup warnings to stderr,
+  such as an MCP server that failed to start or a prompt too large for the
+  context window. Only the TUI showed them before.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added
