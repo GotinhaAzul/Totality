@@ -14,7 +14,7 @@ use crate::tools::{ToolResult, display_path};
 
 use super::support::{
     BASH_NATIVE_NOTES, append_tool_result, arguments_raw, bash_native_note, guard_args,
-    preview_block, reads_only, summarize_args, tool_body, unique_file_count,
+    preview_block, reads_only, summarize_args, unique_file_count,
 };
 use super::{AgentEvent, Core, hook_env};
 use crate::agent::gates::{self, LoopDecision, LoopGuard};
@@ -1234,7 +1234,7 @@ impl<'a> Batch<'a> {
             is_error: tool_result.is_error
                 || (run.call.name == "verify" && crate::tools::verify::check_failed(&tool_result)),
             duration_ms,
-            preview: preview_block(tool_body(&tool_result.content)),
+            preview: preview_block(crate::text::tool_body(&tool_result.content)),
             artifact: capped.artifact,
         });
         Ok(())

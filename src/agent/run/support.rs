@@ -1073,15 +1073,6 @@ pub(super) fn summarize_args(args: &Value) -> String {
     preview(&args.to_string(), 80)
 }
 
-/// Drop the `[tool] name - summary` header line from a rendered preview.
-pub(super) fn tool_body(content: &str) -> &str {
-    if content.starts_with("[tool] ") {
-        content.split_once('\n').map(|(_, body)| body).unwrap_or("")
-    } else {
-        content
-    }
-}
-
 /// Arguments as the loop guard compares them: a `read` of the same path set
 /// in a different order is the same call.
 pub(super) fn guard_args(name: &str, args: &Value) -> Value {

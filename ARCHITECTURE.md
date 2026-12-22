@@ -549,10 +549,17 @@ verify: passed|failed|not run (n entries ago)
 ## Last instruction (verbatim)
 ... (max 600 chars)
 
+read (tool ranges): src/parser.rs:1-300,420-480, src/lib.rs:1-60
+
 ## Last actions
-bash(cargo test) -> 12 passed
-edit(src/parser.rs) -> +18 -4
+bash(cargo test) -> ok test result: ok. 12 passed [e42]
+edit(src/parser.rs) -> ok edited src/parser.rs (1 replacement, +18 -4) [e40]
 ```
+
+A file read in pages is one item with its joined ranges (up to 8 files, 6
+ranges each). An action shows the line that says what happened: the last
+output line for `bash` and `verify`, the first for other tools. Reads that
+already appear with their range are not repeated as actions.
 
 Budget target: `clamp(chars_for(usable_prompt) / 3, 1200, 4500)` characters, so a
 small window gets a proportionally small summary. A hard postcondition keeps
