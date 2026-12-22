@@ -249,11 +249,6 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// One path component for display: native separators are shown as `/`.
-pub fn slash_path(path: &Path) -> String {
-    display_path(path).to_string_lossy().replace('\\', "/")
-}
-
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
