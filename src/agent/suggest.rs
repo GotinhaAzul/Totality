@@ -125,6 +125,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
     }

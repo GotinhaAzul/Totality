@@ -322,9 +322,9 @@ impl CacheWatch {
         let prefix_changed = previous.is_some_and(|hash| hash != prefix.hash);
         let system_changed = previous_system.is_some_and(|hash| hash != prefix.system_hash);
         if compaction_reason.is_some() {
-            self.cold_invalidator = Some("the compaction rewrote the system block");
+            self.cold_invalidator = Some("a compaction replaced the conversation");
         } else if prefix_changed
-            && self.cold_invalidator != Some("the compaction rewrote the system block")
+            && self.cold_invalidator != Some("a compaction replaced the conversation")
         {
             self.cold_invalidator = Some(if system_changed {
                 "the harness rewrote the system message"
@@ -683,6 +683,7 @@ pub(super) struct Compacted {
 pub(super) fn compact_session(
     session: &crate::tools::SessionHandle,
     findings: Option<&FindingSummary>,
+    note: Option<&str>,
     reason: &str,
     budget: &TokenBudget,
     keep_tail: bool,
@@ -694,6 +695,7 @@ pub(super) fn compact_session(
     let summary = build_summary_keeping(
         &session,
         findings,
+        note,
         summary_budget(budget),
         keep_from.as_deref(),
     );
@@ -714,6 +716,7 @@ pub(super) fn compact_session(
         thread_id,
         keep_from: keep_from.clone(),
         sources: summary.sources.clone(),
+        note: summary.note.clone(),
     }))?;
     // No fsync here: compaction runs inside a turn and the turn end fsyncs
     // once, so a turn that compacts costs one fsync, not one per compaction.
@@ -1071,15 +1074,6 @@ pub(super) fn summarize_args(args: &Value) -> String {
         }
     }
     preview(&args.to_string(), 80)
-}
-
-/// Drop the `[tool] name - summary` header line from a rendered preview.
-pub(super) fn tool_body(content: &str) -> &str {
-    if content.starts_with("[tool] ") {
-        content.split_once('\n').map(|(_, body)| body).unwrap_or("")
-    } else {
-        content
-    }
 }
 
 /// Arguments as the loop guard compares them: a `read` of the same path set

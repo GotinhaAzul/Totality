@@ -268,7 +268,7 @@ omission. Bundled presets: `qwen-coding`, `gemma-chat`, `glm-agent`.
 flowchart TD
   U["user turn"] --> A["assemble context<br/>system, skills, history, state"]
   A --> B{"over token budget?"}
-  B -->|yes| C["deterministic compaction<br/>no model call"]
+  B -->|yes| C["compaction from session entries<br/>plus an optional findings note"]
   B -->|no| D["model stream"]
   C --> D
   D -->|text / reasoning| E["stream to TUI"]
@@ -293,7 +293,8 @@ States: `Idle`, `AssembleContext`, `Compact`, `StreamModel`, `ToolBatch`,
 2. Assemble context from the active branch, including the cached repository
    brief in the system prompt. The stable profile prompt, tool index, and
    project instructions come first; volatile session facts (working directory,
-   profile name) sit at the tail so the engine can reuse its prefix cache.
+   profile name) and the repository map, whose line numbers change with every
+   edit, sit at the tail so the engine can reuse its prefix cache.
 3. If the prompt budget is exceeded, write a compaction entry and rebuild. A
    `cache-boundary` entry records the reused prefix and the suffix that must
    re-prefill.
@@ -524,7 +525,8 @@ usable_prompt = context_window - max_output_tokens - safety_margin
 
 ### 4.4 Deterministic compaction
 
-No model call. The summary is built from session entries.
+The summary is built from session entries, with no model call. One section is
+the exception: the findings note, described below.
 
 Sections, omitted when empty:
 
@@ -549,10 +551,50 @@ verify: passed|failed|not run (n entries ago)
 ## Last instruction (verbatim)
 ... (max 600 chars)
 
+## Findings note (written by the model, unverified)
+- src/parser.rs:88 drops the last token when the input has no newline
+
+read (tool ranges): src/parser.rs:1-300,420-480, src/lib.rs:1-60
+
 ## Last actions
-bash(cargo test) -> 12 passed
-edit(src/parser.rs) -> +18 -4
+bash(cargo test) -> ok test result: ok. 12 passed [e42]
+edit(src/parser.rs) -> ok edited src/parser.rs (1 replacement, +18 -4) [e40]
 ```
+
+A file read in pages is one item with its joined ranges (up to 8 files, 6
+ranges each). An action shows the line that says what happened: the last
+output line for `bash` and `verify`, the first for other tools. Reads that
+already appear with their range are not repeated as actions. The same action
+with the same outcome is one line with a count (`(x4)`), and a reply that the
+repetition guard stopped is never quoted, so a loop does not become the
+pattern the next request continues.
+
+**Findings note.** Entries record where the model looked, not what it
+concluded, and without its conclusions a long task re-reads the same files
+after every compaction. So an automatic compaction first asks the model for at
+most 10 bullets on what it established, what failed and why, and what is still
+unknown (`[budgets] compaction_notes`, on by default). Rules, all in code:
+
+- The note is optional. Without a usable one the summary carries the previous
+  compaction's note, labelled as older, or has none. The turn never fails or
+  waits longer than 120 seconds because of it.
+- The request is the turn's own prompt plus one user message, tool schemas
+  included with `tool_choice: "none"`, so the engine reuses its prompt cache.
+  It is not streamed to the transcript or added to the conversation; a
+  `compaction-note` custom entry records outcome, duration, and usage.
+- Output is capped at 700 tokens (3072 for a model whose thinking cannot be
+  turned off) and the note at 1500 characters, cut at a line. The note is
+  added on top of the summary target, so it never displaces a recorded fact,
+  and is dropped first under the 40% ceiling.
+- After a loop (`keep_work_going`), the looping reply is removed from the
+  request, and the model is asked which approach failed. A note that loops, or
+  that mostly repeats the looping reply, is discarded whole.
+- A note with a tool call or an instruction pattern (§8.13) is discarded: text
+  planted in tool output must not return as the model's own finding.
+- Two failures stop further requests for the rest of the turn.
+- None is requested when the prompt no longer fits the engine, when a
+  thinking model has under 1536 output tokens left (others: 256), for
+  `thread split`, or for `/compact`; those carry the previous note.
 
 Budget target: `clamp(chars_for(usable_prompt) / 3, 1200, 4500)` characters, so a
 small window gets a proportionally small summary. A hard postcondition keeps
@@ -578,7 +620,11 @@ overhead instead of compacting the same bytes again.
 
 A compaction entry is a node on the branch. Context assembly starts after the
 latest compaction on the path. The compaction entry itself is not a message;
-its summary becomes the first system message.
+its summary becomes the opening user turn, and a user message that follows it
+directly shares that turn. The system message is byte-identical before and
+after a compaction, so the engine keeps the rules, tool schemas, and project
+instructions cached and re-reads only the summary and the kept tail. It also
+keeps text derived from tool output out of the system role.
 
 An automatic compaction keeps the most recent exchange verbatim: the entry's
 `keep_from` names the first kept entry, and assembly replays the summary, then
@@ -618,9 +664,10 @@ instead of making the engine re-evaluate the whole conversation. The budget is
 reported in bands (under 50%, over 50%, over 65% of the usable prompt), not as
 an exact percentage.
 
-Hook context follows the prefix rule too. `session_start` and `pre_compact`
-context joins the leading system message, written once; `user_prompt` and
-`stop` context is rendered in place on the user or tool message it belongs to;
+Hook context follows the prefix rule too. `session_start` context joins the
+leading system message, and stays there after a compaction drops its entry
+from replay; `pre_compact`,
+`user_prompt`, and `stop` context is rendered in place on the user or tool message it belongs to;
 `pre_tool`/`post_tool` context lives only in the tool result.
 
 ---
@@ -661,9 +708,9 @@ Entry fields:
 | `user` | content |
 | `assistant` | content, reasoning?, tool_calls?, usage?, stop_reason? |
 | `tool_result` | call_id, content, is_error, details?, artifact? |
-| `compaction` | summary, tokens_before, reason, thread_id? |
+| `compaction` | summary, tokens_before, reason, thread_id?, note? |
 | `checkout` | target, reason (`tree`, `fork`, `resume`) |
-| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `cache-boundary`, `cache-cold`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
+| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `cache-boundary`, `cache-cold`, `compaction-note`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
 | `error` | code, message, recoverable |
 
 An assistant entry with `tool_calls` is a batch. The tool results that answer it
@@ -914,7 +961,9 @@ form. `tot doctor` prints both sizes.
   whitespace drift on whole lines when exactly one window fits. The result says
   which fallback matched. Indentation is never normalized.
 - `grep` searches an invalid regex as literal text and says so, instead of
-  failing the call.
+  failing the call. It names binary files it could not search. Image, audio,
+  video, and font files are passed over silently in a directory search, and
+  reported when `path` or `glob` selects them.
 - `undo` reverts the harness's own changes without git. Before `edit`,
   `patch`, or `write` change a file, its previous text goes to the session
   artifact store; the change's `fs-change` entry records the snapshot id (or
@@ -2512,7 +2561,7 @@ a new message, and resume the session.
 | Extensibility | Profiles, skills, workflows, external tools | Users add tools/workflows, not loop behavior |
 | Scripting | None in v1 | Avoid a second API and loop complexity |
 | Sessions | Tree in one JSONL file | `/tree`, fork, branch-aware state, easy resume |
-| Context | Deterministic compaction | No model-written summaries; exact facts |
+| Context | Compaction from session entries, plus a labelled findings note | Exact facts never depend on a model; its conclusions exist nowhere else and were lost |
 | TUI | Ratatui, semantic themes, Markdown colors | Required product surface |
 | Platform contract | Linux, macOS, and Windows x86_64 share one POSIX bash and one harness contract; Windows uses `%APPDATA%`/`%LOCALAPPDATA%` and private DACLs, and `--sandbox` fails closed until the AppContainer backend lands | See [docs/platforms.md](docs/platforms.md) for the parity matrix and known gaps |
 | Security | First-class pack plus trust posture | Local models are adopted for sensitive work |

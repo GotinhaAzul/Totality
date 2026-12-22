@@ -1,6 +1,7 @@
 //! One turn: stream the model, run tool batches, enforce guards, settle.
 
 mod batch;
+mod notes;
 mod results;
 mod review;
 mod settle;
@@ -944,6 +945,7 @@ mod tests {
                     thread_id: None,
                     keep_from: None,
                     sources: Vec::new(),
+                    note: None,
                 },
             ))
             .unwrap();

@@ -1332,11 +1332,11 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        let empty = match runtime.session.lock() {
-            Ok(session) => session.tree.entries().len() <= 1,
-            Err(poison) => poison.into_inner().tree.entries().len() <= 1,
+        let untouched = match runtime.session.lock() {
+            Ok(session) => session.is_untouched(),
+            Err(poison) => poison.into_inner().is_untouched(),
         };
-        if empty {
+        if untouched {
             self.set_notice("already in a fresh session", Role::Muted);
             return;
         }
@@ -1430,6 +1430,7 @@ impl App {
                     thread_id: None,
                     keep_from: None,
                     sources: summary.sources.clone(),
+                    note: summary.note.clone(),
                 }))
                 .map(|_| summary.tokens_before);
             let _ = session.fsync();

@@ -1,7 +1,8 @@
-//! Deterministic compaction: built from session entries, never the model.
+//! Compaction summaries, built from session entries. The one part a model
+//! writes is the optional findings note, which is labelled as such.
 
 use crate::context::budget::TokenBudget;
-use crate::session::{CompactionSource, CustomData, Entry, EntryKind, Session};
+use crate::session::{CompactionSource, CustomData, Entry, EntryKind, Session, ToolResultData};
 use crate::text::one_line;
 
 /// Upper bound for a summary, kept for large windows.
@@ -11,6 +12,9 @@ pub const COMPACTION_BUDGET_MIN_CHARS: usize = 1200;
 /// A summary may never take more than this share of the usable prompt.
 pub const COMPACTION_MAX_PERCENT: usize = 40;
 pub const LAST_INSTRUCTION_CHARS: usize = 600;
+/// Upper bound for the findings note. It comes on top of the summary target,
+/// so a note never displaces recorded facts.
+pub const NOTE_MAX_CHARS: usize = 1500;
 /// Share of the usable prompt (percent) an automatic compaction may keep as
 /// the verbatim recent exchange.
 pub const TAIL_MAX_PERCENT: usize = 20;
@@ -75,6 +79,8 @@ pub struct CompactionSummary {
     pub tokens_before: u64,
     /// The entry and call behind each action the summary cites.
     pub sources: Vec<CompactionSource>,
+    /// The findings note the summary shows, new or carried.
+    pub note: Option<String>,
 }
 
 #[derive(Default)]
@@ -151,15 +157,20 @@ pub fn build_summary(
     findings: Option<&FindingSummary>,
     budget: impl Into<SummaryBudget>,
 ) -> CompactionSummary {
-    build_summary_keeping(session, findings, budget, None)
+    build_summary_keeping(session, findings, None, budget, None)
 }
 
 /// Build a compaction summary for a compaction that keeps the entries from
 /// `keep_from` verbatim. Actions and the last instruction come only from
 /// before the kept range: the model sees the rest as they were.
+///
+/// `note` is what the model wrote about its findings for this compaction.
+/// Without one, the note of the previous compaction is carried forward: the
+/// entries it was written from are gone from the context.
 pub fn build_summary_keeping(
     session: &Session,
     findings: Option<&FindingSummary>,
+    note: Option<&str>,
     budget: impl Into<SummaryBudget>,
     keep_from: Option<&str>,
 ) -> CompactionSummary {
@@ -170,6 +181,11 @@ pub fn build_summary_keeping(
     let latest = branch
         .iter()
         .rposition(|entry| user_instruction(entry).is_some());
+    let carried = branch.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::Compaction(compaction) => Some(compaction.note.as_deref()),
+        _ => None,
+    });
+    let shown_note = note.or(carried.flatten());
     let task_start = latest.unwrap_or(0);
     let current = &branch[task_start..];
     let thread = thread_info(session, current);
@@ -178,10 +194,12 @@ pub fn build_summary_keeping(
     // action receipts point to it. Never carry these values to the next
     // assembly: edits between turns must still invalidate the source.
     let mut digests = SummaryDigests::default();
-    let (reads, read_sources) = recent_reads(session, summarized_task, &mut digests);
+    let (reads, failed_reads, read_sources) = recent_reads(session, summarized_task, &mut digests);
     let observation = summarized_task
         .iter()
         .rev()
+        // A reply the repetition guard stopped would restart the loop.
+        .filter(|entry| entry.replay_in_compacted_tail())
         .filter_map(|entry| entry.assistant())
         .filter_map(|a| a.content.as_deref())
         .map(crate::agent::output::strip_reasoning_markup)
@@ -323,7 +341,12 @@ pub fn build_summary_keeping(
             if !reads.is_empty() {
                 out.push_str(&format!("\nread (tool ranges): {}\n", reads.join(", ")));
             }
-            if let Some(observation) = &observation {
+            if !failed_reads.is_empty() {
+                out.push_str(&format!("\nread (failed): {}\n", failed_reads.join(", ")));
+            }
+            if note.is_none()
+                && let Some(observation) = &observation
+            {
                 out.push_str(&format!(
                     "prior assistant observation (unverified): {observation}\n"
                 ));
@@ -390,6 +413,24 @@ pub fn build_summary_keeping(
     if summary.chars().count() > budget.max_chars {
         summary = one_line(&summary, budget.max_chars);
     }
+    // Fit the recorded summary first, then add the note on top only where
+    // the hard ceiling still has room. A note never displaces facts or
+    // actions; if it cannot fit whole it is left out of this summary.
+    let heading = if note.is_some() {
+        "## Findings note (written by the model, unverified)"
+    } else {
+        "## Findings note (written by the model before an earlier compaction, unverified)"
+    };
+    let included_note = shown_note.filter(|text| {
+        let block = 1 + heading.chars().count() + 1 + text.chars().count();
+        summary.chars().count() + block <= budget.max_chars
+    });
+    if let Some(text) = included_note {
+        summary.push('\n');
+        summary.push_str(heading);
+        summary.push('\n');
+        summary.push_str(text);
+    }
 
     if summary
         .lines()
@@ -408,6 +449,7 @@ pub fn build_summary_keeping(
         summary,
         tokens_before,
         sources,
+        note: included_note.map(str::to_string),
     }
 }
 
@@ -590,80 +632,165 @@ fn brief_excerpt(text: &str, limit: usize) -> String {
     format!("{prefix} … {}", &text[suffix_start..])
 }
 
+/// Files one summary lists as read, and ranges listed per file.
+const READ_FILES: usize = 8;
+const READ_RANGES: usize = 6;
+
 /// Completed reads from this task, using the lines actually returned, not
-/// the requested limits. Never copy file contents into the system summary.
+/// the requested limits. A file read in chunks is one item with its joined
+/// ranges, so paging through a long file cannot push every other file (or
+/// its own first pages) off the list. Never copy file contents into the
+/// summary.
 fn recent_reads(
     session: &Session,
     entries: &[&Entry],
     digests: &mut SummaryDigests,
-) -> (Vec<String>, Vec<CompactionSource>) {
-    let mut reads = Vec::new();
+) -> (Vec<String>, Vec<String>, Vec<CompactionSource>) {
+    // Most recently read file first.
+    let mut files: Vec<(&str, Vec<(u64, u64)>)> = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
     let mut sources = Vec::new();
     let cwd = session.header().map(|h| std::path::PathBuf::from(&h.cwd));
     for entry in entries.iter().rev() {
         let EntryKind::ToolResult(result) = &entry.kind else {
             continue;
         };
-        if result.is_error {
+        let shown = shown_ranges(result);
+        if shown.is_empty()
+            || !session
+                .tree
+                .owner_of_result(&entry.id)
+                .and_then(|id| session.tree.get(&id))
+                .and_then(|e| e.assistant())
+                .and_then(|a| a.tool_calls.as_deref())
+                .is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|c| c.id == result.call_id && c.name == "read")
+                })
+        {
             continue;
         }
-        let Some(details) = &result.details else {
-            continue;
-        };
-        let is_read = session
-            .tree
-            .owner_of_result(&entry.id)
-            .and_then(|id| session.tree.get(&id))
-            .and_then(|e| e.assistant())
-            .and_then(|a| a.tool_calls.as_deref())
-            .is_some_and(|calls| {
-                calls
-                    .iter()
-                    .any(|c| c.id == result.call_id && c.name == "read")
-            });
-        if !is_read {
-            continue;
+        for path in read_failures(result) {
+            if failed.len() < READ_FILES && !failed.contains(&path) {
+                failed.push(path);
+            }
         }
-        let files = details
-            .get("files")
-            .and_then(|f| f.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(details));
-        for file in files {
-            if let (Some(path), Some(start), Some(end)) = (
-                file["path"].as_str(),
-                file["start"].as_u64(),
-                file["end"].as_u64(),
-            ) {
-                let range = format!("{}:{start}-{end}", one_line(path, 160));
-                if !reads.contains(&range) {
-                    reads.push(range);
-                    // All paths in a batched read share the receipt, but each
-                    // needs a separate baseline for stale-source detection.
-                    if let Some(cwd) = &cwd
-                        && std::path::Path::new(path).components().all(|p| {
-                            matches!(
-                                p,
-                                std::path::Component::Normal(_) | std::path::Component::CurDir
-                            )
-                        })
-                    {
-                        sources.push(CompactionSource {
-                            entry: entry.id.clone(),
-                            call_id: result.call_id.clone(),
-                            tool: "read".into(),
-                            path: Some(path.to_owned()),
-                            sha256: digests.get(cwd.join(path)),
-                        });
-                    }
-                }
-                if reads.len() >= 8 {
-                    return (reads, sources);
-                }
+        for (path, start, end) in shown {
+            if let Some((_, ranges)) = files.iter_mut().find(|(known, _)| *known == path) {
+                ranges.push((start, end));
+                continue;
+            }
+            if files.len() == READ_FILES {
+                continue;
+            }
+            files.push((path, vec![(start, end)]));
+            // All paths in a batched read share the receipt, but each needs a
+            // separate baseline for stale-source detection.
+            if let Some(cwd) = &cwd
+                && std::path::Path::new(path).components().all(|p| {
+                    matches!(
+                        p,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                sources.push(CompactionSource {
+                    entry: entry.id.clone(),
+                    call_id: result.call_id.clone(),
+                    tool: "read".into(),
+                    path: Some(path.to_owned()),
+                    sha256: digests.get(cwd.join(path)),
+                });
             }
         }
     }
-    (reads, sources)
+    let reads = files
+        .into_iter()
+        .map(|(path, ranges)| format!("{}:{}", one_line(path, 160), joined_ranges(ranges)))
+        .collect();
+    let failed = failed.into_iter().map(|path| one_line(path, 160)).collect();
+    (reads, failed, sources)
+}
+
+/// Paths in a mixed read batch that failed and have no range in the summary.
+fn read_failures(result: &ToolResultData) -> Vec<&str> {
+    let Some(details) = result.details.as_ref().filter(|_| !result.is_error) else {
+        return Vec::new();
+    };
+    details
+        .get("files")
+        .and_then(|files| files.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(details))
+        .iter()
+        .filter(|file| file.get("error").is_some())
+        .filter_map(|file| file["path"].as_str())
+        .collect()
+}
+
+/// The `(path, start, end)` line ranges a successful `read` put in context.
+fn shown_ranges(result: &ToolResultData) -> Vec<(&str, u64, u64)> {
+    let Some(details) = result.details.as_ref().filter(|_| !result.is_error) else {
+        return Vec::new();
+    };
+    details
+        .get("files")
+        .and_then(|files| files.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(details))
+        .iter()
+        .filter_map(|file| {
+            Some((
+                file["path"].as_str()?,
+                file["start"].as_u64()?,
+                file["end"].as_u64()?,
+            ))
+        })
+        .collect()
+}
+
+/// Sort ranges, join the ones that overlap or touch, and print them as
+/// `1-300,420-480`.
+fn joined_ranges(mut ranges: Vec<(u64, u64)>) -> String {
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    let more = joined.len().saturating_sub(READ_RANGES);
+    let mut text = joined
+        .iter()
+        .take(READ_RANGES)
+        .map(|(start, end)| format!("{start}-{end}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if more > 0 {
+        text.push_str(&format!(" (+{more} more)"));
+    }
+    text
+}
+
+/// The one line of a result worth keeping. Command output ends with its
+/// verdict (`test result: ok. 12 passed`); every other tool leads with it.
+fn outcome_line<'a>(tool: &str, result: &'a ToolResultData) -> &'a str {
+    let body = crate::text::tool_body(&result.content);
+    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.clone().next().unwrap_or("");
+    if !matches!(tool, "bash" | "verify" | "test") {
+        return first;
+    }
+    // Harness notes and stream labels surround the output.
+    lines
+        .rfind(|line| {
+            !line.starts_with(['[', '('])
+                && !line.starts_with("note: ")
+                && !matches!(*line, "stdout:" | "stderr:")
+        })
+        .unwrap_or(first)
 }
 
 /// The latest tool actions, newest first, each ending with the entry it
@@ -673,7 +800,9 @@ fn last_actions(
     branch: &[&Entry],
     digests: &mut SummaryDigests,
 ) -> (Vec<String>, Vec<CompactionSource>) {
-    let mut actions = Vec::new();
+    // Each line with its entry and how often it occurred. A run stuck on one
+    // call would otherwise fill the list with it and show it as the pattern.
+    let mut actions: Vec<(String, &str, usize)> = Vec::new();
     let mut sources = Vec::new();
     let cwd = session
         .header()
@@ -699,24 +828,31 @@ fn last_actions(
         else {
             continue;
         };
+        // Already listed with its line range.
+        if call.name == "read" && !shown_ranges(result).is_empty() {
+            continue;
+        }
+        // The most telling argument: a search's pattern over its directory.
         let argument = call
             .arguments
-            .get("path")
-            .or_else(|| call.arguments.get("command"))
+            .get("command")
             .or_else(|| call.arguments.get("pattern"))
+            .or_else(|| call.arguments.get("path"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let first_line = result.content.lines().next().unwrap_or("").trim();
         let status = if result.is_error { "error" } else { "ok" };
         let line = format!(
-            "{}({}) -> {} {} [{}]",
+            "{}({}) -> {} {}",
             call.name,
             one_line(argument, 60),
             status,
-            one_line(first_line, 100),
-            entry.id
+            one_line(outcome_line(&call.name, result), 100),
         );
-        actions.push(line);
+        if let Some((_, _, times)) = actions.iter_mut().find(|(known, _, _)| *known == line) {
+            *times += 1;
+            continue;
+        }
+        actions.push((line, &entry.id, 1));
         let path = call
             .arguments
             .get("path")
@@ -732,6 +868,13 @@ fn last_actions(
             sha256,
         });
     }
+    let actions = actions
+        .into_iter()
+        .map(|(line, entry, times)| match times {
+            1 => format!("{line} [{entry}]"),
+            _ => format!("{line} (x{times}) [{entry}]"),
+        })
+        .collect();
     (actions, sources)
 }
 
@@ -973,6 +1116,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: summary.sources.clone(),
+                note: None,
             }))
             .unwrap();
 
@@ -992,6 +1136,192 @@ mod tests {
         std::fs::remove_file(dir.path().join("main.rs")).unwrap();
         let gone = recheck_sources(&session, dir.path()).expect("gone");
         assert!(gone.payload["text"].as_str().unwrap().contains("is gone"));
+    }
+
+    /// One finished call with the result shape the loop records.
+    fn call(
+        session: &mut Session,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        content: &str,
+        details: serde_json::Value,
+    ) {
+        session
+            .append(EntryKind::Assistant(AssistantData {
+                tool_calls: Some(vec![crate::session::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments,
+                }]),
+                ..AssistantData::default()
+            }))
+            .unwrap();
+        session
+            .append(EntryKind::ToolResult(ToolResultData {
+                call_id: id.into(),
+                content: format!("[tool] {name} - x\n{content}"),
+                is_error: false,
+                details: Some(details),
+                artifact: None,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_read_in_pages_is_one_item_with_joined_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Audit both files.");
+        let page = |session: &mut Session, id: &str, path: &str, start: u64, end: u64| {
+            let details = json!({"path": path, "start": start, "end": end});
+            call(session, id, "read", json!({"path": path}), "1  x", details);
+        };
+        page(&mut session, "first", "small.rs", 1, 40);
+        for index in 0..12u64 {
+            let start = index * 50 + 1;
+            page(
+                &mut session,
+                &format!("p{index}"),
+                "big.rs",
+                start,
+                start + 50,
+            );
+        }
+        page(&mut session, "far", "big.rs", 900, 950);
+        let summary = build_summary(&session, None, 4000);
+        assert!(
+            summary
+                .summary
+                .contains("read (tool ranges): big.rs:1-601,900-950, small.rs:1-40"),
+            "{}",
+            summary.summary
+        );
+        assert!(
+            !summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+    }
+
+    #[test]
+    fn a_note_uses_spare_room_and_never_displaces_recorded_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        assert!(full.contains("## Last actions"), "{full}");
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars + 20,
+            max_chars: chars + 2000,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert!(summary.summary.starts_with(&full), "{}", summary.summary);
+        assert!(summary.summary.ends_with(note), "{}", summary.summary);
+        assert_eq!(summary.note.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn a_note_is_left_out_at_the_hard_ceiling_without_losing_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars,
+            max_chars: chars + 20,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert_eq!(summary.summary, full);
+        assert!(summary.summary.chars().count() <= limits.max_chars);
+        assert!(!summary.summary.contains("## Findings note"));
+        assert_eq!(summary.note, None);
+    }
+
+    #[test]
+    fn a_partially_failed_read_batch_keeps_its_failure_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Audit both files.");
+        call(
+            &mut session,
+            "batch",
+            "read",
+            json!({"paths": ["good.rs", "missing.rs"]}),
+            "== good.rs (lines 1-4 of 4) ==\n1  fn main() {}",
+            json!({"files": [
+                {"path": "good.rs", "start": 1, "end": 4},
+                {"path": "missing.rs", "error": "cannot read missing.rs: No such file"}
+            ]}),
+        );
+        let summary = build_summary(&session, None, 4000).summary;
+        assert!(
+            summary.contains("read (tool ranges): good.rs:1-4"),
+            "{summary}"
+        );
+        assert!(summary.contains("read (failed): missing.rs"), "{summary}");
+    }
+
+    #[test]
+    fn actions_say_what_happened_not_the_result_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "t",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\nrunning 12 tests\ntest result: ok. 12 passed\n[changed] Cargo.lock\nnote: call verify",
+            json!({}),
+        );
+        call(
+            &mut session,
+            "g",
+            "grep",
+            json!({"pattern": "fn parse", "path": "src"}),
+            "src/parser.rs:3:fn parse() {",
+            json!({}),
+        );
+        let summary = build_summary(&session, None, 4000).summary;
+        assert!(
+            summary.contains("bash(cargo test) -> ok test result: ok. 12 passed ["),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("grep(fn parse) -> ok src/parser.rs:3:fn parse() { ["),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -1105,6 +1435,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         // One large step since the compaction: keep its output verbatim.
@@ -1204,7 +1535,7 @@ mod tests {
         assert!(!summary.contains("WIREFRAME"), "{summary}");
         assert!(!summary.contains("OLD_TODO"), "{summary}");
 
-        let kept = build_summary_keeping(&session, None, 4500, Some(&latest)).summary;
+        let kept = build_summary_keeping(&session, None, None, 4500, Some(&latest)).summary;
         assert!(!kept.contains("## Last instruction"), "{kept}");
         assert!(kept.contains(&brief), "{kept}");
         assert!(kept.contains("Also include operating costs."), "{kept}");
@@ -1266,6 +1597,57 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_action_is_one_line_with_its_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        session
+            .append(EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: "check it".into(),
+            }))
+            .unwrap();
+        for (id, command) in [
+            ("c1", "cargo build"),
+            ("c2", "cargo test"),
+            ("c3", "cargo test"),
+            ("c4", "cargo test"),
+        ] {
+            session
+                .append(EntryKind::Assistant(AssistantData {
+                    content: None,
+                    reasoning: None,
+                    tool_calls: Some(vec![crate::session::ToolCall {
+                        id: id.into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": command}),
+                    }]),
+                    usage: None,
+                    stop_reason: None,
+                }))
+                .unwrap();
+            session
+                .append(EntryKind::ToolResult(ToolResultData {
+                    call_id: id.into(),
+                    content: "1 failed".into(),
+                    is_error: true,
+                    details: None,
+                    artifact: None,
+                }))
+                .unwrap();
+        }
+        let summary = build_summary(&session, None, 4000).summary;
+        assert_eq!(summary.matches("bash(cargo test)").count(), 1, "{summary}");
+        assert!(
+            summary.contains("bash(cargo test) -> error 1 failed (x3) ["),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("bash(cargo build) -> error 1 failed ["),
+            "{summary}"
+        );
+    }
+
+    #[test]
     fn a_kept_tail_is_not_repeated_in_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
@@ -1273,7 +1655,7 @@ mod tests {
         step(&mut session, "call_1", "cargo build", "built");
         let user_entry = user(&mut session, "now run the tests");
         let kept = step(&mut session, "call_2", "cargo test", "2 failed");
-        let summary = build_summary_keeping(&session, None, 4000, Some(&kept));
+        let summary = build_summary_keeping(&session, None, None, 4000, Some(&kept));
         let text = &summary.summary;
         assert!(text.contains("## Recent exchange"), "{text}");
         assert!(text.contains("bash(cargo build)"), "{text}");
@@ -1282,7 +1664,7 @@ mod tests {
         assert!(text.contains("now run the tests"), "{text}");
 
         // An instruction inside the tail is shown there, not in the summary.
-        let summary = build_summary_keeping(&session, None, 4000, Some(&user_entry));
+        let summary = build_summary_keeping(&session, None, None, 4000, Some(&user_entry));
         assert!(
             !summary.summary.contains("## Last instruction"),
             "{}",
@@ -1305,7 +1687,7 @@ mod tests {
         }
         // Keep a tail with no user entry, as a long single agentic turn does.
         let keep = step(&mut session, "c9", "cargo build", "ok");
-        let summary = build_summary_keeping(&session, None, 10_000, Some(&keep));
+        let summary = build_summary_keeping(&session, None, None, 10_000, Some(&keep));
         assert!(
             summary.summary.contains(brief.trim()),
             "the instruction must survive verbatim: {}",
@@ -1315,6 +1697,7 @@ mod tests {
         // A tight budget still clips it rather than overflow.
         let tight = build_summary_keeping(
             &session,
+            None,
             None,
             SummaryBudget {
                 target_chars: 900,

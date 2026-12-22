@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{
-    ArtifactStore, AssistantData, Entry, EntryKind, ImageRef, Session, ToolResultData,
+    ArtifactStore, AssistantData, CustomData, Entry, EntryKind, ImageRef, Session, ToolResultData,
 };
 
 pub use archive::{
@@ -69,10 +69,12 @@ pub fn common_prefix_chars(a: &str, b: &str) -> usize {
         .count()
 }
 
-/// Build provider messages for the active branch. Every system message (base
-/// prompt, compaction summaries, state block) is folded into one leading
-/// system turn: strict chat templates reject a system message after a
-/// non-system one. Custom, checkout, error, and header entries are not sent.
+/// Build provider messages for the active branch. The base prompt and
+/// `session_start` hook context form one leading system turn: strict chat
+/// templates reject a system message after a non-system one. That turn is the
+/// same before and after a compaction, whose summary opens the conversation
+/// as a user turn instead. Custom, checkout, error, and header entries are
+/// not sent.
 pub fn assemble(
     base_system: &str,
     session: &Session,
@@ -94,7 +96,8 @@ pub(crate) fn assemble_for_turn(
     let mut messages = vec![ChatMessage::System {
         content: base_system.to_string(),
     }];
-    let mut had_compaction = false;
+    // Index of the user turn that carries the compaction summary.
+    let mut summary_turn: Option<usize> = None;
     let path = session.context_path();
     let replay_after = replay_after.map(|start| {
         path.iter()
@@ -116,6 +119,22 @@ pub(crate) fn assemble_for_turn(
     let mut pending_hooks: Vec<String> = Vec::new();
     let mut pending_from = 0usize;
 
+    // `session_start` hooks run once per session, so their context must
+    // outlive the entries a compaction drops from replay.
+    if path.first().is_some_and(|entry| entry.is_compaction()) {
+        for entry in session.customs_on_path("hook-context") {
+            if !entry_ids.contains(entry.id.as_str())
+                && let EntryKind::Custom(custom) = &entry.kind
+                && let Some(context) = HookContext::of(custom)
+                && context.opens_session()
+            {
+                messages.push(ChatMessage::System {
+                    content: context.block(),
+                });
+            }
+        }
+    }
+
     for entry in path {
         attach_pending_hooks(&mut messages, &mut pending_hooks, pending_from);
         match &entry.kind {
@@ -125,23 +144,12 @@ pub(crate) fn assemble_for_turn(
                     custom.payload["anchor"].as_str(),
                     custom.payload["text"].as_str(),
                 ) && entry_ids.contains(anchor)
-                {
-                    // A tail-less compaction synthesizes the first user role;
-                    // the compaction entry is its durable anchor.
-                    if session.tree.get(anchor).is_some_and(|e| e.is_compaction())
-                        && messages
-                            .iter()
-                            .all(|m| matches!(m, ChatMessage::System { .. }))
-                    {
-                        messages.push(ChatMessage::user(COMPACTED_CONTINUE));
-                    }
-                    if let Some(
+                    && let Some(
                         ChatMessage::User { content, .. } | ChatMessage::Tool { content, .. },
                     ) = messages.last_mut()
-                    {
-                        content.push_str("\n\n");
-                        content.push_str(state);
-                    }
+                {
+                    content.push_str("\n\n");
+                    content.push_str(state);
                 }
             }
             EntryKind::Custom(custom) if custom.kind == compact::SOURCE_RECHECK_ENTRY => {
@@ -164,28 +172,15 @@ pub(crate) fn assemble_for_turn(
             }
             EntryKind::Custom(custom) => {
                 // Hook context is configured, local text. Context written
-                // once (session start, compaction) joins the system turn.
+                // once at session start joins the system turn.
                 // Context that fires during the session is rendered in place,
                 // on the user or tool message it belongs to: folding it into
                 // the leading system message would rewrite the head of every
                 // later request and defeat the engine's prefix cache.
-                if custom.kind == "hook-context"
-                    && let Some(text) = custom.payload.get("text").and_then(|value| value.as_str())
-                    && !text.trim().is_empty()
-                {
-                    let hook = custom
-                        .payload
-                        .get("hook")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("hook");
-                    let event = custom
-                        .payload
-                        .get("event")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("session_start");
-                    let block = format!("[hook context: {hook}]\n{text}");
-                    match event {
-                        "session_start" | "pre_compact" => {
+                if let Some(context) = HookContext::of(custom) {
+                    let block = context.block();
+                    match context.event {
+                        _ if context.opens_session() => {
                             messages.push(ChatMessage::System { content: block });
                         }
                         // Already part of the tool result the hook ran on.
@@ -208,10 +203,11 @@ pub(crate) fn assemble_for_turn(
                 }
             }
             EntryKind::Compaction(compaction) => {
-                had_compaction = true;
-                messages.push(ChatMessage::System {
-                    content: compaction.summary.clone(),
-                });
+                summary_turn = Some(messages.len());
+                messages.push(ChatMessage::user(format!(
+                    "{COMPACTED_CONTINUE}\n\n{}",
+                    compaction.summary
+                )));
             }
             EntryKind::User(user) => {
                 let mut content = user.model_content();
@@ -240,6 +236,27 @@ pub(crate) fn assemble_for_turn(
                     previous.push_str("\n\n");
                     previous.push_str(&content);
                     attached.extend(images);
+                } else if let Some(index) = summary_turn
+                    && messages
+                        .get(index)
+                        .is_some_and(|message| matches!(message, ChatMessage::User { .. }))
+                    && messages[index + 1..]
+                        .iter()
+                        .all(|message| matches!(message, ChatMessage::System { .. }))
+                    && let Some(ChatMessage::User {
+                        content: summary,
+                        images: attached,
+                    }) = messages.get_mut(index)
+                {
+                    // Roles must alternate, so the message shares the summary
+                    // turn, marked as the live request. A session-start hook
+                    // recorded after the compaction may sit between them now;
+                    // folding moves it into the leading system turn.
+                    summary.push_str("\n\n");
+                    summary.push_str(AFTER_SUMMARY);
+                    summary.push_str("\n\n");
+                    summary.push_str(&content);
+                    attached.extend(images);
                 } else {
                     messages.push(ChatMessage::User { content, images });
                 }
@@ -265,10 +282,10 @@ pub(crate) fn assemble_for_turn(
         messages.push(ChatMessage::user(pending_hooks.join("\n\n")));
     }
 
-    // Folding keeps the logical order (base, summaries in path order, state)
-    // while guaranteeing at most one system message, at the front.
+    // Folding keeps the logical order while guaranteeing at most one system
+    // message, at the front.
     let mut messages = fold_system_messages(messages);
-    if had_compaction || messages.len() > 1 {
+    if messages.len() > 1 {
         ensure_leading_user(&mut messages);
     }
 
@@ -279,10 +296,42 @@ pub(crate) fn assemble_for_turn(
         estimated_tokens,
         char_count,
     };
-    if had_compaction && let Some(state) = state_block {
+    if summary_turn.is_some()
+        && let Some(state) = state_block
+    {
         attach_state(&mut assembled, state, budget);
     }
     assembled
+}
+
+/// Context a hook added, as recorded in the session.
+struct HookContext<'a> {
+    hook: &'a str,
+    event: &'a str,
+    text: &'a str,
+}
+
+impl<'a> HookContext<'a> {
+    /// `None` for other entries and for empty context.
+    fn of(custom: &'a CustomData) -> Option<Self> {
+        let field = |key: &str| custom.payload.get(key).and_then(|value| value.as_str());
+        if custom.kind != "hook-context" {
+            return None;
+        }
+        Some(Self {
+            hook: field("hook").unwrap_or("hook"),
+            event: field("event").unwrap_or("session_start"),
+            text: field("text").filter(|text| !text.trim().is_empty())?,
+        })
+    }
+
+    fn opens_session(&self) -> bool {
+        self.event == "session_start"
+    }
+
+    fn block(&self) -> String {
+        format!("[hook context: {}]\n{}", self.hook, self.text)
+    }
 }
 
 /// Append pending hook context to the first user or tool message at or after
@@ -360,25 +409,29 @@ fn fold_system_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     folded
 }
 
-/// User turn placed after the system message when the conversation would
-/// otherwise open with an assistant or tool message.
-pub const COMPACTED_CONTINUE: &str = "[totality] Earlier context was compacted into the system message above. Continue the task from there and from the messages that follow.";
+/// First line of the user turn that carries a compaction summary.
+pub const COMPACTED_CONTINUE: &str = "[totality] Earlier context was compacted into this summary. Continue the task from it and from what follows.";
 
-/// Open the conversation with a user turn. A compaction in the middle of a
-/// long agentic turn keeps a tail that starts at an assistant entry (or no
-/// tail at all), and the user's instruction then survives only inside the
-/// summary. Many chat templates reject that: Qwen's raises "No user query
-/// found in messages." when no user message exists, and alternating
-/// templates require the first non-system turn to be a user one. The
-/// inserted turn sits before the first assistant message, so it can never
-/// split a tool call from its results.
+/// Separates the summary from a user message that shares its turn.
+const AFTER_SUMMARY: &str = "[totality] End of the summary. The user's message:";
+
+/// Stands in for a missing opening user turn.
+const LEADING_USER: &str = "[totality] Continue the task from the messages that follow.";
+
+/// Open the conversation with a user turn. A compaction always supplies one
+/// (its summary); this covers any other branch that starts at an assistant
+/// entry. Many chat templates reject that: Qwen's raises "No user query found
+/// in messages." when no user message exists, and alternating templates
+/// require the first non-system turn to be a user one. The inserted turn sits
+/// before the first assistant message, so it can never split a tool call from
+/// its results.
 fn ensure_leading_user(messages: &mut Vec<ChatMessage>) {
     let first = usize::from(matches!(messages.first(), Some(ChatMessage::System { .. })));
     if !matches!(messages.get(first), Some(ChatMessage::User { .. })) {
         messages.insert(
             first,
             ChatMessage::User {
-                content: COMPACTED_CONTINUE.to_string(),
+                content: LEADING_USER.to_string(),
                 images: Vec::new(),
             },
         );
@@ -1054,6 +1107,7 @@ mod tests {
                 thread_id: None,
                 keep_from,
                 sources: Vec::new(),
+                note: None,
             }),
         );
     }
@@ -1423,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_is_folded_into_the_leading_system_message() {
+    fn a_compaction_opens_the_conversation_and_leaves_the_system_message_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session(dir.path());
         user(&mut session, "old");
@@ -1432,11 +1486,13 @@ mod tests {
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, Some("STATE"), &budget);
         // The state block rides on the last message, not the system head.
-        assert_leading_system(&assembled.messages, "system\n\n[totality] summary");
+        assert_leading_system(&assembled.messages, "system");
         assert_eq!(assembled.messages.len(), 2); // system, user
         assert!(matches!(
             &assembled.messages[1],
-            ChatMessage::User { content, .. } if content == "new\n\nSTATE"
+            ChatMessage::User { content, .. } if content == &format!(
+                "{COMPACTED_CONTINUE}\n\n[totality] summary\n\n{AFTER_SUMMARY}\n\nnew\n\nSTATE"
+            )
         ));
     }
 
@@ -1578,7 +1634,7 @@ mod tests {
         user(&mut session, "next");
         let budget = TokenBudget::new(32768, 4096);
         let assembled = assemble("system", &session, Some("STATE"), &budget);
-        assert_leading_system(&assembled.messages, "system\n\n[totality] summary");
+        assert_leading_system(&assembled.messages, "system");
         assert!(matches!(
             assembled.messages.last(),
             Some(ChatMessage::User { content, .. }) if content == "next\n\nSTATE"
@@ -1704,6 +1760,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         let budget = TokenBudget::new(32768, 4096);
@@ -1712,7 +1769,7 @@ mod tests {
         assert_eq!(assembled.messages.len(), 2);
         assert!(matches!(
             &assembled.messages[1],
-            ChatMessage::User { content, .. } if content == &format!("{COMPACTED_CONTINUE}\n\nSTATE")
+            ChatMessage::User { content, .. } if content == &format!("{COMPACTED_CONTINUE}\n\n[totality] summary\n\nSTATE")
         ));
     }
 
