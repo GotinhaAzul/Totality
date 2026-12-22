@@ -3,15 +3,15 @@
 //! Security is a first-class posture: scope is user-set only, the scope gate is
 //! a speed bump rather than a sandbox, and findings are engagement-global.
 
-pub mod detect;
+pub(crate) mod detect;
 pub mod evidence;
-pub mod findings;
-pub mod graph;
+pub(crate) mod findings;
+pub(crate) mod graph;
 pub mod redact;
-pub mod report;
-pub mod scope;
-pub mod surface;
-pub mod verify;
+pub(crate) mod report;
+pub(crate) mod scope;
+pub(crate) mod surface;
+pub(crate) mod verify;
 
 use std::path::{Path, PathBuf};
 

@@ -90,15 +90,6 @@ impl SamplerSettings {
         }
     }
 
-    /// A request with only a temperature, for internal one-shot calls such as
-    /// image descriptions.
-    pub fn with_temperature(temperature: f32) -> Self {
-        Self {
-            temperature: Some(temperature),
-            ..Self::default()
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         Self::ALL_FIELDS
             .iter()

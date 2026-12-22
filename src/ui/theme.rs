@@ -485,22 +485,6 @@ pub fn parse_color(value: &str) -> Result<Color, String> {
     Ok(named)
 }
 
-/// Detect the color mode from the environment.
-pub fn detect_color_mode() -> ColorMode {
-    if std::env::var_os("NO_COLOR").is_some() {
-        return ColorMode::Ansi16;
-    }
-    let colorterm = std::env::var("COLORTERM").unwrap_or_default();
-    if colorterm.contains("truecolor") || colorterm.contains("24bit") {
-        return ColorMode::Truecolor;
-    }
-    let term = std::env::var("TERM").unwrap_or_default();
-    if term.contains("256") {
-        return ColorMode::Ansi256;
-    }
-    ColorMode::Ansi16
-}
-
 /// The default palette: dusk. Warm paper on a violet night, with Skoll's
 /// amber for the model and Hati's silver-blue for the harness.
 fn totality() -> ThemeColors {

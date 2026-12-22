@@ -9,6 +9,11 @@ release may change defaults when the change is called out below.
 
 ### Changed
 
+- Library modules that nothing outside the crate used are now private, so the
+  compiler reports dead code in them. Embedders can still reach the types
+  re-exported from the crate root.
+- `tot doctor` no longer writes `doctor-cache.json`, which nothing read. An
+  existing file in the data directory can be deleted.
 - `short_tool_schemas` defaults to `"auto"`: in a small context window, where
   the system prompt and tool schemas would take more than 20% of the usable
   prompt, the model gets shortened tool schemas. Set it to `false` in the model

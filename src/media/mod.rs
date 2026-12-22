@@ -4,5 +4,5 @@
 pub mod image;
 pub mod vision;
 
-pub use image::{Format, LoadedImage};
+pub use image::Format;
 pub use vision::{Route, VisionSettings};

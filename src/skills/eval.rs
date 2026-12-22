@@ -5,7 +5,6 @@
 //! reference by name and content overlap. No model, no network. A fixture that
 //! says `expect = "skip"` and loads is a failure, not a warning.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -479,14 +478,4 @@ fn infer_skill(dir: &Path, path: &Path, index: &SkillIndex) -> Option<String> {
         [] if index.skills.len() == 1 => Some(index.skills[0].name.clone()),
         _ => None,
     }
-}
-
-/// Convenience for tests and a future `--json`-free summary.
-pub fn metrics_by_skill(report: &EvalReport) -> BTreeMap<String, SkillMetrics> {
-    report
-        .skills
-        .iter()
-        .cloned()
-        .map(|metrics| (metrics.skill.clone(), metrics))
-        .collect()
 }

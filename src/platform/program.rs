@@ -7,7 +7,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// Resolve `program` to a path. A name without a separator is searched on
 /// `PATH` (with `PATHEXT` on Windows); a path is checked as given.
@@ -273,17 +272,6 @@ mod tests {
             }
         }
         assert_eq!(resolved, Some(shim));
-    }
-}
-
-/// Configure a child so a console program cannot read the TUI. Used for
-/// MCP/hook/extensions spawned outside the agent-command path.
-pub fn quiet_stdin(command: &mut tokio::process::Command) {
-    command.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
     }
 }
 

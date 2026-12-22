@@ -1,16 +1,16 @@
 //! Agent loop: context assembly, model streaming, tool batch execution, gates.
 
 pub mod agents_md;
-pub mod authorize;
-pub mod calls;
-pub mod gates;
-pub mod limits;
-pub mod mentions;
-pub mod output;
+pub(crate) mod authorize;
+pub(crate) mod calls;
+pub(crate) mod gates;
+pub(crate) mod limits;
+pub(crate) mod mentions;
+pub(crate) mod output;
 pub mod prompt;
-pub mod repair;
-pub mod run;
-pub mod suggest;
+pub(crate) mod repair;
+pub(crate) mod run;
+pub(crate) mod suggest;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
