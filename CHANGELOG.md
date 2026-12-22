@@ -7,6 +7,14 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Changed
+
+- Library modules that nothing outside the crate used are now private, so the
+  compiler reports dead code in them. Embedders can still reach the types
+  re-exported from the crate root.
+- `tot doctor` no longer writes `doctor-cache.json`, which nothing read. An
+  existing file in the data directory can be deleted.
+
 ### Fixed
 
 - `tot --print` and `tot workflow run` now print startup warnings to stderr,

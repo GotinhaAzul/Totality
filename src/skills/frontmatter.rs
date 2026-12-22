@@ -18,7 +18,6 @@ pub const KNOWN_FIELDS: &[&str] = &["name", "description", "when", "allowed-tool
 pub struct Frontmatter {
     pub fields: BTreeMap<String, Value>,
     pub body: String,
-    pub present: bool,
 }
 
 impl Frontmatter {
@@ -31,14 +30,12 @@ impl Frontmatter {
             return Ok(Self {
                 fields: BTreeMap::new(),
                 body: trimmed.trim_start_matches(['\r', '\n']).to_string(),
-                present: false,
             });
         };
         if front.trim().is_empty() {
             return Ok(Self {
                 fields: BTreeMap::new(),
                 body: body.trim_start_matches(['\r', '\n']).to_string(),
-                present: true,
             });
         }
         let value: Value = serde_yaml::from_str(front)
@@ -69,7 +66,6 @@ impl Frontmatter {
         Ok(Self {
             fields,
             body: body.trim_start_matches(['\r', '\n']).to_string(),
-            present: true,
         })
     }
 
@@ -204,7 +200,6 @@ mod tests {
         assert!(Frontmatter::parse("---\n- just\n- a list\n---\nbody").is_err());
         // No fence is body text, not an error.
         let plain = Frontmatter::parse("# Title\n\nText").unwrap();
-        assert!(!plain.present);
         assert!(plain.body.contains("# Title"));
     }
 }

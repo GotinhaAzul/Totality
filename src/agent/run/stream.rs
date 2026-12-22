@@ -867,12 +867,8 @@ impl StreamAccum {
         // The engine id stops here: the session only ever sees the ledger's
         // internal id, assigned in arrival order.
         for call in self.calls.into_calls() {
-            let internal_id = ledger.next_id();
-            if let Some(engine_id) = &call.engine_id {
-                ledger.map_engine_id(engine_id, &internal_id);
-            }
             calls.push(ToolCall {
-                id: internal_id,
+                id: ledger.next_id(),
                 arguments: call.parsed_arguments(),
                 name: call.name,
             });

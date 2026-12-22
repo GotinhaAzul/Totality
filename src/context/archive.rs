@@ -5,7 +5,6 @@ use crate::session::ArtifactStore;
 pub const RESULT_CAP_CHARS: usize = 2500;
 pub const BATCH_CAP_CHARS: usize = 8000;
 pub const PREVIEW_CHARS: usize = 1800;
-pub const RECALL_CAP_CHARS: usize = 4000;
 /// Of a head-and-tail preview, the part kept from the start. The rest of
 /// `PREVIEW_CHARS` comes from the end, where command output puts the result.
 pub const PREVIEW_HEAD_CHARS: usize = 500;
@@ -260,50 +259,6 @@ pub(crate) fn archived_batch_preview(text: &str, id: &str, bytes: usize) -> Stri
     format!("{head}\n(batch cap; full result archived as {id} · {bytes} bytes · recall {id} 1-120)")
 }
 
-/// Apply the per-result cap and then enforce a combined batch cap. Results
-/// beyond the batch cap are archived whole so no output is lost.
-pub fn cap_batch(store: &ArtifactStore, results: &mut [CappedContent]) {
-    let mut used = 0usize;
-    for result in results.iter_mut() {
-        let len = result.content.chars().count();
-        if used + len <= BATCH_CAP_CHARS {
-            used += len;
-            continue;
-        }
-        let remaining = BATCH_CAP_CHARS.saturating_sub(used);
-        if remaining < 200 {
-            let artifact = store.write(&result.content).ok();
-            result.content = format!(
-                "(batch cap reached; {len} chars archived{})",
-                artifact
-                    .as_ref()
-                    .map(|a| format!(" as {}", a.id))
-                    .unwrap_or_default()
-            );
-            if let Some(artifact) = artifact {
-                result.artifact = Some(artifact.id);
-            }
-            result.truncated = true;
-        } else {
-            let preview: String = result.content.chars().take(remaining).collect();
-            let artifact = store.write(&result.content).ok();
-            result.content = format!(
-                "{preview}\n\n(batch cap; recall {}{})",
-                artifact.as_ref().map(|a| a.id.as_str()).unwrap_or("failed"),
-                artifact
-                    .as_ref()
-                    .map(|a| format!(" 1-120 · {} bytes", a.bytes))
-                    .unwrap_or_default()
-            );
-            if let Some(artifact) = artifact {
-                result.artifact = Some(artifact.id);
-            }
-            result.truncated = true;
-            used = BATCH_CAP_CHARS;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,22 +395,5 @@ mod tests {
         assert!(capped.truncated);
         assert!(capped.content.contains("recall out-1 1-120"));
         assert!(capped.content.len() <= RESULT_CAP_CHARS + 200);
-    }
-
-    #[test]
-    fn batch_cap_archives_extra_results() {
-        let store = ArtifactStore::ephemeral();
-        let mut results: Vec<_> = (0..5)
-            .map(|_| CappedContent {
-                content: "y".repeat(2000),
-                artifact: None,
-                original_chars: 2000,
-                truncated: false,
-            })
-            .collect();
-        cap_batch(&store, &mut results);
-        let total: usize = results.iter().map(|r| r.content.chars().count()).sum();
-        assert!(total <= BATCH_CAP_CHARS + 500);
-        assert!(results.last().unwrap().artifact.is_some());
     }
 }
