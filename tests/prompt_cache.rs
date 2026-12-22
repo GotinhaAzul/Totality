@@ -525,7 +525,7 @@ fn auto_tool_schemas_go_short_on_a_small_window_and_full_on_a_large_one() {
     );
     let after = static_tokens(&specs, &small);
     assert!(
-        before - after >= 1800,
+        before - after >= 1600,
         "short schemas save {} tokens",
         before - after
     );

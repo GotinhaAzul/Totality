@@ -2,7 +2,7 @@
   "specs": [
     {
       "name": "read",
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files …",
       "parameters": {
         "type": "object",
         "properties": {
@@ -13,7 +13,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"]."
           },
           "symbol": {
             "type": "string"
@@ -45,7 +46,8 @@
             "type": "string"
           },
           "glob": {
-            "type": "string"
+            "type": "string",
+            "description": "Only search files matching this glob, e.g. \"**/*.rs\"."
           },
           "context": {
             "type": "integer"
@@ -70,7 +72,8 @@
         "type": "object",
         "properties": {
           "pattern": {
-            "type": "string"
+            "type": "string",
+            "description": "Glob to match, e.g. \"**/*.rs\"."
           },
           "path": {
             "type": "string"
@@ -159,7 +162,8 @@
             }
           },
           "task": {
-            "type": "string"
+            "type": "string",
+            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."
           },
           "note": {
             "type": "string"

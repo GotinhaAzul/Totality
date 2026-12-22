@@ -2,7 +2,7 @@
   "specs": [
     {
       "name": "read",
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files …",
       "parameters": {
         "type": "object",
         "properties": {
@@ -13,7 +13,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"]."
           },
           "symbol": {
             "type": "string"
@@ -63,7 +64,8 @@
         "type": "object",
         "properties": {
           "step": {
-            "type": "string"
+            "type": "string",
+            "description": "Run only this configured step (e.g. \"test\"); omit to run all."
           },
           "path": {
             "type": "string"
@@ -88,10 +90,12 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Skill to load, e.g. security-blue. Omit to list skills."
           },
           "reference": {
-            "type": "string"
+            "type": "string",
+            "description": "Optional reference document of that skill, e.g. references/hardening.md."
           }
         },
         "additionalProperties": false
