@@ -321,6 +321,33 @@ fn same_branch_assembles_a_byte_identical_prefix_and_hash() {
     );
 }
 
+/// The map carries line numbers and symbol counts, so every edit changes it.
+/// The next session must still reuse the rules, skills, and instructions.
+#[test]
+fn an_edited_repository_keeps_the_stable_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.profile_name = "full".into();
+    let tools = full_tools(config.profile());
+    let prompt = |brief: Option<&str>| {
+        build_system_prompt(
+            &config,
+            &paths(dir.path()),
+            &SkillIndex::bundled(),
+            &tools,
+            brief,
+        )
+    };
+    let before = prompt(Some("src/main.rs\n  fn main (line 5)"));
+    let after = prompt(Some("src/main.rs\n  fn main (line 6)"));
+    assert!(before.contains("fn main (line 5)"));
+    let stable = stable_prefix_chars(&before);
+    assert!(before[..stable].contains("## Skills"));
+    assert_eq!(before[..stable], after[..stable_prefix_chars(&after)]);
+    // A repository without a map shares the same head.
+    assert!(prompt(None).starts_with(&before[..stable]));
+}
+
 #[test]
 fn tool_order_and_schema_key_order_are_stable_across_restarts() {
     let (_config, profile) = full_profile();
