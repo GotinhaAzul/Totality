@@ -148,6 +148,15 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         return;
     }
     match (e["ev"].as_str(), id, act) {
+        // A starter fills an empty draft; it never sends or replaces typing.
+        (Some("activate"), view::STARTERS, _) if app.input.is_empty() => {
+            if let Some((_, text)) = view::STARTER_PROMPTS
+                .iter()
+                .find(|(key, _)| e["item"].as_str() == Some(key))
+            {
+                app.input.set_text(text);
+            }
+        }
         (Some("edit"), view::EDITOR, _) => {
             edit(&mut app.input, e);
         }

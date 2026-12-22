@@ -643,6 +643,9 @@ struct App {
     last_frame: Option<ratatui::buffer::Buffer>,
 }
 
+const UNTRUSTED_NOTICE: &str =
+    "untrusted: project config, skills, workflows, and tools are off · restart with --trust";
+
 impl App {
     fn new(runtime: Runtime, options: UiOptions) -> Result<Self> {
         let config = runtime.core.config.clone();
@@ -773,10 +776,7 @@ impl App {
             app.transcript.push_note("session warning", warning, false);
         }
         if !app.header.trust {
-            app.set_notice(
-                "untrusted: project config, skills, workflows, and tools are off · restart with --trust",
-                Role::Warning,
-            );
+            app.set_notice(UNTRUSTED_NOTICE, Role::Warning);
         }
         if !app.header.logged_in {
             app.transcript.push_note("login", LOGIN_HINT, false);
