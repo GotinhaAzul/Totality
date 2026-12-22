@@ -7,6 +7,13 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Added
+
+- Before an automatic compaction the model writes a short findings note, so
+  what it worked out survives next to the recorded facts. A note that loops,
+  fails, or carries an instruction pattern is dropped. Turn it off with
+  `[budgets] compaction_notes = false`.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added

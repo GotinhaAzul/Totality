@@ -169,6 +169,10 @@ idle_budget = 8                 # `stall_calls` is accepted as an alias
 # guard stays active and the turn gets at most two recovery compactions.
 # It won't resume a user cancellation, rejected hook, or exhausted budget.
 keep_work_going = false
+# Before an automatic compaction, ask the model for a short note on what it
+# found out, and keep it in the summary marked as unverified. One extra short
+# request per compaction; a note that loops or fails is dropped.
+compaction_notes = true
 # Checkpoints, not hard caps: one renews when the ledger saw a change, a
 # passing verify, or a new result since the last one (a new error alone does
 # not). A checkpoint with no progress pivots once like a stall, then ends the

@@ -74,6 +74,11 @@ struct ScriptedProvider {
     /// Reject a request with no user message, like Qwen chat templates
     /// ("No user query found in messages.").
     require_user: AtomicBool,
+    /// Replies to findings-note requests, kept apart from `scripts` so a test
+    /// need not know at which call the window fills. With none left the
+    /// request fails, which a compaction must survive.
+    notes: Mutex<VecDeque<Script>>,
+    note_requests: Mutex<Vec<ChatRequest>>,
 }
 
 #[async_trait]
@@ -112,8 +117,13 @@ impl Provider for ScriptedProvider {
             )));
             return;
         }
-        self.requests.lock().unwrap().push(req);
-        let script = self.scripts.lock().unwrap().pop_front();
+        let (requests, scripts) = if is_note_request(&req) {
+            (&self.note_requests, &self.notes)
+        } else {
+            (&self.requests, &self.scripts)
+        };
+        requests.lock().unwrap().push(req);
+        let script = scripts.lock().unwrap().pop_front();
         match script {
             Some(Script::Events(events)) => {
                 for event in events {
@@ -363,6 +373,8 @@ fn harness_in_mode(
         requests: Mutex::new(Vec::new()),
         strict_system: AtomicBool::new(false),
         require_user: AtomicBool::new(false),
+        notes: Mutex::default(),
+        note_requests: Mutex::default(),
     });
     let (core, session) = build_core_in_mode(dir, config, extra, provider.clone(), mode);
     Harness {
@@ -1795,6 +1807,7 @@ async fn a_turn_after_compaction_keeps_system_messages_leading() {
             thread_id: None,
             keep_from: None,
             sources: Vec::new(),
+            note: None,
         }))
         .unwrap();
 
@@ -2054,6 +2067,7 @@ async fn compacted_batch_read_receipts_warn_when_an_older_file_changes() {
             thread_id: None,
             keep_from: None,
             sources: summary.sources,
+            note: None,
         }))
         .unwrap();
     assert!(totality::context::compact::recheck_sources(&session, dir.path()).is_none());
@@ -6526,6 +6540,8 @@ mod engines {
                     requests: Mutex::new(Vec::new()),
                     strict_system: AtomicBool::new(false),
                     require_user: AtomicBool::new(false),
+                    notes: Mutex::default(),
+                    note_requests: Mutex::default(),
                 }),
             };
             let (first, _) = run(&harness, "read a then b").await;
@@ -8541,6 +8557,7 @@ async fn a_post_compaction_read_keeps_the_previous_request_byte_stable() {
             thread_id: None,
             keep_from: None,
             sources: vec![],
+            note: None,
         }))
         .unwrap();
     assert_eq!(
@@ -8558,4 +8575,238 @@ async fn a_post_compaction_read_keeps_the_previous_request_byte_stable() {
     assert_eq!(custom_kinds(&harness.session, "prompt-state"), 1);
     assert!(message_text(requests[0].messages.last().unwrap()).contains("[totality] state"));
     assert!(!message_text(requests[1].messages.last().unwrap()).contains("[totality] state"));
+}
+
+/// A window a few large reads fill, so the next request compacts.
+fn note_config(keep_work_going: bool) -> Config {
+    let mut config = keep_work_config(&["read"]);
+    config.budgets = Config::builtin().budgets;
+    config.budgets.keep_work_going = keep_work_going;
+    config.model.context_window = Some(16_384);
+    config
+}
+
+fn fill_scripts(dir: &std::path::Path, reads: usize) -> Vec<Script> {
+    (0..reads)
+        .map(|index| {
+            let name = format!("part{index}.txt");
+            let body: String = (0..400)
+                .map(|line| format!("part {index} line {line} carries value {}\n", line * 7))
+                .collect();
+            std::fs::write(dir.join(&name), body).unwrap();
+            call_script(&format!("fill_{index}"), "read", json!({"path": name}))
+        })
+        .collect()
+}
+
+fn compactions(session: &SessionHandle) -> Vec<CompactionData> {
+    session
+        .lock()
+        .unwrap()
+        .branch_entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Compaction(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn note_outcomes(session: &SessionHandle) -> Vec<String> {
+    session
+        .lock()
+        .unwrap()
+        .branch_entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Custom(data) if data.kind == "compaction-note" => {
+                data.payload["outcome"].as_str().map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_note_request(request: &ChatRequest) -> bool {
+    matches!(request.messages.last(), Some(ChatMessage::User { content, .. })
+        if content.contains("Write a findings note"))
+}
+
+#[tokio::test]
+async fn a_compaction_asks_what_was_learned_and_shows_it_as_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scripts = fill_scripts(dir.path(), 24);
+    scripts.push(bare_text_script("Done."));
+    let harness = harness_config(dir.path(), scripts, note_config(false));
+    harness
+        .provider
+        .strict_system
+        .store(true, Ordering::Relaxed);
+    for _ in 0..24 {
+        harness
+            .provider
+            .notes
+            .lock()
+            .unwrap()
+            .push_back(bare_text_script(
+                "- part0.txt:3 multiplies the line by seven",
+            ));
+    }
+    let (outcome, events) = run(&harness, "Explain the part files.").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+
+    let compactions = compactions(&harness.session);
+    assert!(!compactions.is_empty());
+    for compaction in &compactions {
+        assert_eq!(
+            compaction.note.as_deref(),
+            Some("- part0.txt:3 multiplies the line by seven")
+        );
+        assert!(
+            compaction
+                .summary
+                .contains("## Findings note (written by the model, unverified)\n- part0.txt:3"),
+            "{}",
+            compaction.summary
+        );
+    }
+    // The next request carries it.
+    let requests = harness.provider.requests.lock().unwrap();
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| matches!(message,
+        ChatMessage::User { content, .. } if content.contains("multiplies the line by seven")))
+    );
+    // The note request extends the turn's own prompt, tools included, so the
+    // engine reuses what it already read.
+    let notes = harness.provider.note_requests.lock().unwrap();
+    assert_eq!(notes.len(), compactions.len());
+    assert_eq!(notes[0].tools.len(), requests[0].tools.len());
+    assert_eq!(notes[0].tool_choice.as_deref(), Some("none"));
+    assert_eq!(notes[0].messages[0].role(), "system");
+    assert!(matches!((&notes[0].messages[0], &requests[0].messages[0]),
+        (ChatMessage::System { content: a }, ChatMessage::System { content: b }) if a == b));
+    // It is bookkeeping, not an answer: nothing streams to the transcript.
+    assert!(!events.iter().any(|event| matches!(event,
+        AgentEvent::TextDelta(text) if text.contains("multiplies"))));
+}
+
+#[tokio::test]
+async fn failed_notes_keep_the_last_good_one_and_stop_after_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scripts = fill_scripts(dir.path(), 60);
+    scripts.push(bare_text_script("Done."));
+    let harness = harness_config(dir.path(), scripts, note_config(false));
+    let looping = "- the part files hold values and the part files hold values\n".repeat(60);
+    harness.provider.notes.lock().unwrap().extend([
+        bare_text_script("- part0.txt:3 multiplies the line by seven"),
+        finish_script(&[&looping], "stop"),
+    ]);
+    let (outcome, _) = run(&harness, "Explain the part files.").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    let compactions = compactions(&harness.session);
+    assert!(compactions.len() >= 4, "{}", compactions.len());
+    assert_eq!(
+        note_outcomes(&harness.session),
+        ["written", "repetition", "request failed"]
+    );
+    for compaction in &compactions[1..] {
+        assert_eq!(
+            compaction.note.as_deref(),
+            Some("- part0.txt:3 multiplies the line by seven")
+        );
+        assert!(
+            compaction.summary.contains("before an earlier compaction"),
+            "{}",
+            compaction.summary
+        );
+        assert!(
+            !compaction
+                .summary
+                .contains("the part files hold values and")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_note_after_a_doom_loop_never_sees_or_repeats_the_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "read receipt").unwrap();
+    let repeat = "the loop has no useful progress. ".repeat(100);
+    for (reply, outcome) in [
+        ("- fixture.txt:1 holds the receipt", "written"),
+        // The model picks its loop up again, too briefly for the guard.
+        (
+            "the loop has no useful progress. the loop has no useful progress.",
+            "repetition",
+        ),
+    ] {
+        let harness = harness_config(
+            dir.path(),
+            vec![
+                call_script("c1", "read", json!({"path": "fixture.txt"})),
+                finish_script(&[&repeat], "stop"),
+                bare_text_script("Task complete."),
+            ],
+            note_config(true),
+        );
+        harness
+            .provider
+            .notes
+            .lock()
+            .unwrap()
+            .push_back(bare_text_script(reply));
+        let (result, _) = run(&harness, "Verify the receipt.").await;
+        assert_eq!(result.status, TurnStatus::Done, "{:?}", result.error);
+        assert_eq!(note_outcomes(&harness.session), [outcome]);
+        let notes = harness.provider.note_requests.lock().unwrap();
+        let ask = &notes[0].messages;
+        assert!(
+            !ask.iter()
+                .any(|message| format!("{message:?}").contains("no useful progress")),
+            "the loop must not prime the note"
+        );
+        assert!(matches!(ask.last(), Some(ChatMessage::User { content, .. })
+            if content.contains("the model began repeating itself")
+                && content.contains("which approach did not work")));
+        let summary = &compactions(&harness.session)[0].summary;
+        assert!(!summary.contains("no useful progress"), "{summary}");
+        assert_eq!(
+            summary.contains("holds the receipt"),
+            outcome == "written",
+            "{summary}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_note_is_asked_for_when_the_prompt_does_not_fit_or_the_setting_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            Script::Error(ProviderError::new(
+                ErrorClass::ContextTooSmall,
+                "the request exceeds the available context size",
+            )),
+            bare_text_script("Done."),
+        ],
+        note_config(false),
+    );
+    assert_eq!(run(&harness, "go").await.0.status, TurnStatus::Done);
+    assert_eq!(compactions(&harness.session).len(), 1);
+    assert!(harness.provider.note_requests.lock().unwrap().is_empty());
+
+    let mut scripts = fill_scripts(dir.path(), 24);
+    scripts.push(bare_text_script("Done."));
+    let mut config = note_config(false);
+    config.budgets.compaction_notes = false;
+    let harness = harness_config(dir.path(), scripts, config);
+    assert_eq!(run(&harness, "go").await.0.status, TurnStatus::Done);
+    assert!(!compactions(&harness.session).is_empty());
+    assert!(harness.provider.note_requests.lock().unwrap().is_empty());
 }

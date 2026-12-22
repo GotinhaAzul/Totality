@@ -277,6 +277,7 @@ mod tests {
                 thread_id: None,
                 keep_from: None,
                 sources: Vec::new(),
+                note: None,
             }))
             .unwrap();
         let after = SkillTool.call(&ctx, json!({"name": "security-red"})).await;

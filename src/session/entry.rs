@@ -346,6 +346,10 @@ pub struct CompactionData {
     /// trusted. Empty in sessions written before this field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<CompactionSource>,
+    /// The model's findings note the summary shows. Kept apart from the
+    /// summary so a later compaction without a note of its own can carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One summarized action: the tool result entry and call it came from, and
