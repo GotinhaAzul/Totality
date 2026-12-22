@@ -497,6 +497,47 @@ fn a_compaction_leaves_the_system_block_byte_identical() {
 }
 
 #[test]
+fn a_session_start_hook_after_compaction_shares_the_summary_turn() {
+    use totality::session::CompactionData;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = session(dir.path());
+    session
+        .append(EntryKind::Compaction(CompactionData {
+            summary: "[totality] summary of earlier work".into(),
+            tokens_before: 9000,
+            reason: "auto".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: Vec::new(),
+        }))
+        .unwrap();
+    hook_context(&mut session, "session_start", "configured after compaction");
+    session
+        .append(EntryKind::User(UserData {
+            attachments: Vec::new(),
+            content: "next request".into(),
+        }))
+        .unwrap();
+    let budget = TokenBudget::new(32_768, 4096);
+    let assembled = assemble("system", &session, None, &budget);
+    assert!(
+        matches!(&assembled.messages[0], ChatMessage::System { content }
+        if content.contains("configured after compaction"))
+    );
+    assert!(
+        matches!(&assembled.messages[1], ChatMessage::User { content, .. }
+        if content.contains("summary of earlier work") && content.contains("next request"))
+    );
+    assert_eq!(assembled.messages.len(), 2);
+    assert!(
+        assembled
+            .messages
+            .windows(2)
+            .all(|pair| pair[0].role() != pair[1].role())
+    );
+}
+
+#[test]
 fn hook_context_during_a_session_does_not_grow_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = session(dir.path());

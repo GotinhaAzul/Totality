@@ -236,14 +236,22 @@ pub(crate) fn assemble_for_turn(
                     previous.push_str("\n\n");
                     previous.push_str(&content);
                     attached.extend(images);
-                } else if summary_turn.is_some_and(|index| index + 1 == messages.len())
+                } else if let Some(index) = summary_turn
+                    && messages
+                        .get(index)
+                        .is_some_and(|message| matches!(message, ChatMessage::User { .. }))
+                    && messages[index + 1..]
+                        .iter()
+                        .all(|message| matches!(message, ChatMessage::System { .. }))
                     && let Some(ChatMessage::User {
                         content: summary,
                         images: attached,
-                    }) = messages.last_mut()
+                    }) = messages.get_mut(index)
                 {
                     // Roles must alternate, so the message shares the summary
-                    // turn, marked as the live request.
+                    // turn, marked as the live request. A session-start hook
+                    // recorded after the compaction may sit between them now;
+                    // folding moves it into the leading system turn.
                     summary.push_str("\n\n");
                     summary.push_str(AFTER_SUMMARY);
                     summary.push_str("\n\n");
