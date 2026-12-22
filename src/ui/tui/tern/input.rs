@@ -225,6 +225,23 @@ impl Decoder {
         self.buf.drain(..pos);
         Ok(())
     }
+    pub fn has_partial(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    /// Only during handoff, discard an unfinished packet after 200 ms with
+    /// no bytes, or one second total even if bytes keep trickling in. Never
+    /// replay its buffered payload as keys; already decoded events survive.
+    pub fn expire_handoff_fragment(&mut self, started: Instant, now: Instant) {
+        if now.saturating_duration_since(started) >= Duration::from_secs(1)
+            || self.since.is_some_and(|last| {
+                now.saturating_duration_since(last) >= Duration::from_millis(200)
+            })
+        {
+            self.buf.clear();
+        }
+    }
+
     pub fn idle(&mut self) {
         if self.buf == [27]
             && self

@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::session::verification::{CheckOutcome, VerificationEvent, VerificationEvidence};
 use crate::session::{
-    ArtifactStore, AssistantData, CustomData, Entry, EntryKind, ImageRef, Session, ToolResultData,
+    ArtifactStore, AssistantData, Entry, EntryKind, ImageRef, Session, ToolResultData,
 };
 
 pub use archive::{
-    BATCH_CAP_CHARS, CappedContent, Preview, RESULT_CAP_CHARS, ResultCaps, cap_result,
-    cap_result_limited, cap_result_with,
+    BATCH_CAP_CHARS, CappedContent, Preview, RECALL_CAP_CHARS, RESULT_CAP_CHARS, ResultCaps,
+    cap_batch, cap_result, cap_result_limited, cap_result_with,
 };
 pub use budget::{
     JSON_CHARS_PER_TOKEN, OutputReservation, StaticPrompt, THINKING_OUTPUT_CAP, TokenBudget,
@@ -93,9 +93,14 @@ pub(crate) fn assemble_for_turn(
     budget: &TokenBudget,
     replay_after: Option<u64>,
 ) -> AssembledContext {
-    let mut messages = vec![ChatMessage::System {
-        content: base_system.to_string(),
-    }];
+    // Construct the system turn before replay: later hooks must see the real
+    // user/tool at the tail, never a temporary system message.
+    let mut system = base_system.to_string();
+    for context in session.tree.session_start_contexts() {
+        system.push_str("\n\n");
+        system.push_str(&context.block());
+    }
+    let mut messages = vec![ChatMessage::System { content: system }];
     // Index of the user turn that carries the compaction summary.
     let mut summary_turn: Option<usize> = None;
     let path = session.context_path();
@@ -118,22 +123,6 @@ pub(crate) fn assemble_for_turn(
     // the first message index it may attach to.
     let mut pending_hooks: Vec<String> = Vec::new();
     let mut pending_from = 0usize;
-
-    // `session_start` hooks run once per session, so their context must
-    // outlive the entries a compaction drops from replay.
-    if path.first().is_some_and(|entry| entry.is_compaction()) {
-        for entry in session.customs_on_path("hook-context") {
-            if !entry_ids.contains(entry.id.as_str())
-                && let EntryKind::Custom(custom) = &entry.kind
-                && let Some(context) = HookContext::of(custom)
-                && context.opens_session()
-            {
-                messages.push(ChatMessage::System {
-                    content: context.block(),
-                });
-            }
-        }
-    }
 
     for entry in path {
         attach_pending_hooks(&mut messages, &mut pending_hooks, pending_from);
@@ -177,19 +166,15 @@ pub(crate) fn assemble_for_turn(
                 // on the user or tool message it belongs to: folding it into
                 // the leading system message would rewrite the head of every
                 // later request and defeat the engine's prefix cache.
-                if let Some(context) = HookContext::of(custom) {
-                    let block = context.block();
+                if let Some(context) = custom.hook_context() {
                     match context.event {
-                        _ if context.opens_session() => {
-                            messages.push(ChatMessage::System { content: block });
-                        }
-                        // Already part of the tool result the hook ran on.
-                        "pre_tool" | "post_tool" => {}
+                        // Already in the leading system turn or in the tool result.
+                        "session_start" | "pre_tool" | "post_tool" => {}
                         _ => {
                             if pending_hooks.is_empty() {
                                 pending_from = messages.len();
                             }
-                            pending_hooks.push(block);
+                            pending_hooks.push(context.block());
                             // Context recorded after the message it is about
                             // (the last user or tool message) attaches there.
                             if matches!(
@@ -236,22 +221,14 @@ pub(crate) fn assemble_for_turn(
                     previous.push_str("\n\n");
                     previous.push_str(&content);
                     attached.extend(images);
-                } else if let Some(index) = summary_turn
-                    && messages
-                        .get(index)
-                        .is_some_and(|message| matches!(message, ChatMessage::User { .. }))
-                    && messages[index + 1..]
-                        .iter()
-                        .all(|message| matches!(message, ChatMessage::System { .. }))
+                } else if summary_turn.is_some_and(|index| index + 1 == messages.len())
                     && let Some(ChatMessage::User {
                         content: summary,
                         images: attached,
-                    }) = messages.get_mut(index)
+                    }) = messages.last_mut()
                 {
-                    // Roles must alternate, so the message shares the summary
-                    // turn, marked as the live request. A session-start hook
-                    // recorded after the compaction may sit between them now;
-                    // folding moves it into the leading system turn.
+                    // Strict templates need one user turn; mark the live
+                    // request so it is distinguishable from the summary.
                     summary.push_str("\n\n");
                     summary.push_str(AFTER_SUMMARY);
                     summary.push_str("\n\n");
@@ -282,9 +259,6 @@ pub(crate) fn assemble_for_turn(
         messages.push(ChatMessage::user(pending_hooks.join("\n\n")));
     }
 
-    // Folding keeps the logical order while guaranteeing at most one system
-    // message, at the front.
-    let mut messages = fold_system_messages(messages);
     if messages.len() > 1 {
         ensure_leading_user(&mut messages);
     }
@@ -302,36 +276,6 @@ pub(crate) fn assemble_for_turn(
         attach_state(&mut assembled, state, budget);
     }
     assembled
-}
-
-/// Context a hook added, as recorded in the session.
-struct HookContext<'a> {
-    hook: &'a str,
-    event: &'a str,
-    text: &'a str,
-}
-
-impl<'a> HookContext<'a> {
-    /// `None` for other entries and for empty context.
-    fn of(custom: &'a CustomData) -> Option<Self> {
-        let field = |key: &str| custom.payload.get(key).and_then(|value| value.as_str());
-        if custom.kind != "hook-context" {
-            return None;
-        }
-        Some(Self {
-            hook: field("hook").unwrap_or("hook"),
-            event: field("event").unwrap_or("session_start"),
-            text: field("text").filter(|text| !text.trim().is_empty())?,
-        })
-    }
-
-    fn opens_session(&self) -> bool {
-        self.event == "session_start"
-    }
-
-    fn block(&self) -> String {
-        format!("[hook context: {}]\n{}", self.hook, self.text)
-    }
 }
 
 /// Append pending hook context to the first user or tool message at or after
@@ -387,26 +331,6 @@ pub fn attach_state(assembled: &mut AssembledContext, state: &str, budget: &Toke
     assembled.char_count = assembled.char_count + after - before;
     assembled.estimated_tokens = assembled.estimated_tokens + budget.estimate_char_len(after)
         - budget.estimate_char_len(before);
-}
-
-/// Move every system message's content into one leading system turn, keeping
-/// each part's relative order. Strict chat templates (llama.cpp `--jinja`
-/// among them) reject a system message after a user or assistant turn.
-fn fold_system_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    let mut system = Vec::new();
-    let mut rest = Vec::with_capacity(messages.len());
-    for message in messages {
-        match message {
-            ChatMessage::System { content } => system.push(content),
-            other => rest.push(other),
-        }
-    }
-    let mut folded = Vec::with_capacity(rest.len() + 1);
-    folded.push(ChatMessage::System {
-        content: system.join("\n\n"),
-    });
-    folded.extend(rest);
-    folded
 }
 
 /// First line of the user turn that carries a compaction summary.
@@ -1110,6 +1034,34 @@ mod tests {
                 note: None,
             }),
         );
+    }
+
+    #[test]
+    fn compacted_assembly_does_not_walk_old_entries_for_startup_context() {
+        use crate::session::tree::ENTRY_LOOKUPS;
+        let dir = tempfile::tempdir().unwrap();
+        let budget = TokenBudget::new(32768, 4096);
+        for with_hook in [false, true] {
+            let mut session = test_session(dir.path(), if with_hook { "hook" } else { "none" });
+            if with_hook {
+                // A legacy entry without an event still denotes session_start.
+                push(
+                    &mut session,
+                    EntryKind::Custom(CustomData::new("hook-context").with("text", "early")),
+                );
+            }
+            for _ in 0..1024 {
+                user(&mut session, "old");
+            }
+            compaction(&mut session, None);
+            user(&mut session, "live");
+            let before = ENTRY_LOOKUPS.get();
+            let got = assemble("rules", &session, None, &budget);
+            let lookups = ENTRY_LOOKUPS.get() - before;
+            assert!(lookups < 16, "{lookups} lookups for a two-entry replay");
+            assert!(matches!(&got.messages[0], ChatMessage::System { content }
+                if content.contains("early") == with_hook));
+        }
     }
 
     #[test]

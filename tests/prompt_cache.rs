@@ -563,6 +563,17 @@ fn a_session_start_hook_after_compaction_shares_the_summary_turn() {
             .windows(2)
             .all(|pair| pair[0].role() != pair[1].role())
     );
+    // The turn loop records user_prompt after the actual user message. With
+    // a late session_start, this used to emit a second user role for the hook.
+    hook_context(&mut session, "user_prompt", "ticket ABC-1");
+    let with_prompt_hook = assemble("system", &session, None, &budget);
+    assert_eq!(
+        leading_system(&with_prompt_hook),
+        leading_system(&assembled)
+    );
+    assert!(matches!(with_prompt_hook.messages.as_slice(),
+        [ChatMessage::System { .. }, ChatMessage::User { content, .. }]
+        if content.ends_with("next request\n\n[hook context: ctx]\nticket ABC-1")));
 }
 
 #[test]

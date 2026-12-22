@@ -1865,6 +1865,31 @@ async fn tree_opens_on_a_session_that_starts_with_a_hidden_record() {
 }
 
 #[tokio::test]
+async fn cancelling_tree_search_restores_the_checkpoint_target() {
+    let (_dir, mut app) = test_app().await;
+    let (first, _, _) = seed_navigation_session(&app);
+    app.run_command("/tree").await;
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("expected tree");
+    };
+    let original = view.selected_row().unwrap().id.clone();
+    app.handle_key(key(KeyCode::Char('/'))).await;
+    app.handle_paste("first turn");
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("expected tree");
+    };
+    assert_eq!(view.selected_row().unwrap().id, first);
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.handle_key(key(KeyCode::Char('L'))).await;
+    let Some(ModalData::Tree(view)) = &app.overlay.modal else {
+        panic!("expected tree");
+    };
+    assert!(matches!(&view.editor,
+        Some(crate::ui::tree::TreeEditor::Label { id, .. }) if id == &original
+    ));
+}
+
+#[tokio::test]
 async fn tree_search_and_labels_are_local_and_do_not_move_or_rewind() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::builtin();
@@ -2277,6 +2302,26 @@ async fn explicit_queue_routes_edits_and_removes_without_touching_the_draft() {
         "Update the usage guide with a real example.\n\nSave the benchmark output.\n\nWork-in-progress draft"
     );
     assert!(!app.turn.turn_active);
+}
+
+#[tokio::test]
+async fn cancel_before_buffered_done_restores_queued_work_instead_of_submitting_it() {
+    let (_dir, mut app) = test_app().await;
+    app.turn.turn_active = true;
+    app.queue_message("Late steer".into());
+    app.queue_follow_up("Separate follow-up".into());
+    app.input.set_text("Draft");
+    // The keyboard wins select! even when the completed turn has already
+    // queued its Done event. Deliver these in the order the TUI sees them.
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.turn.cancelling);
+    app.handle_agent_event(AgentEvent::TurnDone(TurnOutcome::ok(TurnStatus::Done)));
+    assert!(!app.turn.turn_active);
+    assert!(app.turn.agent_task.is_none());
+    assert_eq!(
+        app.input.text(),
+        "Late steer\n\nSeparate follow-up\n\nDraft"
+    );
 }
 
 #[tokio::test]
@@ -2757,6 +2802,79 @@ fn help_lists_every_command_once() {
     assert_eq!(listed, names, "{help}");
 }
 
+#[tokio::test]
+async fn a_permission_interrupting_transcript_search_keeps_the_full_request_visible() {
+    let (_dir, mut app) = test_app().await;
+    app.transcript.set_session(
+        (0..45)
+            .map(|i| render::Block::assistant(format!("history fixture {i}"), None))
+            .collect(),
+    );
+    let mut screen = EmulatedScreen::new(90, 23);
+    screen.frame(&mut app, "long transcript");
+    app.transcript.scroll_home();
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT))
+        .await;
+    app.handle_paste("history");
+    screen.frame(&mut app, "search away from tail");
+    assert!(!app.transcript.follow);
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.show_permission_request(permission::PendingAsk {
+        provenance: false,
+        request: crate::policy::AskRequest {
+            tool: "write".into(),
+            subject: "fixture.txt".into(),
+            preview: Some("+preview-must-stay-visible".into()),
+            rule: None,
+            key: String::new(),
+            call_id: "example".into(),
+            suggestion: None,
+            session_rule: None,
+        },
+        reply,
+    });
+    screen.frame(&mut app, "permission interrupts search");
+    let actual = screen.parser.screen().contents();
+    assert!(app.transcript_search.is_none());
+    assert!(actual.contains("+preview-must-stay-visible"), "{actual}");
+    assert!(actual.contains("▸ 2. No"), "{actual}");
+    assert!(matches!(
+        answer.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn a_folded_match_survives_expansion_across_a_terminal_wrap() {
+    let (_dir, mut app) = test_app().await;
+    let preview = format!("{}VALIDARfim", "x".repeat(55));
+    let mut screen = EmulatedScreen::new(60, 22);
+    app.transcript.set_session(vec![render::Block::tool(
+        Some("probe-search".into()),
+        "read",
+        "fixture.txt",
+        render::ToolStatus::Ok,
+        None,
+        preview,
+        None,
+    )]);
+    screen.frame(&mut app, "folded short terminal");
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT))
+        .await;
+    app.handle_paste("VALIDAR");
+    screen.frame(&mut app, "folded match");
+    assert!(screen.parser.screen().contents().contains("1/1 · folded"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+        .await;
+    screen.frame(&mut app, "match crosses a terminal wrap");
+    let actual = screen.parser.screen().contents();
+    assert!(actual.contains("[1/1]"), "{actual}");
+    assert_eq!(
+        app.transcript_search.as_ref().unwrap().fragments(),
+        ["v", "alidar"]
+    );
+}
+
 /// A fixture rendered once per keypress, through the actual crossterm backend.
 #[tokio::test]
 async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
@@ -3081,6 +3199,12 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(app.transcript_text().contains("staged changes differ"));
 
+    // A new message must not silently replace the stale snapshot.
+    app.run_command("/commit edit Silently rebind the index")
+        .await;
+    let open = crate::tools::git::pending(&session_of(&app), "commit").unwrap();
+    assert_ne!(open.get("message").unwrap(), "Silently rebind the index");
+    app.run_command("/commit cancel").await;
     app.run_command("/commit edit Fix duplicate saves").await;
     app.handle_key(decision_key()).await;
     capture_decision(&mut app, "03-commit-review");
@@ -3092,6 +3216,132 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
         "explicit choice commits the unchanged index"
     );
     assert_eq!(app.input.text(), "This chat draft stays here");
+}
+
+#[tokio::test]
+async fn commit_decision_stays_bound_to_its_branch_even_when_heads_match() {
+    if !crate::platform::testkit::git_available() {
+        return;
+    }
+    let (_dir, mut app) = test_app().await;
+    let cwd = seed_decision_repo(&app);
+    let before = crate::tools::git::head(&cwd);
+    app.run_command("/commit edit Keep changes on main").await;
+    assert!(crate::tools::git::git(&cwd, &["checkout", "-b", "other"]).ok);
+    assert_eq!(crate::tools::git::head(&cwd), before);
+    // Opening after the switch must not relabel the old preview as "other".
+    app.handle_key(decision_key()).await;
+    let mut screen = EmulatedScreen::new(104, 32);
+    screen.frame(&mut app, "recorded commit branch");
+    assert!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Local branch: main")
+    );
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(crate::tools::git::head(&cwd), before);
+    assert!(app.transcript_text().contains("branch differs"));
+    assert!(crate::tools::git::git(&cwd, &["checkout", "--detach", "HEAD"]).ok);
+    app.run_command("/commit confirm").await;
+    assert_eq!(crate::tools::git::head(&cwd), before);
+    assert!(crate::tools::git::git(&cwd, &["checkout", "main"]).ok);
+    app.run_command("/commit confirm").await;
+    assert_ne!(crate::tools::git::head(&cwd), before);
+}
+
+#[tokio::test]
+async fn reopened_commit_decision_never_substitutes_the_live_index_for_its_stat() {
+    if !crate::platform::testkit::git_available() {
+        return;
+    }
+    let (_dir, mut app) = test_app().await;
+    let cwd = seed_decision_repo(&app);
+    app.run_command("/commit edit Keep the reviewed file").await;
+    let original = crate::tools::git::pending(&session_of(&app), "commit").unwrap();
+    assert!(crate::tools::git::git(&cwd, &["mv", "src-note.txt", "another-file.txt"]).ok);
+    assert!(crate::tools::git::git(&cwd, &["checkout", "-b", "other"]).ok);
+
+    app.handle_key(decision_key()).await;
+    let mut screen = EmulatedScreen::new(104, 32);
+    screen.frame(&mut app, "reopened frozen preview");
+    let shown = screen.parser.screen().contents();
+    assert!(
+        shown.contains("Local branch: main") && shown.contains("src-note.txt"),
+        "{shown}"
+    );
+    assert!(!shown.contains("another-file.txt"), "{shown}");
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    screen.frame(&mut app, "message editor for old preview");
+    app.handle_event(Event::Paste(" revised".into())).await;
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .await;
+    assert_eq!(
+        crate::tools::git::pending(&session_of(&app), "commit").unwrap(),
+        original
+    );
+    assert!(app.transcript_text().contains("branch differs"));
+
+    // Returning to the old branch alone is insufficient. Ctrl+S/commit must
+    // still reject an index that no longer matches what the screen showed.
+    assert!(crate::tools::git::git(&cwd, &["checkout", "main"]).ok);
+    app.run_command("/commit edit Different file").await;
+    assert_eq!(
+        crate::tools::git::pending(&session_of(&app), "commit").unwrap(),
+        original
+    );
+    assert!(app.transcript_text().contains("staged changes differ"));
+    // Legacy records must neither borrow the current stat nor allow mutation.
+    let mut legacy = original.clone();
+    legacy.remove("staged_stat");
+    session_of(&app)
+        .append(EntryKind::Custom(crate::session::CustomData {
+            kind: crate::tools::git::PENDING_KIND.into(),
+            payload: legacy.clone(),
+        }))
+        .unwrap();
+    let before = crate::tools::git::head(&cwd);
+    app.run_command("/commit confirm").await;
+    app.run_command("/commit edit Borrow current files").await;
+    assert_eq!(crate::tools::git::head(&cwd), before);
+    assert_eq!(
+        crate::tools::git::pending(&session_of(&app), "commit").unwrap(),
+        legacy
+    );
+    let text = crate::tools::git::pending_commit_preview(&legacy);
+    assert!(text.contains("snapshot not recorded") && !text.contains("another-file.txt"));
+}
+
+#[tokio::test]
+async fn short_decision_paging_reaches_every_preview_row_in_both_directions() {
+    use crate::ui::decision::{DecisionModal, PendingDecision};
+    let (_dir, mut app) = test_app().await;
+    let rows: Vec<_> = (1..=18).map(|i| format!("staged-item-{i:02}")).collect();
+    let view = DecisionModal::new(PendingDecision::Commit(Default::default()), rows.join("\n"));
+    app.overlay.modal = Some(ModalData::Decision(Box::new(view)));
+    let mut screen = EmulatedScreen::new(80, 16); // one visible preview row
+    screen.frame(&mut app, "first row");
+    assert!(screen.parser.screen().contents().contains(&rows[0]));
+    for (keycode, expected) in [
+        (KeyCode::PageDown, rows[1..].iter().collect::<Vec<_>>()),
+        (
+            KeyCode::PageUp,
+            rows[..rows.len() - 1].iter().rev().collect(),
+        ),
+    ] {
+        for row in expected {
+            app.handle_key(key(keycode)).await;
+            screen.frame(&mut app, "scroll by the visible height");
+            assert!(
+                screen.parser.screen().contents().contains(row.as_str()),
+                "{row}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -3111,9 +3361,10 @@ async fn contextual_pr_decisions_render_destination_and_cancel_without_dispatch(
         (
             "07-comment-review",
             serde_json::json!({
-                "action": action, "op": "comment", "number": "42", "body": "The regression test passes."
+                "action": action, "op": "comment", "number": "42", "body": "The regression test passes.",
+                "url": "https://github.com/exact-upstream/totality/pull/42"
             }),
-            "comment on PR #42",
+            "https://github.com/exact-upstream/totality/pull/42",
         ),
     ] {
         app.core()

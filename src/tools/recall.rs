@@ -3,14 +3,13 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use crate::context::RECALL_CAP_CHARS;
 use crate::session::ArtifactError;
 use crate::text::clip;
 use crate::tools::{Tool, ToolContext, ToolPack, ToolResult, optional_u64, required_str};
 
 /// Lines read per call, regardless of the requested range.
 const MAX_LINES: usize = 200;
-/// Characters returned per call, including the header.
-const CHAR_CAP: usize = 4000;
 
 pub struct RecallTool;
 
@@ -83,7 +82,7 @@ impl Tool for RecallTool {
         }
 
         let header_width_guess = format!("artifact {handle} (999999 lines, showing {start}-{end})");
-        let max_chars = CHAR_CAP
+        let max_chars = RECALL_CAP_CHARS
             .saturating_sub(header_width_guess.len() + 2)
             .max(200);
         let slice = match ctx
@@ -157,7 +156,7 @@ impl Tool for RecallTool {
                 content.push_str("\n(truncated at the character cap; narrow start/end)");
             }
         }
-        let mut content = clip(&content, CHAR_CAP);
+        let mut content = clip(&content, RECALL_CAP_CHARS);
         // Artifacts from an earlier process are read from disk, where they
         // were redacted. Say so, so the model does not copy a placeholder.
         if crate::security::redact::contains_placeholder(&slice.content) {

@@ -86,7 +86,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Pane:
-    def __init__(self, path, binary, port, mode):
+    def __init__(self, path, binary, port, mode, editor=None):
         self.cwd = path / "workspace"
         self.cwd.mkdir()
         cfg = path / "config"
@@ -98,6 +98,8 @@ class Pane:
         self.was = termios.tcgetattr(slave)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TOT_", "LH_", "XDG_")) and k not in ("TMUX", "ZELLIJ", "STY", "TERN_TSP")}
         env.update(HOME=str(path), TERM="xterm-256color", TERM_PROGRAM="tern", TOTALITY_UI=mode, TOT_CONFIG_DIR=str(cfg), TOT_DATA_DIR=str(path / "data"), NO_COLOR="1")
+        if editor is not None:
+            env.update(EDITOR=str(editor), VISUAL=str(editor))
         self.child = subprocess.Popen([binary, "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "local-fixture", "--no-session", "--no-agents-md"],
                                       cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         self.buf = b""
@@ -233,9 +235,14 @@ def main():
             parser.error("provide the path to tot, or --serve")
         binary = str(Path(args.binary).resolve())
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        for mode in ("native", "da1", "no-dock", "classic"):
+        for mode in ("native", "editor", "fragment", "da1", "no-dock", "classic"):
             with tempfile.TemporaryDirectory() as repo:
-                p = Pane(Path(repo), binary, port, "classic" if mode == "classic" else "tern")
+                editor = None
+                if mode == "editor":
+                    editor = Path(repo) / "fixture-editor"
+                    editor.write_text('#!/bin/sh\nprintf EditedByFixture > "$1"\n')
+                    editor.chmod(0o700)
+                p = Pane(Path(repo), binary, port, "classic" if mode == "classic" else "tern", editor)
                 with contextlib.ExitStack() as stack:
                     stack.callback(p.cleanup)
                     if mode == "native":
@@ -279,10 +286,28 @@ def main():
                         p.ev({"ev":"action", "id":key, "act":"choose"})
                         p.wait(lambda: "editor" in p.nodes and p.nodes["editor"][1]["text"] == "Prepare second file", "history restores an editable draft")
                         assert "working" not in p.nodes
-                        p.tx(b"\x1bt")
+                        p.tx(b"\x1btTAIL")  # a single read includes keys *after* the switch
                         p.wait(lambda: b"\x1b[?1049h" in p.out, "live handoff to the classic UI")
                         p.wait(lambda: b"Prepare second file" in p.out.split(b"\x1b[?1049h",1)[-1], "draft preserved across native handoff")
+                        p.wait(lambda: b"TAIL" in p.out.split(b"\x1b[?1049h", 1)[-1], "typeahead survives Alt+T")
                         p.tx(b"\x15") # clear the restored draft before normal exit
+                    elif mode == "editor":
+                        p.hello()
+                        # Ctrl+G opens the editor once; it is not just an Alt+T alias.
+                        p.tx(b"\x07")
+                        p.wait(lambda: b"EditedByFixture" in p.out, "first Ctrl+G invokes external editor")
+                        p.tx(b"\x15")
+                    elif mode == "fragment":
+                        p.hello()
+                        # An interrupted bracketed paste must not swallow future
+                        # classic input or turn its unfinished body into keys.
+                        p.tx(b"\x1bt\x1b[200~UnfinishedFixture")
+                        p.wait(lambda: b"\x1b[?1049h" in p.out, "classic after partial paste")
+                        time.sleep(0.45)
+                        p.tx(b"AfterHandoff")
+                        p.wait(lambda: b"AfterHandoff" in p.out.split(b"\x1b[?1049h", 1)[-1], "type after abandoned paste")
+                        assert b"UnfinishedFixture" not in p.out.split(b"\x1b[?1049h", 1)[-1]
+                        p.tx(b"\x15")
                     else:
                         if mode in ("da1", "no-dock"):
                             p.wait(lambda: b"tsp;q;" in p.out, "probe")

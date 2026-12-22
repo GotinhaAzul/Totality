@@ -509,13 +509,44 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
     }
 }
 
+/// A fully qualified PR URL is an explicit selector for `gh pr comment`.
+/// Resolve it while preparing the preview, not from whichever repository is
+/// selected when the user later confirms (or resumes an older session).
+fn comment_url<'a>(number: &str, target: Option<&'a str>) -> Result<&'a str, String> {
+    let invalid =
+        || "no valid destination recorded for this PR comment; request a new preview".to_string();
+    let target = target.ok_or_else(invalid)?;
+    let url = url::Url::parse(target).map_err(|_| invalid())?;
+    let parts: Vec<_> = url.path_segments().ok_or_else(invalid)?.collect();
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(parts.as_slice(), [owner, repo, "pull", id] if !owner.is_empty() && !repo.is_empty() && *id == number)
+        || !number.parse::<u64>().is_ok_and(|n| n > 0)
+    {
+        return Err(invalid());
+    }
+    Ok(target)
+}
+
+fn comment_args(payload: &Map<String, Value>) -> Result<[&str; 5], String> {
+    let number = payload.get("number").and_then(Value::as_str).unwrap_or("");
+    let target = comment_url(number, payload.get("url").and_then(Value::as_str))?;
+    Ok(["pr", "comment", target, "--body-file", "-"])
+}
+
 /// The preview of a pending draft or comment.
 pub fn preview(payload: &Map<String, Value>) -> String {
     let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
     match text("op") {
         "comment" => format!(
-            "comment on PR #{}:\n{}",
+            "comment on PR #{}:\ndestination: {}\n{}",
             text("number"),
+            comment_url(text("number"), payload.get("url").and_then(Value::as_str))
+                .unwrap_or("(not recorded; request a new preview)"),
             indent(text("body"))
         ),
         _ => format!(
@@ -547,12 +578,8 @@ pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, Strin
     };
     match text("op").as_str() {
         "comment" => {
-            let number = text("number");
-            let run = gh(
-                cwd,
-                &["pr", "comment", &number, "--body-file", "-"],
-                Some(&text("body")),
-            );
+            let args = comment_args(payload)?;
+            let run = gh(cwd, &args, Some(&text("body")));
             if run.ok {
                 Ok(run.transcript())
             } else {
@@ -793,9 +820,22 @@ fn comment(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
     let Some(body) = optional_str(args, "body").filter(|b| !b.trim().is_empty()) else {
         return ToolResult::err("missing_argument", "comment needs body");
     };
+    let lookup = gh(
+        &ctx.cwd,
+        &["pr", "view", &number, "--json", "url", "--jq", ".url"],
+        None,
+    );
+    if !lookup.ok {
+        return ToolResult::err("PR_DESTINATION", lookup.error());
+    }
+    let url = match comment_url(&number, Some(lookup.stdout.trim())) {
+        Ok(url) => url,
+        Err(error) => return ToolResult::err("PR_DESTINATION", error),
+    };
     let payload = json!({
         "action": ACTION,
         "op": "comment",
+        "url": url,
         "number": number,
         "body": sanitize(body.trim(), &ctx.cwd),
     });
@@ -849,6 +889,38 @@ mod tests {
 
     fn draft_args() -> Value {
         json!({"action":"draft","title":"Fix a","summary":"a was wrong","issue":"12"})
+    }
+
+    #[test]
+    fn comments_use_the_same_absolute_pr_as_the_preview_not_the_checkout_default() {
+        for host in ["github.com", "git.example.test"] {
+            for owner in ["fork", "upstream"] {
+                let url = format!("https://{host}/{owner}/repo/pull/42");
+                let value =
+                    json!({"op": "comment", "number": "42", "url": url, "body": "Reviewed."});
+                let payload = value.as_object().unwrap();
+                assert!(preview(payload).contains(&url));
+                assert_eq!(
+                    comment_args(payload).unwrap(),
+                    ["pr", "comment", url.as_str(), "--body-file", "-"]
+                );
+            }
+        }
+        for target in [
+            Value::Null,
+            json!("https://github.com/up/repo/pull/41"),
+            json!("42"),
+        ] {
+            let value = json!({"op": "comment", "number": "42", "url": target, "body": "Pending."});
+            let payload = value.as_object().unwrap();
+            // No gh invocation is needed or allowed for a legacy/unbound target.
+            assert!(
+                execute(Path::new("."), payload)
+                    .unwrap_err()
+                    .contains("new preview")
+            );
+            assert!(preview(payload).contains("not recorded"));
+        }
     }
 
     #[test]

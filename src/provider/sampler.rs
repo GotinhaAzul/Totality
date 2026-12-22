@@ -90,6 +90,14 @@ impl SamplerSettings {
         }
     }
 
+    /// Use only the given temperature, leaving all other request fields unset.
+    pub fn with_temperature(temperature: f32) -> Self {
+        Self {
+            temperature: Some(temperature),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         Self::ALL_FIELDS
             .iter()

@@ -43,17 +43,10 @@ impl App {
         let view_pending = pending.clone();
         let details = tokio::task::spawn_blocking(move || match view_pending {
             PendingDecision::Commit(payload) => {
-                let message = payload.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
-                let branch = crate::tools::git::current_branch(&cwd).unwrap_or_else(|| "(detached HEAD)".into());
-                format!("Workspace: {}\nLocal branch: {branch}\n\n{}", cwd.display(), crate::tools::git::commit_preview(&cwd, message))
+                format!("Workspace: {}\n{}", cwd.display(), crate::tools::git::pending_commit_preview(&payload))
             }
             PendingDecision::Pr(payload) => {
-                let text = crate::tools::pr::preview(&payload);
-                if payload.get("op").and_then(serde_json::Value::as_str) == Some("comment") {
-                    format!("GitHub repository selected by gh in this checkout:\n{}\n\n{text}", cwd.display())
-                } else {
-                    format!("Workspace: {}\n\n{text}", cwd.display())
-                }
+                format!("Workspace: {}\n\n{}", cwd.display(), crate::tools::pr::preview(&payload))
             }
             PendingDecision::Plan(steps) => {
                 let mut details = format!("Workspace: {}\nApproval restores the previous permission mode.\nIt does not start a turn by itself.\n", cwd.display());
@@ -118,9 +111,17 @@ impl App {
                 view.selected = (view.selected + 1).min(view.pending.choices().len() - 1)
             }
             KeyCode::PageUp => {
-                view.scroll = view.scroll.min(view.preview_rows.get()).saturating_sub(6)
+                view.scroll = view
+                    .scroll
+                    .min(view.preview_rows.get())
+                    .saturating_sub(view.page_step.get())
             }
-            KeyCode::PageDown => view.scroll = (view.scroll + 6).min(view.preview_rows.get()),
+            KeyCode::PageDown => {
+                view.scroll = view
+                    .scroll
+                    .saturating_add(view.page_step.get())
+                    .min(view.preview_rows.get())
+            }
             KeyCode::Enter if key.modifiers.is_empty() && key.kind == KeyEventKind::Press => {
                 if view.selected == 0 {
                     return Some(ModalFlow::Close);

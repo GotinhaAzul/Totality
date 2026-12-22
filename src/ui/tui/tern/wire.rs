@@ -83,7 +83,7 @@ impl Caps {
         }
     }
 }
-fn read(dec: &mut input::Decoder, wait: u16) -> Result<()> {
+pub(super) fn read(dec: &mut input::Decoder, wait: u16) -> Result<()> {
     let stdin = std::io::stdin();
     let mut fd = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
     match poll(&mut fd[..], wait) {
