@@ -1,7 +1,7 @@
 //! Context assembly from a session branch, token estimate, state block.
 
-pub mod archive;
-pub mod budget;
+pub(crate) mod archive;
+pub(crate) mod budget;
 pub mod compact;
 
 use crate::provider::{ChatMessage, ImageData, ToolCall};
@@ -14,8 +14,8 @@ use crate::session::{
 };
 
 pub use archive::{
-    BATCH_CAP_CHARS, CappedContent, Preview, RECALL_CAP_CHARS, RESULT_CAP_CHARS, ResultCaps,
-    cap_batch, cap_result, cap_result_limited, cap_result_with,
+    BATCH_CAP_CHARS, CappedContent, Preview, RESULT_CAP_CHARS, ResultCaps, cap_result,
+    cap_result_limited, cap_result_with,
 };
 pub use budget::{
     JSON_CHARS_PER_TOKEN, OutputReservation, StaticPrompt, THINKING_OUTPUT_CAP, TokenBudget,

@@ -26,10 +26,8 @@ use crate::tools::{
 };
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const EDIT_INIT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DIAG_WINDOW: Duration = Duration::from_millis(2500);
-const EDIT_DIAG_WINDOW: Duration = Duration::from_millis(1500);
 const DIAG_GRACE: Duration = Duration::from_millis(250);
 const IDLE_DISPOSE: Duration = Duration::from_secs(10 * 60);
 /// The diagnostic gate is a hot path: cap its waits so a warm check stays
@@ -56,9 +54,6 @@ const ACTIONS: &[&str] = &[
 
 pub struct LspService {
     clients: Mutex<HashMap<String, Arc<AsyncMutex<LspClient>>>>,
-    /// Roots where automatic diagnostics failed to start. Avoid paying the
-    /// startup timeout on every edit; an explicit `lsp` call clears the mark.
-    auto_skipped: Mutex<HashSet<String>>,
     /// How post-mutation diagnostics behave; shared by `write`, `edit`, and
     /// `patch` through one service.
     gate: Mutex<LspGate>,
@@ -70,7 +65,6 @@ impl LspService {
     pub fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
-            auto_skipped: Mutex::new(HashSet::new()),
             gate: Mutex::new(LspGate::Warn),
             #[cfg(test)]
             binary_overrides: Mutex::new(HashMap::new()),
@@ -89,27 +83,6 @@ impl LspService {
             .gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = gate;
-    }
-
-    fn auto_skipped(&self, key: &str) -> bool {
-        self.auto_skipped
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains(key)
-    }
-
-    fn skip_auto(&self, key: &str) {
-        self.auto_skipped
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(key.to_string());
-    }
-
-    fn allow_auto(&self, key: &str) {
-        self.auto_skipped
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(key);
     }
 
     #[cfg(test)]
@@ -416,7 +389,6 @@ impl LspService {
                     .await?
             }
         };
-        self.allow_auto(&key);
 
         let mut guard = client.lock().await;
         guard.last_used = Instant::now();
@@ -599,61 +571,6 @@ impl LspService {
         Some(out)
     }
 
-    pub async fn diagnostics_after_edit(&self, ctx: &ToolContext, path: &Path) -> Option<String> {
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())?
-            .to_ascii_lowercase();
-        let spec = server_spec_for_ext(&extension)?;
-        let binary = self.resolve_binary(spec.binary)?;
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-            return None;
-        }
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.iter().take(4096).any(|byte| *byte == 0) {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&bytes).to_string();
-        let root = project_root_marker(path, root_markers(&extension), &ctx.cwd)?;
-        let key = format!("{}|{}", spec.binary, root.display());
-        if self.auto_skipped(&key) {
-            return None;
-        }
-        self.dispose_idle();
-        let client = match self.client_for_key(&key) {
-            Some(client) => client,
-            None => match self
-                .connect(spec, &binary, &root, &key, EDIT_INIT_TIMEOUT)
-                .await
-            {
-                Ok(client) => client,
-                Err(_) => {
-                    self.skip_auto(&key);
-                    return None;
-                }
-            },
-        };
-
-        let mut guard = client.lock().await;
-        guard.last_used = Instant::now();
-        let uri = file_url(path);
-        let seen = guard.diag_seq(&uri);
-        let (_, synced) = guard.sync_document(path, &text).await.ok()?;
-        if synced {
-            match guard.pump_diagnostics(&uri, seen, EDIT_DIAG_WINDOW).await {
-                Ok(true) => {}
-                _ => return None,
-            }
-        } else if guard.diag_seq(&uri) == 0 {
-            return None;
-        }
-        Some(render_edit_diagnostics(
-            spec.binary,
-            &guard.diagnostics_for(&uri),
-        ))
-    }
-
     /// Capture the diagnostics and bytes a mutation is about to replace.
     ///
     /// The gate never starts a language server: `None` when the file is not in
@@ -681,9 +598,6 @@ impl LspService {
             return EditSnapshot::default();
         };
         let key = format!("{}|{}", spec.binary, root.display());
-        if self.auto_skipped(&key) {
-            return EditSnapshot::default();
-        }
         self.dispose_idle();
         let Some(client) = self.client_for_key(&key) else {
             return EditSnapshot::default();
@@ -2595,43 +2509,6 @@ done
         assert!(
             gated_p95 < HANG_CEILING,
             "a warm edit took {gated_p95:?} at p95 (ceiling {HANG_CEILING:?})"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a working rust-analyzer on PATH"]
-    async fn real_rust_analyzer_reports_an_edit_error() {
-        let Some(binary) = find_binary("rust-analyzer") else {
-            eprintln!("skipping: rust-analyzer is not on PATH");
-            return;
-        };
-        let usable = std::process::Command::new(binary)
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if !usable {
-            eprintln!("skipping: rust-analyzer is installed but not runnable");
-            return;
-        }
-        let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"diag-smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .expect("manifest");
-        std::fs::create_dir_all(dir.path().join("src")).expect("src");
-        let file = dir.path().join("src/lib.rs");
-        std::fs::write(&file, "pub fn bad() -> u32 { \"no\" }\n").expect("source");
-        let ctx = crate::tools::write::test_context(dir.path());
-        let service = LspService::new();
-        let diagnostics = service
-            .diagnostics_after_edit(&ctx, &file)
-            .await
-            .expect("rust-analyzer should publish diagnostics");
-        assert!(diagnostics.contains("error"), "{diagnostics}");
-        assert!(
-            diagnostics.contains("mismatched") || diagnostics.contains("expected"),
-            "{diagnostics}"
         );
     }
 }

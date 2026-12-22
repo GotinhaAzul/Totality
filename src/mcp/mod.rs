@@ -7,11 +7,11 @@
 //! live in an [`McpManager`] that survives core rebuilds (`/profile`,
 //! `/model`), so servers are not restarted on every config change.
 
-pub mod client;
-pub mod expand;
-pub mod http;
-pub mod stdio;
-pub mod transport;
+pub(crate) mod client;
+pub(crate) mod expand;
+pub(crate) mod http;
+pub(crate) mod stdio;
+pub(crate) mod transport;
 
 use std::collections::BTreeMap;
 use std::path::Path;

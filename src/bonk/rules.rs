@@ -107,14 +107,12 @@ pub struct Rule {
     pub spec: RuleSpec,
     pub regex: Regex,
     pub globs: Option<GlobSet>,
-    /// The file the rule came from.
-    pub source: PathBuf,
 }
 
 impl Rule {
     /// Check one spec: id, message, a regex that compiles and does not match
     /// empty text, and globs that compile.
-    pub fn compile(spec: RuleSpec, source: &Path) -> Result<Self, String> {
+    pub fn compile(spec: RuleSpec) -> Result<Self, String> {
         let id = spec.id.trim();
         if id.is_empty()
             || !id
@@ -185,7 +183,6 @@ impl Rule {
             },
             regex,
             globs,
-            source: source.to_path_buf(),
         })
     }
 
@@ -250,7 +247,7 @@ impl RuleSet {
                 ));
                 continue;
             }
-            match Rule::compile(spec, source) {
+            match Rule::compile(spec) {
                 Ok(rule) => self.rules.push(rule),
                 Err(error) => self.errors.push(format!("{}: {error}", source.display())),
             }
@@ -714,7 +711,7 @@ pattern = 'b'
         std::fs::write(&path, INPUT_RULE).unwrap();
         let set = load_files(std::slice::from_ref(&path));
         assert_eq!(set.rules.len(), 1);
-        assert_eq!(set.rules[0].source, path);
+        assert_eq!(set.sources, [path]);
     }
 
     #[test]

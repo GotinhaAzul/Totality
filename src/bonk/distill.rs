@@ -266,7 +266,7 @@ pub fn build_proposal(
     let mut ids = existing.ids();
     let mut rules: Vec<ProposedRule> = Vec::new();
     for drafted in &reply.rules {
-        match check_rule(path, drafted, &known, &mut ids, bonks) {
+        match check_rule(drafted, &known, &mut ids, bonks) {
             Ok(rule) => rules.push(rule),
             Err(reason) => notes.push(format!(
                 "dropped the model's rule {:?}: {reason}",
@@ -311,7 +311,6 @@ pub fn build_proposal(
 }
 
 fn check_rule(
-    path: &Path,
     drafted: &ModelRule,
     known: &BTreeSet<&str>,
     ids: &mut BTreeSet<String>,
@@ -374,7 +373,7 @@ fn check_rule(
         action,
         bonks: cited,
     };
-    let rule = Rule::compile(spec, path)?;
+    let rule = Rule::compile(spec)?;
     ids.insert(id);
     let evidence = replay(&rule, bonks);
     Ok(ProposedRule {

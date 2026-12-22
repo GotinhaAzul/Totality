@@ -92,7 +92,6 @@ fn collect_manifests(dir: &Path, into: &mut BTreeMap<String, LoadedManifest>) {
 pub struct ExternalTool {
     manifest: Manifest,
     schema: Value,
-    manifest_dir: PathBuf,
     name: &'static str,
     description: &'static str,
 }
@@ -108,14 +107,9 @@ impl ExternalTool {
         Self {
             manifest: loaded.manifest,
             schema: loaded.schema,
-            manifest_dir: loaded.manifest_dir,
             name,
             description,
         }
-    }
-
-    pub fn manifest_dir(&self) -> &Path {
-        &self.manifest_dir
     }
 
     fn prepare(
@@ -719,11 +713,10 @@ mod tests {
         }
     }
 
-    fn loaded(dir: &Path, manifest: Manifest, schema: &str) -> LoadedManifest {
+    fn loaded(manifest: Manifest, schema: &str) -> LoadedManifest {
         LoadedManifest {
             manifest,
             schema: serde_json::from_str(schema).unwrap(),
-            manifest_dir: dir.to_path_buf(),
         }
     }
 
@@ -818,7 +811,7 @@ mod tests {
 
     /// A manifest that runs a POSIX script through the platform's bash, or
     /// `None` when no bash is installed (Windows without Git for Windows).
-    fn shell_tool(dir: &Path, name: &str, script: &str, schema: &str) -> Option<ExternalTool> {
+    fn shell_tool(name: &str, script: &str, schema: &str) -> Option<ExternalTool> {
         let shell = crate::platform::shell::bash()
             .ok()?
             .to_string_lossy()
@@ -826,18 +819,13 @@ mod tests {
         let mut manifest = base_manifest(name);
         manifest.command = shell;
         manifest.args = vec!["-c".to_string(), script.to_string()];
-        Some(ExternalTool::new(loaded(dir, manifest, schema)))
+        Some(ExternalTool::new(loaded(manifest, schema)))
     }
 
     #[tokio::test]
     async fn non_json_stdout_is_plain_text() {
         let dir = tempfile::tempdir().unwrap();
-        let Some(tool) = shell_tool(
-            dir.path(),
-            "emit",
-            "printf 'plain findings\\n'",
-            EMPTY_SCHEMA,
-        ) else {
+        let Some(tool) = shell_tool("emit", "printf 'plain findings\\n'", EMPTY_SCHEMA) else {
             return;
         };
         let ctx = context(dir.path(), SecurityState::default());
@@ -851,7 +839,6 @@ mod tests {
     async fn json_protocol_result_is_used() {
         let dir = tempfile::tempdir().unwrap();
         let Some(tool) = shell_tool(
-            dir.path(),
             "emit",
             "printf '{\"content\":\"ok\",\"is_error\":false,\"details\":{\"n\":1}}'",
             EMPTY_SCHEMA,
@@ -869,8 +856,7 @@ mod tests {
     #[tokio::test]
     async fn nonzero_exit_is_an_external_exit_error() {
         let dir = tempfile::tempdir().unwrap();
-        let Some(tool) = shell_tool(dir.path(), "fail", "echo boom >&2\nexit 3", EMPTY_SCHEMA)
-        else {
+        let Some(tool) = shell_tool("fail", "echo boom >&2\nexit 3", EMPTY_SCHEMA) else {
             return;
         };
         let ctx = context(dir.path(), SecurityState::default());
@@ -888,7 +874,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_is_reported_with_the_runner_code() {
         let dir = tempfile::tempdir().unwrap();
-        let Some(tool) = shell_tool(dir.path(), "slow", "sleep 5", EMPTY_SCHEMA) else {
+        let Some(tool) = shell_tool("slow", "sleep 5", EMPTY_SCHEMA) else {
             return;
         };
         let mut tool = tool;
@@ -911,7 +897,7 @@ mod tests {
         manifest.command = "nmap".to_string();
         manifest.args = vec!["-p".to_string(), "80".to_string(), "{target}".to_string()];
         manifest.scope_gate = true;
-        let tool = ExternalTool::new(loaded(dir.path(), manifest, TARGET_SCHEMA));
+        let tool = ExternalTool::new(loaded(manifest, TARGET_SCHEMA));
         // An empty scope denies every target.
         let ctx = context(dir.path(), SecurityState::default());
 
