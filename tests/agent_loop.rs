@@ -1805,16 +1805,22 @@ async fn a_turn_after_compaction_keeps_system_messages_leading() {
     let messages = &requests[0].messages;
     assert!(
         matches!(&messages[0], ChatMessage::System { content }
-            if content.contains("the compacted summary")
+            if !content.contains("the compacted summary")
                 && !content.contains("[totality] state")),
         "leading system: {:?}",
         messages[0]
+    );
+    assert!(
+        matches!(&messages[1], ChatMessage::User { content, .. }
+            if content.contains("the compacted summary") && content.contains("continue")),
+        "opening user turn: {:?}",
+        messages[1]
     );
     // The state block rides on the last message, where its changes cost only
     // the tail of the request.
     assert!(
         matches!(messages.last(), Some(ChatMessage::User { content, .. })
-            if content.starts_with("continue") && content.contains("[totality] state")),
+            if content.contains("continue\n\n[totality] state")),
         "last message: {:?}",
         messages.last()
     );
@@ -3075,8 +3081,8 @@ async fn an_automatic_compaction_keeps_the_latest_step_verbatim() {
         .iter()
         .find(|request| {
             matches!(
-                request.messages.first(),
-                Some(ChatMessage::System { content }) if content.contains("deterministic compaction")
+                request.messages.get(1),
+                Some(ChatMessage::User { content, .. }) if content.contains("deterministic compaction")
             )
         })
         .expect("a request after compaction");
@@ -3267,7 +3273,7 @@ async fn pre_compact_context_survives_a_tail_less_compaction() {
     assert!(
         after.messages.iter().any(|message| matches!(
             message,
-            ChatMessage::System { content }
+            ChatMessage::User { content, .. }
                 if content.contains("pre-compaction hook context survives")
         )),
         "hook context must reach the model after a tail-less compaction: {:?}",

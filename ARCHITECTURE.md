@@ -578,7 +578,11 @@ overhead instead of compacting the same bytes again.
 
 A compaction entry is a node on the branch. Context assembly starts after the
 latest compaction on the path. The compaction entry itself is not a message;
-its summary becomes the first system message.
+its summary becomes the opening user turn, and a user message that follows it
+directly shares that turn. The system message is byte-identical before and
+after a compaction, so the engine keeps the rules, tool schemas, and project
+instructions cached and re-reads only the summary and the kept tail. It also
+keeps text derived from tool output out of the system role.
 
 An automatic compaction keeps the most recent exchange verbatim: the entry's
 `keep_from` names the first kept entry, and assembly replays the summary, then
@@ -618,9 +622,10 @@ instead of making the engine re-evaluate the whole conversation. The budget is
 reported in bands (under 50%, over 50%, over 65% of the usable prompt), not as
 an exact percentage.
 
-Hook context follows the prefix rule too. `session_start` and `pre_compact`
-context joins the leading system message, written once; `user_prompt` and
-`stop` context is rendered in place on the user or tool message it belongs to;
+Hook context follows the prefix rule too. `session_start` context joins the
+leading system message, and stays there after a compaction drops its entry
+from replay; `pre_compact`,
+`user_prompt`, and `stop` context is rendered in place on the user or tool message it belongs to;
 `pre_tool`/`post_tool` context lives only in the tool result.
 
 ---

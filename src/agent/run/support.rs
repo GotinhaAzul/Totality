@@ -322,9 +322,9 @@ impl CacheWatch {
         let prefix_changed = previous.is_some_and(|hash| hash != prefix.hash);
         let system_changed = previous_system.is_some_and(|hash| hash != prefix.system_hash);
         if compaction_reason.is_some() {
-            self.cold_invalidator = Some("the compaction rewrote the system block");
+            self.cold_invalidator = Some("a compaction replaced the conversation");
         } else if prefix_changed
-            && self.cold_invalidator != Some("the compaction rewrote the system block")
+            && self.cold_invalidator != Some("a compaction replaced the conversation")
         {
             self.cold_invalidator = Some(if system_changed {
                 "the harness rewrote the system message"

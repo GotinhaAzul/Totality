@@ -451,6 +451,90 @@ fn state_block_after_compaction_leaves_the_head_byte_identical() {
         Some(ChatMessage::Tool { content, .. }) if content.ends_with("verify: failed\ncontext: over 50% of usable prompt")));
 }
 
+/// The rules, tools, and session-start context do not change when the
+/// conversation is compacted, so neither may the block that carries them:
+/// the engine then re-reads the summary and tail, not the whole prompt.
+#[test]
+fn a_compaction_leaves_the_system_block_byte_identical() {
+    use totality::session::CompactionData;
+    let dir = tempfile::tempdir().unwrap();
+    let budget = TokenBudget::new(32_768, 4096);
+    for keep_tail in [false, true] {
+        let cwd = dir.path().join(keep_tail.to_string());
+        std::fs::create_dir(&cwd).unwrap();
+        let mut session = session(&cwd);
+        hook_context(&mut session, "session_start", "repo uses tabs");
+        session
+            .append(EntryKind::User(UserData {
+                attachments: Vec::new(),
+                content: "fix it".into(),
+            }))
+            .unwrap();
+        tool_step(&mut session, 1);
+        let tail = session.active_leaf_id().unwrap();
+        let keep_from = session.tree.owner_of_result(&tail);
+        assert!(keep_from.is_some());
+        let before = assemble("system", &session, None, &budget);
+        hook_context(&mut session, "pre_compact", "about to compact");
+        session
+            .append(EntryKind::Compaction(CompactionData {
+                summary: "[totality] summary of earlier work".into(),
+                tokens_before: 9000,
+                reason: "auto".into(),
+                thread_id: None,
+                keep_from: keep_from.filter(|_| keep_tail),
+                sources: Vec::new(),
+            }))
+            .unwrap();
+        let after = assemble("system", &session, Some("STATE"), &budget);
+        assert!(leading_system(&before).contains("repo uses tabs"));
+        assert_eq!(leading_system(&before), leading_system(&after));
+        assert!(matches!(&after.messages[1],
+            ChatMessage::User { content, .. } if content.contains("summary of earlier work")));
+    }
+}
+
+#[test]
+fn a_session_start_hook_after_compaction_shares_the_summary_turn() {
+    use totality::session::CompactionData;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = session(dir.path());
+    session
+        .append(EntryKind::Compaction(CompactionData {
+            summary: "[totality] summary of earlier work".into(),
+            tokens_before: 9000,
+            reason: "auto".into(),
+            thread_id: None,
+            keep_from: None,
+            sources: Vec::new(),
+        }))
+        .unwrap();
+    hook_context(&mut session, "session_start", "configured after compaction");
+    session
+        .append(EntryKind::User(UserData {
+            attachments: Vec::new(),
+            content: "next request".into(),
+        }))
+        .unwrap();
+    let budget = TokenBudget::new(32_768, 4096);
+    let assembled = assemble("system", &session, None, &budget);
+    assert!(
+        matches!(&assembled.messages[0], ChatMessage::System { content }
+        if content.contains("configured after compaction"))
+    );
+    assert!(
+        matches!(&assembled.messages[1], ChatMessage::User { content, .. }
+        if content.contains("summary of earlier work") && content.contains("next request"))
+    );
+    assert_eq!(assembled.messages.len(), 2);
+    assert!(
+        assembled
+            .messages
+            .windows(2)
+            .all(|pair| pair[0].role() != pair[1].role())
+    );
+}
+
 #[test]
 fn hook_context_during_a_session_does_not_grow_the_head() {
     let dir = tempfile::tempdir().unwrap();
