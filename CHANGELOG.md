@@ -5,7 +5,7 @@ All notable changes to Totality are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-22
 
 ### Added
 
