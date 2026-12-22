@@ -122,6 +122,14 @@ where
     command
 }
 
+/// Disconnect a child's stdin from the frontend. On Windows, also suppress a
+/// new console window, as for the v0.6.5 launcher.
+pub fn quiet_stdin(command: &mut tokio::process::Command) {
+    command.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
 /// The `PATH` value an environment override table sets, if any. Windows
 /// variable names are case-insensitive.
 pub fn path_override<'a, I>(env: I) -> Option<OsString>

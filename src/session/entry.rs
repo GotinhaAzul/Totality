@@ -394,6 +394,38 @@ impl CustomData {
     }
 }
 
+/// Context a hook added, as recorded in the session.
+pub(crate) struct HookContext<'a> {
+    hook: &'a str,
+    pub(crate) event: &'a str,
+    text: &'a str,
+}
+
+impl CustomData {
+    /// Nonempty context from a lifecycle hook. Older entries omit the event.
+    pub(crate) fn hook_context(&self) -> Option<HookContext<'_>> {
+        let field = |key: &str| self.payload.get(key).and_then(Value::as_str);
+        if self.kind != "hook-context" {
+            return None;
+        }
+        Some(HookContext {
+            hook: field("hook").unwrap_or("hook"),
+            event: field("event").unwrap_or("session_start"),
+            text: field("text").filter(|text| !text.trim().is_empty())?,
+        })
+    }
+}
+
+impl HookContext<'_> {
+    pub(crate) fn opens_session(&self) -> bool {
+        self.event == "session_start"
+    }
+
+    pub(crate) fn block(&self) -> String {
+        format!("[hook context: {}]\n{}", self.hook, self.text)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorData {
     pub code: String,

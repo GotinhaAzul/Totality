@@ -146,6 +146,9 @@ impl App {
         if let Some(previous) = self.overlay.pending_ask.take() {
             let _ = previous.reply.send(AskAnswer::Deny);
         }
+        // Search Esc restores its old viewport. Do that before focusing this
+        // new question, or the next frame can scroll its diff off screen.
+        self.cancel_transcript_search();
         self.transcript.push_note(
             format!(
                 "{} · {}",

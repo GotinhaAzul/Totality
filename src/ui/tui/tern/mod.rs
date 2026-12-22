@@ -12,7 +12,50 @@ mod wire;
 pub(super) use wire::connect;
 pub(super) enum Exit {
     Done,
-    Classic,
+    Classic(Handoff),
+}
+
+/// Tern and crossterm share stdin. Transfer decoded user events in order;
+/// TSP actions, acknowledgements and replies belong to the closing surface.
+pub(super) struct Handoff {
+    started: Instant,
+    decoder: input::Decoder,
+    guarded: bool,
+}
+
+impl Handoff {
+    fn new(app: &App, wire: &mut wire::Wire) -> Self {
+        Self {
+            started: Instant::now(),
+            decoder: std::mem::take(&mut wire.parser),
+            guarded: app.overlay.pending_ask.is_some()
+                || app.overlay.pending_mode_confirm.is_some(),
+        }
+    }
+
+    /// Return true while an incomplete paste, UTF-8 character or escape
+    /// sequence still belongs to the old decoder. Poll briefly so external
+    /// editors can still suspend the classic input thread.
+    pub(super) fn forward(&mut self, tx: &UnboundedSender<Event>) -> Result<bool> {
+        for input in self.decoder.ready.drain(..) {
+            // Never replay typeahead into a decision the classic UI has not
+            // shown yet. The user can answer after the handoff.
+            if !self.guarded
+                && let Input::Key(event) = input
+            {
+                tx.send(event)?;
+            }
+        }
+        if self.decoder.has_partial() {
+            wire::read(&mut self.decoder, 10)?;
+            // Drain a ready continuation first. If the old host abandoned a
+            // packet, don't keep sole ownership of stdin waiting for it.
+            self.decoder
+                .expire_handoff_fragment(self.started, Instant::now());
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -55,7 +98,7 @@ fn edit(input: &mut InputState, e: &Value) -> bool {
         return false;
     };
     let old = input.text();
-    if input.has_collapsed_paste() || old.encode_utf16().count() != len || from > to {
+    if old.encode_utf16().count() != len || from > to {
         return false;
     }
     let Some((a, b)) = utf16_byte(&old, from).zip(utf16_byte(&old, to)) else {
@@ -72,9 +115,14 @@ fn edit(input: &mut InputState, e: &Value) -> bool {
         return false;
     };
     if next != old {
+        if input.overlaps_paste_marker(&old, a, b) {
+            return false;
+        }
         let Some((left, right)) = point(&old, a).zip(point(&old, b)) else {
             return false;
         };
+        // The host range is authoritative, not a preexisting keyboard selection.
+        input.textarea.cancel_selection();
         input.textarea.move_cursor(left);
         if a != b {
             input.textarea.start_selection();
@@ -215,7 +263,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
         }
         if view::extended(app) || view::oversized_ask(app) || !wire.caps.valid() {
             app.jobs.bg_rx = Some(bg);
-            return Ok(Exit::Classic);
+            return Ok(Exit::Classic(Handoff::new(app, &mut wire)));
         }
         if dirty && wire.available() {
             let (doc, focus) = view::document(app, &wire.caps);
@@ -248,7 +296,13 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                         Input::Host(e) if e["ev"]=="error" && (e["sf"]==wire::SF || e["sf"].is_null())=>{classic=true;break},
                         Input::Host(e) if matches!(e["ev"].as_str(),Some("theme"|"resize"|"features"|"motion"))=>{wire.caps.update(&e);dirty=true},
                         Input::Host(e)=>{host(app,&e,visible).await;dirty=true;}
-                        Input::Key(Event::Key(k)) if alt_char(&k,'t') || ctrl_char(&k,'g')=>{classic=true;break}
+                        Input::Key(Event::Key(k)) if alt_char(&k,'t')=>{classic=true;break}
+                        Input::Key(Event::Key(k)) if ctrl_char(&k,'g') && view::simple(app)=>{
+                            // The editor must open after the classic terminal guard
+                            // and input reader exist, before any following typeahead.
+                            wire.parser.ready.push_front(Input::Key(Event::Key(k)));
+                            classic=true;break
+                        }
                         Input::Key(e)=>{
                             if app.overlay.pending_ask.is_some() && visible != Some(app.overlay.ask_generation)
                                 && !matches!(&e, Event::Key(k) if k.code == KeyCode::Esc || ctrl_char(k,'c')) {continue}
@@ -273,7 +327,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
         }
         if classic {
             app.jobs.bg_rx = Some(bg);
-            return Ok(Exit::Classic);
+            return Ok(Exit::Classic(Handoff::new(app, &mut wire)));
         }
     }
     Ok(Exit::Done)

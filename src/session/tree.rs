@@ -4,7 +4,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::entry::{Entry, EntryKind, ToolCall};
+use super::entry::{Entry, EntryKind, HookContext, ToolCall};
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ENTRY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Default)]
 pub struct SessionTree {
@@ -13,6 +18,10 @@ pub struct SessionTree {
     // One slot per entry: building /tree must not rescan the remaining
     // session for every assistant row. Links always point forward.
     batch_child: Vec<BatchChild>,
+    // One word per entry: 1-based index of its nearest strict ancestor carrying
+    // session-start context. Zero means none. Following these links skips all
+    // ordinary entries, including history that a compaction dropped.
+    previous_session_start: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -62,11 +71,24 @@ impl SessionTree {
 
     pub fn push(&mut self, entry: Entry) {
         let index = self.entries.len();
+        let parent = entry
+            .parent
+            .as_ref()
+            .and_then(|id| self.index.get(id))
+            .copied();
+        let previous = parent.map_or(0, |p| {
+            if self.session_start_at(p).is_some() {
+                p + 1
+            } else {
+                self.previous_session_start[p]
+            }
+        });
+        self.previous_session_start.push(previous);
         if !entry.is_tree_label()
             && matches!(entry.kind, EntryKind::Custom(_) | EntryKind::ToolResult(_))
-            && let Some(parent) = entry.parent.as_ref().and_then(|id| self.index.get(id))
+            && let Some(parent) = parent
         {
-            self.batch_child[*parent] = match self.batch_child[*parent] {
+            self.batch_child[parent] = match self.batch_child[parent] {
                 BatchChild::None => BatchChild::One(index),
                 _ => BatchChild::Fork,
             };
@@ -74,6 +96,30 @@ impl SessionTree {
         self.batch_child.push(BatchChild::None);
         self.index.insert(entry.id.clone(), index);
         self.entries.push(entry);
+    }
+
+    fn session_start_at(&self, index: usize) -> Option<HookContext<'_>> {
+        match &self.entries[index].kind {
+            EntryKind::Custom(c) => c.hook_context().filter(|context| context.opens_session()),
+            _ => None,
+        }
+    }
+
+    /// Startup context on the active branch, in replay order. The derived
+    /// index is rebuilt by `push` when opening old sessions; no ledger changes.
+    pub(crate) fn session_start_contexts(&self) -> Vec<HookContext<'_>> {
+        let mut cursor = self
+            .active_leaf_id()
+            .and_then(|id| self.index.get(&id).copied());
+        let mut blocks = Vec::new();
+        while let Some(index) = cursor {
+            if let Some(context) = self.session_start_at(index) {
+                blocks.push(context);
+            }
+            cursor = self.previous_session_start[index].checked_sub(1);
+        }
+        blocks.reverse();
+        blocks
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -93,6 +139,8 @@ impl SessionTree {
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
+        #[cfg(test)]
+        ENTRY_LOOKUPS.set(ENTRY_LOOKUPS.get() + 1);
         self.index.get(id).map(|i| &self.entries[*i])
     }
 
@@ -104,6 +152,11 @@ impl SessionTree {
         self.entries
             .iter()
             .find(|e| matches!(e.kind, EntryKind::Session(_)))
+    }
+
+    /// Most recent checkout marker in the session, even after further appends.
+    pub fn last_checkout(&self) -> Option<&Entry> {
+        self.entries.iter().rev().find(|entry| entry.is_checkout())
     }
 
     /// Last non-checkout entry in the file.
@@ -138,6 +191,11 @@ impl SessionTree {
             Some(entry) => Some(entry.id.clone()),
             None => None,
         }
+    }
+
+    /// The current branch tip, following a trailing checkout to its target.
+    pub fn active_leaf(&self) -> Option<&Entry> {
+        self.active_leaf_id().and_then(|id| self.get(&id))
     }
 
     /// Walk the branch backwards without materializing the summarized prefix.
@@ -759,6 +817,54 @@ mod tests {
                 note: None,
             }),
         )
+    }
+
+    #[test]
+    fn startup_context_index_tracks_checkouts_and_rebuilds_from_the_ledger() {
+        let hook = |seq, parent, event, text| {
+            entry(
+                seq,
+                parent,
+                EntryKind::Custom(
+                    CustomData::new("hook-context")
+                        .with("event", event)
+                        .with("text", text),
+                ),
+            )
+        };
+        let mut tree = SessionTree::new();
+        for entry in [
+            hook(1, None, "session_start", "shared"),
+            user(2, Some("e1"), "fork here"),
+            hook(3, Some("e2"), "session_start", "left"),
+            compaction(4, "e3", None),
+            checkout(5, "e2"),
+            hook(6, Some("e2"), "user_prompt", "not startup"),
+            hook(7, Some("e6"), "session_start", "right"),
+            compaction(8, "e7", None),
+            compaction(9, "e8", None),
+        ] {
+            tree.push(entry);
+        }
+        let blocks = |tree: &SessionTree| {
+            tree.session_start_contexts()
+                .iter()
+                .map(|context| context.block())
+                .collect::<Vec<_>>()
+        };
+        let right = [
+            "[hook context: hook]\nshared",
+            "[hook context: hook]\nright",
+        ];
+        assert_eq!(blocks(&tree), right);
+        let (mut reopened, warnings) = SessionTree::from_entries(tree.entries().to_vec());
+        assert!(warnings.is_empty());
+        assert_eq!(blocks(&reopened), right);
+        reopened.push(checkout(10, "e4"));
+        assert_eq!(
+            blocks(&reopened),
+            ["[hook context: hook]\nshared", "[hook context: hook]\nleft"]
+        );
     }
 
     #[test]

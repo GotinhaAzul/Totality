@@ -544,15 +544,43 @@ pub fn staged_files(cwd: &Path) -> Vec<(char, String)> {
     .collect()
 }
 
-/// A fingerprint of HEAD plus the staged diff: an approved preview is only
-/// committed while it still describes exactly what is staged.
-fn staged_fingerprint(cwd: &Path) -> String {
-    let diff = git(cwd, &["diff", "--cached", "--binary", "--no-color"]).stdout;
+/// Fingerprint and human-readable stat from one read of the index. A second
+/// git diff to build the preview could observe a different staging operation.
+fn staged_snapshot(cwd: &Path) -> Result<(String, String), String> {
+    let head = head(cwd).unwrap_or_default();
+    let mut args = vec![
+        "diff",
+        "--cached",
+        "--patch-with-stat",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--submodule=short",
+    ];
+    if !head.is_empty() {
+        args.push(&head); // use the same base we fingerprint
+    }
+    args.push("--");
+    let run = git(cwd, &args);
+    if !run.ok {
+        return Err(run.error());
+    }
+    // Git separates --stat from the first patch header with a blank line.
+    // The prefix is only saved for display; formatting it must not change
+    // the guard. Only the path/content patch and HEAD identify the change.
+    let Some(at) = run.stdout.find("\ndiff --git ") else {
+        return Err("no staged patch is available for a commit preview".into());
+    };
+    let (stat, patch) = run.stdout.split_at(at + 1);
     let mut hasher = Sha256::new();
-    hasher.update(head(cwd).unwrap_or_default());
+    hasher.update(head);
     hasher.update(b"\0");
-    hasher.update(diff);
-    format!("{:x}", hasher.finalize())
+    hasher.update(patch);
+    Ok((
+        format!("{:x}", hasher.finalize()),
+        stat.trim_end().to_owned(),
+    ))
 }
 
 fn ok_with_session(content: String, entries: Vec<Value>) -> ToolResult {
@@ -1109,14 +1137,92 @@ fn prepare_commit(
     Ok(staged)
 }
 
-/// The preview shown before a commit is approved.
-pub fn commit_preview(cwd: &Path, message: &str) -> String {
-    let stat = git(cwd, &["diff", "--cached", "--stat", "--no-color"]).stdout;
+/// Name the exact ref to which a commit would be written. An unborn branch
+/// is symbolic too. Detached HEAD is a distinct destination, not a git error.
+fn commit_target_ref(cwd: &Path) -> Result<String, String> {
+    let run = git(cwd, &["symbolic-ref", "--quiet", "HEAD"]);
+    if run.ok && !run.stdout.trim().is_empty() {
+        Ok(run.stdout.trim().to_string())
+    } else if run.code == Some(1) {
+        Ok("HEAD".into())
+    } else {
+        Err(run.error())
+    }
+}
+
+fn commit_payload(cwd: &Path, message: &str) -> Result<Map<String, Value>, String> {
+    let target = commit_target_ref(cwd)?;
+    let (fingerprint, stat) = staged_snapshot(cwd)?;
+    if target != commit_target_ref(cwd)? {
+        return Err("the branch changed while preparing the preview; try again".into());
+    }
+    let mut payload = Map::new();
+    payload.insert("action".into(), json!("commit"));
+    payload.insert("message".into(), json!(message.trim()));
+    payload.insert("target_ref".into(), json!(target));
+    payload.insert("fingerprint".into(), json!(fingerprint));
+    payload.insert("staged_stat".into(), json!(stat));
+    Ok(payload)
+}
+
+const RENEW_PREVIEW: &str = "run /commit cancel, then /commit to review the current index";
+
+fn check_commit_snapshot(cwd: &Path, open: &Map<String, Value>) -> Result<(), String> {
+    let (Some(target), Some(expected), Some(_)) = (
+        open.get("target_ref").and_then(Value::as_str),
+        open.get("fingerprint").and_then(Value::as_str),
+        open.get("staged_stat").and_then(Value::as_str),
+    ) else {
+        return Err(format!(
+            "this commit preview lacks a complete snapshot; {RENEW_PREVIEW}"
+        ));
+    };
+    if target != commit_target_ref(cwd)? {
+        return Err(format!(
+            "the checked-out branch differs from the preview; switch back or {RENEW_PREVIEW}"
+        ));
+    }
+    if !staged_snapshot(cwd).is_ok_and(|(actual, _)| actual == expected) {
+        return Err(format!(
+            "the staged changes differ from the preview; {RENEW_PREVIEW}"
+        ));
+    }
+    Ok(())
+}
+
+/// Reopening (including after restart) must show precisely the facts captured
+/// together, not a cached branch/message beside today's staged filenames.
+pub(crate) fn pending_commit_preview(payload: &Map<String, Value>) -> String {
+    let branch = match payload.get("target_ref").and_then(Value::as_str) {
+        Some("HEAD") => "(detached HEAD)",
+        Some(reference) => reference.strip_prefix("refs/heads/").unwrap_or(reference),
+        None => "(not recorded)",
+    };
+    let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+    let Some(stat) = payload.get("staged_stat").and_then(Value::as_str) else {
+        return format!(
+            "Local branch: {branch}\n\nmessage:\n{}\n\nstaged snapshot not recorded; {RENEW_PREVIEW}",
+            indent(message.trim())
+        );
+    };
+    format!(
+        "Local branch: {branch}\n\n{}",
+        format_commit_stat(message, stat)
+    )
+}
+
+fn format_commit_stat(message: &str, stat: &str) -> String {
     format!(
         "message:\n{}\n\nstaged:\n{}",
         indent(message.trim()),
         indent(stat.trim_end())
     )
+}
+
+/// A live preview for callers that are not displaying a persisted approval.
+pub fn commit_preview(cwd: &Path, message: &str) -> String {
+    let stat = git(cwd, &["diff", "--cached", "--stat", "--no-color"]).stdout;
+    format_commit_stat(message, &stat)
 }
 
 fn indent(text: &str) -> String {
@@ -1167,18 +1273,17 @@ fn commit(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
             Err(error) => ToolResult::err("GIT_FAILED", error),
         },
         GitApproval::Ask => {
-            let preview = commit_preview(&ctx.cwd, &message);
-            let entry = json!({
-                "kind": PENDING_KIND,
-                "action": "commit",
-                "message": message.trim(),
-                "fingerprint": staged_fingerprint(&ctx.cwd),
-            });
+            let mut entry = match commit_payload(&ctx.cwd, &message) {
+                Ok(entry) => entry,
+                Err(error) => return ToolResult::err("GIT_FAILED", error),
+            };
+            let preview = pending_commit_preview(&entry);
+            entry.insert("kind".into(), json!(PENDING_KIND));
             ok_with_session(
                 format!(
                     "commit preview recorded; nothing is committed yet.\n{preview}\n\nThe user approves it with /commit confirm (or /commit edit <message>, /commit cancel). Tell the user the commit is ready for review and stop; do not call commit again."
                 ),
-                vec![entry],
+                vec![Value::Object(entry)],
             )
         }
     }
@@ -1251,10 +1356,9 @@ pub fn show_or_draft_commit(
 ) -> Result<String, String> {
     refuse_outside_root(cwd)?;
     if let Some(open) = pending(session, "commit") {
-        let message = open.get("message").and_then(Value::as_str).unwrap_or("");
         return Ok(format!(
             "{}\n\n/commit confirm commits it; /commit edit <message> replaces the message; /commit cancel drops it.",
-            commit_preview(cwd, message)
+            pending_commit_preview(&open)
         ));
     }
     let Some(draft) = draft(cwd, subject_max) else {
@@ -1276,23 +1380,25 @@ pub fn record_commit_preview(
     subject_max: usize,
 ) -> Result<String, String> {
     refuse_outside_root(cwd)?;
-    prepare_commit(cwd, message, subject_max).map_err(|err| err.content)?;
-    if pending(session, "commit").is_some() {
-        resolve(session, "commit", "replaced").map_err(|e| e.to_string())?;
+    // Editing changes the message only. It must not bind a stale/legacy
+    // approval to a branch or files the user never saw in this preview.
+    let open = pending(session, "commit");
+    if let Some(open) = &open {
+        check_commit_snapshot(cwd, open)?;
     }
-    append(
-        session,
-        PENDING_KIND,
-        json!({
-            "action": "commit",
-            "message": message.trim(),
-            "fingerprint": staged_fingerprint(cwd),
-        }),
-    )
-    .map_err(|e| e.to_string())?;
+    prepare_commit(cwd, message, subject_max).map_err(|err| err.content)?;
+    let payload = match open {
+        Some(mut original) => {
+            original.insert("message".into(), json!(message.trim()));
+            resolve(session, "commit", "replaced").map_err(|e| e.to_string())?;
+            original
+        }
+        None => commit_payload(cwd, message)?,
+    };
+    let preview = pending_commit_preview(&payload);
+    append(session, PENDING_KIND, Value::Object(payload)).map_err(|e| e.to_string())?;
     Ok(format!(
-        "{}\n\n/commit confirm commits it; /commit edit <message> replaces the message; /commit cancel drops it.",
-        commit_preview(cwd, message)
+        "{preview}\n\n/commit confirm commits it; /commit edit <message> replaces the message; /commit cancel drops it."
     ))
 }
 
@@ -1312,12 +1418,7 @@ pub fn confirm_commit(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if open.get("fingerprint").and_then(Value::as_str) != Some(staged_fingerprint(cwd).as_str()) {
-        return Err(
-            "the staged changes differ from the preview; run /commit to see the current preview"
-                .into(),
-        );
-    }
+    check_commit_snapshot(cwd, &open)?;
     prepare_commit(cwd, &message, subject_max).map_err(|err| err.content)?;
     let committed = make_commit(cwd, &message)?;
     resolve(session, "commit", "committed").map_err(|e| e.to_string())?;

@@ -87,6 +87,120 @@ fn native_utf16_edits_validate_length_boundaries_and_new_caret() {
     assert!(edit(&mut i, &e(2, 4, 6, 2, "")));
     assert_eq!(i.text(), "aZxy");
 }
+#[test]
+fn native_edits_outside_collapsed_pastes_keep_the_full_payload() {
+    let mut input = InputState::new();
+    input.insert_text("😀 ");
+    let body = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine";
+    let chip = input.insert_paste(body).unwrap();
+    input.insert_text(" tail");
+    let length = input.text().encode_utf16().count();
+    let replace = |from, to, text: &str, cursor| json!({"from":from,"to":to,"len":length,"cursor":cursor,"text":text});
+    assert!(edit(
+        &mut input,
+        &replace(length - 4, length, "done", length)
+    ));
+    assert_eq!(input.text(), format!("😀 {chip} done"));
+    assert_eq!(input.expanded_text(), format!("😀 {body} done"));
+    // Replacements crossing the marker or insertions inside it must not
+    // corrupt the expanded data. The emoji occupies two UTF-16 units.
+    assert!(!edit(&mut input, &replace(2, 5, "", 2)));
+    assert!(!edit(&mut input, &replace(4, 4, "x", 5)));
+    assert!(!edit(&mut input, &replace(3, 3 + chip.len(), "", 3)));
+    assert_eq!(input.expanded_text(), format!("😀 {body} done"));
+    assert!(edit(&mut input, &replace(3, 3, "!", 4)));
+    assert_eq!(input.expanded_text(), format!("😀 !{body} done"));
+}
+
+#[tokio::test]
+async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.on_tick();
+    app.notice = None;
+    app.transcript.mark_dirty();
+    let _ = view::document(&app, &caps());
+    assert!(app.transcript.is_dirty()); // The future classic handoff still needs this.
+    for _ in 0..3 {
+        assert!(
+            !app.on_tick(),
+            "an unchanged native document should stay idle"
+        );
+    }
+    app.notice = Some((
+        "test".into(),
+        Role::Muted,
+        Instant::now() - Duration::from_secs(9),
+    ));
+    assert!(app.on_tick());
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn handoff_preserves_keyboard_order_but_drops_host_events_and_guarded_typeahead() {
+    for guarded in [false, true] {
+        let mut handoff = Handoff {
+            started: Instant::now(),
+            decoder: input::Decoder::default(),
+            guarded,
+        };
+        handoff
+            .decoder
+            .feed(b"\x07a\x1b_tsp;e;{\"ev\":\"action\"}\x1b\\\x1b[200~b\x1b[201~")
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(!handoff.forward(&tx).unwrap());
+        if !guarded {
+            assert!(matches!(rx.try_recv().unwrap(), Event::Key(k) if ctrl_char(&k, 'g')));
+            assert!(
+                matches!(rx.try_recv().unwrap(), Event::Key(k) if k.code == KeyCode::Char('a'))
+            );
+            assert!(matches!(rx.try_recv().unwrap(), Event::Paste(s) if s == "b"));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn handoff_keeps_timely_fragments_and_discards_expired_payload_without_replay() {
+    let mut d = input::Decoder::default();
+    let started = Instant::now();
+    d.feed(&[0xc3]).unwrap();
+    d.expire_handoff_fragment(started, started + Duration::from_millis(5));
+    assert!(d.has_partial());
+    d.feed(&[0xa9]).unwrap();
+    assert!(
+        matches!(d.ready.pop_front(), Some(Input::Key(Event::Key(k))) if k.code == KeyCode::Char('é'))
+    );
+
+    for fragment in [
+        b"\x1b[200~unfinished".as_slice(),
+        b"\x1b_tsp;e;{\"unfinished\"",
+    ] {
+        let mut d = input::Decoder::default();
+        d.feed(b"a").unwrap();
+        d.feed(fragment).unwrap();
+        let now = Instant::now();
+        d.expire_handoff_fragment(now, now + Duration::from_millis(250));
+        assert!(!d.has_partial());
+        d.feed(b"z").unwrap();
+        for expected in ['a', 'z'] {
+            assert!(
+                matches!(d.ready.pop_front(), Some(Input::Key(Event::Key(k))) if k.code == KeyCode::Char(expected))
+            );
+        }
+        assert!(d.ready.is_empty());
+
+        d.feed(fragment).unwrap();
+        let now = Instant::now();
+        d.expire_handoff_fragment(now - Duration::from_secs(2), now);
+        assert!(
+            !d.has_partial(),
+            "fresh bytes cannot extend the absolute deadline"
+        );
+        assert!(d.ready.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn stale_permission_click_or_send_cannot_answer_a_new_request() {
     let (_dir, mut app) = super::super::tests::test_app().await;

@@ -600,7 +600,9 @@ impl App {
         use crate::ui::tree::{MAX_LABEL_CHARS, MAX_QUERY_CHARS, TreeEditor};
         if let Some(mut editor) = view.editor.take() {
             match (&mut editor, key.code) {
-                (TreeEditor::Search { prior }, KeyCode::Esc) => view.set_query(prior.clone()),
+                (TreeEditor::Search { prior }, KeyCode::Esc | KeyCode::Enter) => {
+                    view.finish_search((key.code == KeyCode::Esc).then(|| std::mem::take(prior)));
+                }
                 (_, KeyCode::Esc | KeyCode::Enter) => {
                     if key.code == KeyCode::Enter
                         && let TreeEditor::Label { id, draft } = editor
@@ -630,9 +632,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('/') if key.modifiers.is_empty() => {
-                view.editor = Some(TreeEditor::Search {
-                    prior: view.query.clone(),
-                });
+                view.start_search();
             }
             KeyCode::Char('L') => {
                 if let Some(row) = view.selected_row() {

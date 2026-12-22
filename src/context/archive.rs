@@ -5,6 +5,8 @@ use crate::session::ArtifactStore;
 pub const RESULT_CAP_CHARS: usize = 2500;
 pub const BATCH_CAP_CHARS: usize = 8000;
 pub const PREVIEW_CHARS: usize = 1800;
+/// Characters returned by a single `recall` call, including its header.
+pub const RECALL_CAP_CHARS: usize = 4000;
 /// Of a head-and-tail preview, the part kept from the start. The rest of
 /// `PREVIEW_CHARS` comes from the end, where command output puts the result.
 pub const PREVIEW_HEAD_CHARS: usize = 500;
@@ -249,6 +251,45 @@ fn head_tail_preview(content: &str, id: &str, bytes: usize, preview_chars: usize
         lines.len()
     ));
     out
+}
+
+/// Apply the fixed v0.6.5 batch budget to results already capped individually.
+/// Inline content beyond the budget becomes a preview or a recall handle.
+pub fn cap_batch(store: &ArtifactStore, results: &mut [CappedContent]) {
+    let mut remaining = BATCH_CAP_CHARS;
+    for result in results {
+        let len = result.content.chars().count();
+        if len <= remaining {
+            remaining -= len;
+            continue;
+        }
+
+        // cap_result may already have archived the full output. Never replace
+        // that handle with one pointing at just its inline preview.
+        let (id, size_hint) = if let Some(id) = &result.artifact {
+            (id.clone(), String::new())
+        } else {
+            let Ok(artifact) = store.write(&result.content) else {
+                // Losing the only copy is worse than exceeding the budget.
+                remaining = 0;
+                continue;
+            };
+            (artifact.id, format!(" · {} bytes", artifact.bytes))
+        };
+
+        result.content = if remaining < 200 {
+            format!(
+                "(batch cap reached; {} chars archived as {id})",
+                result.original_chars
+            )
+        } else {
+            let preview = split_preview(&result.content, remaining);
+            format!("{preview}\n\n(batch cap; recall {id} 1-120{size_hint})")
+        };
+        remaining = remaining.saturating_sub(result.content.chars().count());
+        result.artifact = Some(id);
+        result.truncated = true;
+    }
 }
 
 /// Tiny Unicode-safe hint for an otherwise archived batch result. Bound both

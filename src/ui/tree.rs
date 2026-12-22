@@ -51,6 +51,7 @@ pub struct TreeView {
     pub selected: usize,
     pub scroll: usize,
     all_rows: Vec<TreeRow>,
+    search_origin: Option<(String, usize)>,
     pub filter: TreeFilter,
     pub query: String,
     pub editor: Option<TreeEditor>,
@@ -160,6 +161,26 @@ impl TreeView {
             _ => All,
         };
         self.refresh_rows();
+    }
+
+    pub(super) fn start_search(&mut self) {
+        self.search_origin = self.selected_row().map(|row| (row.id.clone(), self.scroll));
+        self.editor = Some(TreeEditor::Search {
+            prior: self.query.clone(),
+        });
+    }
+
+    pub(super) fn finish_search(&mut self, restore: Option<String>) {
+        let origin = self.search_origin.take();
+        if let Some(query) = restore {
+            self.set_query(query);
+            if let Some((id, scroll)) = origin
+                && let Some(row) = self.rows.iter().position(|row| row.id == id)
+            {
+                self.selected = row;
+                self.scroll = scroll;
+            }
+        }
     }
 
     pub fn set_query(&mut self, query: String) {

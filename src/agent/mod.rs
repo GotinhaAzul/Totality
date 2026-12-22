@@ -26,7 +26,9 @@ use crate::paths::Paths;
 use crate::provider::{Provider, ToolSpec, Usage};
 use crate::tools::{SessionHandle, Tool, ToolContext, ToolRegistry};
 
-pub use gates::{SettleDecision, SettleKind, TurnFacts, analyze_turn, settle};
+pub use gates::{
+    GateTools, SettleDecision, SettleKind, TurnFacts, VerificationStatus, analyze_turn, settle,
+};
 pub use limits::{RunLimits, RunProgress, StopReason};
 pub use run::{TurnOutcome, TurnStatus, run_turn};
 

@@ -1,5 +1,8 @@
 //! Transcript model, block rendering, layout, and the frame painter.
 
+mod search;
+pub(super) use search::TranscriptHit;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -189,6 +192,9 @@ pub struct Transcript {
     lines: Vec<Line<'static>>,
     /// How many of `lines` belong to the stable prefix.
     prefix_len: usize,
+    // One range per source block (not the banner); no text is copied while
+    // streaming. Search uses these to resolve wraps within the same block.
+    block_rows: Vec<std::ops::Range<usize>>,
     /// The last block in the stable prefix, so the live tail knows whether
     /// it continues a group of tool rows.
     prefix_last: Option<Block>,
@@ -233,6 +239,7 @@ impl Transcript {
             follow_up_text: Vec::new(),
             lines: Vec::new(),
             prefix_len: 0,
+            block_rows: Vec::new(),
             prefix_last: None,
             turn_cache: Vec::new(),
             live_user_cache: None,
@@ -266,7 +273,6 @@ impl Transcript {
     }
 
     /// The same source blocks as the terminal view, before cell layout.
-    #[cfg(unix)]
     pub(super) fn surface_blocks(&self) -> Vec<&Block> {
         let mut visible = Self::ordered_prefix(&self.session, &self.extra);
         visible.extend(self.live_user.iter());
@@ -342,66 +348,6 @@ impl Transcript {
             .iter()
             .find(|(_, tool)| tool == id)
             .map(|(range, _)| range.clone())
-    }
-
-    /// Search visible lines and the buffered preview of folded tool output.
-    /// A hidden-only match points to its tool's heading so it can be expanded.
-    pub fn search_rows(&self, query: &str) -> Vec<(usize, bool)> {
-        let mut matches: Vec<_> = self
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                let text: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                text.to_lowercase()
-                    .contains(query)
-                    .then_some((index, false))
-            })
-            .collect();
-        let previews: HashMap<&str, &str> = self
-            .session
-            .iter()
-            .chain(&self.turn)
-            .filter_map(|block| {
-                if let BlockKind::Tool {
-                    call_id: Some(id),
-                    preview,
-                    ..
-                } = &block.kind
-                {
-                    Some((id.as_str(), preview.as_str()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut hidden = Vec::new();
-        for (range, id) in &self.tool_rows {
-            let n = matches.partition_point(|(row, _)| *row < range.start);
-            if matches.get(n).is_some_and(|(row, _)| range.contains(row))
-                || self
-                    .tool_expansion
-                    .get(id)
-                    .copied()
-                    .unwrap_or(self.expand_tools)
-            {
-                continue;
-            }
-            if let Some(preview) = previews.get(id.as_str())
-                && crate::sanitize::display(preview)
-                    .to_lowercase()
-                    .contains(query)
-            {
-                hidden.push((range.start, true));
-            }
-        }
-        matches.extend(hidden);
-        matches.sort_unstable();
-        matches
     }
 
     /// Put a match near the middle without re-entering follow mode at the end.
@@ -756,6 +702,7 @@ impl Transcript {
         };
         if self.dirty {
             self.tool_rows.clear();
+            self.block_rows.clear();
             let mut lines = Vec::new();
             if let Some(banner) = &self.banner {
                 lines.extend(render_block(banner, width, theme, opts));
@@ -769,6 +716,7 @@ impl Transcript {
                 }
                 let start = lines.len();
                 lines.extend(render_block(block, width, theme, tool_opts(block)));
+                self.block_rows.push(start..lines.len());
                 if let Some(id) = block_tool_id(block) {
                     self.tool_rows.push((start..lines.len(), id.to_owned()));
                 }
@@ -781,6 +729,8 @@ impl Transcript {
             self.live_user_cache = None;
         } else {
             self.lines.truncate(self.prefix_len);
+            self.block_rows
+                .truncate(self.session.len() + self.extra.len());
             self.tool_rows
                 .retain(|(range, _)| range.start < self.prefix_len);
         }
@@ -798,7 +748,9 @@ impl Transcript {
                 .live_user_cache
                 .get_or_insert_with(|| render_block(user, width, theme, opts));
             separate(&mut lines, previous, user);
+            let start = lines.len();
             lines.extend(rendered.iter().cloned());
+            self.block_rows.push(start..lines.len());
             previous = Some(user);
         }
         self.turn_cache.resize(self.turn.len(), None);
@@ -808,6 +760,7 @@ impl Transcript {
             separate(&mut lines, previous, block);
             let start = lines.len();
             lines.extend(rendered.iter().cloned());
+            self.block_rows.push(start..lines.len());
             if let Some(id) = block_tool_id(block) {
                 self.tool_rows.push((start..lines.len(), id.to_owned()));
             }
@@ -815,6 +768,7 @@ impl Transcript {
         }
         if let Some(block) = &self.live_assistant {
             separate(&mut lines, previous, block);
+            let start = lines.len();
             lines.extend(render_live_assistant(
                 block,
                 width,
@@ -823,11 +777,14 @@ impl Transcript {
                 RenderOpts { live: true, ..opts },
                 &mut self.live_markdown,
             ));
+            self.block_rows.push(start..lines.len());
             previous = Some(block);
         }
         for block in &self.queued {
             separate(&mut lines, previous, block);
+            let start = lines.len();
             lines.extend(render_block(block, width, theme, opts));
+            self.block_rows.push(start..lines.len());
             previous = Some(block);
         }
         let _ = previous;
@@ -2328,6 +2285,27 @@ fn activity_line(activity: &ActivityData, width: usize, theme: &Theme) -> Line<'
 
 /// Paint the whole UI. The caller prepares the transcript and input styling.
 pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
+    let fragments = scene
+        .transcript_match
+        .and_then(|row| {
+            scene
+                .transcript
+                .search_hits(&scene.transcript_query)
+                .into_iter()
+                .find(|hit| hit.row == row)
+                .map(|hit| hit.fragments)
+        })
+        .unwrap_or_default();
+    draw_with_fragments(frame, scene, theme, &fragments);
+}
+
+// The live TUI already has the selected fragments from its last search.
+pub(super) fn draw_with_fragments(
+    frame: &mut Frame,
+    scene: &Scene<'_>,
+    theme: &Theme,
+    fragments: &[String],
+) {
     let area = frame.area();
     frame.render_widget(WidgetBlock::default().style(theme.style(Role::Fg)), area);
     let rects = split_with(area, scene.layout_spec(area.width));
@@ -2343,17 +2321,20 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
         let start = scroll.min(all.len());
         let end = (start + height).min(all.len());
         let mut lines = all[start..end].to_vec();
-        if let Some(line) = scene
-            .transcript_match
-            .and_then(|row| row.checked_sub(start))
-            && let Some(line) = lines.get_mut(line)
-        {
-            *line = highlight_match(
-                std::mem::take(line),
-                &scene.transcript_query,
-                Style::default().bg(theme.color(Role::Selection)),
-                theme.bold(Role::Accent).add_modifier(Modifier::REVERSED),
-            );
+        if let Some(row) = scene.transcript_match {
+            let count = fragments.len().max(1);
+            for target in row.max(start)..row.saturating_add(count).min(end) {
+                let line = &mut lines[target - start];
+                let query = fragments
+                    .get(target - row)
+                    .unwrap_or(&scene.transcript_query);
+                *line = highlight_match(
+                    std::mem::take(line),
+                    query,
+                    Style::default().bg(theme.color(Role::Selection)),
+                    theme.bold(Role::Accent).add_modifier(Modifier::REVERSED),
+                );
+            }
         }
         frame.render_widget(Paragraph::new(lines), rects.transcript);
         render_scroll_badge(frame, scene.transcript, rects.transcript, theme);

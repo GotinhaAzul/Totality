@@ -104,6 +104,16 @@ impl InputState {
             .any(|(chip, _)| text.contains(chip.as_str()))
     }
 
+    /// Would replacing this byte range cut a displayed paste marker? A zero
+    /// width insertion at either edge is fine; one inside the marker is not.
+    #[cfg(unix)]
+    pub(super) fn overlaps_paste_marker(&self, text: &str, from: usize, to: usize) -> bool {
+        self.pastes.iter().any(|(chip, _)| {
+            text.match_indices(chip.as_str())
+                .any(|(at, _)| from < at + chip.len() && at < to)
+        })
+    }
+
     /// Whether a chip marker was edited and no longer expands.
     pub fn has_broken_paste(&self) -> bool {
         let text = self.text();

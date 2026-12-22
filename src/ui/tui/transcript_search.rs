@@ -7,7 +7,7 @@ const MAX_QUERY_CHARS: usize = 200;
 
 pub(super) struct Search {
     pub(super) query: String,
-    matches: Vec<(usize, bool)>,
+    matches: Vec<render::TranscriptHit>,
     index: usize,
     origin: Viewport,
     dirty: bool,
@@ -41,7 +41,13 @@ impl Search {
     }
 
     pub(super) fn row(&self) -> Option<usize> {
-        self.matches.get(self.index).map(|(row, _)| *row)
+        self.matches.get(self.index).map(|hit| hit.row)
+    }
+
+    pub(super) fn fragments(&self) -> &[String] {
+        self.matches
+            .get(self.index)
+            .map_or(&[], |hit| hit.fragments.as_slice())
     }
 
     pub(super) fn cursor_x(&self) -> u16 {
@@ -71,7 +77,7 @@ impl Search {
             (_, true) => "type to find".into(),
             (None, false) => "no matches".into(),
             (Some(_), false) => {
-                let folded = self.matches[self.index].1;
+                let folded = self.matches[self.index].folded;
                 format!(
                     "{}/{}{}",
                     self.index + 1,
@@ -105,7 +111,7 @@ impl Search {
             self.matches = if query.is_empty() {
                 Vec::new()
             } else {
-                transcript.search_rows(&query)
+                transcript.search_hits(&query)
             };
             let from = anchor
                 .as_ref()
@@ -115,7 +121,7 @@ impl Search {
             self.index = self
                 .matches
                 .iter()
-                .position(|(row, _)| *row >= from)
+                .position(|hit| hit.row >= from)
                 .unwrap_or(0);
             self.dirty = false;
             if let Some(range) = anchor {

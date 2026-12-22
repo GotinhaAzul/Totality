@@ -341,12 +341,14 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let mut app = App::new(runtime, options)?;
     #[cfg(unix)]
     let (session, early_keys) = tern::connect()?;
+    #[cfg(unix)]
+    let mut native_handoff = None;
     #[cfg(not(unix))]
     let early_keys: Vec<Event> = Vec::new();
     #[cfg(unix)]
     if let Some(session) = session {
         match tern::run(&mut app, session).await {
-            Ok(tern::Exit::Classic) => { /* Keep the live App and its gates. */ }
+            Ok(tern::Exit::Classic(input)) => native_handoff = Some(input),
             result => {
                 app.shutdown().await;
                 result?;
@@ -380,6 +382,16 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 continue;
             }
             INPUT_STOPPED.store(false, Ordering::SeqCst);
+            // Finish any input already consumed by the Tern decoder before
+            // letting crossterm take ownership of the same byte stream.
+            #[cfg(unix)]
+            if let Some(input) = native_handoff.as_mut() {
+                match input.forward(&event_tx) {
+                    Ok(true) => continue,
+                    Ok(false) => native_handoff = None,
+                    Err(_) => break,
+                }
+            }
             match event::poll(INPUT_POLL) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
@@ -479,7 +491,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 urgent = true;
             }
             _ = ticker.tick() => {
-                if app.on_tick() {
+                if app.on_tick() || app.transcript.is_dirty() {
                     needs_draw = true;
                 }
             }
@@ -1423,7 +1435,11 @@ impl App {
                     plan: plan.clone(),
                     busy,
                 };
-                render::draw(frame, &scene, &self.theme);
+                let fragments = self
+                    .transcript_search
+                    .as_ref()
+                    .map_or(&[][..], |search| search.fragments());
+                render::draw_with_fragments(frame, &scene, &self.theme, fragments);
                 if let Some(search) = &self.transcript_search
                     && rects.footer.height > 0
                     && rects.footer.width > 0
@@ -1741,9 +1757,9 @@ impl App {
         };
         self.header.tok_s = self.telemetry.tok_s;
         self.header.completion = self.telemetry.completion_tokens;
-        changed
-            || before != (self.telemetry.tok_s, self.header.completion)
-            || self.transcript.is_dirty()
+        // Cell-layout dirtiness belongs to the classic renderer; the native
+        // document does not prepare cells and must not spin waiting for it.
+        changed || before != (self.telemetry.tok_s, self.header.completion)
     }
 
     fn record_tokens(&mut self, tokens: u64) {
@@ -1817,7 +1833,9 @@ impl App {
         }
         self.turn.turn_active = false;
         self.turn.turn_done = true;
-        self.turn.cancelling = false;
+        // A queued Done may predate the cancel key we just handled. The
+        // completed work stays completed, but never dispatch a queued turn.
+        let was_cancelling = std::mem::take(&mut self.turn.cancelling);
         self.turn.turn_state = None;
         self.turn.turn_started = None;
         self.turn.running_tools.clear();
@@ -1896,7 +1914,7 @@ impl App {
                 self.set_notice("agent task ended unexpectedly", Role::Error);
             }
         }
-        self.finish_queue(leftover, finished_cleanly);
+        self.finish_queue(leftover, finished_cleanly && !was_cancelling);
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {

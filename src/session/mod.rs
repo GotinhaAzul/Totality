@@ -353,6 +353,12 @@ impl Session {
             .find(|e| matches!(&e.kind, EntryKind::Custom(c) if c.kind == kind))
     }
 
+    /// Latest verification entry on the active branch, including targeted checks.
+    #[deprecated(note = "use latest_custom_on_path(\"verify-result\")")]
+    pub fn latest_verify_result(&self) -> Option<&Entry> {
+        self.latest_custom_on_path("verify-result")
+    }
+
     pub fn customs_on_path(&self, kind: &str) -> Vec<&Entry> {
         self.branch_entries()
             .into_iter()

@@ -64,6 +64,7 @@ pub struct DecisionModal {
     pub editor: Option<TextArea<'static>>,
     pub too_small: Cell<bool>,
     pub preview_rows: Cell<usize>,
+    pub page_step: Cell<usize>,
 }
 
 impl DecisionModal {
@@ -77,6 +78,7 @@ impl DecisionModal {
             // Do not accept a keystroke on a review that has not been drawn.
             too_small: Cell::new(true),
             preview_rows: Cell::new(0),
+            page_step: Cell::new(1),
         }
     }
 
@@ -213,6 +215,9 @@ pub(crate) fn render(frame: &mut Frame, view: &DecisionModal, area: Rect, theme:
     let preview_height = inner.height - choices.len() as u16 - 4;
     let last = lines.len().saturating_sub(preview_height as usize);
     view.preview_rows.set(last);
+    // Overlap one row for context, but always advance in a one-row split.
+    view.page_step
+        .set(usize::from(preview_height).saturating_sub(1).max(1));
     let start = view.scroll.min(last);
     frame.render_widget(
         Paragraph::new(
