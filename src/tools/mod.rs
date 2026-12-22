@@ -1011,19 +1011,21 @@ fn short_description(description: &str) -> String {
 /// Marks a property description that shows a value's format.
 const FORMAT_EXAMPLE: &str = "e.g.";
 
-/// Drop descriptions at every depth, except those that give an example value:
-/// `b.rs:10-40` cannot be guessed from "array of strings". Types, enums,
-/// required keys, and bounds remain, so the model still sees a valid JSON
-/// schema.
+/// Drop annotation descriptions at every depth, except those that give an
+/// example value: `b.rs:10-40` cannot be guessed from "array of strings".
+/// Types, enums, required keys, and bounds remain, so the model still sees a
+/// valid JSON schema. A property whose own name is `description` is a schema
+/// object, not an annotation, and is kept.
 fn compact_schema(schema: Value) -> Value {
     match schema {
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .filter(|(key, value)| {
                     key != "description"
-                        || value
-                            .as_str()
-                            .is_some_and(|text| text.contains(FORMAT_EXAMPLE))
+                        || match value.as_str() {
+                            Some(text) => text.contains(FORMAT_EXAMPLE),
+                            None => true,
+                        }
                 })
                 .map(|(key, value)| (key, compact_schema(value)))
                 .collect(),
@@ -1300,6 +1302,28 @@ mod tests {
         assert_eq!(
             short[0].parameters["required"],
             full[0].parameters["required"]
+        );
+    }
+
+    #[test]
+    fn short_specs_keep_a_required_argument_named_description() {
+        let compacted = compact_schema(json!({
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "description": "the note to store"},
+                "path": {"type": "string", "description": "file, e.g. b.rs:10-40"}
+            },
+            "required": ["description"]
+        }));
+        assert_eq!(compacted["properties"]["description"]["type"], "string");
+        assert!(
+            compacted["properties"]["description"]
+                .get("description")
+                .is_none()
+        );
+        assert_eq!(
+            compacted["properties"]["path"]["description"],
+            "file, e.g. b.rs:10-40"
         );
     }
 

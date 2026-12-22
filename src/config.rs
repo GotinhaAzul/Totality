@@ -1656,7 +1656,7 @@ impl ModelProfile {
         self.short_tool_schemas == Some(ToolSchemas::Short)
     }
 
-    /// The configured schema form; unset is full.
+    /// The configured schema form; unset is auto.
     pub fn tool_schemas(&self) -> ToolSchemas {
         self.short_tool_schemas.unwrap_or(ToolSchemas::Auto)
     }
