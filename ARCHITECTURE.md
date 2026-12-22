@@ -915,9 +915,9 @@ the profile's `tools` names it or `--tools +fetch` adds it.
 `short_tool_schemas` accepts `true`, `false`, or `"auto"`. `"auto"` sends the
 short form when the system prompt plus the full schemas would exceed 20% of the
 usable prompt; the choice is made once per session and model so the prefix
-stays byte-stable. The default stays the full form, because the `tot eval`
-tool-call and edit suites have not been run against real models for the short
-form. `tot doctor` prints both sizes.
+stays byte-stable. It is the default. The short form keeps the property
+descriptions that show an example value (`e.g.`), because a format such as
+`b.rs:10-40` cannot be inferred from a type. `tot doctor` prints both sizes.
 
 ### 6.2 Tool contracts
 

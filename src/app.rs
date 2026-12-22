@@ -24,9 +24,7 @@ use crate::session::{
     SessionPermissions,
 };
 use crate::skills::SkillIndex;
-use crate::tools::{
-    BgRegistry, ReadTracker, SchemaChoice, SessionHandle, SessionHandle as Handle, ToolRegistry,
-};
+use crate::tools::{BgRegistry, ReadTracker, SessionHandle, SessionHandle as Handle, ToolRegistry};
 
 #[derive(Clone, Default)]
 pub struct RuntimeOptions {
@@ -634,9 +632,6 @@ async fn assemble_fresh_runtime(
             session.warnings.push(warning.clone());
         }
     }
-    if let Some(choice) = &planned.schema_choice {
-        record_schema_choice(&mut session, choice);
-    }
     warn_static_prompt(&mut session, &planned.static_prompt, &planned.budget);
     let limits = RunLimits::from(&config.budgets);
     for warning in &session.warnings {
@@ -856,7 +851,6 @@ struct PlannedPrompt {
     budget: TokenBudget,
     tokenize: bool,
     agents: AgentsMd,
-    schema_choice: Option<SchemaChoice>,
     tool_specs_json: String,
     tool_specs_cost: ToolSpecCost,
     static_prompt: StaticPrompt,
@@ -925,11 +919,12 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         );
     }
     let tokenize = sampled.is_some();
-    let schema_choice = if plan.profile.tool_schemas() == crate::config::ToolSchemas::Auto {
-        crate::tools::choose_schemas(plan.tools, tool_specs, &system_prompt, &budget)
-    } else {
-        None
-    };
+    if plan.profile.tool_schemas() == crate::config::ToolSchemas::Auto
+        && let Some(choice) =
+            crate::tools::choose_schemas(plan.tools, tool_specs, &system_prompt, &budget)
+    {
+        tracing::info!("{}", choice.line());
+    }
     let tool_specs_json = if tool_specs.is_empty() {
         String::new()
     } else {
@@ -952,7 +947,6 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         budget,
         tokenize,
         agents,
-        schema_choice,
         tool_specs_json,
         tool_specs_cost,
         static_prompt,
@@ -1199,7 +1193,6 @@ pub(crate) struct PreparedRebuild {
     derived_notice: Option<String>,
     agent_warnings: Vec<String>,
     warnings: Vec<String>,
-    schema_choice: Option<SchemaChoice>,
 }
 
 impl PreparedRebuild {
@@ -1233,9 +1226,6 @@ impl PreparedRebuild {
                 }
             }
             session.warnings.extend(self.warnings);
-            if let Some(choice) = &self.schema_choice {
-                record_schema_choice(&mut session, choice);
-            }
         }
         Ok(self.core)
     }
@@ -1400,7 +1390,6 @@ pub(crate) async fn prepare_rebuild(
             .chain(sampler_warnings)
             .chain(structured_warnings)
             .collect(),
-        schema_choice: planned.schema_choice,
     })
 }
 
@@ -1712,24 +1701,6 @@ async fn resolve_tool_probe_with_cache(
             tracing::warn!("tool-call conformance probe timed out; assuming configured tool mode");
             None
         }
-    }
-}
-
-/// Record an automatic schema choice in the session and the startup notes.
-fn record_schema_choice(session: &mut Session, choice: &crate::tools::SchemaChoice) {
-    let line = choice.line();
-    tracing::info!("{line}");
-    if choice.short {
-        session.warnings.push(line.clone());
-    }
-    if let Err(error) = session.append(EntryKind::Custom(
-        CustomData::new("tool-schemas")
-            .with("short", choice.short)
-            .with("full_chars", choice.full_chars as u64)
-            .with("short_chars", choice.short_chars as u64)
-            .with("full_share", choice.full_share),
-    )) {
-        tracing::warn!(%error, "cannot record the tool schema choice");
     }
 }
 

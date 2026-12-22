@@ -519,8 +519,14 @@ more reliably with commands than with JSON calls. The output contract is:
   after editing, and report the command plus its exit status. A non-zero exit
   is a failure even when the output looks plausible.
 
-`short_tool_schemas = true` removes property descriptions from the request and
-shortens each tool description. It changes only what the model sees; argument
+`short_tool_schemas` accepts `"auto"` (the default), `true`, or `false`.
+`"auto"` sends short schemas when the system prompt plus the full schemas would
+take more than 20% of the usable prompt, which is the case for the coding
+profile in a 32k window. The choice is made once per session and model. `true`
+always sends the short form and `false` always the full one.
+
+The short form shortens each tool description and removes property
+descriptions, except those with an example value. It changes only what the model sees; argument
 validation still uses the full schema.
 
 ## Hash-anchored edits

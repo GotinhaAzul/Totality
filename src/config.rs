@@ -1663,9 +1663,9 @@ impl ModelProfile {
         self.short_tool_schemas == Some(ToolSchemas::Short)
     }
 
-    /// The configured schema form; unset is full.
+    /// The configured schema form; unset is auto.
     pub fn tool_schemas(&self) -> ToolSchemas {
-        self.short_tool_schemas.unwrap_or(ToolSchemas::Full)
+        self.short_tool_schemas.unwrap_or(ToolSchemas::Auto)
     }
 }
 
@@ -2057,7 +2057,7 @@ mod tests {
             parse("short_tool_schemas = \"auto\"").tool_schemas(),
             ToolSchemas::Auto
         );
-        assert_eq!(parse("").tool_schemas(), ToolSchemas::Full);
+        assert_eq!(parse("").tool_schemas(), ToolSchemas::Auto);
         assert!(toml::from_str::<ModelProfile>("short_tool_schemas = \"maybe\"").is_err());
 
         let shell = &cfg.profiles["shell"];

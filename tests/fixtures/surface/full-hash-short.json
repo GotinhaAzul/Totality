@@ -2,7 +2,7 @@
   "specs": [
     {
       "name": "read",
-      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files ….",
+      "description": "Read a text file with line numbers (default 150 lines, max 800; paths reads up to 6 files …",
       "parameters": {
         "type": "object",
         "properties": {
@@ -13,7 +13,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Instead of path: up to 6 files, each optionally with a range, e.g. [\"a.rs\", \"b.rs:10-40\"]."
           },
           "symbol": {
             "type": "string"
@@ -91,7 +92,7 @@
     },
     {
       "name": "patch",
-      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operation….",
+      "description": "Replace exact anchor text; in hash edit mode, apply line-anchored PUT/CUT/REM/MV operation…",
       "parameters": {
         "type": "object",
         "properties": {
@@ -157,7 +158,7 @@
     },
     {
       "name": "undo",
-      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to st….",
+      "description": "Revert the last edit, patch, write, or snapshotted bash change to a file; call again to st…",
       "parameters": {
         "type": "object",
         "properties": {
@@ -208,7 +209,8 @@
             "type": "string"
           },
           "glob": {
-            "type": "string"
+            "type": "string",
+            "description": "Only search files matching this glob, e.g. \"**/*.rs\"."
           },
           "context": {
             "type": "integer"
@@ -233,7 +235,8 @@
         "type": "object",
         "properties": {
           "pattern": {
-            "type": "string"
+            "type": "string",
+            "description": "Glob to match, e.g. \"**/*.rs\"."
           },
           "path": {
             "type": "string"
@@ -267,7 +270,8 @@
             }
           },
           "task": {
-            "type": "string"
+            "type": "string",
+            "description": "start/done: task number from list (e.g. \"2\") or a title substring; done defaults to the active task."
           },
           "note": {
             "type": "string"
@@ -286,10 +290,12 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Skill to load, e.g. security-blue. Omit to list skills."
           },
           "reference": {
-            "type": "string"
+            "type": "string",
+            "description": "Optional reference document of that skill, e.g. references/hardening.md."
           }
         },
         "additionalProperties": false
@@ -302,7 +308,8 @@
         "type": "object",
         "properties": {
           "step": {
-            "type": "string"
+            "type": "string",
+            "description": "Run only this configured step (e.g. \"test\"); omit to run all."
           },
           "path": {
             "type": "string"
@@ -327,7 +334,8 @@
         "type": "object",
         "properties": {
           "artifact": {
-            "type": "string"
+            "type": "string",
+            "description": "Artifact id named in a truncated result, e.g. \"out-3\"."
           },
           "start": {
             "type": "integer"
@@ -392,7 +400,8 @@
             "type": "string"
           },
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "logs/stop: process id from start, e.g. bg-1; status lists all when omitted."
           },
           "lines": {
             "type": "integer",
@@ -484,7 +493,7 @@
     },
     {
       "name": "git",
-      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch,….",
+      "description": "Gated git: stage, unstage, commit_message (style + draft), commit (user approves), branch,…",
       "parameters": {
         "type": "object",
         "properties": {
@@ -544,7 +553,7 @@
     },
     {
       "name": "pr",
-      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), check….",
+      "description": "GitHub PRs via gh: draft (needs commits, clean tree, passing verify; user approves), check…",
       "parameters": {
         "type": "object",
         "properties": {
@@ -624,7 +633,8 @@
             ]
           },
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "evidence id, e.g. e3"
           },
           "limit": {
             "type": "integer",
@@ -730,7 +740,8 @@
             ]
           },
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "finding id from `list`, e.g. f1"
           },
           "title": {
             "type": "string"
@@ -761,7 +772,8 @@
             "type": "string"
           },
           "evidence_id": {
-            "type": "string"
+            "type": "string",
+            "description": "engagement evidence id, e.g. e3"
           },
           "impact": {
             "type": "string"

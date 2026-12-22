@@ -897,8 +897,8 @@ impl ToolRegistry {
         Self::specs_with(tools, false)
     }
 
-    /// Tool specs for one model profile. `short` strips property descriptions
-    /// and truncates each tool description, which keeps prompt cost low for
+    /// Tool specs for one model profile. `short` strips most property
+    /// descriptions and truncates each tool description, which keeps prompt cost low for
     /// weak models and small windows.
     pub fn specs_with(tools: &[Arc<dyn Tool>], short: bool) -> Vec<ToolSpec> {
         tools
@@ -1000,6 +1000,7 @@ fn short_description(description: &str) -> String {
     let mut text: String = first.chars().take(90).collect();
     if first.chars().count() > 90 {
         text.push('…');
+        return text;
     }
     if !text.ends_with('.') {
         text.push('.');
@@ -1007,13 +1008,25 @@ fn short_description(description: &str) -> String {
     text
 }
 
-/// Drop `description` keys at every depth. Types, enums, required keys, and
-/// bounds remain, so the model still sees a valid JSON schema.
+/// Marks a property description that shows a value's format.
+const FORMAT_EXAMPLE: &str = "e.g.";
+
+/// Drop annotation descriptions at every depth, except those that give an
+/// example value: `b.rs:10-40` cannot be guessed from "array of strings".
+/// Types, enums, required keys, and bounds remain, so the model still sees a
+/// valid JSON schema. A property whose own name is `description` is a schema
+/// object, not an annotation, and is kept.
 fn compact_schema(schema: Value) -> Value {
     match schema {
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .filter(|(key, _)| key != "description")
+                .filter(|(key, value)| {
+                    key != "description"
+                        || match value.as_str() {
+                            Some(text) => text.contains(FORMAT_EXAMPLE),
+                            None => true,
+                        }
+                })
                 .map(|(key, value)| (key, compact_schema(value)))
                 .collect(),
         ),
@@ -1289,6 +1302,48 @@ mod tests {
         assert_eq!(
             short[0].parameters["required"],
             full[0].parameters["required"]
+        );
+    }
+
+    #[test]
+    fn short_specs_keep_a_required_argument_named_description() {
+        let compacted = compact_schema(json!({
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "description": "the note to store"},
+                "path": {"type": "string", "description": "file, e.g. b.rs:10-40"}
+            },
+            "required": ["description"]
+        }));
+        assert_eq!(compacted["properties"]["description"]["type"], "string");
+        assert!(
+            compacted["properties"]["description"]
+                .get("description")
+                .is_none()
+        );
+        assert_eq!(
+            compacted["properties"]["path"]["description"],
+            "file, e.g. b.rs:10-40"
+        );
+    }
+
+    #[test]
+    fn short_specs_keep_descriptions_that_show_a_format() {
+        let registry = ToolRegistry::builtin();
+        let tools = vec![registry.get("read").expect("read tool")];
+        let short = ToolRegistry::specs_with(&tools, true);
+        let properties = &short[0].parameters["properties"];
+        assert!(
+            properties["paths"]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("b.rs:10-40")),
+            "{properties}"
+        );
+        assert!(properties["start"].get("description").is_none());
+        assert!(
+            short[0].description.ends_with('…'),
+            "{}",
+            short[0].description
         );
     }
 
