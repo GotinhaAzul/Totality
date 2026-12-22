@@ -807,6 +807,20 @@ mod tests {
             assert_eq!(details["targeted"], true);
         }
 
+        // The `*_test.py` name counts too, with whichever runner is installed.
+        std::fs::rename(
+            dir.path().join("tests/test_mod.py"),
+            dir.path().join("tests/mod_test.py"),
+        )
+        .unwrap();
+        for (source, passes) in [("VALUE = 1\n", true), ("VALUE = 22\n", false)] {
+            std::fs::write(dir.path().join("mod.py"), source).unwrap();
+            let result = VerifyTool.call(&ctx, json!({"path": "mod.py"})).await;
+            let details = result.details.as_ref().expect("details");
+            let content = &result.content;
+            assert_eq!(details["session"][0]["passed"], passes, "{content}");
+        }
+
         // A file that does hold tests is run alone, whatever its name.
         std::fs::write(
             dir.path().join("checks.py"),

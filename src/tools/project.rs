@@ -230,14 +230,41 @@ fn python_test_dir(cwd: &Path) -> Option<&'static str> {
         .find(|dir| !python_test_files(&cwd.join(dir)).is_empty())
 }
 
-/// Where a whole-project unittest run has to start. `python -m unittest` only
-/// descends into packages, so from the root it finds nothing in a test
-/// directory without `__init__.py`.
-pub(crate) fn unittest_start_dir(cwd: &Path) -> Option<&'static str> {
-    if !python_test_files(cwd).is_empty() {
-        return None;
+/// Arguments a whole-project unittest run needs after `-m unittest`. From the
+/// root it only descends into packages, so it finds nothing in a test directory
+/// without `__init__.py`. A project with a manifest or a root test file keeps
+/// root discovery, which also covers tests inside its packages.
+pub(crate) fn unittest_discovery(cwd: &Path) -> Vec<&'static str> {
+    if python_project(cwd) || !python_test_files(cwd).is_empty() {
+        return Vec::new();
     }
-    python_test_dir(cwd).filter(|dir| !cwd.join(dir).join("__init__.py").exists())
+    let Some(dir) = python_test_dir(cwd) else {
+        return Vec::new();
+    };
+    let names = python_test_files(&cwd.join(dir));
+    let prefixed = names
+        .iter()
+        .filter(|name| name.starts_with("test_"))
+        .count();
+    // Unittest looks for `test*.py` unless told otherwise.
+    let pattern = if prefixed == names.len() {
+        None
+    } else if prefixed == 0 {
+        Some("*_test.py")
+    } else {
+        Some("*test*.py")
+    };
+    if pattern.is_none() && cwd.join(dir).join("__init__.py").exists() {
+        return Vec::new();
+    }
+    let mut args = vec!["discover", "-s", dir];
+    if cwd.join(dir).join("__init__.py").exists() {
+        args.extend(["-t", "."]);
+    }
+    if let Some(pattern) = pattern {
+        args.extend(["-p", pattern]);
+    }
+    args
 }
 
 fn node_runner(cwd: &Path) -> Option<Runner> {
@@ -502,10 +529,15 @@ fn python_steps(cwd: &Path, test_files: &[String], pytest_available: bool) -> De
     }
     let test = if python_runner(cwd, pytest_available) == Runner::Pytest {
         "python3 -m pytest -x".to_string()
-    } else if let Some(dir) = unittest_start_dir(cwd) {
-        format!("python3 -m unittest discover -s {dir}")
     } else {
-        "python3 -m unittest".to_string()
+        let mut command = "python3 -m unittest".to_string();
+        for arg in unittest_discovery(cwd) {
+            // Steps are split on whitespace and run without a shell, so the
+            // pattern must not be quoted.
+            command.push(' ');
+            command.push_str(arg);
+        }
+        command
     };
     steps.push(DetectedStep::new("test", &test));
 
@@ -640,6 +672,62 @@ mod tests {
             std::fs::write(dir.path().join(dir_name).join("__init__.py"), "").unwrap();
             let detected = detect_verify_steps_with(dir.path(), || false);
             assert_eq!(steps(&detected), vec![("test", "python3 -m unittest")]);
+        }
+    }
+
+    #[test]
+    fn unittest_discovery_covers_the_accepted_names_and_keeps_package_tests() {
+        let command = |files: &[(&str, &str)]| {
+            let dir = temp_project(files);
+            let detected = detect_verify_steps_with(dir.path(), || false);
+            detected.steps[0].command.clone()
+        };
+        assert_eq!(
+            command(&[("tests/value_test.py", "")]),
+            "python3 -m unittest discover -s tests -p *_test.py"
+        );
+        assert_eq!(
+            command(&[("tests/value_test.py", ""), ("tests/test_x.py", "")]),
+            "python3 -m unittest discover -s tests -p *test*.py"
+        );
+        assert_eq!(
+            command(&[("tests/value_test.py", ""), ("tests/__init__.py", "")]),
+            "python3 -m unittest discover -s tests -t . -p *_test.py"
+        );
+        // Root discovery also runs `pkg/test_failure.py`.
+        assert_eq!(
+            command(&[
+                ("pyproject.toml", ""),
+                ("tests/test_ok.py", ""),
+                ("pkg/__init__.py", ""),
+                ("pkg/test_failure.py", ""),
+            ]),
+            "python3 -m unittest"
+        );
+    }
+
+    /// Runs the step as `verify` does: split into arguments, no shell.
+    #[test]
+    fn a_detected_unittest_step_runs_the_tests_it_was_detected_from() {
+        for file in ["tests/test_x.py", "tests/x_test.py"] {
+            for (value, passes) in [("1", true), ("2", false)] {
+                let body = format!(
+                    "import unittest\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual({value}, 1)\n"
+                );
+                let dir = temp_project(&[(file, &body)]);
+                let detected = detect_verify_steps_with(dir.path(), || false);
+                let command = detected.steps[0].to_config().command;
+                let Ok(output) = std::process::Command::new(python_program())
+                    .args(&command[1..])
+                    .current_dir(dir.path())
+                    .output()
+                else {
+                    return;
+                };
+                let text = String::from_utf8_lossy(&output.stderr);
+                assert!(text.contains("Ran 1 test"), "{command:?}: {text}");
+                assert_eq!(output.status.success(), passes, "{command:?}: {text}");
+            }
         }
     }
 

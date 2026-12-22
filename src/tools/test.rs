@@ -13,7 +13,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 
 use crate::text::clip;
 use crate::tools::project::{
-    Runner, detect_runner, is_executable, is_python_test_file, python_program, unittest_start_dir,
+    Runner, detect_runner, is_executable, is_python_test_file, python_program, unittest_discovery,
 };
 use crate::tools::{ToolContext, ToolResult, display_path};
 
@@ -244,10 +244,10 @@ fn build_invocation(
         Runner::Unittest => {
             let mut builder = Builder::new(python_program());
             builder.arg("-m").arg("unittest");
-            if path.is_none()
-                && let Some(dir) = unittest_start_dir(cwd)
-            {
-                builder.arg("discover").arg("-s").arg(dir);
+            if path.is_none() {
+                for arg in unittest_discovery(cwd) {
+                    builder.arg(arg);
+                }
             }
             if let Some(test) = test {
                 builder.arg("-k").arg(test);
