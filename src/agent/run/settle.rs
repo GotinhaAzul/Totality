@@ -11,7 +11,6 @@ use crate::tools::ToolResult;
 
 use super::support::{
     append_custom, append_error, append_user, count_gate_error, preview_block, report_error,
-    tool_body,
 };
 use super::{AgentEvent, AgentState, Core, Step, TurnOutcome, TurnStatus, hook_env};
 use crate::agent::gates::{self, SettleDecision};
@@ -459,7 +458,7 @@ async fn run_settle_check(
         is_error: result.is_error
             || (name == "verify" && crate::tools::verify::check_failed(&result)),
         duration_ms: started.elapsed().as_millis() as u64,
-        preview: preview_block(tool_body(&result.content)),
+        preview: preview_block(crate::text::tool_body(&result.content)),
         artifact: capped.artifact,
     });
     Some(SettleCheck { result, executed })
