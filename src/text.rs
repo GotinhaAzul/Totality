@@ -80,6 +80,15 @@ pub fn head_and_tail(text: &str, head: usize, tail: usize) -> String {
     )
 }
 
+/// Drop the `[tool] name - summary` header line from a tool result.
+pub(crate) fn tool_body(content: &str) -> &str {
+    if content.starts_with("[tool] ") {
+        content.split_once('\n').map(|(_, body)| body).unwrap_or("")
+    } else {
+        content
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
