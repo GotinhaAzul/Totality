@@ -337,15 +337,6 @@ pub fn build_summary_keeping(
             }
             out.push('\n');
         }
-        if !minimal && let Some(text) = shown_note {
-            out.push_str(if note.is_some() {
-                "\n## Findings note (written by the model, unverified)\n"
-            } else {
-                "\n## Findings note (written by the model before an earlier compaction, unverified)\n"
-            });
-            out.push_str(text);
-            out.push('\n');
-        }
         if !minimal && actions_kept {
             if !reads.is_empty() {
                 out.push_str(&format!("\nread (tool ranges): {}\n", reads.join(", ")));
@@ -387,7 +378,6 @@ pub fn build_summary_keeping(
         (false, false, 3, LAST_INSTRUCTION_CHARS, 300),
         (false, false, 3, 300, 160),
     ];
-    let target_chars = budget.target_chars + shown_note.map_or(0, |text| text.chars().count());
     let mut summary = String::new();
     for (actions_kept, facts_kept, list_limit, instruction_chars, earlier_chars) in fitting {
         summary = compose(
@@ -398,7 +388,7 @@ pub fn build_summary_keeping(
             earlier_chars,
             false,
         );
-        if summary.chars().count() <= target_chars {
+        if summary.chars().count() <= budget.target_chars {
             break;
         }
     }
@@ -423,6 +413,24 @@ pub fn build_summary_keeping(
     if summary.chars().count() > budget.max_chars {
         summary = one_line(&summary, budget.max_chars);
     }
+    // Fit the recorded summary first, then add the note on top only where
+    // the hard ceiling still has room. A note never displaces facts or
+    // actions; if it cannot fit whole it is left out of this summary.
+    let heading = if note.is_some() {
+        "## Findings note (written by the model, unverified)"
+    } else {
+        "## Findings note (written by the model before an earlier compaction, unverified)"
+    };
+    let included_note = shown_note.filter(|text| {
+        let block = 1 + heading.chars().count() + 1 + text.chars().count();
+        summary.chars().count() + block <= budget.max_chars
+    });
+    if let Some(text) = included_note {
+        summary.push('\n');
+        summary.push_str(heading);
+        summary.push('\n');
+        summary.push_str(text);
+    }
 
     if summary
         .lines()
@@ -441,7 +449,7 @@ pub fn build_summary_keeping(
         summary,
         tokens_before,
         sources,
-        note: shown_note.map(str::to_string),
+        note: included_note.map(str::to_string),
     }
 }
 
@@ -1194,6 +1202,70 @@ mod tests {
             "{}",
             summary.summary
         );
+    }
+
+    #[test]
+    fn a_note_uses_spare_room_and_never_displaces_recorded_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        assert!(full.contains("## Last actions"), "{full}");
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars + 20,
+            max_chars: chars + 2000,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert!(summary.summary.starts_with(&full), "{}", summary.summary);
+        assert!(summary.summary.ends_with(note), "{}", summary.summary);
+        assert_eq!(summary.note.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn a_note_is_left_out_at_the_hard_ceiling_without_losing_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Fix the parser.");
+        call(
+            &mut session,
+            "b",
+            "bash",
+            json!({"command": "cargo test"}),
+            "stdout:\ntest result: ok. 12 passed",
+            json!({}),
+        );
+        let full = build_summary_keeping(&session, None, None, 100_000, None).summary;
+        let chars = full.chars().count();
+        let limits = SummaryBudget {
+            target_chars: chars,
+            max_chars: chars + 20,
+        };
+        let note = "- parser.rs:3 parses input";
+        let summary = build_summary_keeping(&session, None, Some(note), limits, None);
+        assert!(
+            summary.summary.contains("## Last actions"),
+            "{}",
+            summary.summary
+        );
+        assert_eq!(summary.summary, full);
+        assert!(summary.summary.chars().count() <= limits.max_chars);
+        assert!(!summary.summary.contains("## Findings note"));
+        assert_eq!(summary.note, None);
     }
 
     #[test]

@@ -8810,3 +8810,39 @@ async fn no_note_is_asked_for_when_the_prompt_does_not_fit_or_the_setting_is_off
     assert!(!compactions(&harness.session).is_empty());
     assert!(harness.provider.note_requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn cancelling_during_a_findings_note_leaves_the_session_uncompacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scripts = fill_scripts(dir.path(), 24);
+    scripts.push(bare_text_script("Done."));
+    let harness = harness_config(dir.path(), scripts, note_config(false));
+    harness
+        .provider
+        .notes
+        .lock()
+        .unwrap()
+        .push_back(Script::EventsThenWait(Vec::new()));
+    let cancel = CancellationToken::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(run_turn(
+        harness.core.clone(),
+        "Explain the part files.".into(),
+        tx,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if !harness.provider.note_requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the turn should request a findings note");
+    cancel.cancel();
+    let outcome = task.await.unwrap();
+    assert_eq!(outcome.status, TurnStatus::Cancelled);
+    assert!(compactions(&harness.session).is_empty());
+}

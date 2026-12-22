@@ -349,6 +349,9 @@ impl<'a> TurnState<'a> {
             return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
         let note = self.findings_note(assembled, trigger).await;
+        if self.cancel.is_cancelled() {
+            return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
+        }
         let system_before_compaction = leading_system(assembled).to_string();
         let chars_before = conversation_chars(assembled);
         let mut result = compact_session(
