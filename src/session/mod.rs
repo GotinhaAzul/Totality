@@ -324,10 +324,6 @@ impl Session {
             .collect()
     }
 
-    pub fn latest_verify_result(&self) -> Option<&Entry> {
-        self.latest_custom_on_path("verify-result")
-    }
-
     /// Whether a `verify-result` payload is a full project verify. A targeted
     /// run checks one file or test, so it never clears the verify gate or
     /// satisfies the final todo verify requirement.
