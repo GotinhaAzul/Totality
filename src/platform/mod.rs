@@ -10,11 +10,11 @@
 //! what a command means.
 
 pub mod console;
-pub mod fs;
-pub mod process;
+pub(crate) mod fs;
+pub(crate) mod process;
 pub mod program;
-pub mod shell;
-pub mod signal;
+pub(crate) mod shell;
+pub(crate) mod signal;
 // Exposed to integration tests as well as unit tests; it contains no
 // production code paths.
 pub mod testkit;

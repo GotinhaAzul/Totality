@@ -1,10 +1,10 @@
 //! Session state: append-only JSONL tree, artifacts, export.
 
-pub mod artifact;
-pub mod entry;
+pub(crate) mod artifact;
+pub(crate) mod entry;
 pub mod rewind;
-pub mod store;
-pub mod tree;
+pub(crate) mod store;
+pub(crate) mod tree;
 pub(crate) mod verification;
 
 use std::io::BufRead as _;
@@ -358,10 +358,6 @@ impl Session {
             .into_iter()
             .filter(|e| matches!(&e.kind, EntryKind::Custom(c) if c.kind == kind))
             .collect()
-    }
-
-    pub fn latest_verify_result(&self) -> Option<&Entry> {
-        self.latest_custom_on_path("verify-result")
     }
 
     /// Whether a `verify-result` payload is a full project verify. A targeted

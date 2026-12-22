@@ -131,7 +131,6 @@ pub enum Action {
     Installed,
     Updated,
     UpToDate,
-    FrozenVerified,
 }
 
 #[derive(Debug, Clone)]
@@ -140,10 +139,7 @@ pub struct InstallReport {
     pub name: String,
     pub path: PathBuf,
     pub source: String,
-    pub source_kind: String,
-    pub requested_ref: Option<String>,
     pub resolved_commit: Option<String>,
-    pub installed_at: String,
     pub files: BTreeMap<String, String>,
     pub digest: String,
     pub trash: Option<PathBuf>,
@@ -311,10 +307,7 @@ pub fn update(
                 name: entry.name.clone(),
                 path: paths.skills_dir().join(&entry.name),
                 source: entry.source.clone(),
-                source_kind: entry.source_kind.clone(),
-                requested_ref: entry.requested_ref.clone(),
                 resolved_commit: entry.resolved_commit.clone(),
-                installed_at: entry.installed_at.clone(),
                 files: entry.files.clone(),
                 digest: entry.digest(),
                 trash: None,
@@ -946,7 +939,7 @@ fn materialize(
         },
         requested_ref: spec.requested_ref.clone(),
         resolved_commit: resolved.commit.clone(),
-        installed_at: installed_at.clone(),
+        installed_at,
         files: files.clone(),
     };
     let report = InstallReport {
@@ -954,10 +947,7 @@ fn materialize(
         name: skill.name.clone(),
         path: target,
         source: spec.original.clone(),
-        source_kind: entry.source_kind.clone(),
-        requested_ref: entry.requested_ref.clone(),
         resolved_commit: entry.resolved_commit.clone(),
-        installed_at,
         digest: entry.digest(),
         files,
         trash,

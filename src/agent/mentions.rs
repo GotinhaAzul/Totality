@@ -132,6 +132,7 @@ fn path_like(word: &str) -> bool {
 /// in total. Mentions that name nothing on disk are left alone silently:
 /// `@someone` in prose is not an error. Real files that cannot be attached
 /// (binary, outside the working directory, over budget) are reported.
+#[cfg(test)]
 pub async fn resolve(ctx: &ToolContext, text: &str, char_budget: usize) -> Resolved {
     resolve_with(ctx, text, char_budget, false).await
 }
