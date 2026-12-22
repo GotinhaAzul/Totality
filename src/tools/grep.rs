@@ -640,12 +640,18 @@ mod tests {
 
         let broad = GrepTool.call(&ctx, json!({"pattern": "needle"})).await;
         assert_eq!(broad.content, "a.txt:1:needle");
+        assert_eq!(broad.details.unwrap()["skipped"].as_u64(), Some(0));
         for named in [
             json!({"pattern": "needle", "path": "shot.PNG"}),
             json!({"pattern": "needle", "glob": "*.PNG"}),
         ] {
             let result = GrepTool.call(&ctx, named).await;
-            assert!(result.content.contains("shot.PNG"), "{}", result.content);
+            assert!(
+                result.content.contains("skipped 1 unreadable binary file"),
+                "{}",
+                result.content
+            );
+            assert_eq!(result.details.unwrap()["skipped"].as_u64(), Some(1));
         }
     }
 
