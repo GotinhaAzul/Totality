@@ -1,13 +1,13 @@
 //! Provider abstraction. One implementation: OpenAI-compatible HTTP.
 
-pub mod accum;
-pub mod engine;
-pub mod openai;
+pub(crate) mod accum;
+pub(crate) mod engine;
+pub(crate) mod openai;
 pub mod probe;
-pub mod sampler;
-pub mod sse;
+pub(crate) mod sampler;
+pub(crate) mod sse;
 pub mod structured;
-pub mod types;
+pub(crate) mod types;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::paths::Paths;
 
 use super::validate::{self, Diagnostic, Severity};
-use super::{Discovery, Skill, SkillOrigin, clipped_in_index, discover};
+use super::{Skill, SkillOrigin, clipped_in_index, discover};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -214,9 +214,4 @@ fn linted_invalid(invalid: &super::InvalidSkill) -> LintedSkill {
         origin: invalid.origin,
         diagnostics,
     }
-}
-
-/// Report used by tests and callers that only need the discovery result.
-pub fn discover_for_lint(paths: &Paths, trust: bool) -> Discovery {
-    discover(paths, trust)
 }

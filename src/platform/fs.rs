@@ -8,7 +8,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Create `path` and every missing parent, then make the final directory
 /// private (`0700` on Unix, a current-user-only DACL on Windows).
@@ -61,6 +61,7 @@ pub fn apply_private_mode(options: &mut OpenOptions) {
 }
 
 /// Open options for a new file that will hold sensitive data.
+#[cfg(not(windows))]
 pub fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -110,20 +111,14 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
 }
 
 /// A normalized spelling used for ids and containment checks: verbatim prefix
-/// removed, `/` as the separator, and case-folded on Windows.
+/// removed, `\` as the separator, and case-folded. Only Windows needs it.
+#[cfg(windows)]
 pub fn canonical_key(path: &Path) -> String {
-    #[cfg(windows)]
-    {
-        let mut text = strip_verbatim(path).to_string_lossy().replace('/', "\\");
-        while text.ends_with('\\') && text.len() > 3 {
-            text.pop();
-        }
-        text.to_lowercase()
+    let mut text = strip_verbatim(path).to_string_lossy().replace('/', "\\");
+    while text.ends_with('\\') && text.len() > 3 {
+        text.pop();
     }
-    #[cfg(not(windows))]
-    {
-        path.to_string_lossy().into_owned()
-    }
+    text.to_lowercase()
 }
 
 /// Whether `child` is `parent` or below it. Both sides are canonicalized when
@@ -230,28 +225,6 @@ pub fn home_dir() -> Option<PathBuf> {
     crate::paths::env_os("HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
-}
-
-/// Lexically normalize `.` and `..` without touching the filesystem.
-pub fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// One path component for display: native separators are shown as `/`.
-pub fn slash_path(path: &Path) -> String {
-    display_path(path).to_string_lossy().replace('\\', "/")
 }
 
 #[cfg(all(test, windows))]

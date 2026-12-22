@@ -125,19 +125,6 @@ pub(crate) fn persisted_jobs_from_branch(branch: &[&crate::session::Entry]) -> V
     jobs
 }
 
-/// Jobs a session recorded that no process in `registry` supervises and
-/// that never recorded an exit: they belonged to an earlier run of the
-/// harness, so their state is unknown. They are never rerun.
-pub fn orphaned_jobs(
-    session: &crate::session::Session,
-    registry: &BgRegistry,
-) -> Vec<PersistedJob> {
-    persisted_jobs(session)
-        .into_iter()
-        .filter(|job| job.exit.is_none() && !registry.processes.contains_key(&job.id))
-        .collect()
-}
-
 /// One `bg-exit` session entry, in the `details.session` form tools use.
 fn exit_entry(id: &str, exit_code: Option<i32>, reason: &str) -> Value {
     json!({
@@ -1089,8 +1076,6 @@ mod tests {
             let jobs = persisted_jobs(&session);
             assert_eq!(jobs.len(), 2);
             assert!(jobs[0].exit.is_some(), "bg-1 is recorded as ended");
-            let registry = ctx.services.bg.lock().unwrap();
-            assert!(orphaned_jobs(&session, &registry).is_empty());
         }
         let _ = BgTool
             .call(&ctx, json!({"action": "stop", "id": "bg-2"}))

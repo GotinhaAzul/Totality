@@ -12,7 +12,6 @@
 //! When no shell is installed, shell-backed tools return `SHELL_REQUIRED` and
 //! every other tool keeps working.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -209,11 +208,4 @@ fn where_bash() -> Option<PathBuf> {
                 .contains(r"\system32\")
                 && validate(path)
         })
-}
-
-/// The command line used in diagnostics and tests.
-pub fn display_name() -> OsString {
-    bash()
-        .map(|path| path.as_os_str().to_os_string())
-        .unwrap_or_else(|_| OsString::from("bash"))
 }

@@ -32,6 +32,7 @@ use crate::config::SandboxMode;
 
 /// Landlock ABI that can deny TCP network access. Older ABIs cannot close the
 /// network, so the fallback refuses to run rather than leave it open.
+#[cfg(target_os = "linux")]
 const MIN_LANDLOCK_ABI: i32 = 4;
 
 /// Fixed descriptor bwrap reads the seccomp program from. `dup2` in the child
@@ -288,24 +289,6 @@ impl Sandbox {
     }
 }
 
-/// Report which backend `mode` would use without constructing a sandbox.
-///
-/// With `Off` the answer is informational (what `--sandbox` would pick) and
-/// only fails when neither backend is installed.
-pub fn detect(mode: SandboxMode, workspace: &Path) -> Result<SandboxBackend, String> {
-    if mode == SandboxMode::Off {
-        if bwrap_path().is_some() {
-            return Ok(SandboxBackend::Bubblewrap);
-        }
-        if landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) {
-            return Ok(SandboxBackend::Landlock);
-        }
-        return Err(no_backend_error());
-    }
-    let _ = resolve_workspace(mode, workspace)?;
-    detect_backend().map(|(backend, _)| backend)
-}
-
 fn no_backend_error() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -381,11 +364,6 @@ fn bwrap_path() -> Option<PathBuf> {
     std::env::split_paths(&search)
         .map(|dir| dir.join(&name))
         .find(|candidate| is_executable(candidate))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn bwrap_path() -> Option<PathBuf> {
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -467,11 +445,6 @@ fn landlock_abi() -> Option<i32> {
         )
     };
     (version >= 1).then_some(version as i32)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn landlock_abi() -> Option<i32> {
-    None
 }
 
 #[cfg(target_os = "linux")]

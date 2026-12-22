@@ -1,17 +1,17 @@
 //! TUI application.
 
-pub mod art;
-pub mod complete;
-pub mod decision;
-pub mod highlight;
-pub mod input;
-pub mod markdown;
+pub(crate) mod art;
+pub(crate) mod complete;
+pub(crate) mod decision;
+pub(crate) mod highlight;
+pub(crate) mod input;
+pub(crate) mod markdown;
 pub mod render;
-pub mod settings_view;
-pub mod theme;
+pub(crate) mod settings_view;
+pub(crate) mod theme;
 pub mod tree;
-pub mod tui;
-pub mod widgets;
+pub(crate) mod tui;
+pub(crate) mod widgets;
 
 use anyhow::Result;
 

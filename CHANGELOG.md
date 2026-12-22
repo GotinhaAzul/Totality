@@ -9,6 +9,11 @@ release may change defaults when the change is called out below.
 
 ### Changed
 
+- Library modules that nothing outside the crate used are now private, so the
+  compiler reports dead code in them. Embedders can still reach the types
+  re-exported from the crate root.
+- `tot doctor` no longer writes `doctor-cache.json`, which nothing read. An
+  existing file in the data directory can be deleted.
 - The native Tern interface is drawn with Tern's own chat, Markdown, step,
   list and diff views: messages and Markdown replies, a step card per tool
   call with live timer and streamed output, a native permission list whose

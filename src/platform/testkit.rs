@@ -84,23 +84,6 @@ pub fn dir_link_or_skip(target: &Path, link: &Path) -> bool {
     }
 }
 
-/// Run a bash script and return trimmed stdout. Panics with the stderr when
-/// the shell is missing or the script fails.
-pub fn run_shell(script: &str) -> String {
-    let output = Command::new(crate::platform::shell::bash().expect("bash is available"))
-        .arg("-c")
-        .arg(script)
-        .output()
-        .expect("spawn bash");
-    assert!(
-        output.status.success(),
-        "bash failed: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 /// Create a symlink, or return false and let the caller skip when the host
 /// refuses (Windows without Developer Mode).
 pub fn symlink_or_skip(target: &Path, link: &Path) -> bool {

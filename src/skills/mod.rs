@@ -5,12 +5,12 @@
 //! keeps only name and description in memory; the body loads on activation and
 //! a reference only when the model names it.
 
-pub mod eval;
-pub mod frontmatter;
-pub mod lint;
-pub mod manager;
-pub mod scripts;
-pub mod validate;
+pub(crate) mod eval;
+pub(crate) mod frontmatter;
+pub(crate) mod lint;
+pub(crate) mod manager;
+pub(crate) mod scripts;
+pub(crate) mod validate;
 
 pub use scripts::{BundledScript, approval_required, bundled_script_in_command};
 
