@@ -385,7 +385,7 @@ impl super::turn::TurnState<'_> {
             assistant.usage.as_ref(),
             prefix,
             self.compacted_since_model_call
-                .then_some("system block rewritten"),
+                .then_some("conversation compacted"),
         ) {
             let message = format!(
                 "prompt cache hit {}% on two consecutive requests; likely invalidator: {}. Keep one session on one server slot and avoid changing the profile or tool list mid-session.",

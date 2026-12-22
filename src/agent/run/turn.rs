@@ -37,6 +37,11 @@ pub(super) enum CompactionTrigger {
     Resume(&'static str),
 }
 
+/// Characters in the request's messages, without the fixed tool schemas.
+fn conversation_chars(assembled: &context::AssembledContext) -> usize {
+    assembled.messages.iter().map(ChatMessage::char_len).sum()
+}
+
 /// A snapshot of the corrections waiting at the tool boundary. Only pop
 /// after the user entry commits. On any early exit (including a dropped
 /// future), put the uncommitted suffix ahead of messages queued meanwhile.
@@ -340,6 +345,7 @@ impl<'a> TurnState<'a> {
             return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
         }
         let system_before_compaction = leading_system(assembled).to_string();
+        let chars_before = conversation_chars(assembled);
         let mut result = compact_session(
             &self.core.session,
             findings,
@@ -401,24 +407,22 @@ impl<'a> TurnState<'a> {
         match result {
             Ok(compacted) => {
                 self.compacted_since_model_call = true;
-                let system_after_compaction = leading_system(assembled);
+                // The summary opens the conversation, so the system block is
+                // the reusable part and every later message is evaluated anew.
                 let reuse = context::common_prefix_chars(
                     &system_before_compaction,
-                    system_after_compaction,
+                    leading_system(assembled),
                 );
-                let reprefill = system_after_compaction
-                    .chars()
-                    .count()
-                    .saturating_sub(reuse);
+                let chars_after = conversation_chars(assembled);
                 append_custom(
                     &self.core.session,
                     "cache-boundary",
                     json!({
                         "reason": reason,
                         "reuse_prefix_chars": reuse,
-                        "reprefill_chars": reprefill,
-                        "chars_before": system_before_compaction.chars().count(),
-                        "chars_after": system_after_compaction.chars().count(),
+                        "reprefill_chars": chars_after.saturating_sub(reuse),
+                        "chars_before": chars_before,
+                        "chars_after": chars_after,
                     }),
                 );
                 let _ = self.tx.send(AgentEvent::Compacted {
