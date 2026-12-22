@@ -178,7 +178,7 @@ pub fn build_summary_keeping(
     // action receipts point to it. Never carry these values to the next
     // assembly: edits between turns must still invalidate the source.
     let mut digests = SummaryDigests::default();
-    let (reads, read_sources) = recent_reads(session, summarized_task, &mut digests);
+    let (reads, failed_reads, read_sources) = recent_reads(session, summarized_task, &mut digests);
     let observation = summarized_task
         .iter()
         .rev()
@@ -322,6 +322,9 @@ pub fn build_summary_keeping(
         if !minimal && actions_kept {
             if !reads.is_empty() {
                 out.push_str(&format!("\nread (tool ranges): {}\n", reads.join(", ")));
+            }
+            if !failed_reads.is_empty() {
+                out.push_str(&format!("\nread (failed): {}\n", failed_reads.join(", ")));
             }
             if let Some(observation) = &observation {
                 out.push_str(&format!(
@@ -603,9 +606,10 @@ fn recent_reads(
     session: &Session,
     entries: &[&Entry],
     digests: &mut SummaryDigests,
-) -> (Vec<String>, Vec<CompactionSource>) {
+) -> (Vec<String>, Vec<String>, Vec<CompactionSource>) {
     // Most recently read file first.
     let mut files: Vec<(&str, Vec<(u64, u64)>)> = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
     let mut sources = Vec::new();
     let cwd = session.header().map(|h| std::path::PathBuf::from(&h.cwd));
     for entry in entries.iter().rev() {
@@ -627,6 +631,11 @@ fn recent_reads(
                 })
         {
             continue;
+        }
+        for path in read_failures(result) {
+            if failed.len() < READ_FILES && !failed.contains(&path) {
+                failed.push(path);
+            }
         }
         for (path, start, end) in shown {
             if let Some((_, ranges)) = files.iter_mut().find(|(known, _)| *known == path) {
@@ -661,7 +670,24 @@ fn recent_reads(
         .into_iter()
         .map(|(path, ranges)| format!("{}:{}", one_line(path, 160), joined_ranges(ranges)))
         .collect();
-    (reads, sources)
+    let failed = failed.into_iter().map(|path| one_line(path, 160)).collect();
+    (reads, failed, sources)
+}
+
+/// Paths in a mixed read batch that failed and have no range in the summary.
+fn read_failures(result: &ToolResultData) -> Vec<&str> {
+    let Some(details) = result.details.as_ref().filter(|_| !result.is_error) else {
+        return Vec::new();
+    };
+    details
+        .get("files")
+        .and_then(|files| files.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(details))
+        .iter()
+        .filter(|file| file.get("error").is_some())
+        .filter_map(|file| file["path"].as_str())
+        .collect()
 }
 
 /// The `(path, start, end)` line ranges a successful `read` put in context.
@@ -1124,6 +1150,30 @@ mod tests {
             "{}",
             summary.summary
         );
+    }
+
+    #[test]
+    fn a_partially_failed_read_batch_keeps_its_failure_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session(dir.path());
+        user(&mut session, "Audit both files.");
+        call(
+            &mut session,
+            "batch",
+            "read",
+            json!({"paths": ["good.rs", "missing.rs"]}),
+            "== good.rs (lines 1-4 of 4) ==\n1  fn main() {}",
+            json!({"files": [
+                {"path": "good.rs", "start": 1, "end": 4},
+                {"path": "missing.rs", "error": "cannot read missing.rs: No such file"}
+            ]}),
+        );
+        let summary = build_summary(&session, None, 4000).summary;
+        assert!(
+            summary.contains("read (tool ranges): good.rs:1-4"),
+            "{summary}"
+        );
+        assert!(summary.contains("read (failed): missing.rs"), "{summary}");
     }
 
     #[test]
