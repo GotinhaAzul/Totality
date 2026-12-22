@@ -130,7 +130,30 @@ pub struct Session {
     pub(crate) fail_write: Option<fn(&EntryKind) -> bool>,
 }
 
+/// Custom entries written while a runtime starts, before any user action.
+const STARTUP_ENTRIES: &[&str] = &[
+    "context-window",
+    "permission-mode",
+    "permissions",
+    "profile-change",
+    "redaction",
+    "sandbox",
+    "tool-probe",
+    "tool-schemas",
+];
+
 impl Session {
+    /// Whether nothing happened since the session opened: it holds only its
+    /// header and what startup records about the run. Any other entry, an
+    /// unknown kind included, counts as use.
+    pub fn is_untouched(&self) -> bool {
+        self.tree.entries().iter().all(|entry| match &entry.kind {
+            EntryKind::Session(_) => true,
+            EntryKind::Custom(data) => STARTUP_ENTRIES.contains(&data.kind.as_str()),
+            _ => false,
+        })
+    }
+
     /// Create a new session. With `no_session` nothing is written to disk and
     /// artifacts stay in memory.
     pub fn create(paths: &Paths, header: SessionData, no_session: bool) -> Result<Self> {

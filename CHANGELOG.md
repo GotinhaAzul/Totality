@@ -7,6 +7,11 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `/new` in a session nobody has used yet no longer leaves an extra empty
+  session file behind.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added
