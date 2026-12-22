@@ -13,6 +13,10 @@ release may change defaults when the change is called out below.
   what it worked out survives next to the recorded facts. A note that loops,
   fails, or carries an instruction pattern is dropped. Turn it off with
   `[budgets] compaction_notes = false`.
+- The usage instructions an MCP server sends when it connects now reach the
+  model, marked as untrusted, capped, and only while the server's tools are
+  active. Text that matches an injection pattern is left out with a warning.
+  Set `instructions = false` in `[mcp.<name>]` to turn this off.
 
 ### Changed
 
@@ -32,15 +36,9 @@ release may change defaults when the change is called out below.
 
 - Narrow Tern panes on HiDPI displays now get the compact composer; the
   pane's cell size is reported in device pixels.
-
-### Fixed
-
 - `tot --print` and `tot workflow run` now print startup warnings to stderr,
   such as an MCP server that failed to start or a prompt too large for the
   context window. Only the TUI showed them before.
-
-### Fixed
-
 - `/new` in a session nobody has used yet no longer leaves an extra empty
   session file behind.
 

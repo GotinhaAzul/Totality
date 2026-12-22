@@ -55,6 +55,7 @@ Authorization = "Bearer ${DOCS_MCP_TOKEN}"
 | `profiles` | unset | Unset attaches the server to every profile. A list attaches it only to those profiles. `[]` attaches it only where a profile names it (see below). |
 | `tools` | `[]` | Allowlist of remote tool names. Empty exposes all of them. |
 | `exclude_tools` | `[]` | Remote tool names to hide. |
+| `instructions` | `true` | `false` keeps the server's own usage instructions out of the prompt. |
 | `startup_timeout_secs` | `30` | Deadline for the handshake and `tools/list`. |
 | `timeout_secs` | `120` | Deadline for one tool call. |
 
@@ -90,6 +91,19 @@ session warning. The harness still starts.
 Every tool schema costs prompt tokens on every turn. With small context windows,
 use `tools`, `exclude_tools`, or `profiles` to keep the surface small. The
 static-prompt warning at startup shows what the profile costs.
+
+## Server instructions
+
+A server can send `instructions` when it connects: notes on which tool to call
+first, argument formats, or limits. When at least one of its tools is active,
+the text goes into the system prompt in a block marked as untrusted data, up to
+1,500 characters per server and 4,000 in total. It is read once when the
+profile loads, so a reconnect does not change the prompt.
+
+Text that matches an injection pattern ("ignore previous instructions", hidden
+characters, and so on) is left out completely, with a warning at startup; the
+server's tools still work. Set `instructions = false` to leave the text out
+yourself, for example to save prompt tokens in a small context window.
 
 ## Inspect and test
 
@@ -154,8 +168,8 @@ external tool manifest:
   shell script needs Git for Windows bash on `PATH`.
 - Project-declared servers load only with `--trust`, because starting one runs
   a command from the repository.
-- Tool descriptions and results come from the server and are untrusted model
-  input. A malicious or compromised server can try prompt injection.
+- Tool descriptions, instructions, and results come from the server and are
+  untrusted model input. A malicious or compromised server can try prompt injection.
 - During an engagement, each MCP call appends an evidence entry recorded as
   `mcp <server>/<tool> <arguments>`. MCP calls are not scope-gated: the harness
   cannot see what a remote tool will touch.

@@ -1305,6 +1305,8 @@ pub struct McpServerConfig {
     pub tools: Vec<String>,
     /// Remote tool names to hide.
     pub exclude_tools: Vec<String>,
+    /// `false` keeps the server's own usage instructions out of the prompt.
+    pub instructions: bool,
     /// Handshake and tool-listing deadline.
     pub startup_timeout_secs: u64,
     /// Deadline for one `tools/call`.
@@ -1324,6 +1326,7 @@ impl Default for McpServerConfig {
             profiles: None,
             tools: Vec::new(),
             exclude_tools: Vec::new(),
+            instructions: true,
             startup_timeout_secs: 30,
             timeout_secs: 120,
         }
