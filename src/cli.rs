@@ -837,6 +837,20 @@ fn clean_artifacts(config: &Config, paths: &Paths, runtime: &crate::app::Runtime
     }
 }
 
+/// Problems found while the session was assembled: a server that did not
+/// start, a prompt too large for the window, a tool the profile names but
+/// lacks. The TUI shows them in the transcript; without one they go to stderr,
+/// so `--json` stdout stays parseable.
+fn print_startup_warnings(runtime: &crate::app::Runtime) {
+    let warnings = match runtime.core.session.lock() {
+        Ok(session) => session.warnings.clone(),
+        Err(poison) => poison.into_inner().warnings.clone(),
+    };
+    for warning in warnings {
+        eprintln!("[notice] {warning}");
+    }
+}
+
 /// Detected steps: say which, and how to keep or turn them off. Headless
 /// says it every run; the TUI once per project.
 fn notice_verify_steps(cli: &Cli, config: &Config, paths: &Paths, runtime: &crate::app::Runtime) {
@@ -2146,6 +2160,7 @@ async fn run_workflow_command(
                     "no model is selected. Start the inference server and pass --model (or set TOT_MODEL), or run `/login` in the TUI."
                 );
             }
+            print_startup_warnings(&runtime);
             let (session_id, session_file) = match runtime.core.session.lock() {
                 Ok(session) => (Some(session.id.clone()), session.path.clone()),
                 Err(poison) => {
@@ -2302,6 +2317,7 @@ fn run_rewind(paths: &Paths, spec: &str, force: bool) -> Result<i32> {
 }
 
 async fn run_headless(runtime: crate::app::Runtime, prompt: String, json: bool) -> Result<i32> {
+    print_startup_warnings(&runtime);
     let cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let core = runtime.core.clone();
