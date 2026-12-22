@@ -23,7 +23,8 @@ import time
 ST = b"\x1b\\"
 APC = b"\x1b_tsp;"
 SF = "totality"
-KINDS = ["col", "row", "card", "text", "button", "editor", "tool", "spinner"]
+KINDS = ["col", "row", "card", "text", "button", "editor", "tool", "spinner", "message", "md", "avatar",
+         "section", "list", "item", "suggestions", "shimmer", "elapsed", "icon", "diff", "code", "rule"]
 
 
 def msg(verb, data):
@@ -54,7 +55,23 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.reply({}, status=404)
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         msgs = body["messages"]
-        if msgs[-1]["role"] == "tool":
+        last = str(msgs[-1].get("content", "")).lower()
+        if msgs[-1]["role"] == "user" and "explain" in last:
+            # A read-only Markdown answer for native captures: no tool call.
+            text = ("The workspace is a **tiny fixture**. It holds:\n\n"
+                    "- `fixture-one.txt` once a write is approved\n"
+                    "- nothing else, so every change is easy to review\n\n"
+                    "```sh\nls -la\n```\n\n"
+                    "> Approvals stay in the dock until you answer them.")
+            deltas = [{"content": text[i:i + 40]} for i in range(0, len(text), 40)]
+            finish = "stop"
+        elif msgs[-1]["role"] == "user" and "check" in last:
+            # A slow, harmless command so a capture shows live work.
+            cmd = "for step in lint build test; do echo \"$step: ok\"; sleep 1; done"
+            fn = {"name": "bash", "arguments": json.dumps({"command": cmd})}
+            deltas = [{"content": "Running the checks."}, {"tool_calls": [{"index": 0, "id": "c-checks", "type": "function", "function": fn}]}]
+            finish = "tool_calls"
+        elif msgs[-1]["role"] == "tool":
             deltas = [{"content": "Tool decision received. "}, {"content": "The turn is complete."}]
             finish = "stop"
         else:
@@ -257,7 +274,8 @@ def main():
                         assert any("The turn is complete" in str(props.get("text", "")) for _, props in p.nodes.values())
                         p.ev({"ev":"action","id":"history","act":"history"})
                         p.wait(lambda: "picker" in p.nodes,"native prompt history")
-                        key = next(key for key in p.kids["picker"] if p.nodes[key][1].get("text") == "Prepare second file")
+                        rows = p.kids.get("picker.rows", p.kids["picker"])
+                        key = next(key for key in rows if "Prepare second file" in (p.nodes[key][1].get("text"), p.nodes[key][1].get("label")))
                         p.ev({"ev":"action", "id":key, "act":"choose"})
                         p.wait(lambda: "editor" in p.nodes and p.nodes["editor"][1]["text"] == "Prepare second file", "history restores an editable draft")
                         assert "working" not in p.nodes

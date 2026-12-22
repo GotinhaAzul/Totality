@@ -362,7 +362,7 @@ impl super::turn::TurnState<'_> {
                 "limit": signal.limit,
             }),
         );
-        if self.queue_work_recovery("the provider truncated the prompt") {
+        if self.queue_work_recovery(super::turn::TRUNCATED_CAUSE) {
             return Step::Restart;
         }
         append_error(&core.session, "context_truncated", &message, false);
@@ -385,7 +385,7 @@ impl super::turn::TurnState<'_> {
             assistant.usage.as_ref(),
             prefix,
             self.compacted_since_model_call
-                .then_some("system block rewritten"),
+                .then_some("conversation compacted"),
         ) {
             let message = format!(
                 "prompt cache hit {}% on two consecutive requests; likely invalidator: {}. Keep one session on one server slot and avoid changing the profile or tool list mid-session.",

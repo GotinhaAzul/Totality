@@ -7,9 +7,7 @@ use crate::session::CustomData;
 use crate::tools::{ToolResult, display_path};
 
 use super::batch::{Batch, BufferedCall};
-use super::support::{
-    append_tool_result, arguments_raw, inside_workspace, preview_block, tool_body,
-};
+use super::support::{append_tool_result, arguments_raw, inside_workspace, preview_block};
 use super::{AgentEvent, hook_env};
 use crate::agent::limits::{FileChange, ProgressEvent, ToolOutcome, tool_family};
 
@@ -427,7 +425,7 @@ impl Batch<'_> {
             name: call.call.name.clone(),
             is_error: tool_result.is_error,
             duration_ms: call.started.elapsed().as_millis() as u64,
-            preview: preview_block(tool_body(&tool_result.content)),
+            preview: preview_block(crate::text::tool_body(&tool_result.content)),
             artifact: capped.artifact,
         });
         Ok(())

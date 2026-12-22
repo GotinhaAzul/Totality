@@ -281,6 +281,10 @@ impl Transcript {
         self.mark_dirty();
     }
 
+    pub fn shows_reasoning(&self) -> bool {
+        self.show_reasoning
+    }
+
     pub fn set_show_reasoning(&mut self, show: bool) {
         if self.show_reasoning != show {
             self.show_reasoning = show;
@@ -1002,7 +1006,7 @@ pub fn blocks_from_session_after(session: &Session, floor_seq: u64) -> Vec<Block
                             ToolStatus::Ok
                         },
                         duration_ms: None,
-                        preview: preview_text(strip_tool_header(&data.content), 2000, 40),
+                        preview: preview_text(crate::text::tool_body(&data.content), 2000, 40),
                         artifact: data.artifact.clone(),
                     },
                     ts: None,
@@ -1147,14 +1151,6 @@ fn summarize_arguments(value: &serde_json::Value) -> String {
         _ => String::new(),
     };
     one_line(&format!("{primary}{range}"), 90)
-}
-
-fn strip_tool_header(content: &str) -> &str {
-    if content.starts_with("[tool] ") {
-        content.split_once('\n').map(|(_, body)| body).unwrap_or("")
-    } else {
-        content
-    }
 }
 
 fn preview_text(text: &str, max_chars: usize, max_lines: usize) -> String {
@@ -1769,7 +1765,7 @@ fn quiet_when_collapsed(name: &str) -> bool {
     matches!(name, "read" | "recall" | "skill" | "todo")
 }
 
-fn looks_like_diff(preview: &str) -> bool {
+pub(crate) fn looks_like_diff(preview: &str) -> bool {
     let multi = preview.lines().nth(1).is_some();
     preview.lines().take(6).any(|line| {
         line.starts_with("@@")

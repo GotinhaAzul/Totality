@@ -1204,6 +1204,9 @@ impl HookOnError {
 pub struct BudgetConfig {
     /// Compact and resume after a model cut-off or a detected loop.
     pub keep_work_going: bool,
+    /// Ask the model for a short findings note before an automatic
+    /// compaction.
+    pub compaction_notes: bool,
     /// Tool-call checkpoint interval. A checkpoint renews when the run made
     /// progress since the last one (a file change, a passing verify, or a
     /// new result).
@@ -1232,6 +1235,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             keep_work_going: false,
+            compaction_notes: true,
             max_tool_calls: 120,
             max_model_calls: 40,
             max_wall_minutes: 30,
@@ -1301,6 +1305,8 @@ pub struct McpServerConfig {
     pub tools: Vec<String>,
     /// Remote tool names to hide.
     pub exclude_tools: Vec<String>,
+    /// `false` keeps the server's own usage instructions out of the prompt.
+    pub instructions: bool,
     /// Handshake and tool-listing deadline.
     pub startup_timeout_secs: u64,
     /// Deadline for one `tools/call`.
@@ -1320,6 +1326,7 @@ impl Default for McpServerConfig {
             profiles: None,
             tools: Vec::new(),
             exclude_tools: Vec::new(),
+            instructions: true,
             startup_timeout_secs: 30,
             timeout_secs: 120,
         }

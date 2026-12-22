@@ -136,7 +136,7 @@ fixed before the turn can end. See [bonk](docs/bonk.md).
 the hunks. Accept, reject, or edit each one; only what you accept is written.
 
 **Sessions are a tree.** Fork, rewind files and conversation to any earlier
-turn, resume tomorrow. Compaction is deterministic and the request prefix stays
+turn, resume tomorrow. Compaction is built from recorded facts and the request prefix stays
 cache-stable, so local engines keep their prompt cache.
 
 **Built for local models.** Probes the engine for its real context window and

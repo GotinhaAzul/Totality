@@ -11,6 +11,7 @@ pub(super) struct Caps {
     pub kinds: HashSet<String>,
     pub features: HashSet<String>,
     pub cols: u16,
+    pub cell_width: f64,
     pub reduce: bool,
     pub limit: usize,
     pub credits: u64,
@@ -27,6 +28,13 @@ fn reduce_motion(host: bool) -> bool {
     host || std::env::var_os("TOTALITY_REDUCED_MOTION").is_some_and(|value| value == "1")
 }
 impl Caps {
+    pub fn compact(&self) -> bool {
+        f64::from(self.cols) * self.cell_width <= 600.0
+    }
+    pub fn layout_mark(&self) -> &'static str {
+        if self.compact() { "compact" } else { "regular" }
+    }
+
     fn from(v: &Value) -> Option<Self> {
         if v["r"] != "hello" || v["v"] != 1 || v["term"] != "tern" {
             return None;
@@ -35,6 +43,7 @@ impl Caps {
             kinds: strings(&v["kinds"]),
             features: strings(&v["features"]),
             cols: v["cols"].as_u64().unwrap_or(80).clamp(20, 240) as u16,
+            cell_width: v["cell"]["w"].as_f64().unwrap_or(8.0).clamp(1.0, 64.0),
             reduce: reduce_motion(v["reduceMotion"].as_bool().unwrap_or(false)),
             limit: v["apc"].as_u64().unwrap_or(65536).min(65536) as usize,
             credits: v["credits"].as_u64().unwrap_or(2).min(8),
@@ -50,6 +59,9 @@ impl Caps {
     pub fn update(&mut self, e: &Value) {
         match e["ev"].as_str() {
             Some("resize") => {
+                if let Some(px) = e["cell"]["w"].as_f64() {
+                    self.cell_width = px.clamp(1.0, 64.0);
+                }
                 if let Some(n) = e["cols"].as_u64() {
                     self.cols = n.clamp(20, 240) as u16
                 }
@@ -281,8 +293,50 @@ fn children(v: &Value) -> &[Value] {
 fn id(v: &Value) -> &str {
     v["id"].as_str().expect("static UI node id")
 }
+fn update_props(i: &str, o: &Value, n: &Value, ops: &mut Vec<Value>) {
+    if o["p"] != n["p"] {
+        let mut p = n["p"].as_object().cloned().unwrap_or_default();
+        let oldp = o["p"].as_object();
+        p.retain(|k, v| oldp.and_then(|m| m.get(k)) != Some(v));
+        for k in oldp.into_iter().flatten().map(|(k, _)| k) {
+            if n["p"].get(k).is_none() {
+                p.insert(k.clone(), Value::Null);
+            }
+        }
+        if let Some(s) = p.get("text").and_then(Value::as_str)
+            && let Some(prev) = o["p"]["text"].as_str()
+            && let Some(rest) = s.strip_prefix(prev)
+            && !rest.is_empty()
+            && n["k"] == "text"
+        {
+            ops.push(json!(["text", i, "append", rest]));
+            p.remove("text");
+        }
+        if !p.is_empty() {
+            ops.push(json!(["set", i, p]));
+        }
+    }
+}
+// Typing and streaming normally preserve every sibling ID and kind. Walk
+// that common path in O(n): no order vectors, hash tables or move searches.
 fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
     use std::collections::HashMap;
+    if old.len() == new.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(o, n)| id(o) == id(n) && o["k"] == n["k"])
+    {
+        for (o, n) in old.iter().zip(new) {
+            if o == n {
+                continue;
+            }
+            let i = id(n);
+            update_props(i, o, n, ops);
+            reconcile(i, children(o), children(n), ops);
+        }
+        return;
+    }
     let old_map: HashMap<_, _> = old.iter().map(|v| (id(v), v)).collect();
     let new_map: HashMap<_, _> = new.iter().map(|v| (id(v), v)).collect();
     for o in old {
@@ -299,28 +353,7 @@ fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
     for n in new.iter().rev() {
         let i = id(n);
         if let Some(o) = old_map.get(i).filter(|v| v["k"] == n["k"]) {
-            if o["p"] != n["p"] {
-                let mut p = n["p"].as_object().cloned().unwrap_or_default();
-                let oldp = o["p"].as_object();
-                p.retain(|k, v| oldp.and_then(|m| m.get(k)) != Some(v));
-                for k in oldp.into_iter().flatten().map(|(k, _)| k) {
-                    if n["p"].get(k).is_none() {
-                        p.insert(k.clone(), Value::Null);
-                    }
-                }
-                if let Some(s) = p.get("text").and_then(Value::as_str)
-                    && let Some(prev) = o["p"]["text"].as_str()
-                    && let Some(rest) = s.strip_prefix(prev)
-                    && !rest.is_empty()
-                    && n["k"] == "text"
-                {
-                    ops.push(json!(["text", i, "append", rest]));
-                    p.remove("text");
-                }
-                if !p.is_empty() {
-                    ops.push(json!(["set", i, p]));
-                }
-            }
+            update_props(i, o, n, ops);
             let at = order.iter().position(|k| *k == i).unwrap();
             if order.get(at + 1).copied() != next {
                 ops.push(json!(["move", i, parent, next]));
@@ -339,5 +372,35 @@ fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
             order.insert(at, i);
         }
         next = Some(i);
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+
+    fn tree(body: &str) -> Value {
+        json!({"id":"main","k":"col","p":{},"c":[
+            {"id":"log","k":"text","p":{"text":"Totality"}},
+            {"id":"reply","k":"col","p":{"chatPart":"reply"},"c":[
+                {"id":"body","k":"text","p":{"text":body}}
+            ]}
+        ]})
+    }
+    #[test]
+    fn stable_transcript_stream_appends_only_the_new_suffix() {
+        let a = tree("one");
+        let b = tree("one two");
+        let mut ops = vec![];
+        reconcile(SF, &[a], std::slice::from_ref(&b), &mut ops);
+        assert_eq!(ops, vec![json!(["text", "body", "append", " two"])]);
+        ops.clear();
+        reconcile(
+            SF,
+            std::slice::from_ref(&b),
+            std::slice::from_ref(&b),
+            &mut ops,
+        );
+        assert!(ops.is_empty());
     }
 }

@@ -19,6 +19,24 @@ const MAX_MATCHES: usize = 200;
 const MAX_CONTEXT: usize = 5;
 const MAX_LINE_CHARS: usize = 400;
 
+/// Formats that never hold searchable text. A directory search passes over
+/// them without reading the file or reporting it: a repository with
+/// screenshots would otherwise pay for the same list on every search.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "tif", "tiff", "mp3", "mp4", "m4a",
+    "mov", "mkv", "webm", "avi", "wav", "ogg", "flac", "woff", "woff2", "ttf", "otf", "eot",
+];
+
+fn is_media(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            MEDIA_EXTENSIONS
+                .iter()
+                .any(|media| extension.eq_ignore_ascii_case(media))
+        })
+}
+
 pub struct GrepTool;
 
 impl GrepTool {}
@@ -228,6 +246,9 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     if !matcher.is_match(rel_root) && !matcher.is_match(rel_cwd) {
                         continue;
                     }
+                } else if is_media(path) {
+                    // Named by path or glob, a media file is still reported.
+                    continue;
                 }
                 let label = rel_display(&ctx.cwd, path);
                 let outcome = scan_file(
@@ -608,6 +629,30 @@ mod tests {
             result.content
         );
         assert!(result.content.contains("blob.bin"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn media_files_are_reported_only_when_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.PNG"), [0x89u8, b'P', 0, 0]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        let ctx = test_context(dir.path());
+
+        let broad = GrepTool.call(&ctx, json!({"pattern": "needle"})).await;
+        assert_eq!(broad.content, "a.txt:1:needle");
+        assert_eq!(broad.details.unwrap()["skipped"].as_u64(), Some(0));
+        for named in [
+            json!({"pattern": "needle", "path": "shot.PNG"}),
+            json!({"pattern": "needle", "glob": "*.PNG"}),
+        ] {
+            let result = GrepTool.call(&ctx, named).await;
+            assert!(
+                result.content.contains("skipped 1 unreadable binary file"),
+                "{}",
+                result.content
+            );
+            assert_eq!(result.details.unwrap()["skipped"].as_u64(), Some(1));
+        }
     }
 
     #[tokio::test]
