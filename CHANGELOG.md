@@ -46,6 +46,9 @@ release may change defaults when the change is called out below.
   context window. Only the TUI showed them before.
 - `/new` in a session nobody has used yet no longer leaves an extra empty
   session file behind.
+- `verify` finds Python tests in `tests/` or `test/` when the project has no
+  manifest. Pointing it at a source file without tests now runs the project's
+  tests instead of reporting that none ran.
 
 ## [0.6.5] - 2026-12-20
 

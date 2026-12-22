@@ -12,7 +12,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, ChildStdout};
 
 use crate::text::clip;
-use crate::tools::project::{Runner, detect_runner, is_executable, python_program};
+use crate::tools::project::{
+    Runner, detect_runner, is_executable, is_python_test_file, python_program, unittest_start_dir,
+};
 use crate::tools::{ToolContext, ToolResult, display_path};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -63,8 +65,21 @@ async fn run_inner(
         .clamp(1, MAX_TIMEOUT_SECS);
 
     let runner = detect_runner(&ctx.cwd, path.as_deref())?;
-    let invocation = build_invocation(&ctx.cwd, runner, path.as_deref(), test);
-    let output = run_invocation(&invocation, &ctx.cwd, Duration::from_secs(seconds)).await?;
+    let mut invocation = build_invocation(&ctx.cwd, runner, path.as_deref(), test);
+    let limit = Duration::from_secs(seconds);
+    let mut output = run_invocation(&invocation, &ctx.cwd, limit).await?;
+    // A model often names the source file it edited, which holds no tests. Run
+    // the project's tests then, rather than report that none ran.
+    let mut without_tests = None;
+    if let Some(file) = &path
+        && file.is_file()
+        && !is_python_test_file(file)
+        && no_python_tests(runner, &output)
+    {
+        without_tests = Some(display_path(&ctx.cwd, file));
+        invocation = build_invocation(&ctx.cwd, runner, None, test);
+        output = run_invocation(&invocation, &ctx.cwd, limit).await?;
+    }
     if output.timed_out {
         return Err(ToolResult::err(
             "TEST_TIMEOUT",
@@ -91,6 +106,11 @@ async fn run_inner(
         }
     };
     let mut content = format!("{summary}\nrerun: {}", invocation.display);
+    if let Some(file) = without_tests {
+        content.push_str(&format!(
+            "\nnote: {file} has no matching tests; ran the project's tests instead"
+        ));
+    }
     if !body.is_empty() {
         content.push_str("\n\n");
         content.push_str(&body);
@@ -105,6 +125,17 @@ async fn run_inner(
         "passed": count_matches(&cleaned, r"(\d+)\s+passed"),
         "failed": count_matches(&cleaned, r"(\d+)\s+failed"),
     })))
+}
+
+/// Whether a Python runner finished without finding a test. Pytest exits 5, or
+/// 4 when the file has no test of the requested name; unittest exited 0 before
+/// Python 3.12.
+fn no_python_tests(runner: Runner, output: &RunOutput) -> bool {
+    match runner {
+        Runner::Pytest => matches!(output.status, Some(4 | 5)),
+        Runner::Unittest => output.text.contains("Ran 0 tests"),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +244,11 @@ fn build_invocation(
         Runner::Unittest => {
             let mut builder = Builder::new(python_program());
             builder.arg("-m").arg("unittest");
+            if path.is_none()
+                && let Some(dir) = unittest_start_dir(cwd)
+            {
+                builder.arg("discover").arg("-s").arg(dir);
+            }
             if let Some(test) = test {
                 builder.arg("-k").arg(test);
             }

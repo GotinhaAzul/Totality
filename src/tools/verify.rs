@@ -780,6 +780,44 @@ mod tests {
         assert!(entry.get("tree").is_none(), "{entry}");
     }
 
+    /// The model names the file it edited, in a project with only `tests/`.
+    #[tokio::test]
+    async fn a_targeted_source_file_runs_the_project_tests() {
+        if !python_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tests")).unwrap();
+        let ctx = crate::tools::write::test_context(dir.path());
+        std::fs::write(
+            dir.path().join("tests/test_mod.py"),
+            "import unittest\nimport mod\n\nclass T(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(mod.VALUE, 1)\n",
+        )
+        .unwrap();
+        for (source, passes) in [("VALUE = 1\n", true), ("VALUE = 22\n", false)] {
+            std::fs::write(dir.path().join("mod.py"), source).unwrap();
+            let result = VerifyTool.call(&ctx, json!({"path": "mod.py"})).await;
+            let content = &result.content;
+            assert!(
+                content.contains("mod.py has no matching tests"),
+                "{content}"
+            );
+            let details = result.details.as_ref().expect("details");
+            assert_eq!(details["session"][0]["passed"], passes, "{content}");
+            assert_eq!(details["targeted"], true);
+        }
+
+        // A file that does hold tests is run alone, whatever its name.
+        std::fs::write(
+            dir.path().join("checks.py"),
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+        )
+        .unwrap();
+        let result = VerifyTool.call(&ctx, json!({"path": "checks.py"})).await;
+        assert!(result.content.starts_with("PASS"), "{}", result.content);
+        assert!(!result.content.contains("note:"), "{}", result.content);
+    }
+
     #[tokio::test]
     async fn a_step_filter_and_a_target_are_mutually_exclusive() {
         let (_dir, ctx) = test_ctx(vec![step("unit", "exit 0")]);

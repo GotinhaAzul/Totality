@@ -112,11 +112,15 @@ fn detect_runner_with(
     if cwd.join("go.mod").exists() {
         return Ok(Runner::Go);
     }
+    // Last, so a Python script in another ecosystem's `tests/` changes nothing.
+    if python_test_dir(cwd).is_some() {
+        return Ok(python_runner(cwd, pytest_available()));
+    }
 
     Err(ToolResult::err(
         "NO_TEST_RUNNER",
         format!(
-            "no test runner detected in {}; looked for Cargo.toml, package.json with vitest/jest or an npm test script, pyproject.toml/setup.py/pytest.ini, test_*.py or *_test.py, and go.mod. Pass \"path\" to a test file or add one of those files.",
+            "no test runner detected in {}; looked for Cargo.toml, package.json with vitest/jest or an npm test script, pyproject.toml/setup.py/pytest.ini, test_*.py or *_test.py (also in tests/ or test/), and go.mod. Pass \"path\" to a test file or add one of those files.",
             cwd.display()
         ),
     ))
@@ -183,7 +187,7 @@ pub(crate) fn python_program() -> OsString {
 
 /// A `.py` file named `test_*.py` or `*_test.py` is a Python test even when the
 /// directory has no manifest.
-fn is_python_test_file(path: &Path) -> bool {
+pub(crate) fn is_python_test_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(is_python_test_name)
@@ -216,6 +220,24 @@ fn python_test_files(cwd: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// The conventional test directory that directly holds Python test files, for
+/// a project with no manifest and no test file at its root.
+fn python_test_dir(cwd: &Path) -> Option<&'static str> {
+    ["tests", "test"]
+        .into_iter()
+        .find(|dir| !python_test_files(&cwd.join(dir)).is_empty())
+}
+
+/// Where a whole-project unittest run has to start. `python -m unittest` only
+/// descends into packages, so from the root it finds nothing in a test
+/// directory without `__init__.py`.
+pub(crate) fn unittest_start_dir(cwd: &Path) -> Option<&'static str> {
+    if !python_test_files(cwd).is_empty() {
+        return None;
+    }
+    python_test_dir(cwd).filter(|dir| !cwd.join(dir).join("__init__.py").exists())
 }
 
 fn node_runner(cwd: &Path) -> Option<Runner> {
@@ -342,6 +364,13 @@ fn detect_verify_steps_with(cwd: &Path, pytest_available: impl Fn() -> bool) -> 
     }
     if cwd.join("go.mod").exists() {
         return go_steps();
+    }
+    if let Some(dir) = python_test_dir(cwd) {
+        let test_files: Vec<String> = python_test_files(&cwd.join(dir))
+            .into_iter()
+            .map(|name| format!("{dir}/{name}"))
+            .collect();
+        return python_steps(cwd, &test_files, pytest_available());
     }
     DetectedVerify::default()
 }
@@ -472,11 +501,13 @@ fn python_steps(cwd: &Path, test_files: &[String], pytest_available: bool) -> De
         steps.push(DetectedStep::new("lint", "ruff check"));
     }
     let test = if python_runner(cwd, pytest_available) == Runner::Pytest {
-        "python3 -m pytest -x"
+        "python3 -m pytest -x".to_string()
+    } else if let Some(dir) = unittest_start_dir(cwd) {
+        format!("python3 -m unittest discover -s {dir}")
     } else {
-        "python3 -m unittest"
+        "python3 -m unittest".to_string()
     };
-    steps.push(DetectedStep::new("test", test));
+    steps.push(DetectedStep::new("test", &test));
 
     DetectedVerify {
         kind: Some("python"),
@@ -584,6 +615,44 @@ mod tests {
         assert_eq!(
             detect_runner_with(dir.path(), None, || true).expect("pytest"),
             Runner::Pytest
+        );
+    }
+
+    #[test]
+    fn python_tests_in_a_test_directory_need_no_manifest() {
+        for dir_name in ["tests", "test"] {
+            let file = format!("{dir_name}/test_x.py");
+            let dir = temp_project(&[("pkg/mod.py", "VALUE = 1\n"), (&file, "")]);
+            let source = dir.path().join("pkg/mod.py");
+            for path in [None, Some(source.as_path())] {
+                assert_eq!(
+                    detect_runner_with(dir.path(), path, || true).expect("pytest"),
+                    Runner::Pytest
+                );
+            }
+            let detected = detect_verify_steps_with(dir.path(), || true);
+            assert_eq!(detected.markers, vec![file]);
+            assert_eq!(steps(&detected), vec![("test", "python3 -m pytest -x")]);
+
+            let command = format!("python3 -m unittest discover -s {dir_name}");
+            let detected = detect_verify_steps_with(dir.path(), || false);
+            assert_eq!(steps(&detected), vec![("test", command.as_str())]);
+            std::fs::write(dir.path().join(dir_name).join("__init__.py"), "").unwrap();
+            let detected = detect_verify_steps_with(dir.path(), || false);
+            assert_eq!(steps(&detected), vec![("test", "python3 -m unittest")]);
+        }
+    }
+
+    #[test]
+    fn a_python_script_in_tests_does_not_hide_another_ecosystem() {
+        let dir = temp_project(&[("go.mod", "module x\n"), ("tests/test_x.py", "")]);
+        assert_eq!(
+            detect_runner_with(dir.path(), None, || true).expect("go"),
+            Runner::Go
+        );
+        assert_eq!(
+            detect_verify_steps_with(dir.path(), || true).kind,
+            Some("go")
         );
     }
 
