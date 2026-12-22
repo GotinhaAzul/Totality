@@ -563,6 +563,44 @@ async fn servers_attach_to_profiles_and_failures_are_warnings() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn instructions_follow_the_attached_tools_and_the_off_switch() {
+    require_python!();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths_in(dir.path());
+    let registry = ToolRegistry::builtin();
+    let manager = McpManager::new();
+    let mut config = Config::builtin();
+    config.profile_name = "minimal".into();
+    let mut server = stdio_config();
+    server.env.insert(
+        "MCP_TEST_INSTRUCTIONS".into(),
+        "Call echo before fail.".into(),
+    );
+    config.mcp.insert("fx".into(), server);
+
+    let (mut tools, _) = totality::app::select_tools(&registry, &config, &paths, &manager)
+        .await
+        .unwrap();
+    let shown = manager.instructions_for(&tools);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].server, "fx");
+    assert_eq!(shown[0].text, "Call echo before fail.");
+    // Plan mode and permissions can filter a server's tools out later; its
+    // instructions go with them.
+    tools.retain(|tool| !tool.name().starts_with("fx__"));
+    assert!(manager.instructions_for(&tools).is_empty());
+
+    config.mcp.get_mut("fx").unwrap().instructions = false;
+    let (tools, warnings) = totality::app::select_tools(&registry, &config, &paths, &manager)
+        .await
+        .unwrap();
+    assert!(tools.iter().any(|tool| tool.name() == "fx__echo"));
+    assert!(manager.instructions_for(&tools).is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    manager.shutdown().await;
+}
+
 #[test]
 fn config_rejects_ambiguous_servers() {
     let dir = tempfile::tempdir().unwrap();

@@ -576,6 +576,7 @@ async fn build_fresh_surface(
         provider: fresh.provider.as_ref(),
         registry: &fresh.registry,
         tools: &tools,
+        mcp: &fresh.mcp,
         tool_specs: &mut tool_specs,
         profile: &fresh.profile,
         tool_probe: tool_probe.as_ref(),
@@ -867,6 +868,7 @@ struct PromptPlanning<'a> {
     provider: &'a dyn Provider,
     registry: &'a ToolRegistry,
     tools: &'a [Arc<dyn crate::tools::Tool>],
+    mcp: &'a crate::mcp::McpManager,
     tool_specs: &'a mut Vec<ToolSpec>,
     profile: &'a ModelProfile,
     tool_probe: Option<&'a probe::ToolProbe>,
@@ -895,6 +897,7 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         plan.tools,
         Some(repo_brief.as_str()),
         &agents,
+        &plan.mcp.instructions_for(plan.tools),
     );
     if let Some(text) = repair_protocol(plan.tool_probe, plan.tools, !tool_specs.is_empty()) {
         system_prompt.push_str(&text);
@@ -1159,6 +1162,7 @@ async fn rebuild_surface(
         provider,
         registry,
         tools: &tools,
+        mcp: &mcp,
         tool_specs: &mut tool_specs,
         profile: &model_profile,
         tool_probe: tool_probe.as_ref(),

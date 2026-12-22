@@ -7,6 +7,13 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Added
+
+- The usage instructions an MCP server sends when it connects now reach the
+  model, marked as untrusted, capped, and only while the server's tools are
+  active. Text that matches an injection pattern is left out with a warning.
+  Set `instructions = false` in `[mcp.<name>]` to turn this off.
+
 ## [0.6.5] - 2026-12-20
 
 ### Added

@@ -2,7 +2,8 @@
 """Minimal MCP stdio server for Totality integration tests.
 
 Tools: echo, fail (isError result), slow (sleeps), crash (exits), env (reads
-MCP_TEST_VALUE). tools/list is split over two pages to exercise cursors. A
+MCP_TEST_VALUE). MCP_TEST_INSTRUCTIONS is sent as the server's instructions.
+tools/list is split over two pages to exercise cursors. A
 non-JSON line on stdout and chatter on stderr check transport robustness.
 """
 import json
@@ -63,6 +64,7 @@ for line in sys.stdin:
                 "protocolVersion": params.get("protocolVersion", "2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fixture", "version": "1.0"},
+                "instructions": os.environ.get("MCP_TEST_INSTRUCTIONS", ""),
             },
         })
     elif method == "tools/list":
