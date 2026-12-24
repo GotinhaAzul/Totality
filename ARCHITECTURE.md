@@ -453,7 +453,7 @@ continues. Nudges are capped at three per turn.
 | Near repetition (reasoning) | Chain-of-thought whose last 600 words have under 20% distinct word trigrams (case, punctuation and whitespace ignored) stops the same way, without the looping window. Content is exempt: it can be legitimately repetitive. |
 | `finish_reason = length` | A cut tool call (arguments not valid JSON) does not run and is not replayed; the model is told to split it into smaller calls, spending the output-recovery allowance. The first cut doubles the output reservation, and a later one retries once with the profile's `thinking_control` applied. When the allowance runs out with an empty or length-truncated reply, the turn ends as `budget` (`max_tokens`) with an `output_limit`/`empty_reply` error, never `Done`. Cut prose is continued. |
 | Empty reply | One nudge to call a tool or answer. |
-| Silent prompt truncation | The engine's `truncated` flag and context-shift count are proof and end the turn. Arithmetic signals need a second witness: `prompt_tokens + cached_tokens` covering the prompt means an uncached-only report; `/tokenize` decides between a cut prompt (it exceeds the window) and a wrong report (it fits); a count under 512 tokens is a broken usage field; impossible characters per token with a plausible count is a confirmed cut; a plain shortfall must repeat on the next call. A wrong report keeps the reply, warns once, stops calibrating from usage on that endpoint, and is recorded for `tot doctor`, which reports it without sending a chat completion. |
+| Silent prompt truncation | The engine's `truncated` flag and context-shift count are proof and end the turn. Arithmetic signals need a second witness: `prompt_tokens + cached_tokens` covering the prompt means an uncached-only report; `/tokenize` decides between a cut prompt (it exceeds the window) and a wrong report (it fits); a count under 512 tokens is a broken usage field; impossible characters per token with a plausible count is a confirmed cut; a plain shortfall ends the turn only when a later call shows that the server did not count the text added to the prompt. When its count follows the prompt instead, the estimate was high: the reply is kept, and after two such calls the schema estimate is corrected for the rest of the session. A wrong report keeps the reply, warns once, stops calibrating from usage on that endpoint, and is recorded for `tot doctor`, which reports it without sending a chat completion. |
 
 ---
 
@@ -917,7 +917,13 @@ short form when the system prompt plus the full schemas would exceed 20% of the
 usable prompt; the choice is made once per session and model so the prefix
 stays byte-stable. It is the default. The short form keeps the property
 descriptions that show an example value (`e.g.`), because a format such as
-`b.rs:10-40` cannot be inferred from a type. `tot doctor` prints both sizes.
+`b.rs:10-40` cannot be inferred from a type, and those that say a path is
+relative to the working directory. `tot doctor` prints both sizes.
+
+A path that is refused by the jail, or that `read` or `edit` cannot find, names
+the workspace file it ends with when there is exactly one
+(`app/server.py` for `/app/server.py`). It is a suggestion: the call is not
+rewritten, and a link out of the workspace is never named.
 
 ### 6.2 Tool contracts
 

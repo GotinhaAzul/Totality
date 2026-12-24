@@ -5,6 +5,25 @@ All notable changes to Totality are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
+## [Unreleased]
+
+### Added
+
+- `tests/manual/compare_behavior.py` runs the same benchmark tasks on two
+  commits and reports refused calls, failed calls, prompt tokens and score, to
+  catch a change in model behavior before a release is tagged.
+
+### Fixed
+
+- Short tool schemas say again that file paths are relative to the working
+  directory. Without it a small model asked for `/app/server.py` instead of
+  `app/server.py` and spent much of the session on refused calls.
+- A refused or missing path names the workspace file it ends with, when there is
+  exactly one.
+- A turn no longer ends as "context truncated" because the harness's own
+  estimate was too high, which could happen in a small window on an endpoint
+  without `/tokenize`. It ends when the server does not count newly added text.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
@@ -1053,7 +1072,8 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/GotinhaAzul/Totality/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/GotinhaAzul/Totality/compare/v0.6.1...v0.6.5
 [0.6.1]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/GotinhaAzul/Totality/compare/v0.5.0...v0.6.0

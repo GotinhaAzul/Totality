@@ -28,3 +28,37 @@ with latency and task success.
 Totality log: count of equal leading wire messages and whether tools changed.
 It does not log fingerprints or message bodies, and it does not show what
 the provider actually cached. Do not add `--debug` simply to use this trace.
+
+# Behavior against the last release
+
+CI checks what the code does. It cannot tell that a model now needs more calls,
+or that more of its calls are refused, after a prompt, schema or compaction
+change. Before tagging, compare the candidate with the last release:
+
+```sh
+python3 tests/manual/compare_behavior.py run v0.7.0 main \
+  --suite ~/benchmark --model MODEL --tasks A,B,C,D,E,F --window 32768 \
+  --out /tmp/behavior-v0.7.1
+```
+
+It builds both refs, runs every task on both builds one at a time in
+alternating order, and writes `report.md` with the commit of each build. Run it
+again with the same `--out` to resume. To compare result folders you already
+have, use `compare_behavior.py report BASE_DIR CANDIDATE_DIR`.
+
+**Reading it.** Each row is a mean per run with an interval for the change. A
+row is flagged only when its interval excludes zero; the intervals are widened
+so that a build compared with itself is flagged about 1 time in 20. Any row
+that got worse makes the report `WORSE`, even if the score went up. "No clear
+difference" means this many runs could not show one, not that there is none:
+add tasks or rounds. Use at least two rounds and tasks that edit files. Include
+a small window, since `short_tool_schemas = "auto"` changes behavior there.
+
+The result is advisory. The script exits 0 whatever it finds.
+
+**The suite** is any folder with a `runner/run.py` that accepts `--model`,
+`--ids`, `--rounds`, `--out`, `--no-score` and, if you pass it, `--window`; runs
+the binary named by `TOT_BIN`; skips rounds that already have a result; and
+writes one `<run>/result.json` per task and round with `id`, `round`, `score`
+(0 to 1), `status`, `tool_calls`, `tool_errors`, `caught.policy` (refusals by
+code) and `tokens.prompt`. Totality does not ship one.
