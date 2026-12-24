@@ -526,7 +526,8 @@ profile in a 32k window. The choice is made once per session and model. `true`
 always sends the short form and `false` always the full one.
 
 The short form shortens each tool description and removes property
-descriptions, except those with an example value. It changes only what the model sees; argument
+descriptions, except those with an example value and those that say a path is
+relative to the working directory. It changes only what the model sees; argument
 validation still uses the full schema.
 
 ## Hash-anchored edits

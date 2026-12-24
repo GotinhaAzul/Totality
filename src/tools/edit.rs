@@ -100,6 +100,14 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
 
     let path = ctx.resolve(&raw)?;
     let display = display_path(&ctx.cwd, &path);
+    if !path.exists()
+        && let Some(found) = ctx.workspace_match(&path)
+    {
+        return Err(ToolResult::err(
+            "READ_FAILED",
+            format!("{display} does not exist. If you mean {found}, retry with path {found:?}."),
+        ));
+    }
     let before = read_text(&path, &display)?;
     require_fresh(ctx, &path, &display)?;
 

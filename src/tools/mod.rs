@@ -282,17 +282,52 @@ impl ToolContext {
             // Case-insensitive and junction-aware on Windows; `starts_with`
             // alone would let `C:\` vs `c:\` or a junction escape through.
             if !crate::platform::fs::contains(&cwd, &real) {
+                let next = match self.workspace_match(&normalized) {
+                    Some(found) => format!(
+                        "The working directory has {found}; if that is the file you mean, retry with path {found:?}."
+                    ),
+                    None => format!(
+                        "Use a path under {} or restart without --path-jail.",
+                        self.cwd.display()
+                    ),
+                };
                 return Err(ToolResult::err(
                     "path_jail",
                     format!(
-                        "{} is outside the working directory; --path-jail is active. Use a path under {} or restart without --path-jail.",
+                        "{} is outside the working directory; --path-jail is active. {next}",
                         normalized.display(),
-                        self.cwd.display()
                     ),
                 ));
             }
         }
         Ok(normalized)
+    }
+
+    /// The one workspace file a wrong path most likely meant: a file whose
+    /// path from the working directory is the tail of `path`, such as
+    /// `app/server.py` for `/app/server.py`. `None` when no tail or more than
+    /// one names a file, or when the file is a link out of the workspace.
+    pub(crate) fn workspace_match(&self, path: &std::path::Path) -> Option<String> {
+        let cwd = self.cwd.canonicalize().ok()?;
+        let names: Vec<_> = path
+            .components()
+            .filter_map(|part| match part {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let mut found = (0..names.len())
+            .map(|skip| self.cwd.join(names[skip..].iter().collect::<PathBuf>()))
+            .filter(|candidate| {
+                candidate
+                    .canonicalize()
+                    .is_ok_and(|real| real.is_file() && crate::platform::fs::contains(&cwd, &real))
+            });
+        let only = found.next()?;
+        found
+            .next()
+            .is_none()
+            .then(|| display_path(&self.cwd, &only))
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -1011,8 +1046,13 @@ fn short_description(description: &str) -> String {
 /// Marks a property description that shows a value's format.
 const FORMAT_EXAMPLE: &str = "e.g.";
 
-/// Drop annotation descriptions at every depth, except those that give an
-/// example value: `b.rs:10-40` cannot be guessed from "array of strings".
+/// Marks a property description that says what a path is relative to.
+const PATH_BASE: &str = "relative to the working directory";
+
+/// Drop annotation descriptions at every depth, except those the type cannot
+/// replace: an example value (`b.rs:10-40` cannot be guessed from "array of
+/// strings"), and what a path is relative to (without it a small model asks
+/// for `/app/server.py` when it means `app/server.py`).
 /// Types, enums, required keys, and bounds remain, so the model still sees a
 /// valid JSON schema. A property whose own name is `description` is a schema
 /// object, not an annotation, and is kept.
@@ -1023,7 +1063,7 @@ fn compact_schema(schema: Value) -> Value {
                 .filter(|(key, value)| {
                     key != "description"
                         || match value.as_str() {
-                            Some(text) => text.contains(FORMAT_EXAMPLE),
+                            Some(text) => text.contains(FORMAT_EXAMPLE) || text.contains(PATH_BASE),
                             None => true,
                         }
                 })
@@ -1293,7 +1333,7 @@ mod tests {
                 .is_some()
         );
         assert!(
-            short[0].parameters["properties"]["path"]
+            short[0].parameters["properties"]["old"]
                 .get("description")
                 .is_none(),
             "{}",
@@ -1324,6 +1364,92 @@ mod tests {
         assert_eq!(
             compacted["properties"]["path"]["description"],
             "file, e.g. b.rs:10-40"
+        );
+    }
+
+    #[test]
+    fn short_specs_say_what_a_path_is_relative_to() {
+        let registry = ToolRegistry::builtin();
+        for name in ["read", "write", "edit"] {
+            let tools = vec![registry.get(name).expect("file tool")];
+            let short = ToolRegistry::specs_with(&tools, true);
+            let path = &short[0].parameters["properties"]["path"];
+            assert!(
+                path["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("relative to the working directory")),
+                "{name}: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_path_names_the_workspace_file_it_ends_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        std::fs::write(dir.path().join("app/server.py"), "x").unwrap();
+        let ctx = crate::tools::write::test_context(dir.path());
+
+        let error = ctx.resolve("/app/server.py").unwrap_err().content;
+        assert!(error.contains("[path_jail]"), "{error}");
+        assert!(error.contains("\"app/server.py\""), "{error}");
+
+        // Nothing in the workspace matches: the general advice stays.
+        let error = ctx.resolve("/etc/no-such-file").unwrap_err().content;
+        assert!(error.contains("Use a path under"), "{error}");
+
+        // A directory is not the file the model asked for.
+        let error = ctx.resolve("/srv/app").unwrap_err().content;
+        assert!(error.contains("Use a path under"), "{error}");
+
+        // Two files fit, so neither is named.
+        std::fs::write(dir.path().join("server.py"), "y").unwrap();
+        let error = ctx.resolve("/app/server.py").unwrap_err().content;
+        assert!(error.contains("Use a path under"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_path_names_the_workspace_file_it_ends_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        std::fs::write(dir.path().join("app/server.py"), "x").unwrap();
+        let mut ctx = crate::tools::write::test_context(dir.path());
+        ctx.path_jail = false;
+        let registry = ToolRegistry::builtin();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for (name, args) in [
+            ("read", json!({"path": "/app/server.py"})),
+            (
+                "edit",
+                json!({"path": "/app/server.py", "old": "x", "new": "y"}),
+            ),
+        ] {
+            let tool = registry.get(name).expect("file tool");
+            let result = runtime.block_on(tool.call(&ctx, args));
+            assert!(result.is_error, "{name}");
+            assert!(
+                result.content.contains("\"app/server.py\""),
+                "{name}: {}",
+                result.content
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_hint_never_names_a_link_out_of_the_workspace() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("secret.txt"),
+        )
+        .unwrap();
+        let ctx = crate::tools::write::test_context(dir.path());
+        assert_eq!(
+            ctx.workspace_match(std::path::Path::new("/data/secret.txt")),
+            None
         );
     }
 
