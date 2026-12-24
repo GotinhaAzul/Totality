@@ -7326,6 +7326,68 @@ async fn uncached_only_usage_reports_are_not_truncation() {
     );
 }
 
+fn read_with_usage(id: &str, prompt_tokens: u32) -> Script {
+    match call_script(id, "read", json!({"path": format!("{id}.txt")})) {
+        Script::Events(mut events) => {
+            events.push(StreamEvent::Usage(Usage::new(prompt_tokens, 4)));
+            Script::Events(events)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Without `/tokenize` the schemas are priced from their length, which can be
+/// far above what the server counts.
+async fn turn_with_overpriced_schemas(reports: [u32; 3]) -> (Harness, TurnStatus) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.path().join(format!("{name}.txt")), "word ".repeat(300)).unwrap();
+    }
+    let mut config = base_config();
+    config.model.context_window = Some(32_768);
+    config.profiles.get_mut("test").expect("test profile").tools = vec!["read".into()];
+    let mut harness = harness_config(
+        dir.path(),
+        vec![
+            read_with_usage("a", reports[0]),
+            read_with_usage("b", reports[1]),
+            reply_with_usage("the answer", Usage::new(reports[2], 4)),
+        ],
+        config,
+    );
+    let core = Arc::get_mut(&mut harness.core).expect("the only core handle");
+    core.surface.tool_specs_cost = totality::context::ToolSpecCost {
+        chars: 13_000,
+        tokens: 5_000,
+    };
+    let (outcome, _) = run(&harness, "summarize a.txt and b.txt").await;
+    (harness, outcome.status)
+}
+
+#[tokio::test]
+async fn a_high_schema_estimate_does_not_end_the_turn() {
+    // Each count includes the file the previous call returned.
+    let (harness, status) = turn_with_overpriced_schemas([3000, 3500, 4000]).await;
+    assert_eq!(status, TurnStatus::Done);
+    assert!(
+        harness
+            .core
+            .window
+            .usage_check
+            .lock()
+            .unwrap()
+            .tools_tokens
+            .is_some_and(|tokens| tokens < 5_000),
+        "later turns start from the corrected estimate"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_ignores_new_text_still_ends_the_turn() {
+    let (_, status) = turn_with_overpriced_schemas([3000, 3000, 3000]).await;
+    assert_eq!(status, TurnStatus::ContextTruncated);
+}
+
 const TODO_NOTICE: &str =
     "the next edit to a new file needs a plan: call todo action=\"plan\" first";
 

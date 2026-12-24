@@ -329,11 +329,18 @@ impl super::turn::TurnState<'_> {
                             None
                         }
                         TruncationVerdict::Dismissed => None,
+                        TruncationVerdict::EstimateHigh { excess } => {
+                            // Prose is calibrated from usage; the schemas are
+                            // the fixed term that calibration cannot reach.
+                            self.tool_specs_cost = self.tool_specs_cost.lowered_by(excess);
+                            check.tools_tokens = Some(self.tool_specs_cost.tokens);
+                            None
+                        }
                     }
                 }
                 None => {
                     if let Ok(mut check) = core.window.usage_check.lock() {
-                        check.shortfall_streak = 0;
+                        check.shortfall = None;
                     }
                     None
                 }

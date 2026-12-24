@@ -125,6 +125,17 @@ impl ToolSpecCost {
         self
     }
 
+    /// Take `excess` tokens off an estimate that proved high. It never goes
+    /// below the density at which a report counts as truncated.
+    pub fn lowered_by(mut self, excess: u32) -> Self {
+        let floor = (self.chars as f64 / TRUNCATION_CHARS_PER_TOKEN).ceil() as u32;
+        self.tokens = self
+            .tokens
+            .saturating_sub(excess)
+            .max(floor.min(self.tokens));
+        self
+    }
+
     /// Serialize and price a tool list. Used by tests and callers that do not
     /// already hold the request JSON.
     pub fn estimate(tool_specs: &[ToolSpec], budget: &TokenBudget) -> Self {
