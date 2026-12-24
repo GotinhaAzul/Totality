@@ -37,6 +37,9 @@ pub(super) enum TruncationVerdict {
     Suspected(String),
     /// Explained (uncached-only report, or the estimate was off).
     Dismissed,
+    /// The server keeps counting new text, so the estimate is high by this
+    /// many tokens and should be corrected.
+    EstimateHigh { excess: u32 },
 }
 
 /// Fewest prompt tokens a real truncation leaves. Engines cut at their
@@ -50,10 +53,46 @@ pub struct UsageCheck {
     /// The endpoint's `prompt_tokens` disagreed with its own tokenizer or was
     /// implausible: usage no longer calibrates or flags truncation.
     pub unreliable: bool,
-    /// Consecutive calls with an unconfirmed shortfall.
-    pub shortfall_streak: u32,
+    /// The last unconfirmed shortfall, cleared by a call without one.
+    pub shortfall: Option<Shortfall>,
+    /// Exact-enough token cost of the `tools` array, learned once the server
+    /// has shown that it counts new text and the estimate was high.
+    pub tools_tokens: Option<u32>,
     /// The one-time notice was shown.
     pub warned: bool,
+}
+
+/// One call whose reported prompt was well under the estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortfall {
+    estimated: u32,
+    reported: u32,
+    /// Calls in a row in which the server counted the text added since.
+    counted: u32,
+}
+
+/// Prompt change, in estimated tokens, that is too small to tell whether the
+/// server counted it.
+const MIN_TELLING_CHANGE: u32 = 16;
+
+/// Calls in a row that must count the new text before the estimate is
+/// corrected. A server that drops whole messages can match one by accident.
+const COUNTED_CALLS_TO_LEARN: u32 = 2;
+
+impl Shortfall {
+    /// Whether the server's count followed the prompt from this call to the
+    /// next: at least half of the estimated change, in the same direction. An
+    /// estimate that is merely high leaves a steady gap; a server that cuts at
+    /// its limit cannot count text past it. `None` when the prompt barely
+    /// changed.
+    fn followed_by(&self, estimated: u32, reported: u32) -> Option<bool> {
+        let expected = i64::from(estimated) - i64::from(self.estimated);
+        if expected.unsigned_abs() < u64::from(MIN_TELLING_CHANGE) {
+            return None;
+        }
+        let counted = i64::from(reported) - i64::from(self.reported);
+        Some(counted.signum() == expected.signum() && counted.abs() * 2 >= expected.abs())
+    }
 }
 
 /// Look for a second witness before ending a turn on arithmetic.
@@ -63,7 +102,8 @@ pub struct UsageCheck {
 /// explains it; `/tokenize` decides between a cut prompt (the exact count
 /// exceeds the window) and a wrong report (it fits); a count no engine would
 /// truncate to is a wrong report; a physically impossible text density with a
-/// plausible count is a cut; a plain shortfall must repeat on the next call.
+/// plausible count is a cut; a plain shortfall is a cut only when the next call
+/// shows that the server did not count the text added to the prompt.
 pub(super) fn judge_truncation(
     signal: TruncationSignal,
     usage: Option<&Usage>,
@@ -112,12 +152,32 @@ pub(super) fn judge_truncation(
     if signal.kind == SignalKind::Ratio {
         return TruncationVerdict::Confirmed(signal);
     }
-    check.shortfall_streak += 1;
-    if check.shortfall_streak >= 2 {
-        return TruncationVerdict::Confirmed(signal);
+    let mut current = Shortfall {
+        estimated: estimated_tokens,
+        reported,
+        counted: 0,
+    };
+    if let Some(previous) = check.shortfall {
+        match previous.followed_by(estimated_tokens, reported) {
+            Some(false) => return TruncationVerdict::Confirmed(signal),
+            Some(true) => {
+                current.counted = previous.counted + 1;
+                check.shortfall = Some(current);
+                return if current.counted >= COUNTED_CALLS_TO_LEARN {
+                    TruncationVerdict::EstimateHigh {
+                        excess: estimated_tokens.saturating_sub(reported),
+                    }
+                } else {
+                    TruncationVerdict::Dismissed
+                };
+            }
+            // Keep the older call to compare with, so small changes add up.
+            None => return TruncationVerdict::Dismissed,
+        }
     }
+    check.shortfall = Some(current);
     TruncationVerdict::Suspected(format!(
-        "the server counted {reported} prompt tokens for a prompt the harness estimates at {estimated_tokens}. Either the server truncated the prompt (raise the engine context) or its usage report is unreliable; run `tot doctor` to compare it with the tokenizer. The turn continues; a second shortfall in a row ends it."
+        "the server counted {reported} prompt tokens for a prompt the harness estimates at {estimated_tokens}. Either the estimate is high or the server truncated the prompt; run `tot doctor` to compare it with the tokenizer. The turn continues, and ends if the server does not count the text added to the next prompt."
     ))
 }
 
@@ -337,17 +397,64 @@ mod tests {
             judge(SignalKind::Ratio, &usage(2000, None), None, &mut check),
             TruncationVerdict::Confirmed(_)
         ));
+    }
 
-        // A plain shortfall must repeat.
+    /// Judge a run of `(estimated, reported)` calls without a tokenizer.
+    fn judge_calls(calls: &[(u32, u32)]) -> Vec<TruncationVerdict> {
+        let budget = TokenBudget::new(32_768, 4096);
         let mut check = UsageCheck::default();
-        assert!(matches!(
-            judge(SignalKind::Shortfall, &usage(2000, None), None, &mut check),
-            TruncationVerdict::Suspected(_)
-        ));
-        assert!(matches!(
-            judge(SignalKind::Shortfall, &usage(2000, None), None, &mut check),
-            TruncationVerdict::Confirmed(_)
-        ));
+        calls
+            .iter()
+            .map(|(estimated, reported)| {
+                let usage = Usage::new(*reported, 1);
+                judge_truncation(
+                    signal(SignalKind::Shortfall),
+                    Some(&usage),
+                    *estimated,
+                    None,
+                    &budget,
+                    &mut check,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_high_estimate_is_corrected_instead_of_ending_the_turn() {
+        // The first two calls are from a real turn that was ended by mistake.
+        let verdicts = judge_calls(&[(6305, 4521), (6342, 4580), (6646, 4888)]);
+        assert!(
+            matches!(verdicts[0], TruncationVerdict::Suspected(_)),
+            "{verdicts:?}"
+        );
+        assert_eq!(verdicts[1], TruncationVerdict::Dismissed);
+        assert_eq!(
+            verdicts[2],
+            TruncationVerdict::EstimateHigh { excess: 1758 }
+        );
+        // A compaction shrinks both numbers.
+        let verdicts = judge_calls(&[(9000, 6400), (6000, 4100)]);
+        assert_eq!(verdicts[1], TruncationVerdict::Dismissed);
+    }
+
+    #[test]
+    fn a_server_that_does_not_count_new_text_cut_the_prompt() {
+        let ends = |calls: &[(u32, u32)]| {
+            matches!(
+                judge_calls(calls).last(),
+                Some(TruncationVerdict::Confirmed(_))
+            )
+        };
+        // Pinned at its limit.
+        assert!(ends(&[(6000, 2048), (6400, 2048)]));
+        // Dropping whole messages moves the count a little, not with the text.
+        assert!(ends(&[(6000, 1900), (6400, 2040)]));
+        assert!(ends(&[(6000, 2040), (6400, 1700)]));
+        // A match by accident is caught once the limit is reached again.
+        assert!(ends(&[(6000, 1700), (6300, 2000), (6900, 2040)]));
+        // Small changes are not evidence alone, but they add up.
+        assert!(!ends(&[(6000, 2048), (6010, 2048)]));
+        assert!(ends(&[(6000, 2048), (6010, 2048), (6020, 2048)]));
     }
 
     #[test]

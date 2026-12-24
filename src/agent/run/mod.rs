@@ -516,6 +516,16 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     let mut window_guessed = !source.is_reliable();
     let mut static_prompt = core.model.static_prompt;
     let mut tool_specs_cost = core.surface.tool_specs_cost;
+    // An earlier turn may have learned that the schema estimate is high.
+    if let Some(tokens) = core
+        .window
+        .usage_check
+        .lock()
+        .ok()
+        .and_then(|check| check.tools_tokens)
+    {
+        tool_specs_cost = tool_specs_cost.with_tokens(tokens);
+    }
     let mut tokenize = core.model.tokenize;
     let mut notice = None;
     if refresh {

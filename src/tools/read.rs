@@ -268,9 +268,13 @@ fn run_one(ctx: &ToolContext, args: &Value, budget: usize) -> Result<ToolResult,
     let display = display_path(&ctx.cwd, &path);
 
     let meta = std::fs::metadata(&path).map_err(|err| {
+        let next = match ctx.workspace_match(&path) {
+            Some(found) => format!("If you mean {found}, retry with path {found:?}."),
+            None => "Check the path with glob.".to_string(),
+        };
         ToolResult::err(
             "READ_FAILED",
-            format!("cannot read {display}: {err}. Check the path with glob."),
+            format!("cannot read {display}: {err}. {next}"),
         )
     })?;
     if meta.is_dir() {
