@@ -144,11 +144,20 @@ tokio::task_local! {
     static METADATA_CYCLE: std::cell::RefCell<MetadataCycle>;
 }
 
-pub(crate) async fn metadata_cycle<T>(work: impl std::future::Future<Output = T>) -> T {
-    if METADATA_CYCLE.try_with(|_| ()).is_ok() {
-        work.await
-    } else {
-        METADATA_CYCLE.scope(Default::default(), work).await
+pub(crate) fn metadata_cycle<T>(
+    work: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    // The two branches store the awaited future in different coroutine
+    // states. Boxing before constructing the wrapper keeps both states small,
+    // including when discovery runs inside the already large TUI command
+    // future. The task-local lifetime and nested-cycle behavior are unchanged.
+    let work = Box::pin(work);
+    async move {
+        if METADATA_CYCLE.try_with(|_| ()).is_ok() {
+            work.await
+        } else {
+            METADATA_CYCLE.scope(Default::default(), work).await
+        }
     }
 }
 
@@ -1610,5 +1619,18 @@ mod tests {
         assert_eq!(truth.allocated, Some(4096));
         assert_eq!(truth.allocated_source.as_deref(), Some("ollama default"));
         assert_eq!(truth.effective, 4096);
+    }
+
+    #[test]
+    fn metadata_wrapper_does_not_duplicate_large_futures_on_the_stack() {
+        let work = async {
+            let state = [0u8; 64 * 1024];
+            std::future::pending::<()>().await;
+            // Keep this state live across the yield.
+            std::hint::black_box(state);
+        };
+        assert!(std::mem::size_of_val(&work) >= 64 * 1024);
+        let wrapped = metadata_cycle(metadata_cycle(work));
+        assert!(std::mem::size_of_val(&wrapped) < 1024);
     }
 }
