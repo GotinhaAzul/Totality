@@ -2021,6 +2021,48 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_lsp.sh")
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_server_keeps_utf8_message_boundaries() {
+        let mut child = tokio::process::Command::new(fake_language_server())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fixture");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let uri = format!("file:///{}.rs", "á".repeat(40));
+        for message in [
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":&uri,"text":"TOT_BAD"}}}),
+            json!({"id":17,"method":"shutdown"}),
+        ] {
+            let body = serde_json::to_vec(&message).unwrap();
+            stdin
+                .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .await
+                .unwrap();
+            stdin.write_all(&body).await.unwrap();
+        }
+        drop(stdin);
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let diagnostic = read_message(&mut stdout)
+                .await
+                .unwrap()
+                .expect("diagnostic");
+            assert_eq!(diagnostic["params"]["uri"], uri);
+            assert_eq!(diagnostic["params"]["diagnostics"][0]["code"], "E0308");
+            let reply = read_message(&mut stdout)
+                .await
+                .unwrap()
+                .expect("shutdown reply");
+            assert_eq!(reply["id"], 17);
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await;
+        assert!(result.is_ok(), "fake server lost its message boundary");
+    }
+
     fn fake_service(server: &'static str) -> Arc<LspService> {
         let service = Arc::new(LspService::new());
         service.override_binary(server, fake_language_server());

@@ -60,9 +60,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The release profile (`cargo build --release --locked`) builds for every target
-on each push to `main`, not on pull requests. Run it yourself when a change
-touches `[profile.release]`, `build` settings or linking.
+The release profile builds for the five shipped targets on every push to
+`main`, not on pull requests. For changes to `[profile.release]`, build
+settings or linking, dispatch CI manually on the branch before merging.
+Linux release-profile builds use the static MUSL targets and `cross`, just
+like the tag-driven Release workflow. These builds do not publish artifacts.
 
 The Windows job runs the same format and clippy steps, then the library unit
 tests; clippy keeps the Linux-only integration tests compiling while they are

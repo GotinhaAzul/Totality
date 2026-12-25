@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A pull request from a fork gets a read-only token and no secrets. Nothing in
 # this workflow needs more than that.
@@ -93,6 +94,8 @@ jobs:
         run: cargo test --locked --lib
       - name: Smoke-test the Windows CLI edit and verify flow
         run: cargo test --locked --test headless native_cli_edits_and_verifies_a_crlf_file
+      - name: Smoke-test graceful Windows console shutdown
+        run: cargo test --locked --test serve_shutdown -- --exact windows_console_ctrl_c_stops_the_server_cleanly
 
   cross:
     name: build aarch64
@@ -111,24 +114,32 @@ jobs:
 
   # The shipped profile (LTO, one codegen unit) takes 3 to 8 minutes per target
   # and shares no artifacts with the tests. Pull requests skip it; every push to
-  # main builds all targets, beside the tests instead of after them.
+  # main builds all shipped targets, beside the tests instead of after them.
+  # Dispatch CI manually on a PR branch when a change needs release-profile
+  # assurance before merge. Linux keeps the GNU compile checks above, but
+  # the release-profile builds use the same static MUSL targets as release.yml.
   release-build:
     name: release build (${{ matrix.target }})
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
+            builder: cross
           - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
+            builder: cross
           - os: macos-15
             target: aarch64-apple-darwin
+            builder: cargo
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            builder: cargo
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            builder: cargo
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -139,11 +150,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      - uses: taiki-e/install-action@v2
+        if: matrix.builder == 'cross'
+        with:
+          tool: cross
+      - run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
 
   packaging:
     name: packaging scripts

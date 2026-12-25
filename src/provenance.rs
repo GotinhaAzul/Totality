@@ -1043,6 +1043,14 @@ pub fn warning_line(origin: &str, detection: &Detection) -> String {
     )
 }
 
+/// Time one detector pass, for diagnostics. Timing is observational, not a CI
+/// performance threshold. Kept for consumers embedding the library.
+pub fn detect_timed(text: &str) -> (Option<Detection>, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let detection = detect(text);
+    (detection, started.elapsed())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

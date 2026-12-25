@@ -2490,8 +2490,10 @@ Build:
 - Build on Linux x86_64 and aarch64.
 - Build and test on macOS arm64 (`macos-15`) and x86_64 (`macos-15-intel`).
 - Format, clippy, and library unit tests on Windows x86_64 (`windows-latest`).
-  The Windows integration suite is still being ported, so it is only compiled.
-- Release-profile builds of all five targets on each push to `main`.
+  The Windows integration suite is still being ported; only native CLI edit /
+  verify and graceful console Ctrl+C shutdown smoke tests run, the rest compile.
+- Release-profile builds of all five shipped targets (Linux static MUSL, macOS,
+  Windows) on each push to `main` and manual CI dispatch.
 - No cloud credentials or network-dependent tests.
 
 ---

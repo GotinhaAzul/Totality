@@ -13,6 +13,8 @@ pub struct Signals {
     #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
     #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    #[cfg(windows)]
     ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
     #[cfg(windows)]
     ctrl_close: Option<tokio::signal::windows::CtrlClose>,
@@ -37,6 +39,7 @@ impl Signals {
         #[cfg(windows)]
         {
             Self {
+                ctrl_c: tokio::signal::windows::ctrl_c().ok(),
                 ctrl_break: tokio::signal::windows::ctrl_break().ok(),
                 ctrl_close: tokio::signal::windows::ctrl_close().ok(),
             }
@@ -69,7 +72,12 @@ impl Signals {
         #[cfg(windows)]
         {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    match self.ctrl_c.as_mut() {
+                        Some(signal) => { signal.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = async {
                     match self.ctrl_break.as_mut() {
                         Some(signal) => { signal.recv().await; }
@@ -142,3 +150,17 @@ pub fn ignore_interrupt() -> Option<()> {
 
 #[cfg(not(any(unix, windows)))]
 pub fn restore_interrupt(_previous: &()) {}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ctrl_c_is_registered_during_construction() {
+        let signals = Signals::new();
+        assert!(
+            signals.ctrl_c.is_some(),
+            "Ctrl+C listener was not registered"
+        );
+    }
+}

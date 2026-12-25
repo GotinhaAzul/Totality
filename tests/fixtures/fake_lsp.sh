@@ -1,6 +1,8 @@
 #!/bin/bash
 # Minimal language server for the LSP gate tests: any text containing TOT_BAD
 # gets one type error, everything else is clean.
+# JSON-RPC Content-Length is in bytes, not locale-dependent characters.
+export LC_ALL=C
 send() {
   local body="$1"
   printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
