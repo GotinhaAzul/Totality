@@ -15,6 +15,9 @@ release may change defaults when the change is called out below.
 
 ### Fixed
 
+- `tot --continue` and `tot --rewind last` choose the newest session with a
+  user message from file metadata and read only candidates until the first
+  match, instead of opening and parsing every saved session file.
 - Short tool schemas say again that file paths are relative to the working
   directory. Without it a small model asked for `/app/server.py` instead of
   `app/server.py` and spent much of the session on refused calls.

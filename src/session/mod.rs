@@ -57,10 +57,16 @@ pub fn is_session_file(path: &Path) -> bool {
         && path.file_name().and_then(|name| name.to_str()) != Some(PROMPT_HISTORY_FILE)
 }
 
-/// Session files under `dir` that have at least one user message, newest
-/// first. Prompt history, lock files, and sessions that never got a prompt
-/// are skipped. Every caller that lists sessions should use this.
-pub fn list_session_files(dir: &Path) -> Vec<SessionFile> {
+/// Candidate file found by scanning a session directory, before reading it.
+struct SessionCandidate {
+    id: String,
+    path: PathBuf,
+    modified: std::time::SystemTime,
+}
+
+/// Session files under `dir` with their modification times, newest first and
+/// then by id. Only the directory is read; no session file is opened.
+fn scan_session_files(dir: &Path) -> Vec<SessionCandidate> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -73,18 +79,11 @@ pub fn list_session_files(dir: &Path) -> Vec<SessionFile> {
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let Some(first_user) = first_user_message(&path) else {
-            continue;
-        };
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        found.push(SessionFile {
+        let modified = modified_or_epoch(entry.metadata());
+        found.push(SessionCandidate {
             id: id.to_string(),
             path,
             modified,
-            first_user,
         });
     }
     found.sort_by(|left, right| {
@@ -96,7 +95,49 @@ pub fn list_session_files(dir: &Path) -> Vec<SessionFile> {
     found
 }
 
+fn modified_or_epoch(metadata: std::io::Result<std::fs::Metadata>) -> std::time::SystemTime {
+    metadata
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// Session files under `dir` that have at least one user message, newest
+/// first. Prompt history, lock files, and sessions that never got a prompt
+/// are skipped. Every caller that lists sessions should use this.
+pub fn list_session_files(dir: &Path) -> Vec<SessionFile> {
+    scan_session_files(dir)
+        .into_iter()
+        .filter_map(|candidate| {
+            let first_user = first_user_message(&candidate.path)?;
+            Some(SessionFile {
+                id: candidate.id,
+                path: candidate.path,
+                modified: candidate.modified,
+                first_user,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Session files read by `first_user_message`, per test thread.
+    static SESSION_FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn session_file_opens() -> usize {
+    SESSION_FILE_OPENS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_session_file_opens() {
+    SESSION_FILE_OPENS.with(|opens| opens.set(0));
+}
+
 fn first_user_message(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    SESSION_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
     let file = std::fs::File::open(path).ok()?;
     for line in std::io::BufReader::new(file)
         .lines()
@@ -305,10 +346,13 @@ impl Session {
 
     /// Most recently modified session that has a user message.
     pub fn latest_path(paths: &Paths) -> Result<Option<PathBuf>> {
-        Ok(list_session_files(&paths.project_sessions_dir())
-            .into_iter()
-            .next()
-            .map(|session| session.path))
+        let dir = paths.project_sessions_dir();
+        for candidate in scan_session_files(&dir) {
+            if first_user_message(&candidate.path).is_some() {
+                return Ok(Some(candidate.path));
+            }
+        }
+        Ok(None)
     }
 
     pub fn header(&self) -> Option<&SessionData> {
@@ -801,6 +845,207 @@ mod tests {
 
         // The empty, newer session is not `last`.
         assert_eq!(Session::latest_path(&paths).unwrap(), Some(first_path));
+    }
+
+    fn write_listed_session(
+        dir: &Path,
+        id: &str,
+        user: Option<&str>,
+        modified_secs: Option<u64>,
+    ) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        let ts = "2026-11-07T20:00:00Z";
+        let mut raw = format!(
+            "{}\n",
+            serde_json::json!({
+                "v": 1, "seq": 0, "id": "s0", "parent": null, "ts": ts,
+                "type": "session",
+                "data": {
+                    "cwd": "/tmp", "endpoint": "http://127.0.0.1:1",
+                    "model": "m", "profile": "p", "app": "test"
+                }
+            })
+        );
+        if let Some(user) = user {
+            raw.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "v": 1, "seq": 1, "id": "e1", "parent": "s0", "ts": ts,
+                    "type": "user",
+                    "data": { "content": user }
+                })
+            ));
+        }
+        std::fs::write(&path, raw).unwrap();
+        if let Some(secs) = modified_secs {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        path
+    }
+
+    fn assert_latest_matches_listing(paths: &Paths, expected: Option<&Path>) {
+        let dir = paths.project_sessions_dir();
+        let listed = list_session_files(&dir);
+        let first = listed.first().map(|session| session.path.as_path());
+        let latest = Session::latest_path(paths).unwrap();
+        assert_eq!(
+            latest.as_deref(),
+            first,
+            "latest_path disagrees with listing"
+        );
+        assert_eq!(latest.as_deref(), expected);
+    }
+
+    #[test]
+    fn latest_path_matches_listing_for_equal_mtimes_and_header_only_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sessions = paths.project_sessions_dir();
+        // Equal mtimes sort by id: a before b, regardless of creation order.
+        let a = write_listed_session(&sessions, "a", Some("from a"), Some(10));
+        let _b = write_listed_session(&sessions, "b", Some("from b"), Some(10));
+        assert_latest_matches_listing(&paths, Some(&a));
+
+        // With the same mtime, a header-only session named a sorts before the
+        // real session named b and must be skipped.
+        std::fs::remove_file(&a).unwrap();
+        let header_only = write_listed_session(&sessions, "a-header", None, Some(10));
+        let b = sessions.join("b.jsonl");
+        assert!(header_only.exists());
+        assert_latest_matches_listing(&paths, Some(&b));
+    }
+
+    #[test]
+    fn latest_path_matches_listing_with_malformed_and_header_only_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sessions = paths.project_sessions_dir();
+        let older = write_listed_session(&sessions, "real-older", Some("hello"), Some(10));
+        write_listed_session(&sessions, "header-newest", None, Some(40));
+        std::fs::write(sessions.join("broken-newer.jsonl"), "not json\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(sessions.join("broken-newer.jsonl"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_030))
+            .unwrap();
+        std::fs::write(
+            sessions.join(PROMPT_HISTORY_FILE),
+            "\"a recalled prompt\"\n",
+        )
+        .unwrap();
+        std::fs::write(sessions.join("session.jsonl.lock"), "pid 1\n").unwrap();
+        std::fs::create_dir_all(sessions.join("directory.jsonl")).unwrap();
+
+        assert_latest_matches_listing(&paths, Some(&older));
+    }
+
+    #[test]
+    fn latest_path_matches_listing_in_empty_and_missing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sessions = paths.project_sessions_dir();
+        assert_latest_matches_listing(&paths, None);
+        std::fs::create_dir_all(&sessions).unwrap();
+        assert_latest_matches_listing(&paths, None);
+        std::fs::write(sessions.join(PROMPT_HISTORY_FILE), "\"prompt\"\n").unwrap();
+        assert_latest_matches_listing(&paths, None);
+    }
+
+    #[test]
+    fn latest_path_matches_listing_when_mtime_cannot_be_read() {
+        assert_eq!(
+            modified_or_epoch(Err(std::io::Error::other("unreadable mtime"))),
+            std::time::SystemTime::UNIX_EPOCH
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths(dir.path());
+            let sessions = paths.project_sessions_dir();
+            let path = write_listed_session(&sessions, "session", Some("hello"), Some(10));
+            // List without execute permission: readdir still sees the name
+            // but stat/open fail, so the mtime cannot be read.
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o444)).unwrap();
+            if std::fs::metadata(&path).is_err() {
+                assert_latest_matches_listing(&paths, None);
+            }
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latest_path_matches_listing_with_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sessions = paths.project_sessions_dir();
+        let valid = write_listed_session(&sessions, "valid", Some("hello"), Some(10));
+        let unreadable = write_listed_session(&sessions, "unreadable", Some("hidden"), Some(20));
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&unreadable).is_err() {
+            assert_latest_matches_listing(&paths, Some(&valid));
+        }
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn latest_path_opens_only_candidates_through_the_first_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sessions = paths.project_sessions_dir();
+        write_listed_session(&sessions, "real-oldest", Some("oldest"), Some(10));
+        let expected = write_listed_session(&sessions, "real-newest", Some("newest"), Some(20));
+        write_listed_session(&sessions, "header-newer", None, Some(30));
+        write_listed_session(&sessions, "header-newest", None, Some(40));
+        // Older files are never needed and may be malformed or unreadable.
+        let make_older = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_005))
+                .unwrap();
+        };
+        for (name, content) in [
+            ("broken-older.jsonl", "not json\n"),
+            ("empty-older.jsonl", ""),
+        ] {
+            std::fs::write(sessions.join(name), content).unwrap();
+            make_older(&sessions.join(name));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = sessions.join("unreadable-older.jsonl");
+            std::fs::write(&unreadable, "{}\n").unwrap();
+            make_older(&unreadable);
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        reset_session_file_opens();
+        let latest = Session::latest_path(&paths).unwrap();
+        assert_eq!(latest.as_deref(), Some(expected.as_path()));
+        // Two newer header-only sessions, then the newest real session.
+        assert_eq!(session_file_opens(), 3);
+
+        reset_session_file_opens();
+        let listed = list_session_files(&sessions);
+        assert_eq!(
+            listed.first().map(|s| s.path.as_path()),
+            Some(expected.as_path())
+        );
+        // Listing previews every session, including older broken/empty files.
+        assert!(session_file_opens() > 3, "opens={}", session_file_opens());
     }
 
     #[test]
