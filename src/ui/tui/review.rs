@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::agent::AgentEvent;
@@ -13,7 +13,9 @@ use crate::tools::hunk::{HunkDecision, HunkRequest, HunkReviewer};
 
 #[derive(Default)]
 pub struct TuiReviewer {
-    events: Mutex<Option<UnboundedSender<AgentEvent>>>,
+    /// Weak, so only the turn's task keeps its channel open: when that task
+    /// dies without a final event, the event loop sees the channel close.
+    events: Mutex<Option<WeakUnboundedSender<AgentEvent>>>,
     pending: Mutex<Option<(u64, oneshot::Sender<HunkDecision>)>>,
     next_id: AtomicU64,
     /// The last decision handed to the agent, for tests and for noticing a
@@ -24,9 +26,9 @@ pub struct TuiReviewer {
 impl TuiReviewer {
     /// Point the reviewer at the current turn's event channel. A turn without
     /// a channel (or before it starts) auto-accepts.
-    pub fn attach(&self, events: UnboundedSender<AgentEvent>) {
+    pub fn attach(&self, events: &UnboundedSender<AgentEvent>) {
         if let Ok(mut slot) = self.events.lock() {
-            *slot = Some(events);
+            *slot = Some(events.downgrade());
         }
     }
 
@@ -58,7 +60,7 @@ impl HunkReviewer for TuiReviewer {
             .events
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().cloned())
+            .and_then(|slot| slot.as_ref().and_then(WeakUnboundedSender::upgrade))
         else {
             return HunkDecision::accept_all(count);
         };
@@ -149,7 +151,7 @@ mod tests {
     async fn a_review_is_delivered_as_an_event_and_answered_by_id() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reviewer = std::sync::Arc::new(TuiReviewer::default());
-        reviewer.attach(tx);
+        reviewer.attach(&tx);
         let waiting = {
             let reviewer = reviewer.clone();
             tokio::spawn(async move { reviewer.review(request(2)).await })

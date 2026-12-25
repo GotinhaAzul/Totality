@@ -73,7 +73,10 @@ else
     TARGET="$TOT_TARGET"
 fi
 
-if [ "$VERSION" = "latest" ]; then
+if [ "$VERSION" = "latest" ] && [ -n "$SOURCE_DIR" ]; then
+    [ -f "${SOURCE_DIR}/VERSION" ] || fail "set TOT_VERSION when installing from a local directory"
+    VERSION="$(tr -d '[:space:]' <"${SOURCE_DIR}/VERSION")"
+elif [ "$VERSION" = "latest" ]; then
     tag="$(curl -fsSL --proto '=https' --tlsv1.2 \
         "https://api.github.com/repos/${REPO}/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \

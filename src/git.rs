@@ -1,7 +1,7 @@
 //! Git status for the TUI header.
 //!
-//! The status is refreshed every two seconds by [`watch`], which runs the
-//! blocking `git` invocations on a blocking task so the UI loop never waits.
+//! The status is refreshed immediately on request and with bounded idle
+//! backoff by [`watch`]. Blocking git calls never run on the UI loop.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,18 +78,55 @@ pub fn status(cwd: &Path) -> GitStatus {
     }
 }
 
-/// Refresh the status immediately and then every two seconds until the
-/// receiver is dropped. Blocking git calls run on the blocking pool.
-pub async fn watch(cwd: PathBuf, tx: UnboundedSender<GitStatus>) {
+/// Allow an external change to stay invisible for at most this idle interval.
+const MIN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn next_poll_delay(
+    previous: std::time::Duration,
+    changed: bool,
+    cost: std::time::Duration,
+) -> std::time::Duration {
+    let delay = if changed {
+        MIN_POLL
+    } else {
+        previous.saturating_mul(2)
+    };
+    // Keep costly repositories from polling at a high duty cycle, even
+    // if an external writer is changing them frequently.
+    delay
+        .max(cost.saturating_mul(100))
+        .clamp(MIN_POLL, MAX_POLL)
+}
+
+/// Refresh the status now, after a turn/write notification, and with idle
+/// backoff between changes. Requests coalesce while a refresh is in flight.
+pub async fn watch(
+    cwd: PathBuf,
+    tx: UnboundedSender<GitStatus>,
+    refresh: std::sync::Arc<tokio::sync::Notify>,
+) {
+    let mut previous = None;
+    let mut delay = MIN_POLL;
     loop {
+        let start = std::time::Instant::now();
         let dir = cwd.clone();
-        let status = tokio::task::spawn_blocking(move || status(&dir))
+        let next = tokio::task::spawn_blocking(move || status(&dir))
             .await
             .unwrap_or_default();
-        if tx.send(status).is_err() {
-            break;
+        let changed = previous.as_ref() != Some(&next);
+        if changed {
+            if tx.send(next.clone()).is_err() {
+                break;
+            }
+            previous = Some(next);
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        delay = next_poll_delay(delay, changed, start.elapsed());
+        tokio::select! {
+            _ = tx.closed() => break,
+            _ = refresh.notified() => { delay = MIN_POLL; }
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
@@ -137,5 +174,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A fresh temporary directory is not inside a work tree.
         assert_eq!(status(dir.path()), GitStatus::none());
+    }
+
+    #[test]
+    fn idle_polling_backs_off_and_recovers_on_change() {
+        let cheap = std::time::Duration::from_millis(5);
+        let expensive = std::time::Duration::from_millis(200);
+        assert_eq!(next_poll_delay(MIN_POLL, true, cheap), MIN_POLL);
+        assert_eq!(next_poll_delay(MIN_POLL, false, cheap).as_secs(), 4);
+        assert_eq!(next_poll_delay(MAX_POLL, false, cheap), MAX_POLL);
+        assert_eq!(next_poll_delay(MAX_POLL, true, cheap), MIN_POLL);
+        assert_eq!(next_poll_delay(MIN_POLL, true, expensive).as_secs(), 20);
     }
 }

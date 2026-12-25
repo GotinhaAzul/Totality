@@ -109,7 +109,11 @@ impl SurfaceMap {
     pub fn open(engagement_dir: &Path) -> Result<Self> {
         let path = engagement_dir.join("surface.json");
         let assets = if path.exists() {
-            let _ = crate::platform::fs::set_private_file(&path);
+            // Still readable when this fails (a read-only mount), so say so
+            // rather than refuse to open it.
+            if let Err(error) = crate::platform::fs::set_private_file(&path) {
+                tracing::warn!(path = %path.display(), %error, "cannot make the file private");
+            }
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
             let file: SurfaceFile = serde_json::from_str(&raw)

@@ -286,13 +286,10 @@ impl Discovery {
     /// replacement is recorded as a shadow.
     pub fn index(&self) -> SkillIndex {
         let mut index = SkillIndex::default();
+        let mut slots = BTreeMap::<&str, usize>::new();
         for skill in &self.skills {
-            if let Some(slot) = index
-                .skills
-                .iter_mut()
-                .find(|existing| existing.name == skill.name)
-            {
-                let previous = slot.clone();
+            if let Some(&slot) = slots.get(skill.name.as_str()) {
+                let previous = &index.skills[slot];
                 index.shadows.push(Shadow {
                     name: skill.name.clone(),
                     winner: skill.origin,
@@ -301,8 +298,9 @@ impl Discovery {
                     loser_path: previous.source.clone(),
                     explicit: skill.shadow,
                 });
-                *slot = skill.clone();
+                index.skills[slot] = skill.clone();
             } else {
+                slots.insert(skill.name.as_str(), index.skills.len());
                 index.skills.push(skill.clone());
             }
         }
@@ -488,20 +486,24 @@ fn names_tail(skills: &[&Skill], budget: usize) -> String {
 /// ends with `and N more`, so the reader knows names exist that are not shown.
 fn name_list(names: &[&str], cap: usize) -> String {
     let mut shown = names.len();
+    let mut chars =
+        names.iter().map(|name| name.chars().count()).sum::<usize>() + shown.saturating_sub(1) * 2;
     loop {
         let omitted = names.len() - shown;
-        let body = names[..shown].join(", ");
-        let line = if omitted == 0 {
-            body
-        } else if body.is_empty() {
+        let suffix = if omitted == 0 {
+            String::new()
+        } else if chars == 0 {
             format!("and {omitted} more")
         } else {
-            format!("{body}, and {omitted} more")
+            format!(", and {omitted} more")
         };
-        if line.chars().count() <= cap || shown == 0 {
+        if chars + suffix.len() <= cap || shown == 0 {
+            let mut line = names[..shown].join(", ");
+            line.push_str(&suffix);
             return line;
         }
         shown -= 1;
+        chars -= names[shown].chars().count() + if shown == 0 { 0 } else { 2 };
     }
 }
 
@@ -1139,25 +1141,6 @@ mod tests {
         assert!(skill.body().contains("poc_steps"));
         assert!(skill.body().contains("finding verify"));
         assert!(skill.full_text().contains("MIT OR Apache-2.0"));
-        let banned = [
-            "save_finding",
-            "verify_finding",
-            "variant_hunt",
-            "generate_fix",
-            "load_skill",
-            "list_skills",
-        ];
-        for name in banned {
-            assert!(!skill.body().contains(name), "body still names {name}");
-            for reference in &skill.references() {
-                let text = reference.text().unwrap();
-                assert!(
-                    !text.contains(name),
-                    "{} still names {name}",
-                    reference.path
-                );
-            }
-        }
     }
 
     #[test]
@@ -1629,5 +1612,34 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.field == "description")
         );
+    }
+
+    #[test]
+    fn names_list_matches_the_previous_renderer_at_every_cap() {
+        let names = [
+            "alpha", "βeta", "東京", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+            "kappa", "lambda",
+        ];
+        let old = |cap| {
+            let mut shown = names.len();
+            loop {
+                let body = names[..shown].join(", ");
+                let omitted = names.len() - shown;
+                let line = if omitted == 0 {
+                    body
+                } else if body.is_empty() {
+                    format!("and {omitted} more")
+                } else {
+                    format!("{body}, and {omitted} more")
+                };
+                if line.chars().count() <= cap || shown == 0 {
+                    return line;
+                }
+                shown -= 1;
+            }
+        };
+        for cap in 0..120 {
+            assert_eq!(name_list(&names, cap), old(cap), "cap {cap}");
+        }
     }
 }

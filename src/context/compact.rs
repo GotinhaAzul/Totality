@@ -988,28 +988,28 @@ pub fn recheck_sources(session: &Session, cwd: &std::path::Path) -> Option<Custo
 fn entry_char_len(entry: &Entry) -> usize {
     match &entry.kind {
         EntryKind::User(u) => {
-            u.content.len()
+            u.content.chars().count()
                 + u.attachments
                     .iter()
-                    .map(|attachment| attachment.content.len())
+                    .map(|attachment| attachment.content.chars().count())
                     .sum::<usize>()
         }
         EntryKind::Assistant(a) => {
-            a.content.as_ref().map(|c| c.len()).unwrap_or(0)
-                + a.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)
+            a.content.as_ref().map_or(0, |c| c.chars().count())
+                + a.reasoning.as_ref().map_or(0, |r| r.chars().count())
                 + a.tool_calls
                     .as_ref()
                     .map(|calls| {
                         calls
                             .iter()
-                            .map(|c| c.arguments.to_string().len() + 16)
+                            .map(|c| c.arguments.to_string().chars().count() + 16)
                             .sum()
                     })
                     .unwrap_or(0)
         }
-        EntryKind::ToolResult(t) => t.content.len(),
-        EntryKind::Compaction(c) => c.summary.len(),
-        EntryKind::Error(e) => e.message.len(),
+        EntryKind::ToolResult(t) => t.content.chars().count(),
+        EntryKind::Compaction(c) => c.summary.chars().count(),
+        EntryKind::Error(e) => e.message.chars().count(),
         _ => 0,
     }
 }
@@ -1790,5 +1790,21 @@ mod tests {
         let fixed = build_summary(&session, None, COMPACTION_BUDGET_CHARS);
         let windowed = build_summary(&session, None, limits);
         assert_eq!(fixed.summary, windowed.summary);
+    }
+
+    #[test]
+    fn the_kept_tail_is_measured_in_characters_not_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::context::test_session(dir.path(), "e");
+        for text in ["first".to_string(), "é".repeat(120)] {
+            session
+                .append(EntryKind::User(crate::session::UserData {
+                    content: text,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        // 240 bytes, but only 120 characters.
+        assert!(recent_tail_start(&session, 200).is_some());
     }
 }

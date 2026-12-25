@@ -252,3 +252,39 @@ fn installer_refuses_a_checksum_mismatch_and_installs_nothing() {
         "a failed verification replaced the existing binary"
     );
 }
+
+#[test]
+fn installer_reads_the_version_of_a_local_directory_without_the_network() {
+    let root = TempDir::new().unwrap();
+    let dist = root.path().join("dist");
+    make_dist(&dist, VERSION, true);
+    // A `curl` that fails the test if the installer reaches for the network.
+    let bin = root.path().join("nocurl");
+    fs::create_dir_all(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(&curl, "#!/bin/sh\ntouch \"$0.called\"\nexit 1\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let prefix = root.path().join("bin");
+    let run = || {
+        run_installer_with(&root, &dist, &prefix, |command| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            command
+                .env_remove("TOT_VERSION")
+                .env_remove("LH_VERSION")
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), path.to_string_lossy()),
+                );
+        })
+    };
+    let missing = run();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("set TOT_VERSION"), "{stderr}");
+    fs::write(dist.join("VERSION"), format!("v{VERSION}\n")).unwrap();
+    let output = run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(prefix.join("tot").is_file());
+    assert!(!bin.join("curl.called").exists(), "the installer used curl");
+}

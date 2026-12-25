@@ -3259,7 +3259,6 @@ mod tests {
 #[cfg(test)]
 mod perf_bench {
     use super::*;
-    use std::time::Instant;
 
     pub(crate) fn big_session(turns: usize) -> Vec<Block> {
         let mut blocks = Vec::new();
@@ -3385,56 +3384,5 @@ mod perf_bench {
                 "the head should settle"
             );
         }
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_transcript_prepare() {
-        let theme = Theme::bundled("default");
-        let mut transcript = Transcript::new(false);
-        transcript.set_session(big_session(200));
-        transcript.set_viewport(40);
-        let start = Instant::now();
-        transcript.prepare(120, &theme, false);
-        let full = start.elapsed();
-        let start = Instant::now();
-        for _ in 0..20 {
-            transcript.text_delta("more streamed text ");
-            transcript.prepare(120, &theme, false);
-        }
-        let per_delta = start.elapsed() / 20;
-        // The frame hands the widget only the visible window.
-        let start = Instant::now();
-        for _ in 0..20 {
-            let lines = transcript.lines();
-            let top = lines.len().saturating_sub(40);
-            let _ = Paragraph::new(lines[top..].to_vec());
-        }
-        let per_clone = start.elapsed() / 20;
-        eprintln!(
-            "lines={} full={full:?} per_delta_rebuild={per_delta:?} per_frame_window={per_clone:?}",
-            transcript.lines().len()
-        );
-
-        // A long reply still streaming: the live block re-renders per frame.
-        transcript.begin_turn("write a long answer");
-        let paragraph = "Some **bold** prose with `code` and a [link](https://example.com) that wraps across the line. ";
-        for n in 0..300 {
-            transcript.text_delta(&format!(
-                "\n\n## Section {n}\n\n{}\n\n```rust\nfn f{n}() {{ let x = {n}; }}\n```",
-                paragraph.repeat(3)
-            ));
-        }
-        transcript.prepare(120, &theme, false);
-        let start = Instant::now();
-        for _ in 0..20 {
-            transcript.text_delta("more streamed text ");
-            transcript.prepare(120, &theme, false);
-        }
-        eprintln!(
-            "long live reply: lines={} per_delta_rebuild={:?}",
-            transcript.lines().len(),
-            start.elapsed() / 20
-        );
     }
 }

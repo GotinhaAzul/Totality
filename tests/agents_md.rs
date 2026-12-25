@@ -202,6 +202,10 @@ fn context_show_truncates_at_the_total_cap_deterministically_with_a_warning() {
 #[cfg(unix)]
 #[test]
 fn context_show_refuses_a_symlink_outside_the_repository() {
+    if !common::git_available() {
+        common::skip("git is not installed");
+        return;
+    }
     let env = env();
     init_git(&env.repo);
     let outside = env._dir.path().join("outside.md");

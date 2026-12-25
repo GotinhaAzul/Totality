@@ -184,13 +184,14 @@ Check the Windows target from Linux without a Windows machine:
 cargo xwin check --target x86_64-pc-windows-msvc --all-targets
 ```
 
-The Windows CI job checks formatting and runs Clippy, checks that all targets
-compile with `cargo check --all-targets --locked`, executes library unit tests
-with `cargo test --locked --lib`, and builds the release binary. It also prints
-`git --version` and `bash --version`.
+The Windows CI job checks formatting, runs Clippy over all targets (which also
+proves they compile), and executes library unit tests with
+`cargo test --locked --lib`. The release binary is built on each push to `main`.
+It also prints `git --version` and `bash --version`.
 
 Use `cargo test --locked --lib` to reproduce the test step locally on Windows.
-The Windows job does not run the integration suite, which still has
+The Windows job also runs the native CLI edit/verify and isolated-console
+Ctrl+C shutdown smoke tests. It does not run the full integration suite, which still has
 platform-specific gaps (installer, rewind, ACP, serve, and TUI screen checks).
 Run the full suite on Linux or macOS.
 

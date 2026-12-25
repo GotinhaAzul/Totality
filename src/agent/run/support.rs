@@ -727,16 +727,35 @@ pub(super) fn compact_session(
     })
 }
 
-/// A tool result's preview for the UI: line breaks kept (a diff or test
-/// output is unreadable flattened), at most 40 lines and 2000 characters.
-/// Give the model one tool-less request to say what it did and what is left,
-/// before a stalled or exhausted turn ends. The turn keeps its status; the
-/// summary is what the person sees instead of a mid-thought sentence.
-/// Output cap for the tool-less summary when thinking can be turned off.
+/// The tool schemas and `tool_choice` a normal request for this core carries.
+/// Shared with the findings note and the final summary so the rendered prefix
+/// stays byte-identical to the previous request.
+pub(super) fn request_tools(core: &Core) -> (Vec<crate::provider::ToolSpec>, Option<String>) {
+    (
+        core.surface.tool_specs.clone(),
+        core.model
+            .model_profile
+            .tool_choice
+            .clone()
+            .or(Some("auto".into())),
+    )
+}
+
+/// Whether a final summary request can carry the turn's tool schemas without
+/// overflowing the window. When it cannot, the old tool-less request is used.
+fn summary_with_tools_fits(estimated_tokens: u32, budget: &TokenBudget, max_tokens: u32) -> bool {
+    estimated_tokens <= budget.prompt_limit()
+        && budget.output_for_prompt(estimated_tokens) >= max_tokens
+}
+
+/// Output cap for the summary when thinking can be turned off.
 const SUMMARY_TOKENS: u32 = 1536;
 /// Output cap when it cannot: room for the reasoning plus the summary.
 const SUMMARY_TOKENS_THINKING: u32 = 6144;
 
+/// Ask the model once to say what it did and what is left, before a stalled or
+/// exhausted turn ends. The turn keeps its status; the summary is what the
+/// person sees instead of a mid-thought sentence.
 pub(super) async fn finish_with_summary(
     core: &Core,
     tx: &UnboundedSender<AgentEvent>,
@@ -782,30 +801,46 @@ pub(super) async fn finish_with_summary(
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok())
         });
-    let request = ChatRequest {
-        model: core.model.provider.model().to_string(),
-        messages: assembled.messages,
-        tools: Vec::new(),
-        tool_choice: None,
-        parallel_tool_calls: None,
-        samplers: crate::provider::SamplerSettings::resolve(
-            &core.config.model,
-            &core.model.model_profile,
-        ),
-        engine: core.model.engine,
-        response_schema: None,
-        max_tokens: budget.max_output_tokens.min(summary_tokens),
-        stop: core.model.model_profile.stop.clone(),
-        extra_body,
-        include_usage: true,
-        reasoning_field: core.model.model_profile.reasoning_field.clone(),
+    let max_tokens = budget.max_output_tokens.min(summary_tokens);
+    let (tools, _) = request_tools(core);
+    // Tool schemas are at the head of every normal request's rendered prompt,
+    // so leaving them out makes the engine re-read the whole conversation.
+    // The reply's tool calls are dropped below and never executed; the
+    // tool-less request remains the fallback when the endpoint rejects
+    // `tool_choice: "none"` or the larger prompt no longer fits the window.
+    let with_tools = !tools.is_empty()
+        && summary_with_tools_fits(assembled.estimated_tokens, budget, max_tokens);
+    let build =
+        |messages, tools: Vec<crate::provider::ToolSpec>, tool_choice, max_tokens| ChatRequest {
+            model: core.model.provider.model().to_string(),
+            messages,
+            tools,
+            tool_choice,
+            parallel_tool_calls: None,
+            samplers: crate::provider::SamplerSettings::resolve(
+                &core.config.model,
+                &core.model.model_profile,
+            ),
+            engine: core.model.engine,
+            response_schema: None,
+            max_tokens,
+            stop: core.model.model_profile.stop.clone(),
+            extra_body: extra_body.clone(),
+            include_usage: true,
+            reasoning_field: core.model.model_profile.reasoning_field.clone(),
+        };
+    let messages = assembled.messages.clone();
+    let request = if with_tools {
+        build(messages.clone(), tools, Some("none".into()), max_tokens)
+    } else {
+        build(messages.clone(), Vec::new(), None, max_tokens)
     };
+    let _ = tx.send(AgentEvent::State(AgentState::StreamModel));
     // A clone: the summary's usage must not recalibrate the turn budget.
     let mut summary_budget = budget.clone();
     let mut ledger = CallLedger::from_session(&core.session.lock().expect("session lock"));
     let mut partial = None;
-    let _ = tx.send(AgentEvent::State(AgentState::StreamModel));
-    match stream_assistant(
+    let mut result = stream_assistant(
         core,
         request,
         tx,
@@ -813,15 +848,47 @@ pub(super) async fn finish_with_summary(
         &mut summary_budget,
         assembled.estimated_tokens,
         assembled.char_count,
-        ToolSpecCost::default(),
+        if with_tools {
+            tool_specs_cost
+        } else {
+            ToolSpecCost::default()
+        },
         &mut partial,
         &mut ledger,
         None,
     )
-    .await
+    .await;
+    // An endpoint that rejects `tool_choice: "none"` (or the larger prompt)
+    // must not lose a summary the old tool-less request produced.
+    if with_tools
+        && let Err(error) = &result
+        && matches!(
+            error.class,
+            crate::provider::ErrorClass::BadRequest | crate::provider::ErrorClass::ContextTooSmall
+        )
     {
+        tracing::warn!(%error, "final summary with tools failed; retrying without tool schemas");
+        summary_budget = budget.clone();
+        ledger = CallLedger::from_session(&core.session.lock().expect("session lock"));
+        partial = None;
+        result = stream_assistant(
+            core,
+            build(messages, Vec::new(), None, max_tokens),
+            tx,
+            cancel,
+            &mut summary_budget,
+            assembled.estimated_tokens,
+            assembled.char_count,
+            ToolSpecCost::default(),
+            &mut partial,
+            &mut ledger,
+            None,
+        )
+        .await;
+    }
+    match result {
         Ok(mut assistant) => {
-            // The summary request carries no tools; a provider that answers
+            // The summary request asks for no tools; a provider that answers
             // with a call anyway must not leave an unpaired tool call in the
             // branch.
             assistant.tool_calls = None;
@@ -829,13 +896,21 @@ pub(super) async fn finish_with_summary(
                 .content
                 .as_deref()
                 .is_none_or(|text| text.trim().is_empty());
+            if empty {
+                // In particular, a server that ignores tool_choice: none may
+                // reply only with calls. After dropping them we still need a
+                // valid assistant message for the next turn (null content
+                // without calls is rejected by some chat endpoints).
+                assistant.content = Some(
+                    "[totality] No final summary was available; check the workspace state directly."
+                        .into(),
+                );
+                let _ = tx.send(AgentEvent::Notice(
+                    "the final summary came back empty (no usable answer text); check the workspace state directly".into(),
+                ));
+            }
             if let Err(error) = append_assistant(&core.session, assistant) {
                 tracing::warn!(%error, "cannot append the final summary");
-            }
-            if empty {
-                let _ = tx.send(AgentEvent::Notice(
-                    "the final summary came back empty (the reply was reasoning only); check the workspace state directly".into(),
-                ));
             }
         }
         Err(error) => {
@@ -1121,6 +1196,26 @@ mod tests {
         account_tools(cost, &mut assembled);
         assert_eq!(assembled.char_count, 2_620);
         assert_eq!(assembled.estimated_tokens, 1_010);
+    }
+
+    #[test]
+    fn the_summary_falls_back_to_no_tools_when_the_larger_prompt_does_not_fit() {
+        let mut budget = TokenBudget::new(12_288, 4096);
+        // Four short answers teach the 512-token completion floor.
+        budget.learn_completion_reserve([10; 4].into_iter());
+        let cap = budget.max_output_tokens.min(SUMMARY_TOKENS_THINKING);
+        assert_eq!(cap, 3072);
+        // The old tool-less request fits this near-full prompt; the request
+        // carrying tool schemas would need more than the window has left.
+        assert!(summary_with_tools_fits(8_602, &budget, cap));
+        assert!(!summary_with_tools_fits(9_000, &budget, cap));
+        assert!(!summary_with_tools_fits(
+            budget.usable_prompt() + 1,
+            &TokenBudget::new(12_288, 4096),
+            cap
+        ));
+        // With thinking turned off the output cap is smaller, so it fits.
+        assert!(summary_with_tools_fits(9_000, &budget, SUMMARY_TOKENS));
     }
 
     #[test]

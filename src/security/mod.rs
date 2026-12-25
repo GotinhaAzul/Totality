@@ -101,8 +101,8 @@ impl SecurityState {
         let raw = toml::to_string_pretty(&self.scope)?;
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, raw)?;
-        let _ = crate::platform::fs::set_private_file(&tmp);
-        std::fs::rename(&tmp, &path)?;
+        crate::platform::fs::set_private_file(&tmp)?;
+        crate::platform::fs::atomic_replace(&tmp, &path)?;
         Ok(())
     }
 

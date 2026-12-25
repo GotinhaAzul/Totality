@@ -246,7 +246,13 @@ fn preflight(cwd: &Path, paths: &[String]) -> Result<(), ToolResult> {
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     );
-    if git_dir.is_none() || git_dir != common {
+    if git_dir.is_none() {
+        return Err(ToolResult::err(
+            "GIT_NO_REPO",
+            "this directory is not a git repository; run rewrite_history at the root of one",
+        ));
+    }
+    if git_dir != common {
         return Err(ToolResult::err(
             "GIT_LINKED_WORKTREE",
             "this is a linked worktree; run rewrite_history from the main worktree",
@@ -1080,5 +1086,13 @@ mod tests {
         );
         let problem = verify(&repo, &before, &["assets/demo.mp4".to_string()]).unwrap_err();
         assert!(problem.contains("refs/heads/main"), "{problem}");
+    }
+
+    #[test]
+    fn a_plain_directory_is_not_called_a_linked_worktree() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        let error = preflight(dir.path(), &[]).unwrap_err();
+        assert!(error.content.contains("GIT_NO_REPO"), "{}", error.content);
     }
 }

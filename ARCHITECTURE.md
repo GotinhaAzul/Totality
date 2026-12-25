@@ -368,10 +368,10 @@ observable.
 | Read-before-edit | `edit`/`patch` on an existing file require a prior `read` with a matching stat stamp (`mtime`, size). `write` also requires full-line coverage of the existing file, or an explicit `overwrite: true`; a result capped by the result or batch limit marks coverage incomplete. A changed file requires a re-read. Creation is allowed. A successful `edit`/`patch`/`write` re-stamps only the file it wrote, so consecutive edits need no re-read while any outside change still does. |
 | Scope gate | Security-sensitive commands are checked against the user-set engagement scope. No scope blocks with `SEC_SCOPE` and the `/sec scope add` call. Best-effort, not a sandbox. |
 | Sandbox | When `--sandbox` is set, `bash` and `bg` run in a bubblewrap namespace (or the Landlock fallback): read-only root, hidden `$HOME`, private `/tmp`, no network, and `.git` read-only in `workspace-write`. Startup fails closed when no backend exists; a per-command wrap failure returns `SANDBOX_UNAVAILABLE`. Commands never fall back to an unsandboxed run. |
-| Progress ledger | One `ProgressLedger` (`agent/limits.rs`) classifies every tool result once: `changed` (a reported file change, or a workspace that moved under an idle streak), `verified` (a project verify passed), `learned` (a success whose output, minus the `[tool]` header line, was not seen this turn), or `failed-new` (an error whose message was not seen this turn for that coarse family, with the call's own argument words removed so an echoed path does not make it new). Anything else is idle. `[budgets] idle_budget` (8) idle calls within the last `2 × idle_budget` calls since the last `changed` or `verified` is a stall: a plain idle streak stalls at exactly the budget, and a repeat interleaved with new probes stalls too, while exploration that keeps learning never does. At the stall decision the workspace is read once and compared with the reading taken when the window's first idle call came in; a moved workspace is `changed`, and the end of a batch re-checks the same way. In a repository the fingerprint is `git status --porcelain=v1 -z --untracked-files=all -- .` from the session directory plus HEAD and the size and mtime of each listed path (nothing is written to the object store); elsewhere it is a bounded mtime/size walk. The first stall in a turn pivots (one more allowance, a fresh window, an instruction to change approach; results already seen stay seen); the second ends the turn as `stalled` (exit code 2 from `tot -p`) with a tool-less summary. |
+| Progress ledger | One `ProgressLedger` (`agent/limits.rs`) classifies every tool result once: `changed` (a reported file change, or a workspace that moved under an idle streak), `verified` (a project verify passed), `learned` (a success whose output, minus the `[tool]` header line, was not seen this turn), or `failed-new` (an error whose message was not seen this turn for that coarse family, with the call's own argument words removed so an echoed path does not make it new). Anything else is idle. `[budgets] idle_budget` (8) idle calls within the last `2 × idle_budget` calls since the last `changed` or `verified` is a stall: a plain idle streak stalls at exactly the budget, and a repeat interleaved with new probes stalls too, while exploration that keeps learning never does. At the stall decision the workspace is read once and compared with the reading taken when the window's first idle call came in; a moved workspace is `changed`, and the end of a batch re-checks the same way. In a repository the fingerprint is `git status --porcelain=v1 -z --untracked-files=all -- .` from the session directory plus HEAD and the size and mtime of each listed path (nothing is written to the object store); elsewhere it is a bounded mtime/size walk. The first stall in a turn pivots (one more allowance, a fresh window, an instruction to change approach; results already seen stay seen); the second ends the turn as `stalled` (exit code 2 from `tot -p`) with a final summary. That request keeps the tool schemas and sends `tool_choice: "none"`, so the engine reuses its prompt cache; a call in the reply is dropped, never run. It goes without schemas when they would leave too little room for the answer, or when the server rejects the request. |
 | Loop guard | Signature is tool name plus canonical arguments. Four identical calls in a row, or an exact 2-8 call cycle repeated four times, blocks the call and the rest of its batch, and spends the ledger's whole idle budget with the guard's reason: the run pivots, and a second trip ends it as `stalled`. A file change or a passing verification clears the history. A read-only call (a read-only tool, a reading action such as `bg logs`, `todo list`, `pr checks`, `git commit_message` or `git branch op = "list"`, or a bash command that only reads) is recorded in the history but never trips it: the same poll can carry new output every time, and a read with the same output is idle in the ledger. |
 | Interactive command guard | Blocks `vim`, `less`, `top`, `htop`, `watch`, `nano`, `ssh` without a command, and similar TTY-only invocations. |
-| Budget checkpoint | Tool calls, model calls, and wall clock are checked at 120 calls, 40 model calls, and 30 minutes. The wall clock is measured, not fixed: the allowance is at least six model calls at the slowest of the last five measured calls, so a slow engine or a long thinking model is never stopped for being slow. Checkpoints do no progress analysis of their own: one renews when the ledger saw a change, a passing verify, or a new result since the last one (a new error alone does not). The first checkpoint with no progress in a turn skips the pending batch, tells the model to drop the repeating approach (write a script, use another tool), and grants one more allowance; the second ends the turn with a tool-less summary and reports why. |
+| Budget checkpoint | Tool calls, model calls, and wall clock are checked at 120 calls, 40 model calls, and 30 minutes. The wall clock is measured, not fixed: the allowance is at least six model calls at the slowest of the last five measured calls, so a slow engine or a long thinking model is never stopped for being slow. Checkpoints do no progress analysis of their own: one renews when the ledger saw a change, a passing verify, or a new result since the last one (a new error alone does not). The first checkpoint with no progress in a turn skips the pending batch, tells the model to drop the repeating approach (write a script, use another tool), and grants one more allowance; the second ends the turn with a final summary and reports why. |
 | Todo gate | At the third distinct changed file with no plan, `[gates] todo_plan` decides: `derive` (default) records a `todo-state` with `source: "harness"` from session facts (`change <file>` per changed file in session order, completed; `change <target>` in progress; `verify` pending when verification is configured) and lets the edit run, with one result line saying so; the derived plan follows the run to each new file, is recorded once more when the turn settles (every change completed, `verify` completed only after a fresh passing verify), and a model plan replaces it for good. `require` refuses the edit with `TODO_PLAN` until the model calls `todo plan`. `off` disables it. Repeated edits to one file are one change. Settlement never reopens a finished turn for a plan. The final task requires a fresh passing verify when verification is configured. |
 | Verify gate | A configured project check stays required after changes even if the effective tool profile omits verify. A missing, unavailable, failing or stale required check blocks settlement. The final event reports the project verification status separately from turn completion. |
 | Review nudge | One continuation per run after mutations, asking for `review`. Never fights verify or todo gates. |
@@ -498,6 +498,11 @@ usable_prompt = context_window - max_output_tokens - safety_margin
 - The request prefix (leading system block plus serialized tools) is hashed
   with SHA-256 and recorded once per core build as a `prompt-prefix` entry, so
   a changed prefix is visible next to the turn where it changed.
+- The repository map is recorded on the branch as a `repo-map` entry and reused
+  by a resume or core rebuild in the same working directory, so edits do not
+  rewrite the system message. A new session, or the first resume after a
+  compaction, takes a fresh map. If redaction changed the stored copy, the map
+  is rebuilt instead of sending the placeholder.
 
 ### 4.3 Tool result caps and archive
 
@@ -710,7 +715,7 @@ Entry fields:
 | `tool_result` | call_id, content, is_error, details?, artifact? |
 | `compaction` | summary, tokens_before, reason, thread_id?, note? |
 | `checkout` | target, reason (`tree`, `fork`, `resume`) |
-| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `cache-boundary`, `cache-cold`, `compaction-note`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
+| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `repo-map`, `cache-boundary`, `cache-cold`, `compaction-note`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
 | `error` | code, message, recoverable |
 
 An assistant entry with `tool_calls` is a batch. The tool results that answer it
@@ -1090,7 +1095,7 @@ rewritten, and a link out of the workspace is never named.
   engagement evidence id. `add` auto-links the last tool's evidence entry when
   one exists. `add`, `update`, and `verify` accept `poc_steps` and a model
   `confidence`; the stored confidence is raised to the evidence floor (0.6
-  with steps, 0.8 with a verifiable assertion). Caps: 50 findings, 2000 chars
+  with steps, 0.8 with a verifiable assertion). Caps: 50 open findings, 2000 chars
   of evidence, 1000 chars of impact/remediation.
 - `finding verify` replays a step graph locally. Actions are `shell` (`bash -c`
   in an isolated run directory), `http` (redirects disabled; host must be in
@@ -1597,7 +1602,8 @@ Security is a first-class pack and a first-class posture.
 - No scope blocks with `SEC_SCOPE` and the exact `/sec scope` call to make.
 - All extracted targets in scope allows; any target out of scope blocks and
   names the target.
-- `--help` and `--version` are allowed.
+- A command that names no target (`nmap --help`) is allowed. A help flag beside
+  a target does not lift the gate: `nikto -h` takes a host.
 
 ### 8.4 Findings, evidence, and reports
 
@@ -2486,12 +2492,14 @@ Build:
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test`
-- `cargo audit` and `cargo deny` (advisory)
+- `cargo deny` advisories, bans, licenses and sources (advisory)
 - Build on Linux x86_64 and aarch64.
 - Build and test on macOS arm64 (`macos-15`) and x86_64 (`macos-15-intel`).
-- Format, clippy, and release-build on Windows x86_64 (`windows-latest`). The
-  Windows integration suite is still being ported, so CI runs
-  `cargo check --all-targets` there instead of `cargo test`.
+- Format, clippy, and library unit tests on Windows x86_64 (`windows-latest`).
+  The Windows integration suite is still being ported; only native CLI edit /
+  verify and graceful console Ctrl+C shutdown smoke tests run, the rest compile.
+- Release-profile builds of all five shipped targets (Linux static MUSL, macOS,
+  Windows) on each push to `main` and manual CI dispatch.
 - No cloud credentials or network-dependent tests.
 
 ---
@@ -2594,8 +2602,8 @@ These do not block implementation; defaults are specified.
 - **Windows.** x86_64 builds with the MSVC target and ships as a zip; shell
   tools need Git for Windows or MSYS2 bash, config and data use
   `%APPDATA%\totality` and `%LOCALAPPDATA%\totality`; `--sandbox` fails closed
-  until the AppContainer backend lands. The CI job uses
-  `cargo check --all-targets` while the integration suite is ported; see
+  until the AppContainer backend lands. The CI job
+  compiles the integration suite but does not run it yet; see
   [docs/platforms.md](docs/platforms.md).
 - **macOS.** Builds and the full test suite run on Apple silicon and Intel
   in CI, with per-architecture release artifacts. Config and data use separate

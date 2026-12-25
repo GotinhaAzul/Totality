@@ -162,11 +162,13 @@ impl CallAccumulator {
         {
             return true;
         }
-        // A whole call on a reused index: the open call is already complete
-        // and the fragment carries a header plus its own argument text.
-        name.is_some()
-            && arguments.is_some_and(|arguments| !arguments.trim().is_empty())
-            && slot.arguments_complete()
+        // Another call on a reused index: the open call is already complete
+        // and the fragment carries a header plus its own argument text, or a
+        // different name whose arguments follow. A resent name is neither.
+        name.is_some_and(|name| {
+            arguments.is_some_and(|arguments| !arguments.trim().is_empty())
+                || !slot.name.trim().ends_with(name.trim())
+        }) && slot.arguments_complete()
     }
 
     /// Fail when the output limit cut a call before its JSON closed.
@@ -353,5 +355,27 @@ mod tests {
         assert_eq!(buffer, "read");
         merge_fragment(&mut buffer, "_file");
         assert_eq!(buffer, "read_file");
+    }
+
+    #[test]
+    fn a_reused_index_with_a_new_name_starts_another_call() {
+        let mut calls = CallAccumulator::new();
+        calls.push(0, Some("x"), Some("read"), Some("{\"a\":1}"));
+        // The full name resent on a trailing chunk is not a new call.
+        calls.push(0, Some("x"), Some("read"), None);
+        calls.push(0, Some("x"), Some("write"), None);
+        calls.push(0, Some("x"), Some("write"), Some("{\"b\":2}"));
+        let calls: Vec<_> = calls
+            .into_calls()
+            .into_iter()
+            .map(|call| (call.name, call.arguments))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("read".to_string(), "{\"a\":1}".to_string()),
+                ("write".to_string(), "{\"b\":2}".to_string()),
+            ]
+        );
     }
 }

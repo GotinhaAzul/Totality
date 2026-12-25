@@ -40,8 +40,10 @@ impl App {
             self.set_notice(format!("unknown setting {key:?}; {hint}"), Role::Error);
             return;
         };
-        // Keys with a richer command of their own go through it.
-        match (setting.key, value) {
+        // Keys with a richer command of their own go through it, except to
+        // restore the default, which only `settings_set` does.
+        let rich = if value == "-" { "" } else { setting.key };
+        match (rich, value) {
             ("ui.theme", value) => return self.command_theme(value),
             ("model.model", value) => return self.command_model(value).await,
             ("default_profile", value) => return self.command_profile(value).await,
@@ -209,7 +211,14 @@ impl App {
             }
         };
         let next = match settings::with_value(&self.config, setting, value.clone()) {
-            Ok(next) => next,
+            Ok(mut next) => {
+                // A profile picked this session outranks the default being
+                // restored; one named at startup still wins.
+                if setting.key == "default_profile" && !self.profile_override {
+                    next.profile_name.clear();
+                }
+                next
+            }
             Err(error) => {
                 self.set_notice(format!("{}: {error:#}", setting.key), Role::Error);
                 return false;
@@ -219,6 +228,10 @@ impl App {
             Apply::Ui => {
                 self.config = next;
                 match setting.key {
+                    "ui.theme" => {
+                        let name = self.config.ui.theme.clone();
+                        self.apply_theme_named(&name);
+                    }
                     "ui.show_reasoning" => {
                         self.transcript
                             .set_show_reasoning(self.config.ui.show_reasoning);
@@ -242,9 +255,22 @@ impl App {
             }
             Apply::Permission => {
                 let mode = next.permissions.mode;
-                self.config = next;
-                if mode != crate::policy::PermissionMode::Plan {
-                    self.set_permission_mode(mode).await;
+                let Some(core) = self.core().cloned() else {
+                    return false;
+                };
+                let previous = std::mem::replace(&mut self.config, next);
+                if core.permissions.mode() != mode {
+                    // Entering plan mode also filters the tools.
+                    if mode == crate::policy::PermissionMode::Plan {
+                        self.command_plan("").await;
+                    } else {
+                        self.set_permission_mode(mode).await;
+                    }
+                }
+                // Both report their own failure; do not save over it.
+                if core.permissions.mode() != mode {
+                    self.config = previous;
+                    return false;
                 }
             }
         }

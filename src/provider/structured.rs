@@ -305,6 +305,29 @@ fn validate_schema(schema: &Value, path: &str) -> Result<(), SchemaError> {
                     "type must be one string from object, array, string, number, integer, boolean, null",
                 ));
             }
+            for key in ["minItems", "maxItems", "minLength", "maxLength"] {
+                if object
+                    .get(key)
+                    .is_some_and(|value| value.as_u64().is_none())
+                {
+                    return Err(SchemaError::new(
+                        key,
+                        path,
+                        "the value must be a non-negative integer",
+                    ));
+                }
+            }
+            for key in [
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                if object.get(key).is_some_and(|value| !value.is_number()) {
+                    return Err(SchemaError::new(key, path, "the value must be a number"));
+                }
+            }
             if let Some(properties) = object.get("properties") {
                 let properties = properties.as_object().ok_or_else(|| {
                     SchemaError::new("properties", path, "properties must be an object")
@@ -370,6 +393,116 @@ fn validate_schema(schema: &Value, path: &str) -> Result<(), SchemaError> {
     }
 }
 
+/// One schema that accepts only what both `base` (a `$ref` target) and
+/// `extra` (the keywords beside the `$ref`) accept. A combination this subset
+/// cannot express is an error, never a dropped constraint.
+fn intersect(base: Value, extra: Value, path: &str) -> Result<Value, SchemaError> {
+    let (mut merged, extra) = match (base, extra) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => return Ok(Value::Bool(false)),
+        (Value::Bool(true), other) | (other, Value::Bool(true)) => return Ok(other),
+        (Value::Object(base), Value::Object(extra)) => (base, extra),
+        (base, _) => return Ok(base),
+    };
+    let conflict = |key: &str| {
+        SchemaError::new(
+            key,
+            path,
+            "the value beside $ref conflicts with the referenced schema; state it in one place",
+        )
+    };
+    // `additionalProperties` covers the names its own schema does not list,
+    // so it cannot be merged with properties only the other side declares.
+    let names = |schema: &Map<String, Value>| -> Vec<String> {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|table| table.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let (base_names, extra_names) = (names(&merged), names(&extra));
+    let closed = |schema: &Map<String, Value>| {
+        schema
+            .get("additionalProperties")
+            .is_some_and(|value| value != &Value::Bool(true))
+    };
+    if (closed(&merged) && extra_names.iter().any(|name| !base_names.contains(name)))
+        || (closed(&extra) && base_names.iter().any(|name| !extra_names.contains(name)))
+    {
+        return Err(conflict("additionalProperties"));
+    }
+    for (key, value) in extra {
+        let Some(current) = merged.get(&key).cloned() else {
+            merged.insert(key, value);
+            continue;
+        };
+        if current == value {
+            continue;
+        }
+        let number = |value: &Value| value.as_f64().unwrap_or_default();
+        let combined = match key.as_str() {
+            // Annotations: the more specific place wins.
+            "$schema" | "$id" | "$comment" | "title" | "description" | "default" | "examples"
+            | "deprecated" | "readOnly" | "writeOnly" => value,
+            "required" => {
+                let mut all = current.as_array().cloned().unwrap_or_default();
+                for name in value.as_array().into_iter().flatten() {
+                    if !all.contains(name) {
+                        all.push(name.clone());
+                    }
+                }
+                Value::Array(all)
+            }
+            "properties" => {
+                let mut table = current.as_object().cloned().unwrap_or_default();
+                for (name, child) in value.as_object().cloned().unwrap_or_default() {
+                    let child = match table.remove(&name) {
+                        Some(known) => {
+                            intersect(known, child, &format!("{path}/properties/{name}"))?
+                        }
+                        None => child,
+                    };
+                    table.insert(name, child);
+                }
+                Value::Object(table)
+            }
+            "items" | "additionalProperties" => {
+                intersect(current, value, &format!("{path}/{key}"))?
+            }
+            "enum" => {
+                let allowed = value.as_array().cloned().unwrap_or_default();
+                let both: Vec<Value> = current
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| allowed.contains(item))
+                    .cloned()
+                    .collect();
+                if both.is_empty() {
+                    return Err(conflict("enum"));
+                }
+                Value::Array(both)
+            }
+            "minItems" | "minLength" | "minimum" | "exclusiveMinimum" => {
+                if number(&value) > number(&current) {
+                    value
+                } else {
+                    current
+                }
+            }
+            "maxItems" | "maxLength" | "maximum" | "exclusiveMaximum" => {
+                if number(&value) < number(&current) {
+                    value
+                } else {
+                    current
+                }
+            }
+            _ => return Err(conflict(&key)),
+        };
+        merged.insert(key, combined);
+    }
+    Ok(Value::Object(merged))
+}
+
 struct RefResolver {
     defs: BTreeMap<String, Value>,
     stack: Vec<String>,
@@ -433,16 +566,12 @@ impl RefResolver {
                         )
                     })?;
                     self.stack.push(name);
-                    let mut resolved = self.resolve(&target, path)?;
+                    let resolved = self.resolve(&target, path)?;
                     self.stack.pop();
-                    if resolved.is_object() {
-                        for (key, value) in object {
-                            if key != "$ref" {
-                                resolved[key] = value.clone();
-                            }
-                        }
-                    }
-                    return Ok(resolved);
+                    let mut siblings = object.clone();
+                    siblings.remove("$ref");
+                    let siblings = self.resolve(&Value::Object(siblings), path)?;
+                    return intersect(resolved, siblings, path);
                 }
                 let mut resolved = Map::new();
                 for (key, value) in object {
@@ -999,5 +1128,60 @@ mod tests {
         assert!(err.contains("less than the exclusive maximum"), "{err}");
         let err = numeric.validate_response(r#"{"n":3}"#).unwrap_err();
         assert!(err.contains("not a multiple of"), "{err}");
+    }
+
+    #[test]
+    fn keywords_beside_a_ref_add_to_it() {
+        let base = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "minLength": 2}},
+            "required": ["a"]
+        });
+        let request = plan(
+            Engine::Vllm,
+            "x",
+            &json!({
+                "$defs": {"base": base, "id": {"type": "integer"}},
+                "$ref": "#/$defs/base",
+                "properties": {
+                    "a": {"type": "string", "minLength": 1},
+                    "b": {"$ref": "#/$defs/id"}
+                },
+                "required": ["b"]
+            }),
+        )
+        .unwrap();
+        assert!(request.validate_response(r#"{"a":"xx","b":1}"#).is_ok());
+        for wrong in [
+            r#"{"b":1}"#,
+            r#"{"a":"xx"}"#,
+            r#"{"a":"x","b":1}"#,
+            r#"{"a":"xx","b":"1"}"#,
+        ] {
+            assert!(request.validate_response(wrong).is_err(), "{wrong}");
+        }
+        // A combination the subset cannot express is refused, not dropped.
+        let error = plan(
+            Engine::Vllm,
+            "x",
+            &json!({"$defs": {"s": {"type": "string"}}, "$ref": "#/$defs/s", "type": "integer"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.keyword, "type");
+    }
+
+    #[test]
+    fn limits_of_the_wrong_type_are_refused() {
+        for (key, value) in [
+            ("minLength", json!("3")),
+            ("maxItems", json!(-1)),
+            ("minimum", json!("0")),
+            ("multipleOf", json!(null)),
+        ] {
+            let mut schema = json!({"type": "string"});
+            schema[key] = value;
+            let error = plan(Engine::Vllm, "x", &schema).unwrap_err();
+            assert_eq!(error.keyword, key);
+        }
     }
 }

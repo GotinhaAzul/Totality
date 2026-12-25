@@ -23,7 +23,7 @@ impl Scope {
         if target.is_empty() {
             return Err("scope target is empty; give a host, CIDR, or domain".into());
         }
-        if self.targets.iter().any(|t| t.eq_ignore_ascii_case(target)) {
+        if self.targets.iter().any(|t| same_scope_entry(t, target)) {
             return Err(format!("{target} is already in scope"));
         }
         self.targets.push(target.to_string());
@@ -32,8 +32,7 @@ impl Scope {
 
     pub fn remove(&mut self, target: &str) -> bool {
         let before = self.targets.len();
-        self.targets
-            .retain(|t| !t.eq_ignore_ascii_case(target.trim()));
+        self.targets.retain(|t| !same_scope_entry(t, target.trim()));
         self.targets.len() != before
     }
 
@@ -53,7 +52,7 @@ impl Scope {
             if entry.is_empty() {
                 continue;
             }
-            if entry.eq_ignore_ascii_case(&normalized) {
+            if same_target(&entry, &normalized) {
                 return true;
             }
             if let Some(net) = entry.parse::<IpNet>().ok()
@@ -131,6 +130,13 @@ fn normalize_target(target: &str) -> String {
         .split('@')
         .next_back()
         .unwrap_or(target);
+    // `[::1]` and `[::1]:8080`: the brackets hold the whole address.
+    if let Some((address, _)) = target
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+    {
+        return address.to_string();
+    }
     // Strip a port unless this is a bare IPv6 address.
     if target.matches(':').count() == 1
         && let Some((host, port)) = target.rsplit_once(':')
@@ -142,8 +148,45 @@ fn normalize_target(target: &str) -> String {
     target.trim_end_matches('.').to_string()
 }
 
+/// A scoped IPv6 address names an interface as well as an address. Use
+/// the numeric address alone for network-range matching and target extraction.
 fn parse_ip(value: &str) -> Option<IpAddr> {
-    value.parse::<IpAddr>().ok()
+    ip_identity(value).map(|(address, _)| address)
+}
+
+fn ip_identity(value: &str) -> Option<(IpAddr, Option<&str>)> {
+    let (address, zone) = match value.split_once('%') {
+        Some((address, zone)) if !zone.is_empty() => (address, Some(zone)),
+        Some(_) => return None,
+        None => (value, None),
+    };
+    let address = address.parse::<IpAddr>().ok()?;
+    if zone.is_some() && !address.is_ipv6() {
+        return None;
+    }
+    Some((address, zone))
+}
+
+fn same_scope_entry(left: &str, right: &str) -> bool {
+    let left_normal = normalize_target(left);
+    let right_normal = normalize_target(right);
+    if ip_identity(&left_normal).is_some_and(|(_, zone)| zone.is_some())
+        || ip_identity(&right_normal).is_some_and(|(_, zone)| zone.is_some())
+    {
+        same_target(&left_normal, &right_normal)
+    } else {
+        left.eq_ignore_ascii_case(right)
+    }
+}
+
+fn same_target(left: &str, right: &str) -> bool {
+    match (ip_identity(left), ip_identity(right)) {
+        // An interface name can be case-sensitive, unlike a DNS name. An
+        // exact authorization for one interface does not authorize another.
+        (Some(left), Some(right)) => left == right,
+        (None, None) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
 }
 
 /// Commands whose targets are checked against scope.
@@ -202,7 +245,8 @@ pub fn extract_targets(command: &str) -> Vec<String> {
         if candidate.is_empty() {
             continue;
         }
-        let looks_like_ip = candidate.parse::<IpNet>().is_ok();
+        // `IpNet` alone needs a `/prefix`; a bare address is a target too.
+        let looks_like_ip = candidate.parse::<IpNet>().is_ok() || parse_ip(&candidate).is_some();
         let looks_like_url = token.contains("://");
         let looks_like_domain = !looks_like_ip
             && candidate.contains('.')
@@ -210,9 +254,7 @@ pub fn extract_targets(command: &str) -> Vec<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ':');
         if (looks_like_ip || looks_like_url || looks_like_domain)
-            && !targets
-                .iter()
-                .any(|t: &String| t.eq_ignore_ascii_case(&candidate))
+            && !targets.iter().any(|t: &String| same_target(t, &candidate))
         {
             targets.push(candidate);
         }
@@ -231,16 +273,10 @@ pub fn is_security_command(command: &str) -> bool {
         })
 }
 
-/// Scope gate for `bash` and `bg`. `--help` and `--version` are always allowed.
+/// Scope gate for `bash` and `bg`. A command that names no target, such as
+/// `nmap --help`, is allowed. Flags never lift the gate: `nikto -h` is a host.
 pub fn gate_command(command: &str, scope: &Scope) -> Result<(), String> {
     if !is_security_command(command) {
-        return Ok(());
-    }
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    if tokens
-        .iter()
-        .any(|t| *t == "--help" || *t == "-h" || *t == "--version" || *t == "-V")
-    {
         return Ok(());
     }
     let targets = extract_targets(command);
@@ -287,6 +323,9 @@ mod tests {
         let err = gate_command("nmap 192.168.1.1", &scope).unwrap_err();
         assert!(err.contains("out of scope"));
         assert!(gate_command("nmap --help", &scope).is_ok());
+        assert!(gate_command("nikto -h", &scope).is_ok());
+        assert!(gate_command("nikto -h 192.168.1.1", &scope).is_err());
+        assert!(gate_command("nmap --version; nmap 192.168.1.1", &scope).is_err());
         assert!(gate_command("cargo test", &scope).is_ok());
     }
 
@@ -295,5 +334,49 @@ mod tests {
         let scope = Scope::default();
         let err = gate_command("sqlmap -u https://victim.test", &scope).unwrap_err();
         assert!(err.contains("/sec scope add"));
+    }
+
+    #[test]
+    fn ipv6_targets_are_gated_like_ipv4() {
+        let mut scope = Scope::default();
+        scope.add("10.0.0.0/24").unwrap();
+        for command in [
+            "nmap 2001:db8::1",
+            "nmap -6 ::1",
+            "nmap 2001:db8::/64",
+            "nikto -h http://[2001:db8::1]:8080/x",
+            "nmap fe80::1%eth0",
+        ] {
+            assert!(gate_command(command, &scope).is_err(), "{command}");
+        }
+        scope.add("2001:db8::/32").unwrap();
+        scope.add("[::1]").unwrap();
+        for command in [
+            "nmap 2001:db8::1",
+            "nmap ::1",
+            "nmap 0:0:0:0:0:0:0:1",
+            "nikto -h http://[2001:db8::1]:8080/x",
+        ] {
+            assert!(gate_command(command, &scope).is_ok(), "{command}");
+        }
+        assert!(scope.allows("http://[::1]:8080/"));
+        assert!(!scope.allows("http://[::2]:8080/"));
+    }
+    #[test]
+    fn scoped_ipv6_identity_includes_the_interface() {
+        // Only string/IP comparisons, no network operation.
+        let mut scope = Scope::default();
+        scope.add("fe80::1%lan0").unwrap();
+        assert!(scope.allows("fe80:0:0:0:0:0:0:1%lan0"));
+        assert!(!scope.allows("fe80::1"));
+        assert!(!scope.allows("fe80::1%lan1"));
+        assert!(!scope.allows("fe80::1%LAN0"));
+        scope.add("fe80::1%LAN0").unwrap();
+        assert!(scope.remove("fe80::1%LAN0"));
+        assert!(scope.allows("fe80::1%lan0"));
+        assert!(!scope.allows("fe80::1%LAN0"));
+        // Explicitly authorizing a network remains range-based.
+        scope.add("2001:db8::/32").unwrap();
+        assert!(scope.allows("2001:db8::1"));
     }
 }

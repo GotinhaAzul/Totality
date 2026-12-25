@@ -101,7 +101,11 @@ impl EvidenceLedger {
         let mut entries: Vec<Evidence> = Vec::new();
         let mut next_id = 1u32;
         if path.exists() {
-            let _ = crate::platform::fs::set_private_file(&path);
+            // Still readable when this fails (a read-only mount), so say so
+            // rather than refuse to open it.
+            if let Err(error) = crate::platform::fs::set_private_file(&path) {
+                tracing::warn!(path = %path.display(), %error, "cannot make the file private");
+            }
             use std::io::BufRead;
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("cannot read {}", path.display()))?;
@@ -231,7 +235,6 @@ impl EvidenceLedger {
         self.append(&entry)?;
         self.entries.push(entry.clone());
         self.next_id += 1;
-        let _ = crate::platform::fs::set_private_file(&self.path);
         Ok(entry)
     }
 
@@ -243,6 +246,9 @@ impl EvidenceLedger {
         let mut file = options
             .open(&self.path)
             .with_context(|| format!("cannot append {}", self.path.display()))?;
+        // Before the write, so evidence never lands in a readable file.
+        crate::platform::fs::set_private_file(&self.path)
+            .with_context(|| format!("cannot protect {}", self.path.display()))?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         Ok(())

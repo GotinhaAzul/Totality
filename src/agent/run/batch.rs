@@ -1204,7 +1204,7 @@ impl<'a> Batch<'a> {
             });
         }
 
-        self.note_todo_advance(run);
+        self.note_todo_advance(ctx, run);
         self.note_bash_native(active, run);
 
         let evidence_output = run.result.content.clone();
@@ -1308,7 +1308,7 @@ impl<'a> Batch<'a> {
     /// Advance notice for the todo gate: when this mutation leaves the run one
     /// step from it, say so on this result, so the next edit is not generated
     /// in full only to be rejected and generated again.
-    fn note_todo_advance(&mut self, run: &mut CallRun) {
+    fn note_todo_advance(&mut self, ctx: &crate::tools::ToolContext, run: &mut CallRun) {
         if !run.executed
             || run.result.is_error
             || !self.env.gate_tools.todo
@@ -1318,9 +1318,13 @@ impl<'a> Batch<'a> {
         {
             return;
         }
-        let Some(path) = run.args_path.clone() else {
+        let Some(raw) = run.args_path.clone() else {
             return;
         };
+        let path = ctx
+            .resolve(&raw)
+            .map(|path| display_path(&ctx.cwd, &path))
+            .unwrap_or(raw);
         let current = gates::analyze_turn_since(
             &self.env.core.session.lock().expect("session lock"),
             false,

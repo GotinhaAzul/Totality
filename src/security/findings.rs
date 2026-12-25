@@ -243,9 +243,14 @@ impl Engagement {
         if new.target.trim().is_empty() {
             return Err("finding target is empty; name the asset or URL".into());
         }
-        if self.findings.len() >= MAX_FINDINGS {
+        let open = self
+            .findings
+            .iter()
+            .filter(|finding| finding.status == Status::Open)
+            .count();
+        if open >= MAX_FINDINGS {
             return Err(format!(
-                "engagement already has {MAX_FINDINGS} findings; update or close an existing finding before adding more"
+                "engagement already has {MAX_FINDINGS} open findings; close one (status fixed, accepted, or false_positive) before adding more"
             ));
         }
         let now = Utc::now();
@@ -288,9 +293,25 @@ impl Engagement {
             finding.severity = severity;
         }
         if let Some(status) = patch.status {
+            if status == Status::Open
+                && finding.status != Status::Open
+                && self
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.status == Status::Open)
+                    .count()
+                    >= MAX_FINDINGS
+            {
+                return Err(format!(
+                    "engagement already has {MAX_FINDINGS} open findings; close one before reopening this finding"
+                ));
+            }
             finding.status = status;
         }
         if let Some(target) = patch.target {
+            if target.trim().is_empty() {
+                return Err("finding target cannot be empty".into());
+            }
             finding.target = clip(&target, 500);
         }
         if let Some(evidence) = patch.evidence {
@@ -509,5 +530,67 @@ mod tests {
         );
         assert_eq!(finding.verification.as_ref().unwrap().evidence, vec!["e1"]);
         assert_eq!(finding.poc_steps.len(), 1);
+    }
+
+    #[test]
+    fn closing_a_finding_frees_a_slot_and_a_target_stays_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::discover(dir.path()).unwrap();
+        paths.data_dir = dir.path().join("data");
+        let mut engagement = Engagement::open(&paths, "e").unwrap();
+        let new = || NewFinding {
+            title: "t".into(),
+            severity: Severity::Low,
+            target: "host".into(),
+            ..NewFinding::default()
+        };
+        for _ in 0..MAX_FINDINGS {
+            engagement.add(new()).unwrap();
+        }
+        assert!(engagement.add(new()).is_err());
+        let close = FindingPatch {
+            status: Some(Status::Fixed),
+            ..FindingPatch::default()
+        };
+        engagement.update("f1", close).unwrap();
+        engagement.add(new()).unwrap();
+        assert!(
+            engagement
+                .update(
+                    "f1",
+                    FindingPatch {
+                        status: Some(Status::Open),
+                        ..FindingPatch::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(engagement.get("f1").unwrap().status, Status::Fixed);
+        assert_eq!(engagement.counts().0, MAX_FINDINGS);
+        engagement
+            .update(
+                "f2",
+                FindingPatch {
+                    status: Some(Status::Fixed),
+                    ..FindingPatch::default()
+                },
+            )
+            .unwrap();
+        engagement
+            .update(
+                "f1",
+                FindingPatch {
+                    status: Some(Status::Open),
+                    ..FindingPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(engagement.counts().0, MAX_FINDINGS);
+        let blank = FindingPatch {
+            target: Some("  ".into()),
+            ..FindingPatch::default()
+        };
+        assert!(engagement.update("f2", blank).is_err());
+        assert_eq!(engagement.get("f2").unwrap().target, "host");
     }
 }

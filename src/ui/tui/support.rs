@@ -132,16 +132,14 @@ pub(super) fn skill_choices(
 ) -> Vec<(String, String)> {
     let index = SkillIndex::load(paths, trust);
     let advertised = index.advertised_for(&crate::tools::active_packs(tools));
-    advertised
-        .names()
-        .into_iter()
-        .map(|name| {
-            let description = advertised
-                .get(name)
-                .map(|skill| skill.description.clone())
-                .unwrap_or_default();
-            (name.to_string(), description)
-        })
+    indexed_skill_choices(&advertised)
+}
+
+pub(super) fn indexed_skill_choices(index: &SkillIndex) -> Vec<(String, String)> {
+    index
+        .skills
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.description.clone()))
         .collect()
 }
 

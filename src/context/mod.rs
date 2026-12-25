@@ -1113,66 +1113,6 @@ mod tests {
         assert!(!state.contains("sibling"), "{state}");
     }
 
-    /// Compare byte-stable model-facing messages, tool-call IDs and state
-    /// projection time on the same visible tail at three history sizes.
-    #[test]
-    #[ignore = "manual projection timing; no machine-dependent CI assertion"]
-    fn measure_prompt_projection_with_compacted_history() {
-        use std::time::Instant;
-        let dir = tempfile::tempdir().unwrap();
-        let budget = TokenBudget::new(32768, 4096);
-        for count in [1_000, 10_000, 100_000] {
-            let mut session = session(dir.path());
-            push(
-                &mut session,
-                EntryKind::Custom(
-                    CustomData::new("bg-job")
-                        .with("id", "build")
-                        .with("log", "build.log"),
-                ),
-            );
-            push(
-                &mut session,
-                EntryKind::Custom(
-                    CustomData::new("todo-state").with("tasks", json!(["finish report"])),
-                ),
-            );
-            push(
-                &mut session,
-                EntryKind::Custom(CustomData::new("thread-state").with("title", "chosen")),
-            );
-            for _ in 0..count {
-                user(&mut session, "old summarized text");
-            }
-            compaction(&mut session, None);
-            user(&mut session, "same visible task");
-            read_call(&mut session, "call_fixture", None, "report.txt");
-            result(&mut session, "call_fixture", "same report content");
-
-            let assemble = || {
-                let state = state_block(&session, None, 40.0);
-                crate::context::assemble("system", &session, Some(&state), &budget)
-            };
-            let warm = assemble();
-            let output = format!("{:?}", warm.messages);
-            let digest = Sha256::digest(output.as_bytes());
-            let mut samples: Vec<_> = (0..19)
-                .map(|_| {
-                    let start = Instant::now();
-                    std::hint::black_box(assemble());
-                    start.elapsed()
-                })
-                .collect();
-            samples.sort_unstable();
-            println!(
-                "{count}: median = {:?}; {} prompt chars; {} messages; message digest {digest:x}",
-                samples[9],
-                warm.char_count,
-                warm.messages.len()
-            );
-        }
-    }
-
     #[test]
     fn state_block_is_stable_while_the_context_grows_within_a_band() {
         let dir = tempfile::tempdir().unwrap();
@@ -1365,54 +1305,6 @@ mod tests {
         read_call(&mut session, "first", None, "a");
         result(&mut session, "first", "valid after dropping old tail");
         parity(&mut cached, &session);
-    }
-
-    #[test]
-    #[ignore = "microbenchmark; run explicitly with --ignored --nocapture"]
-    fn replay_pair_validation_benchmark() {
-        use std::time::Instant;
-        for pairs in [500, 5_000, 50_000] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut session = session(dir.path());
-            let mut cached = ReplayPairCheck::default();
-            for index in 0..pairs {
-                let id = format!("seed-{index}");
-                read_call(&mut session, &id, None, "a");
-                result(&mut session, &id, "ok");
-            }
-            cached.validate(&session).unwrap();
-            let mut warm = Vec::new();
-            let mut full = Vec::new();
-            for index in 0..19 {
-                let id = format!("new-{index}");
-                read_call(&mut session, &id, None, "a");
-                result(&mut session, &id, "ok");
-                let old = || {
-                    let start = Instant::now();
-                    std::hint::black_box(validate_tool_pairs(&session)).unwrap();
-                    start.elapsed().as_micros()
-                };
-                let mut new = || {
-                    let start = Instant::now();
-                    std::hint::black_box(cached.validate(&session)).unwrap();
-                    start.elapsed().as_micros()
-                };
-                let (a, b) = if index % 2 == 0 {
-                    (old(), new())
-                } else {
-                    let b = new();
-                    (old(), b)
-                };
-                full.push(a);
-                warm.push(b);
-            }
-            warm.sort_unstable();
-            full.sort_unstable();
-            eprintln!(
-                "{pairs} pairs, median microseconds: full={}, suffix={}",
-                full[9], warm[9]
-            );
-        }
     }
 
     fn assert_leading_system(messages: &[ChatMessage], expected: &str) {

@@ -55,7 +55,7 @@ impl EvidenceTool {
                     .exit_code
                     .map(|code| code.to_string())
                     .unwrap_or_else(|| "-".into()),
-                &entry.sha256[..entry.sha256.len().min(12)],
+                crate::text::short_hash(&entry.sha256),
                 entry.bytes,
                 entry.artifact
             ));

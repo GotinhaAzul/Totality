@@ -12,7 +12,14 @@ use serde_yaml::Value;
 
 /// Fields the harness interprets. Everything else is preserved as unknown
 /// frontmatter and handed back unchanged.
-pub const KNOWN_FIELDS: &[&str] = &["name", "description", "when", "allowed-tools", "packs"];
+pub const KNOWN_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "when",
+    "allowed-tools",
+    "packs",
+    "shadow",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct Frontmatter {
@@ -201,5 +208,12 @@ mod tests {
         // No fence is body text, not an error.
         let plain = Frontmatter::parse("# Title\n\nText").unwrap();
         assert!(plain.body.contains("# Title"));
+    }
+
+    #[test]
+    fn shadow_is_a_known_field() {
+        let front = Frontmatter::parse("---\nname: x\nshadow: true\nowner: me\n---\nBody").unwrap();
+        let unknown: Vec<String> = front.unknown().into_keys().collect();
+        assert_eq!(unknown, ["owner"]);
     }
 }

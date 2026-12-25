@@ -303,7 +303,10 @@ impl ArtifactStore {
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let start = start.max(1);
-        let end = end.max(start).min(total).min(start + max_lines - 1);
+        let end = end
+            .max(start)
+            .min(total)
+            .min(start.saturating_add(max_lines).saturating_sub(1));
         let mut out = String::new();
         let mut truncated = false;
         if total == 0 || start > total {
@@ -613,5 +616,15 @@ mod tests {
         let raw = format!("{KEY}\n");
         let a = store.write(&raw).unwrap();
         assert_eq!(store.read_all(&a.id).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_huge_start_line_is_past_the_end() {
+        let store = ArtifactStore::ephemeral();
+        let id = store.write("one\ntwo\n").unwrap().id;
+        let slice = store
+            .read_lines(&id, usize::MAX, usize::MAX, 100, 1000)
+            .unwrap();
+        assert_eq!((slice.content.as_str(), slice.total_lines), ("", 2));
     }
 }

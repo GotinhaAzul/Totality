@@ -15,6 +15,12 @@ pub fn clip(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// The first 12 characters of a digest or commit id. Stored ids come from
+/// files a user can edit, so this never assumes they are ASCII.
+pub fn short_hash(id: &str) -> &str {
+    id.char_indices().nth(12).map_or(id, |(end, _)| &id[..end])
+}
+
 /// `text` with every run of whitespace (newlines included) collapsed to one
 /// space, then [`clip`]ped.
 pub fn one_line(text: &str, max_chars: usize) -> String {
@@ -131,5 +137,12 @@ mod tests {
         for line in cut.lines().filter(|line| !line.contains("omitted")) {
             assert!(line.starts_with("line "), "no partial lines: {line:?}");
         }
+    }
+
+    #[test]
+    fn short_hash_never_splits_a_character() {
+        assert_eq!(short_hash("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_hash("abc"), "abc");
+        assert_eq!(short_hash("aaaaaaaaaaaéz"), "aaaaaaaaaaaé");
     }
 }

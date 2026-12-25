@@ -213,6 +213,10 @@ impl DoctorManifest {
     /// then `generic`. `/tokenize` is probed last to record whether exact
     /// token counts are available.
     pub async fn probe(provider: &dyn Provider, configured_window: u32) -> Self {
+        probe::metadata_cycle(Self::probe_inner(provider, configured_window)).await
+    }
+
+    async fn probe_inner(provider: &dyn Provider, configured_window: u32) -> Self {
         let model = provider.model().trim().to_string();
         let urls = endpoint_urls(provider.endpoint());
         let mut detection = Detection::default();
@@ -381,12 +385,6 @@ impl DoctorManifest {
             self.reasoning_field.as_deref().unwrap_or("unknown")
         ));
         out.push_str(&format!("structured output: {}\n", self.structured_output));
-        if let Some(tokens) = self.output_tokens {
-            out.push_str(&format!(
-                "output: {tokens} tokens ({})\n",
-                self.output_source.as_deref().unwrap_or("configured")
-            ));
-        }
         out.push_str(&format!(
             "cache: {}\n",
             self.cache_mode.as_deref().unwrap_or("unknown")
@@ -1055,6 +1053,7 @@ mod tests {
             text.contains("output: 32768 tokens (raised for a thinking model)"),
             "{text}"
         );
+        assert_eq!(text.matches("output: 32768").count(), 1, "{text}");
     }
 
     #[test]
@@ -1241,6 +1240,54 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("configured 8192"))
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_is_reused_only_during_one_doctor_cycle() {
+        use axum::{extract::State, response::IntoResponse};
+        use std::sync::{Arc, Mutex};
+
+        let counts = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let app = axum::Router::new()
+            .fallback(
+                |State(counts): State<Arc<Mutex<std::collections::BTreeMap<String, usize>>>>,
+                 method: axum::http::Method,
+                 uri: axum::http::Uri| async move {
+                    let mut counts = counts.lock().unwrap();
+                    *counts
+                        .entry(format!("{} {}", method, uri.path()))
+                        .or_default() += 1;
+                    if uri.path() == "/v1/models" {
+                        axum::Json(serde_json::json!({"data": [{"id": "fixture"}]})).into_response()
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    }
+                },
+            )
+            .with_state(counts.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = crate::config::ModelConfig {
+            endpoint: format!("http://{address}"),
+            ..Default::default()
+        };
+        let provider = crate::provider::OpenAiCompatProvider::new(&config, "fixture").unwrap();
+        for cycle in 1..=2 {
+            let manifest = DoctorManifest::probe(&provider, 8192).await;
+            assert_eq!(manifest.engine, "generic");
+            let counts = counts.lock().unwrap();
+            for endpoint in [
+                "GET /v1/models",
+                "GET /props",
+                "POST /api/show",
+                "GET /server_info",
+            ] {
+                assert_eq!(counts.get(endpoint), Some(&cycle), "{counts:?}");
+            }
+        }
     }
 
     #[tokio::test]

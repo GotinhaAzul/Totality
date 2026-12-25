@@ -581,13 +581,7 @@ fn failure_excerpt(output: &str) -> String {
 fn format_command(command: &[String]) -> String {
     command
         .iter()
-        .map(|part| {
-            if part.is_empty() || part.chars().any(char::is_whitespace) {
-                format!("{part:?}")
-            } else {
-                part.clone()
-            }
-        })
+        .map(|part| crate::tools::test::quote(part))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -808,18 +802,16 @@ mod tests {
         }
 
         // The `*_test.py` name counts too, with whichever runner is installed.
+        // pytest, and unittest since Python 3.12, fail when they find no tests.
         std::fs::rename(
             dir.path().join("tests/test_mod.py"),
             dir.path().join("tests/mod_test.py"),
         )
         .unwrap();
-        for (source, passes) in [("VALUE = 1\n", true), ("VALUE = 22\n", false)] {
-            std::fs::write(dir.path().join("mod.py"), source).unwrap();
-            let result = VerifyTool.call(&ctx, json!({"path": "mod.py"})).await;
-            let details = result.details.as_ref().expect("details");
-            let content = &result.content;
-            assert_eq!(details["session"][0]["passed"], passes, "{content}");
-        }
+        std::fs::write(dir.path().join("mod.py"), "VALUE = 1\n").unwrap();
+        let result = VerifyTool.call(&ctx, json!({"path": "mod.py"})).await;
+        let details = result.details.as_ref().expect("details");
+        assert_eq!(details["session"][0]["passed"], true, "{}", result.content);
 
         // A file that does hold tests is run alone, whatever its name.
         std::fs::write(
@@ -882,6 +874,16 @@ mod tests {
             !result.content.contains("cargo test"),
             "must not suggest cargo in a Go project: {}",
             result.content
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_rerun_line_can_be_pasted_into_a_shell() {
+        let command = ["python", "-c", "print('$x')", ""].map(String::from);
+        assert_eq!(
+            format_command(&command),
+            r#"python -c 'print('\''$x'\'')' ''"#
         );
     }
 }

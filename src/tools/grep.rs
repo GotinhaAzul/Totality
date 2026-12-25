@@ -9,7 +9,6 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::text::clip;
-use crate::tools::read::split_lines;
 use crate::tools::{
     Tool, ToolContext, ToolPack, ToolResult, display_path, optional_bool, optional_str,
     optional_u64, required_str,
@@ -232,8 +231,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                 if ctx.is_cancelled() {
                     return Err(ToolResult::err("cancelled", "grep was cancelled"));
                 }
-                if matches >= max_matches {
-                    truncated = true;
+                if truncated && matches >= max_matches {
                     break;
                 }
                 let Some(entry) = crate::tools::file_entry(entry) else {
@@ -251,6 +249,13 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     continue;
                 }
                 let label = rel_display(&ctx.cwd, path);
+                if matches >= max_matches {
+                    // The cap is reached; only one more hit makes the result
+                    // incomplete.
+                    let more = scan_file(path, &label, &regex, 0, 1, &mut Vec::new(), &mut skipped);
+                    truncated = more.had_hit;
+                    continue;
+                }
                 let outcome = scan_file(
                     path,
                     &label,
@@ -261,7 +266,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     &mut skipped,
                 );
                 matches += outcome.matches;
-                if outcome.had_hit {
+                if outcome.matches > 0 {
                     files_with_matches += 1;
                 }
                 if outcome.truncated {
@@ -355,9 +360,6 @@ fn scan_file(
     out: &mut Vec<OutLine>,
     skipped: &mut Vec<String>,
 ) -> ScanOutcome {
-    if budget == 0 {
-        return ScanOutcome::none();
-    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(_) => return ScanOutcome::none(),
@@ -388,49 +390,63 @@ fn scan_text(
     budget: usize,
     out: &mut Vec<OutLine>,
 ) -> ScanOutcome {
-    if budget == 0 {
-        return ScanOutcome::none();
-    }
-    let lines = split_lines(text);
-    if lines.is_empty() {
-        return ScanOutcome::none();
-    }
-
-    let mut hits: Vec<usize> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    // Avoid allocating a Vec of every line and every match in large files.
+    // The first pass discovers only the kept hits and one more (truncation).
+    // A second, bounded pass renders their context, including any matching
+    // lines therein, even those beyond the nominal match cap. Keep the same
+    // treatment of a final bare CR as read's split_lines.
+    let lines = || {
+        text.split_terminator('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+    };
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    for (index, line) in lines().enumerate() {
         if regex.is_match(line) {
+            if hits.len() == budget {
+                truncated = true;
+                break;
+            }
             hits.push(index);
         }
     }
-    if hits.is_empty() {
-        return ScanOutcome::none();
+    let take = hits.len();
+    if take == 0 {
+        return ScanOutcome {
+            matches: 0,
+            truncated,
+            had_hit: truncated,
+        };
     }
-
-    let take = budget.min(hits.len());
-    let mut emitted_until: Option<usize> = None;
-    for hit in hits.iter().take(take) {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for hit in hits {
         let lo = hit.saturating_sub(context);
-        let hi = (*hit + context).min(lines.len() - 1);
-        let previous = emitted_until;
-        let start = previous.map(|prev| (prev + 1).max(lo)).unwrap_or(lo);
-        if start > hi {
-            continue;
+        let hi = hit.saturating_add(context);
+        if let Some((_, end)) = groups.last_mut()
+            && context > 0
+            && lo <= end.saturating_add(1)
+        {
+            *end = (*end).max(hi);
+        } else {
+            groups.push((lo, hi));
         }
-        // A separator marks a gap between context groups. Without context
-        // lines every hit already stands alone, so it would only add a line
-        // per match (as in grep itself, which prints none there).
-        let new_group = previous.map(|prev| lo > prev + 1).unwrap_or(true);
-        if context > 0 && previous.is_some() && new_group {
+    }
+    let mut lines = lines().enumerate().peekable();
+    for (group, (lo, hi)) in groups.into_iter().enumerate() {
+        while lines.peek().is_some_and(|(index, _)| *index < lo) {
+            lines.next();
+        }
+        if context > 0 && group > 0 {
             out.push(OutLine {
                 text: "--".to_string(),
                 is_match: false,
                 cut_before: true,
             });
         }
-        for (offset, line) in lines[start..=hi].iter().enumerate() {
-            let index = start + offset;
+        while lines.peek().is_some_and(|(index, _)| *index <= hi) {
+            let (index, line) = lines.next().expect("peeked");
+            let is_match = regex.is_match(line);
             let line = clip(line, MAX_LINE_CHARS);
-            let is_match = hits.binary_search(&index).is_ok();
             let text = if is_match {
                 format!("{label}:{}:{line}", index + 1)
             } else {
@@ -439,15 +455,13 @@ fn scan_text(
             out.push(OutLine {
                 text,
                 is_match,
-                cut_before: offset == 0 && (new_group || context == 0),
+                cut_before: index == lo,
             });
         }
-        emitted_until = Some(hi);
     }
-
     ScanOutcome {
         matches: take,
-        truncated: hits.len() > take,
+        truncated,
         had_hit: true,
     }
 }
@@ -712,5 +726,72 @@ mod tests {
             result.content
         );
         assert!(!result.content.contains("a.txt"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn reaching_the_cap_is_truncation_only_when_more_matches_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "hay\n").unwrap();
+        let ctx = crate::tools::write::test_context(dir.path());
+        let args = json!({"pattern": "needle", "path": ".", "max_matches": 1});
+        let exact = GrepTool.call(&ctx, args.clone()).await;
+        assert_eq!(exact.details.unwrap()["truncated"], false);
+        std::fs::write(dir.path().join("c.txt"), "needle\n").unwrap();
+        let more = GrepTool.call(&ctx, args).await;
+        assert_eq!(more.details.unwrap()["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn cap_is_exact_until_a_later_file_has_another_match() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "hay\n").unwrap();
+        std::fs::write(dir.path().join("z.bin"), b"\x00needle").unwrap();
+        let ctx = test_context(dir.path());
+        let args = json!({"pattern": "needle", "path": ".", "max_matches": 1});
+        let exact = GrepTool.call(&ctx, args.clone()).await;
+        assert_eq!(exact.details.unwrap()["truncated"], false);
+        std::fs::write(dir.path().join("c.txt"), "hay\nhay\nneedle\n").unwrap();
+        let more = GrepTool.call(&ctx, args).await;
+        assert_eq!(more.details.unwrap()["truncated"], true);
+    }
+
+    #[test]
+    fn scans_context_and_extra_match_past_the_cap() {
+        let regex = Regex::new("hit").unwrap();
+        let mut out = Vec::new();
+        let result = scan_text(
+            "file",
+            "before\r\nhit\r\nhit in context\r\nafter\r",
+            &regex,
+            2,
+            1,
+            &mut out,
+        );
+        assert!(result.truncated);
+        assert_eq!(result.matches, 1);
+        assert_eq!(
+            out.iter()
+                .map(|line| (line.text.as_str(), line.is_match))
+                .collect::<Vec<_>>(),
+            [
+                ("file-1-before", false),
+                ("file:2:hit", true),
+                ("file:3:hit in context", true),
+                ("file-4-after", false)
+            ]
+        );
+        let no_more = scan_text("file", "hit\nrest", &regex, 0, 1, &mut Vec::new());
+        assert!(!no_more.truncated);
+        let late = scan_text(
+            "file",
+            "hit\nrest\nrest\nhit",
+            &regex,
+            0,
+            1,
+            &mut Vec::new(),
+        );
+        assert!(late.truncated);
     }
 }
