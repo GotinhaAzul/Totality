@@ -15,6 +15,9 @@ release may change defaults when the change is called out below.
 
 ### Fixed
 
+- `tot serve` handles SIGTERM and Ctrl+C before it announces that it is
+  listening. A supervisor that stopped it right after startup killed it without
+  a clean shutdown.
 - Short tool schemas say again that file paths are relative to the working
   directory. Without it a small model asked for `/app/server.py` instead of
   `app/server.py` and spent much of the session on refused calls.

@@ -91,11 +91,6 @@ impl Signals {
     }
 }
 
-/// Wait for SIGINT/SIGTERM (Unix) or Ctrl+C/Ctrl+Break/close (Windows).
-pub async fn shutdown() {
-    Signals::new().recv().await
-}
-
 /// Ignore Ctrl+C while an external editor owns the console.
 #[cfg(unix)]
 pub fn ignore_interrupt() -> Option<nix::sys::signal::SigAction> {
