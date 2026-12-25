@@ -15,6 +15,10 @@ release may change defaults when the change is called out below.
 
 ### Fixed
 
+- A resumed session keeps the repository map it started with, so `--continue`
+  after an edit no longer makes a local engine read the whole conversation
+  again. The map refreshes in a new session and on the first resume after a
+  compaction; the `repo_map` tool always reads the current files.
 - Short tool schemas say again that file paths are relative to the working
   directory. Without it a small model asked for `/app/server.py` instead of
   `app/server.py` and spent much of the session on refused calls.

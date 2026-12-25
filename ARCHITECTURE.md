@@ -498,6 +498,11 @@ usable_prompt = context_window - max_output_tokens - safety_margin
 - The request prefix (leading system block plus serialized tools) is hashed
   with SHA-256 and recorded once per core build as a `prompt-prefix` entry, so
   a changed prefix is visible next to the turn where it changed.
+- The repository map is recorded on the branch as a `repo-map` entry and reused
+  by a resume or core rebuild in the same working directory, so edits do not
+  rewrite the system message. A new session, or the first resume after a
+  compaction, takes a fresh map. If redaction changed the stored copy, the map
+  is rebuilt instead of sending the placeholder.
 
 ### 4.3 Tool result caps and archive
 
@@ -710,7 +715,7 @@ Entry fields:
 | `tool_result` | call_id, content, is_error, details?, artifact? |
 | `compaction` | summary, tokens_before, reason, thread_id?, note? |
 | `checkout` | target, reason (`tree`, `fork`, `resume`) |
-| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `cache-boundary`, `cache-cold`, `compaction-note`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
+| `custom` | kind plus payload (`fs-change`, `hunk-review`, `rewind`, `verify-config`, `verify-result`, `todo-state`, `finding`, `thread-state`, `guard-trip`, `profile-change`, `model-change`, `prompt-prefix`, `repo-map`, `cache-boundary`, `cache-cold`, `compaction-note`, `permissions`, `permission-mode`, `plan`, `hook-invocation`, `hook-context`, `provenance-warning`, `provenance-approval`) |
 | `error` | code, message, recoverable |
 
 An assistant entry with `tool_calls` is a batch. The tool results that answer it

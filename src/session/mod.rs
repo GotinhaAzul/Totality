@@ -136,6 +136,7 @@ const STARTUP_ENTRIES: &[&str] = &[
     "permissions",
     "profile-change",
     "redaction",
+    "repo-map",
     "sandbox",
     "tool-probe",
     "tool-schemas",
