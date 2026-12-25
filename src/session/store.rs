@@ -1,7 +1,7 @@
 //! Append-only JSONL store with an advisory lock.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -31,6 +31,7 @@ pub struct SessionStore {
     file: File,
     lock_path: PathBuf,
     lock: File,
+    recovery_warning: Option<String>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -82,6 +83,7 @@ impl SessionStore {
             file,
             lock_path,
             lock,
+            recovery_warning: None,
         })
     }
 
@@ -91,6 +93,16 @@ impl SessionStore {
             source,
         };
         let (lock_path, lock) = Self::lock(path)?;
+        // Repair the tail before allowing appends. A write handle without
+        // append-only access is needed for truncation on Windows.
+        let recovery_warning = {
+            let mut repair_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(io_err)?;
+            recover_tail(&mut repair_file).map_err(io_err)?
+        };
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -103,9 +115,14 @@ impl SessionStore {
                 file,
                 lock_path,
                 lock,
+                recovery_warning,
             },
             entries,
         ))
+    }
+
+    pub(crate) fn take_recovery_warning(&mut self) -> Option<String> {
+        self.recovery_warning.take()
     }
 
     pub fn append(&mut self, entry: &Entry) -> Result<(), StoreError> {
@@ -136,6 +153,59 @@ impl Drop for SessionStore {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.lock);
         let _ = &self.lock_path;
+    }
+}
+
+/// Heal only the unterminated last record, with the caller holding the
+/// session lock. Complete earlier records are never rewritten.
+fn recover_tail(file: &mut File) -> std::io::Result<Option<String>> {
+    let end = file.metadata()?.len();
+    if end == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(None);
+    }
+
+    // Find the last complete line with bounded-size backwards reads; normal
+    // (newline-terminated) sessions never scan their history here.
+    let mut start = end;
+    let mut buf = [0u8; 8192];
+    while start > 0 {
+        let size = start.min(buf.len() as u64) as usize;
+        start -= size as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..size])?;
+        if let Some(index) = buf[..size].iter().rposition(|b| *b == b'\n') {
+            start += index as u64 + 1;
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    let complete = std::str::from_utf8(&tail).is_ok_and(|text| {
+        let trimmed = text.trim();
+        // Preserve intact JSON from an unrecognized/newer record kind too.
+        trimmed.is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+    });
+    if complete {
+        // A crash may have happened after writing the JSON but before its
+        // newline. Keep that record, including trailing whitespace.
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+        Ok(None)
+    } else {
+        // This also handles a crash halfway through a UTF-8 code point.
+        file.set_len(start)?;
+        file.sync_data()?;
+        Ok(Some(format!(
+            "recovered session after an incomplete write: discarded {} bytes of the malformed final record",
+            end - start
+        )))
     }
 }
 
@@ -274,6 +344,87 @@ mod tests {
         let (_store, entries) = SessionStore::open(&path).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].parent.as_deref(), Some("e1"));
+    }
+
+    #[test]
+    fn a_broken_tail_is_repaired_under_the_lock_before_two_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut store = SessionStore::create(&path).unwrap();
+        store.append(&entry(1, None, "first")).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // Force the backwards search across multiple buffers and truncate
+        // halfway through a UTF-8 sequence.
+        let mut broken = good.clone();
+        broken.extend_from_slice(b"{\"content\":\"");
+        broken.extend(std::iter::repeat_n(b'x', 16_384));
+        broken.extend_from_slice(&[0xc3]);
+        std::fs::write(&path, &broken).unwrap();
+        assert!(matches!(
+            SessionStore::open(&path),
+            Err(StoreError::Busy { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        drop(store);
+        let (mut resumed, entries) = SessionStore::open(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            resumed
+                .take_recovery_warning()
+                .unwrap()
+                .contains("malformed final record")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        resumed.append(&entry(2, Some("e1"), "second")).unwrap();
+        drop(resumed);
+        let (mut resumed, entries) = SessionStore::open(&path).unwrap();
+        assert!(resumed.take_recovery_warning().is_none());
+        assert_eq!(entries.len(), 2);
+        resumed.append(&entry(3, Some("e2"), "third")).unwrap();
+        drop(resumed);
+        let (_, entries) = SessionStore::open(&path).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["e1", "e2", "e3"]
+        );
+    }
+
+    #[test]
+    fn valid_json_without_a_newline_is_not_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut store = SessionStore::create(&path).unwrap();
+        store.append(&entry(1, None, "first")).unwrap();
+        drop(store);
+        let mut original = std::fs::read(&path).unwrap();
+        assert_eq!(original.pop(), Some(b'\n'));
+        std::fs::write(&path, &original).unwrap();
+        let (mut store, entries) = SessionStore::open(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(store.take_recovery_warning().is_none());
+        let restored = std::fs::read(&path).unwrap();
+        assert_eq!(restored, [original.as_slice(), b"\n"].concat());
+        store.append(&entry(2, Some("e1"), "second")).unwrap();
+        drop(store);
+        assert_eq!(SessionStore::open(&path).unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn a_complete_but_unrecognized_record_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let record = b"{\"v\":2,\"kind\":\"future-format\"}";
+        std::fs::write(&path, record).unwrap();
+        let (mut store, entries) = SessionStore::open(&path).unwrap();
+        assert!(entries.is_empty());
+        assert!(store.take_recovery_warning().is_none());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [record.as_slice(), b"\n"].concat()
+        );
     }
 
     #[test]

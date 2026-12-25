@@ -213,35 +213,41 @@ pub(super) fn detect_truncation(
     assistant: &AssistantData,
     estimated_tokens: u32,
 ) -> Option<TruncationSignal> {
-    if let Some(limit) = budget.truncated_at.take() {
+    // Always consume the heuristic for this reply, but never let it mask
+    // an explicit engine signal (even if reported token usage is implausible).
+    let ratio_limit = budget.truncated_at.take();
+    let usage = assistant.usage.as_ref();
+    if let Some(usage) = usage {
+        if usage.truncated == Some(true) {
+            return Some(TruncationSignal {
+                source: "the engine reported truncated=true".into(),
+                limit: Some(usage.prompt_tokens).filter(|tokens| *tokens > 0),
+                prompt_tokens: Some(usage.prompt_tokens),
+                kind: SignalKind::Engine,
+            });
+        }
+        if usage.context_shift.unwrap_or(0) > 0 {
+            return Some(TruncationSignal {
+                source: format!(
+                    "the engine reported {} context-shift event(s)",
+                    usage.context_shift.unwrap_or(0)
+                ),
+                limit: None,
+                prompt_tokens: Some(usage.prompt_tokens),
+                kind: SignalKind::Engine,
+            });
+        }
+    }
+    if let Some(limit) = ratio_limit {
         return Some(TruncationSignal {
             source: "usage ratio: the server counted far fewer tokens than the text contains"
                 .into(),
             limit: Some(limit),
-            prompt_tokens: assistant.usage.as_ref().map(|usage| usage.prompt_tokens),
+            prompt_tokens: usage.map(|usage| usage.prompt_tokens),
             kind: SignalKind::Ratio,
         });
     }
-    let usage = assistant.usage.as_ref()?;
-    if usage.truncated == Some(true) {
-        return Some(TruncationSignal {
-            source: "the engine reported truncated=true".into(),
-            limit: Some(usage.prompt_tokens).filter(|tokens| *tokens > 0),
-            prompt_tokens: Some(usage.prompt_tokens),
-            kind: SignalKind::Engine,
-        });
-    }
-    if usage.context_shift.unwrap_or(0) > 0 {
-        return Some(TruncationSignal {
-            source: format!(
-                "the engine reported {} context-shift event(s)",
-                usage.context_shift.unwrap_or(0)
-            ),
-            limit: None,
-            prompt_tokens: Some(usage.prompt_tokens),
-            kind: SignalKind::Engine,
-        });
-    }
+    let usage = usage?;
     if usage.prompt_tokens > 0 && estimated_tokens >= 2_048 {
         let shortfall = estimated_tokens.saturating_sub(usage.prompt_tokens);
         // A small tokenizer disagreement is normal; a shortfall larger than
@@ -301,6 +307,44 @@ mod tests {
             ..AssistantData::default()
         };
         assert!(detect_truncation(&mut budget, &assistant, 4000).is_none());
+    }
+
+    #[test]
+    fn explicit_engine_flags_win_over_heuristics_even_with_low_or_cached_usage() {
+        for ratio in [None, Some(128)] {
+            for shifted in [false, true] {
+                let assistant = AssistantData {
+                    usage: Some(Usage {
+                        prompt_tokens: 128,
+                        cached_tokens: Some(8_000),
+                        truncated: (!shifted).then_some(true),
+                        context_shift: shifted.then_some(1),
+                        ..Usage::default()
+                    }),
+                    ..AssistantData::default()
+                };
+                let mut budget = TokenBudget::new(8192, 1024);
+                budget.truncated_at = ratio;
+                let signal = detect_truncation(&mut budget, &assistant, 8192).unwrap();
+                assert_eq!(signal.kind, SignalKind::Engine);
+                assert!(budget.truncated_at.is_none());
+                let mut check = UsageCheck {
+                    unreliable: true,
+                    ..Default::default()
+                };
+                assert!(matches!(
+                    judge_truncation(
+                        signal,
+                        assistant.usage.as_ref(),
+                        8192,
+                        None,
+                        &budget,
+                        &mut check
+                    ),
+                    TruncationVerdict::Confirmed(_)
+                ));
+            }
+        }
     }
 
     fn signal(kind: SignalKind) -> TruncationSignal {

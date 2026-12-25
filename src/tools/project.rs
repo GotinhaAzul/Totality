@@ -113,7 +113,7 @@ fn detect_runner_with(
         return Ok(Runner::Go);
     }
     // Last, so a Python script in another ecosystem's `tests/` changes nothing.
-    if python_test_dir(cwd).is_some() {
+    if !python_test_dirs(cwd).is_empty() {
         return Ok(python_runner(cwd, pytest_available()));
     }
 
@@ -222,49 +222,102 @@ fn python_test_files(cwd: &Path) -> Vec<String> {
     names
 }
 
-/// The conventional test directory that directly holds Python test files, for
-/// a project with no manifest and no test file at its root.
-fn python_test_dir(cwd: &Path) -> Option<&'static str> {
+/// Conventional test directories with Python tests. Don't hide a second
+/// directory when both spellings occur in the same project.
+fn python_test_dirs(cwd: &Path) -> Vec<&'static str> {
     ["tests", "test"]
         .into_iter()
-        .find(|dir| !python_test_files(&cwd.join(dir)).is_empty())
+        .filter(|dir| !suite_test_files(&cwd.join(dir)).is_empty())
+        .collect()
 }
 
-/// Arguments a whole-project unittest run needs after `-m unittest`. From the
-/// root it only descends into packages, so it finds nothing in a test directory
-/// without `__init__.py`. A project with a manifest or a root test file keeps
-/// root discovery, which also covers tests inside its packages.
-pub(crate) fn unittest_discovery(cwd: &Path) -> Vec<&'static str> {
-    if python_project(cwd) || !python_test_files(cwd).is_empty() {
-        return Vec::new();
+/// Discover only through Python packages, as unittest does.
+fn suite_test_files(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && entry.path().join("__init__.py").is_file() {
+                names.extend(suite_test_files(&entry.path()));
+            } else if kind.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && (is_python_test_name(name)
+                    || (name.starts_with("test") && name.ends_with(".py")))
+            {
+                // unittest's own default includes testFoo.py; retain it when
+                // discovering a project that also has non-package suites.
+                names.push(name.to_string());
+            }
+        }
     }
-    let Some(dir) = python_test_dir(cwd) else {
-        return Vec::new();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Discover each non-package test directory separately, plus root/package
+/// tests. Each suffix-only file pattern is exact: *test*.py would also import
+/// helpers such as contest_data.py. A test_foo_test.py is covered by unittest's
+/// default test*.py pattern once, never by both discovery runs.
+pub(crate) fn unittest_discoveries(cwd: &Path) -> Vec<Vec<String>> {
+    let dirs = python_test_dirs(cwd);
+    let root_names = suite_test_files(cwd);
+    let mut loose = Vec::new();
+    for dir in dirs {
+        if !cwd.join(dir).join("__init__.py").is_file() {
+            loose.push(dir);
+        }
+    }
+    let mut runs = Vec::new();
+    let default_root = root_names.iter().any(|name| name.starts_with("test"))
+        || (root_names.is_empty() && loose.is_empty());
+    let mut add = |dir: &str, names: Vec<String>, root_default: bool| {
+        let default = root_default || names.iter().any(|name| name.starts_with("test"));
+        if default {
+            runs.push(if dir == "." {
+                vec![]
+            } else {
+                vec!["discover".into(), "-s".into(), dir.into()]
+            });
+        }
+        let mut suffix = names
+            .into_iter()
+            .filter(|name| !name.starts_with("test"))
+            .collect::<Vec<_>>();
+        suffix.sort();
+        suffix.dedup();
+        if !default && !suffix.is_empty() {
+            runs.push(vec![
+                "discover".into(),
+                "-s".into(),
+                dir.into(),
+                "-p".into(),
+                "*_test.py".into(),
+            ]);
+        } else {
+            for name in suffix {
+                // Escape fnmatch metacharacters in literal filenames.
+                let pattern = name
+                    .replace('[', "[[]")
+                    .replace('*', "[*]")
+                    .replace('?', "[?]");
+                runs.push(vec![
+                    "discover".into(),
+                    "-s".into(),
+                    dir.into(),
+                    "-p".into(),
+                    pattern,
+                ]);
+            }
+        }
     };
-    let names = python_test_files(&cwd.join(dir));
-    let prefixed = names
-        .iter()
-        .filter(|name| name.starts_with("test_"))
-        .count();
-    // Unittest looks for `test*.py` unless told otherwise.
-    let pattern = if prefixed == names.len() {
-        None
-    } else if prefixed == 0 {
-        Some("*_test.py")
-    } else {
-        Some("*test*.py")
-    };
-    if pattern.is_none() && cwd.join(dir).join("__init__.py").exists() {
-        return Vec::new();
+    add(".", root_names, default_root);
+    for dir in loose {
+        add(dir, suite_test_files(&cwd.join(dir)), false);
     }
-    let mut args = vec!["discover", "-s", dir];
-    if cwd.join(dir).join("__init__.py").exists() {
-        args.extend(["-t", "."]);
-    }
-    if let Some(pattern) = pattern {
-        args.extend(["-p", pattern]);
-    }
-    args
+    runs
 }
 
 fn node_runner(cwd: &Path) -> Option<Runner> {
@@ -327,6 +380,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 pub struct DetectedStep {
     pub name: String,
     pub command: String,
+    args: Option<Vec<String>>,
 }
 
 impl DetectedStep {
@@ -334,21 +388,31 @@ impl DetectedStep {
         Self {
             name: name.to_string(),
             command: command.into(),
+            args: None,
+        }
+    }
+
+    fn from_argv(name: &str, args: Vec<String>) -> Self {
+        Self {
+            name: name.to_string(),
+            command: args.join(" "),
+            args: Some(args),
         }
     }
 
     /// Convert to the config type so a detected step can be written to
     /// `.harness/verify.toml` or a `[verify]` section. Detected commands
-    /// contain no quoting, so splitting on whitespace is lossless. The
+    /// have a stored argv when detection constructs a filename argument. The
     /// timeout is the config default, 600 seconds.
     pub fn to_config(&self) -> crate::config::VerifyStep {
         crate::config::VerifyStep {
             name: self.name.clone(),
-            command: self
-                .command
-                .split_whitespace()
-                .map(str::to_string)
-                .collect(),
+            command: self.args.clone().unwrap_or_else(|| {
+                self.command
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect()
+            }),
             timeout_secs: DETECTED_STEP_TIMEOUT_SECS,
         }
     }
@@ -392,10 +456,18 @@ fn detect_verify_steps_with(cwd: &Path, pytest_available: impl Fn() -> bool) -> 
     if cwd.join("go.mod").exists() {
         return go_steps();
     }
-    if let Some(dir) = python_test_dir(cwd) {
-        let test_files: Vec<String> = python_test_files(&cwd.join(dir))
+    let dirs = python_test_dirs(cwd);
+    if !dirs.is_empty() {
+        let test_files: Vec<String> = dirs
             .into_iter()
-            .map(|name| format!("{dir}/{name}"))
+            .flat_map(|dir| {
+                let mut names = python_test_files(&cwd.join(dir));
+                if names.is_empty() {
+                    // A conventional directory may contain package tests only.
+                    names.push("(package tests)".into());
+                }
+                names.into_iter().map(move |name| format!("{dir}/{name}"))
+            })
             .collect();
         return python_steps(cwd, &test_files, pytest_available());
     }
@@ -527,19 +599,21 @@ fn python_steps(cwd: &Path, test_files: &[String], pytest_available: bool) -> De
     {
         steps.push(DetectedStep::new("lint", "ruff check"));
     }
-    let test = if python_runner(cwd, pytest_available) == Runner::Pytest {
-        "python3 -m pytest -x".to_string()
+    if python_runner(cwd, pytest_available) == Runner::Pytest {
+        steps.push(DetectedStep::new("test", "python3 -m pytest -x"));
     } else {
-        let mut command = "python3 -m unittest".to_string();
-        for arg in unittest_discovery(cwd) {
-            // Steps are split on whitespace and run without a shell, so the
-            // pattern must not be quoted.
-            command.push(' ');
-            command.push_str(arg);
+        let runs = unittest_discoveries(cwd);
+        for (index, args) in runs.into_iter().enumerate() {
+            let mut command = vec!["python3".into(), "-m".into(), "unittest".into()];
+            command.extend(args);
+            let name = if index == 0 {
+                "test".into()
+            } else {
+                format!("test-{}", index + 1)
+            };
+            steps.push(DetectedStep::from_argv(&name, command));
         }
-        command
-    };
-    steps.push(DetectedStep::new("test", &test));
+    }
 
     DetectedVerify {
         kind: Some("python"),
@@ -680,7 +754,12 @@ mod tests {
         let command = |files: &[(&str, &str)]| {
             let dir = temp_project(files);
             let detected = detect_verify_steps_with(dir.path(), || false);
-            detected.steps[0].command.clone()
+            detected
+                .steps
+                .iter()
+                .map(|step| step.command.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
         };
         assert_eq!(
             command(&[("tests/value_test.py", "")]),
@@ -688,11 +767,11 @@ mod tests {
         );
         assert_eq!(
             command(&[("tests/value_test.py", ""), ("tests/test_x.py", "")]),
-            "python3 -m unittest discover -s tests -p *test*.py"
+            "python3 -m unittest discover -s tests; python3 -m unittest discover -s tests -p value_test.py"
         );
         assert_eq!(
             command(&[("tests/value_test.py", ""), ("tests/__init__.py", "")]),
-            "python3 -m unittest discover -s tests -t . -p *_test.py"
+            "python3 -m unittest discover -s . -p *_test.py"
         );
         // Root discovery also runs `pkg/test_failure.py`.
         assert_eq!(
@@ -700,6 +779,7 @@ mod tests {
                 ("pyproject.toml", ""),
                 ("tests/test_ok.py", ""),
                 ("pkg/__init__.py", ""),
+                ("tests/__init__.py", ""),
                 ("pkg/test_failure.py", ""),
             ]),
             "python3 -m unittest"
@@ -729,6 +809,57 @@ mod tests {
                 assert_eq!(output.status.success(), passes, "{command:?}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn both_test_directories_and_mixed_names_run_once_without_importing_helpers() {
+        let good = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n";
+        let bad = good.replace("1, 1", "1, 2");
+        let dir = temp_project(&[
+            ("tests/test_a_test.py", good),
+            ("tests/b_test.py", good),
+            (
+                "tests/contest_data.py",
+                "raise RuntimeError('not a test')\n",
+            ),
+            ("test/test_a_test.py", &bad),
+        ]);
+        let steps = detect_verify_steps_with(dir.path(), || false).steps;
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        for (index, step) in steps.iter().enumerate() {
+            let command = step.to_config().command;
+            let Ok(output) = std::process::Command::new(python_program())
+                .args(&command[1..])
+                .current_dir(dir.path())
+                .output()
+            else {
+                return;
+            };
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(text.contains("Ran 1 test"), "{command:?}: {text}");
+            assert_eq!(output.status.success(), index < 2, "{command:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn manifest_root_default_tests_are_not_hidden_by_a_loose_test_directory() {
+        let dir = temp_project(&[
+            ("pyproject.toml", ""),
+            ("pkg/__init__.py", ""),
+            ("pkg/testLegacy.py", ""),
+            ("tests/value_test.py", ""),
+        ]);
+        let detected = detect_verify_steps_with(dir.path(), || false);
+        assert_eq!(
+            steps(&detected),
+            vec![
+                ("test", "python3 -m unittest"),
+                (
+                    "test-2",
+                    "python3 -m unittest discover -s tests -p *_test.py"
+                )
+            ],
+        );
     }
 
     #[test]

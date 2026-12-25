@@ -235,9 +235,12 @@ impl Session {
     /// Open a session with an explicit redaction setting. `None` follows the
     /// mode recorded in the header; old sessions default to redaction on.
     pub fn open_with(path: &Path, redact: Option<bool>) -> Result<Self> {
-        let (store, entries) = SessionStore::open(path)
+        let (mut store, entries) = SessionStore::open(path)
             .with_context(|| format!("cannot open session {}", path.display()))?;
-        let (tree, warnings) = SessionTree::from_entries(entries);
+        let (tree, mut warnings) = SessionTree::from_entries(entries);
+        if let Some(warning) = store.take_recovery_warning() {
+            warnings.push(warning);
+        }
         for warning in &warnings {
             tracing::warn!("{warning}");
         }

@@ -1506,6 +1506,51 @@ async fn rewind_preserves_both_writes_at_the_batch_boundary() {
     }
 }
 
+#[tokio::test]
+async fn continue_after_a_partial_session_write_preserves_the_next_turn() {
+    let (base, fake) = spawn().await;
+    let env = env();
+    let first = run_tot_persistent(&env, &base, &["--print", "FIRST-CONTROL"]).await;
+    assert!(first.status.success(), "{first:?}");
+    let files = files_with_suffix(&env.data_dir.join("sessions"), ".jsonl");
+    assert_eq!(files.len(), 1);
+    let original = std::fs::read(&files[0]).unwrap();
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&files[0])
+            .unwrap();
+        file.write_all(b"{\"v\":1,\"seq\":99,\"id\":\"e99\",\"par")
+            .unwrap();
+    }
+    let second =
+        run_tot_persistent(&env, &base, &["--continue", "--print", "SECOND-CONTROL"]).await;
+    assert!(second.status.success(), "{second:?}");
+    assert!(std::fs::read(&files[0]).unwrap().starts_with(&original));
+    session_lines(&env); // Every record must now parse independently.
+    let third = run_tot_persistent(&env, &base, &["--continue", "--print", "THIRD-CONTROL"]).await;
+    assert!(third.status.success(), "{third:?}");
+    let bodies = fake.bodies.lock().unwrap();
+    assert!(
+        bodies.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("SECOND-CONTROL")))
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("malformed final record"),
+        "{second:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&third.stderr).contains("dropped orphan entry"),
+        "{third:?}"
+    );
+}
+
 fn session_lines(env: &Env) -> Vec<serde_json::Value> {
     fn find(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
