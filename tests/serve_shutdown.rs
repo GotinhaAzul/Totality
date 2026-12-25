@@ -69,7 +69,7 @@ async fn signals_are_listened_to_before_ready_is_printed() {
         // then blocks on its next stderr write until we drain the socket. This
         // opens the previously racy window without a wall-clock sleep.
         writer.set_nonblocking(true).unwrap();
-        for payload in [&[b'.'; 1024][..], &[b'.'][..]] {
+        for payload in [&[b'.'; 1024][..], b".".as_slice()] {
             loop {
                 match writer.write(payload) {
                     Ok(n) => assert_ne!(n, 0),
