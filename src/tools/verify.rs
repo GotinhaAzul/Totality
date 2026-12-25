@@ -581,13 +581,7 @@ fn failure_excerpt(output: &str) -> String {
 fn format_command(command: &[String]) -> String {
     command
         .iter()
-        .map(|part| {
-            if part.is_empty() || part.chars().any(char::is_whitespace) {
-                format!("{part:?}")
-            } else {
-                part.clone()
-            }
-        })
+        .map(|part| crate::tools::test::quote(part))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -882,6 +876,16 @@ mod tests {
             !result.content.contains("cargo test"),
             "must not suggest cargo in a Go project: {}",
             result.content
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_rerun_line_can_be_pasted_into_a_shell() {
+        let command = ["python", "-c", "print('$x')", ""].map(String::from);
+        assert_eq!(
+            format_command(&command),
+            r#"python -c 'print('\''$x'\'')' ''"#
         );
     }
 }

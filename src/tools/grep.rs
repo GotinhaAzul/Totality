@@ -232,8 +232,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                 if ctx.is_cancelled() {
                     return Err(ToolResult::err("cancelled", "grep was cancelled"));
                 }
-                if matches >= max_matches {
-                    truncated = true;
+                if truncated && matches >= max_matches {
                     break;
                 }
                 let Some(entry) = crate::tools::file_entry(entry) else {
@@ -251,6 +250,13 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     continue;
                 }
                 let label = rel_display(&ctx.cwd, path);
+                if matches >= max_matches {
+                    // The cap is reached; only one more hit makes the result
+                    // incomplete.
+                    let more = scan_file(path, &label, &regex, 0, 1, &mut Vec::new(), &mut skipped);
+                    truncated = more.had_hit;
+                    continue;
+                }
                 let outcome = scan_file(
                     path,
                     &label,
@@ -712,5 +718,19 @@ mod tests {
             result.content
         );
         assert!(!result.content.contains("a.txt"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn reaching_the_cap_is_truncation_only_when_more_matches_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "hay\n").unwrap();
+        let ctx = crate::tools::write::test_context(dir.path());
+        let args = json!({"pattern": "needle", "path": ".", "max_matches": 1});
+        let exact = GrepTool.call(&ctx, args.clone()).await;
+        assert_eq!(exact.details.unwrap()["truncated"], false);
+        std::fs::write(dir.path().join("c.txt"), "needle\n").unwrap();
+        let more = GrepTool.call(&ctx, args).await;
+        assert_eq!(more.details.unwrap()["truncated"], true);
     }
 }

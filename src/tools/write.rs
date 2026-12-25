@@ -270,7 +270,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                 "path": display,
                 "created": !existed,
                 "added": added,
-                "bytes": content.len(),
+                "bytes": bytes.len(),
                 "encoding": target_encoding.label(),
             }),
             change,
@@ -661,6 +661,7 @@ mod tests {
         assert!(written.content.contains("latin-1"), "{}", written.content);
         let details = written.details.clone().unwrap();
         assert_eq!(details["encoding"], "latin-1");
+        assert_eq!(details["bytes"], bytes.len());
 
         // Undo restores the original Latin-1 bytes, not a UTF-8 copy of them.
         let entry =

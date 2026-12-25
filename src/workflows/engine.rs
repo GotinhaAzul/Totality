@@ -578,7 +578,10 @@ impl Journal {
         file.write_all(&body)
             .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
         drop(file);
-        let _ = crate::platform::fs::set_private_file(&tmp);
+        if let Err(error) = crate::platform::fs::set_private_file(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot protect {}: {error}", tmp.display()));
+        }
         if let Err(error) = crate::platform::fs::atomic_replace(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("cannot replace {}: {error}", path.display()));

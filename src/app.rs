@@ -1874,20 +1874,25 @@ fn structured_protocol(request: Option<&crate::provider::StructuredRequest>) -> 
     ))
 }
 
-fn warn_if_remote(endpoint: &str) {
-    let host = endpoint
+/// Whether an endpoint URL points at this machine.
+fn is_local_endpoint(endpoint: &str) -> bool {
+    let authority = endpoint
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(endpoint)
         .split('/')
         .next()
         .unwrap_or("");
-    let host = host.split(':').next().unwrap_or(host);
-    let local = matches!(
-        host,
-        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
-    ) || host.starts_with("127.");
-    if !local {
+    // A bracketed IPv6 host has colons of its own before the port.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    matches!(host, "localhost" | "::1" | "0.0.0.0") || host.starts_with("127.")
+}
+
+fn warn_if_remote(endpoint: &str) {
+    if !is_local_endpoint(endpoint) {
         tracing::warn!(%endpoint, "non-local inference endpoint configured");
         eprintln!(
             "warning: inference endpoint {endpoint} is not local; prompts and tool output leave this machine"
@@ -2615,5 +2620,21 @@ mod tests {
         assert!(warning.contains(local), "{warning}");
         assert!(foreign_cwd_warning(local, std::path::Path::new(local)).is_none());
         assert!(foreign_cwd_warning("", std::path::Path::new(local)).is_none());
+    }
+
+    #[test]
+    fn loopback_endpoints_are_local_in_every_spelling() {
+        for local in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:11434",
+            "http://127.1.2.3",
+            "http://[::1]:8080/v1",
+            "http://[::1]",
+        ] {
+            assert!(is_local_endpoint(local), "{local}");
+        }
+        for remote in ["https://api.example.com/v1", "http://[2001:db8::1]:8080"] {
+            assert!(!is_local_endpoint(remote), "{remote}");
+        }
     }
 }

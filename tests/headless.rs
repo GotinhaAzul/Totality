@@ -889,6 +889,8 @@ async fn doctor_reports_generic_and_failed_probes() {
         "failed probes must be listed: {stdout}"
     );
     assert_eq!(value["model"], "test-model");
+    // The window is unknown, so this is what a session would fall back to.
+    assert_eq!(value["output_tokens"], 4096);
 }
 
 #[derive(Clone, Default)]

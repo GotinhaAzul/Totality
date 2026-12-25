@@ -1247,7 +1247,10 @@ fn recover_output(
         .is_none_or(|c| c.trim().is_empty());
     // A model that hit its output limit mid-call delivered invalid JSON; the
     // call is dropped, never dispatched.
-    if assistant.stop_reason.as_deref() == Some("length") {
+    if matches!(
+        assistant.stop_reason.as_deref(),
+        Some("length" | "max_tokens")
+    ) {
         out.length_stop = true;
         let limit = format!(" ({output_limit} tokens)");
         if calls.is_empty() {

@@ -61,6 +61,15 @@ pub fn capturing() -> bool {
     current_capture().is_some()
 }
 
+/// Whether a file still holds the text a tool read from it. Tools decode BOM,
+/// UTF-16, and Latin-1 files, and keep a lossy copy of one they cannot decode.
+fn same_text(before: &str, bytes: &[u8]) -> bool {
+    use crate::tools::encoding::{Decoded, decode};
+    before.as_bytes() == bytes
+        || matches!(decode(bytes), Decoded::Text { text, .. } if text == before)
+        || String::from_utf8_lossy(bytes) == before
+}
+
 /// Write a mutation, or record it when a review capture is installed.
 ///
 /// `before` is the text the tool read before the change (`None` for a new
@@ -286,7 +295,7 @@ impl HunkSet {
         for proposal in &self.proposals {
             let current = std::fs::read(&proposal.write.path);
             match (&proposal.write.before, current) {
-                (Some(before), Ok(bytes)) if bytes == before.as_bytes() => {}
+                (Some(before), Ok(bytes)) if same_text(before, &bytes) => {}
                 (Some(_), Ok(_)) => {
                     return Err(format!(
                         "{} changed while the review was open; nothing was written. Read it and \
@@ -736,5 +745,36 @@ mod tests {
         assert!(error.contains("b.txt"), "{error}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "old\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "changed\n");
+    }
+
+    #[test]
+    fn a_reviewed_write_keeps_the_encoding_and_still_sees_a_real_change() {
+        use crate::tools::encoding::Encoding;
+        let dir = tempfile::tempdir().unwrap();
+        for (encoding, before, after) in [
+            (
+                Encoding::Utf8Bom,
+                &b"\xef\xbb\xbfone\n"[..],
+                &b"\xef\xbb\xbftwo\n"[..],
+            ),
+            (
+                Encoding::Utf16Le,
+                &b"\xff\xfeo\0n\0e\0\n\0"[..],
+                &b"\xff\xfet\0w\0o\0\n\0"[..],
+            ),
+        ] {
+            let path = dir.path().join("a.txt");
+            std::fs::write(&path, before).unwrap();
+            let mut write = proposal(&path, Some("one\n"), "two\n");
+            write.encoding = encoding;
+            let set = HunkSet::new(vec![write], dir.path());
+            set.commit(&HunkDecision::accept_all(1)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), after);
+            let error = set.commit(&HunkDecision::accept_all(1)).unwrap_err();
+            assert!(
+                error.contains("changed while the review was open"),
+                "{error}"
+            );
+        }
     }
 }

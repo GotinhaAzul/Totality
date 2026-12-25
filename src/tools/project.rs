@@ -169,7 +169,8 @@ fn pytest_available() -> bool {
     })
 }
 
-/// The Python interpreter the `test` tool and [`pytest_available`] use:
+/// The Python interpreter the `test` tool, [`pytest_available`], and detected
+/// verify steps use:
 /// `python3` when it is on `PATH`, else `python`.
 pub(crate) fn python_program() -> OsString {
     for name in ["python3", "python"] {
@@ -527,10 +528,11 @@ fn python_steps(cwd: &Path, test_files: &[String], pytest_available: bool) -> De
     {
         steps.push(DetectedStep::new("lint", "ruff check"));
     }
+    let python = python_program().to_string_lossy().into_owned();
     let test = if python_runner(cwd, pytest_available) == Runner::Pytest {
-        "python3 -m pytest -x".to_string()
+        format!("{python} -m pytest -x")
     } else {
-        let mut command = "python3 -m unittest".to_string();
+        let mut command = format!("{python} -m unittest");
         for arg in unittest_discovery(cwd) {
             // Steps are split on whitespace and run without a shell, so the
             // pattern must not be quoted.

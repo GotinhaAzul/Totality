@@ -71,6 +71,25 @@ impl Stat {
     }
 }
 
+/// Whether git has the path in HEAD, as far as one status line tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum New {
+    No,
+    Untracked,
+    /// Added to the index and not in HEAD.
+    Staged,
+}
+
+/// Whether the file at `path` was created after `started`. False when the
+/// filesystem does not record it: calling a file new lets undo delete it.
+fn born_since(path: &Path, started: SystemTime) -> bool {
+    // File times come from a coarser clock than `SystemTime::now`.
+    const CLOCK_SLACK: std::time::Duration = std::time::Duration::from_millis(20);
+    std::fs::metadata(path)
+        .and_then(|meta| meta.created())
+        .is_ok_and(|born| born + CLOCK_SLACK >= started)
+}
+
 /// One file a command changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Observed {
@@ -87,7 +106,7 @@ enum Mode {
     Git {
         top: PathBuf,
         head: Option<String>,
-        listed: BTreeMap<PathBuf, (Stat, bool)>,
+        listed: BTreeMap<PathBuf, (Stat, New)>,
     },
     Walk {
         files: BTreeMap<PathBuf, Stat>,
@@ -145,7 +164,7 @@ impl WorkspaceWatch {
                 let Some(now) = git_listed(&self.root, top) else {
                     return Vec::new();
                 };
-                for (path, (after, untracked)) in &now {
+                for (path, (after, new)) in &now {
                     match listed.get(path) {
                         Some((before, _)) if before == after => {}
                         Some((before, _)) => note(
@@ -157,7 +176,16 @@ impl WorkspaceWatch {
                         // Clean before, listed now: changed on disk, unless
                         // only the index moved (`git add` of an untouched
                         // file cannot happen: a clean file is not listed).
-                        None => note(&mut out, path, *untracked, !after.exists),
+                        None => {
+                            let created = match new {
+                                New::Untracked => true,
+                                // `git add -f` also lists an ignored file
+                                // that was there all along.
+                                New::Staged => born_since(path, self.started),
+                                New::No => false,
+                            };
+                            note(&mut out, path, created, !after.exists);
+                        }
                     }
                 }
                 for (path, (before, _)) in listed {
@@ -253,8 +281,8 @@ fn head(root: &Path) -> Option<String> {
 }
 
 /// Paths `git status` lists under `root`, with their stat and whether they
-/// are untracked. Porcelain paths are relative to the repository top level.
-fn git_listed(root: &Path, top: &Path) -> Option<BTreeMap<PathBuf, (Stat, bool)>> {
+/// are new. Porcelain paths are relative to the repository top level.
+fn git_listed(root: &Path, top: &Path) -> Option<BTreeMap<PathBuf, (Stat, New)>> {
     let status = crate::tools::git::git(
         root,
         &[
@@ -277,12 +305,17 @@ fn git_listed(root: &Path, top: &Path) -> Option<BTreeMap<PathBuf, (Stat, bool)>
         }
         let code = &entry[..2];
         let path = top.join(&entry[3..]);
-        listed.insert(path.clone(), (Stat::of(&path), code == "??"));
+        let new = match code {
+            "??" => New::Untracked,
+            "A " | "AM" => New::Staged,
+            _ => New::No,
+        };
+        listed.insert(path.clone(), (Stat::of(&path), new));
         if code.contains('R') || code.contains('C') {
             // The source path of a rename or copy follows.
             if let Some(source) = entries.next() {
                 let source = top.join(source);
-                listed.insert(source.clone(), (Stat::of(&source), false));
+                listed.insert(source.clone(), (Stat::of(&source), New::No));
             }
         }
     }
@@ -436,6 +469,33 @@ mod tests {
                 ("a.txt".into(), false, false),
                 ("b.txt".into(), true, false),
                 ("gone.txt".into(), false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_staged_new_file_is_created_but_a_force_added_old_one_is_not() {
+        require_git!();
+        let dir = repo();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("old.log"), "kept\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-qm", "ignore"]);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let watch = WorkspaceWatch::capture(&root).unwrap();
+        std::fs::write(root.join("new.rs"), "x\n").unwrap();
+        git(&root, &["add", "new.rs"]);
+        git(&root, &["add", "-f", "old.log"]);
+        let records_birth = std::fs::metadata(root.join("new.rs"))
+            .unwrap()
+            .created()
+            .is_ok();
+        assert_eq!(
+            names(&root, &watch.changes()),
+            [
+                ("new.rs".into(), records_birth, false),
+                ("old.log".into(), false, false),
             ]
         );
     }

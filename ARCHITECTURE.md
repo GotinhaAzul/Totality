@@ -1090,7 +1090,7 @@ rewritten, and a link out of the workspace is never named.
   engagement evidence id. `add` auto-links the last tool's evidence entry when
   one exists. `add`, `update`, and `verify` accept `poc_steps` and a model
   `confidence`; the stored confidence is raised to the evidence floor (0.6
-  with steps, 0.8 with a verifiable assertion). Caps: 50 findings, 2000 chars
+  with steps, 0.8 with a verifiable assertion). Caps: 50 open findings, 2000 chars
   of evidence, 1000 chars of impact/remediation.
 - `finding verify` replays a step graph locally. Actions are `shell` (`bash -c`
   in an isolated run directory), `http` (redirects disabled; host must be in
@@ -1597,7 +1597,8 @@ Security is a first-class pack and a first-class posture.
 - No scope blocks with `SEC_SCOPE` and the exact `/sec scope` call to make.
 - All extracted targets in scope allows; any target out of scope blocks and
   names the target.
-- `--help` and `--version` are allowed.
+- A command that names no target (`nmap --help`) is allowed. A help flag beside
+  a target does not lift the gate: `nikto -h` takes a host.
 
 ### 8.4 Findings, evidence, and reports
 

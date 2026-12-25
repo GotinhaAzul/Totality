@@ -1810,7 +1810,7 @@ impl App {
         self.telemetry.token_events.clear();
         self.notice = None;
         let (tx, rx) = mpsc::unbounded_channel();
-        self.reviewer.attach(tx.clone());
+        self.reviewer.attach(&tx);
         self.turn.agent_rx = Some(rx);
         let token = core.cancel.child_token();
         self.turn.turn_cancel = token.clone();

@@ -409,3 +409,21 @@ fn the_reply_schema_lowers_for_every_engine() {
         "llama.cpp gets a grammar or schema"
     );
 }
+
+#[test]
+fn an_empty_verify_file_still_gets_the_detected_steps() {
+    for existing in ["", "# checks go here\n", "steps = []  # none yet\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Makefile", MAKEFILE);
+        write(dir.path(), VERIFY_FILE, existing);
+        let gathered = gather(dir.path());
+        let file = verify_file(&gathered, &gathered.seeds()).expect("proposal");
+        let config: VerifyConfig = toml::from_str(&file.after).unwrap();
+        assert_eq!(config.steps.len(), 2, "{}", file.after);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "Makefile", MAKEFILE);
+    write(dir.path(), VERIFY_FILE, "steps = [");
+    let gathered = gather(dir.path());
+    assert!(verify_file(&gathered, &gathered.seeds()).is_none());
+}

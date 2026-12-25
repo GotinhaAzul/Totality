@@ -193,7 +193,9 @@ fn snapshot_of(session: &Session) -> Snapshot {
             continue;
         };
         match VerificationEvent::from_entry(&entry.kind) {
-            Some(VerificationEvent::ChecksChanged) => last_mutation = Some(index),
+            Some(VerificationEvent::ChecksChanged | VerificationEvent::WorkspaceChange(None)) => {
+                last_mutation = Some(index)
+            }
             Some(VerificationEvent::WorkspaceChange(Some(path))) => {
                 if !snap.files.iter().any(|existing| existing == path) {
                     snap.files.push(path.to_string());
@@ -721,5 +723,21 @@ mod tests {
         assert_eq!(state["title"], "Parser drift");
         assert_eq!(state["objective"], "Fix it");
         assert_eq!(state["notes"][0], "tests fail on CRLF");
+    }
+
+    #[test]
+    fn a_change_without_a_path_makes_a_check_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::context::test_session(dir.path(), "e");
+        let append = |session: &mut Session, custom: CustomData| {
+            session.append(EntryKind::Custom(custom)).unwrap();
+        };
+        append(
+            &mut session,
+            CustomData::new("verify-result").with("passed", true),
+        );
+        assert!(snapshot_of(&session).verify_fresh);
+        append(&mut session, CustomData::new("fs-change"));
+        assert!(!snapshot_of(&session).verify_fresh);
     }
 }

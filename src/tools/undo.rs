@@ -278,12 +278,10 @@ pub(crate) fn bash_change_entries(snapshots: &[BashSnapshot]) -> Vec<Value> {
             let after = std::fs::read(&snapshot.path)
                 .map(|bytes| content_hash(&bytes))
                 .unwrap_or_else(|_| content_hash(b""));
-            if !snapshot.existed && after == snapshot.before_sha256 {
-                // The command never created it.
-                return None;
-            }
-            if snapshot.existed && after == snapshot.before_sha256 {
-                // Untouched (a `find` predicate matched only some files).
+            // Never created, or untouched (a `find` predicate matched only
+            // some files). An absent file and an empty one hash the same, so
+            // existence is compared too.
+            if after == snapshot.before_sha256 && snapshot.path.is_file() == snapshot.existed {
                 return None;
             }
             let mut entry = json!({
@@ -1152,5 +1150,49 @@ mod tests {
         let undone = UndoTool.call(&ctx, json!({"path": "a.rs"})).await;
         assert!(!undone.is_error, "{}", undone.content);
         assert_eq!(on_disk(&dir, "a.rs").as_deref(), Some("one\n"));
+    }
+
+    #[test]
+    fn creating_or_deleting_an_empty_file_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        let deleted = bash_snapshots(&ctx, "rm empty.txt");
+        assert!(bash_change_entries(&deleted).is_empty(), "nothing ran yet");
+        std::fs::remove_file(&empty).unwrap();
+        assert_eq!(bash_change_entries(&deleted).len(), 1);
+
+        let created = bash_snapshots(&ctx, "true > made.txt");
+        assert!(bash_change_entries(&created).is_empty(), "nothing ran yet");
+        std::fs::write(dir.path().join("made.txt"), "").unwrap();
+        let entries = bash_change_entries(&created);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["created"], true);
+    }
+
+    #[tokio::test]
+    async fn undo_restores_a_deleted_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        let snapshots = bash_snapshots(&ctx, "rm empty.txt");
+        std::fs::remove_file(&empty).unwrap();
+        for entry in bash_change_entries(&snapshots) {
+            let details = json!({"session": [entry]});
+            let mut payload = details["session"][0].as_object().unwrap().clone();
+            payload.remove("kind");
+            let mut custom = crate::session::CustomData::new("fs-change");
+            custom.payload = payload;
+            ctx.session
+                .lock()
+                .unwrap()
+                .append(EntryKind::Custom(custom))
+                .unwrap();
+        }
+        let undone = UndoTool.call(&ctx, json!({"path": "empty.txt"})).await;
+        assert!(!undone.is_error, "{}", undone.content);
+        assert_eq!(on_disk(&dir, "empty.txt").as_deref(), Some(""));
     }
 }

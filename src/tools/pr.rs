@@ -285,7 +285,7 @@ pub fn issue_line(issue: &str) -> Option<String> {
         return None;
     }
     let bare = issue.trim_start_matches('#');
-    if bare.chars().all(|c| c.is_ascii_digit()) {
+    if !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit()) {
         return Some(format!("Closes #{bare}"));
     }
     if let Some((_, tail)) = issue.rsplit_once("/issues/")
@@ -1208,5 +1208,11 @@ mod tests {
             other_local,
             "an unrelated branch was pushed"
         );
+    }
+
+    #[test]
+    fn a_bare_hash_is_not_an_issue_number() {
+        assert_eq!(issue_line("#12").unwrap(), "Closes #12");
+        assert_eq!(issue_line("#").unwrap(), "Related: #");
     }
 }

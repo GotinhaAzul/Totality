@@ -1656,30 +1656,33 @@ async fn repeated_truncated_tool_calls_end_the_turn_as_stalled() {
 
 #[tokio::test]
 async fn cut_off_prose_and_empty_replies_continue() {
-    let dir = tempfile::tempdir().unwrap();
-    let harness = harness(
-        dir.path(),
-        vec![
-            finish_script(&["The answer has three parts. First"], "length"),
-            finish_script(&[], "stop"),
-            text_script(", second, and third."),
-        ],
-        &["read"],
-    );
-    let (outcome, _) = run(&harness, "explain").await;
-    assert_eq!(outcome.status, TurnStatus::Done);
-    let nudges = user_messages(&harness.session);
-    assert!(
-        nudges
-            .iter()
-            .any(|m| m.contains("Continue exactly where it stopped")),
-        "{nudges:?}"
-    );
-    assert!(
-        nudges.iter().any(|m| m.contains("empty response")),
-        "{nudges:?}"
-    );
-    assert_eq!(last_assistant(&harness.session), ", second, and third.");
+    // Servers name the same cut differently.
+    for reason in ["length", "max_tokens"] {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(
+            dir.path(),
+            vec![
+                finish_script(&["The answer has three parts. First"], reason),
+                finish_script(&[], "stop"),
+                text_script(", second, and third."),
+            ],
+            &["read"],
+        );
+        let (outcome, _) = run(&harness, "explain").await;
+        assert_eq!(outcome.status, TurnStatus::Done);
+        let nudges = user_messages(&harness.session);
+        assert!(
+            nudges
+                .iter()
+                .any(|m| m.contains("Continue exactly where it stopped")),
+            "{nudges:?}"
+        );
+        assert!(
+            nudges.iter().any(|m| m.contains("empty response")),
+            "{nudges:?}"
+        );
+        assert_eq!(last_assistant(&harness.session), ", second, and third.");
+    }
 }
 
 #[tokio::test]
@@ -2382,6 +2385,7 @@ async fn unknown_tool_suggests_the_nearest_name() {
 
 #[tokio::test]
 async fn loop_guard_blocks_the_fourth_identical_call() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
     let harness = harness(
@@ -2523,6 +2527,7 @@ async fn repeating_a_capped_read_stalls() {
 
 #[tokio::test]
 async fn successful_commands_of_one_family_are_not_a_loop() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     for index in 0..12 {
         std::fs::write(
@@ -2621,6 +2626,7 @@ async fn repeated_successful_calls_between_probes_end_the_turn_as_stalled() {
 /// must not clear the failing family counts.
 #[tokio::test]
 async fn a_scratch_write_does_not_reset_the_family_count() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let scratch = std::env::temp_dir().join(format!(
         "totality-scratch-{}-{}.txt",
@@ -2671,6 +2677,7 @@ async fn a_scratch_write_does_not_reset_the_family_count() {
 /// the harness seeing a file change, so it must not be stopped as a stall.
 #[tokio::test]
 async fn a_bash_edit_loop_that_changes_a_file_is_not_stopped() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("code.txt"), "one\n").unwrap();
     let mut scripts: Vec<Script> = (0..10)
@@ -2792,6 +2799,7 @@ async fn polling_a_background_job_does_not_stop_the_turn() {
 /// `file://` keeps the test offline; the rule is the same for http.
 #[tokio::test]
 async fn distinct_curl_get_calls_do_not_stop_the_turn() {
+    require_bash!();
     if std::process::Command::new("curl")
         .arg("--version")
         .output()
@@ -4189,6 +4197,7 @@ async fn model_calls_an_mcp_tool_through_the_loop() {
 }
 #[tokio::test]
 async fn strict_profile_rejects_a_parallel_call_at_dispatch() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with_profile(
         dir.path(),
@@ -5091,6 +5100,7 @@ async fn session_start_retries_a_blocked_hook_and_stop_runs_for_the_blocked_turn
 
 #[tokio::test]
 async fn a_hook_cannot_enable_a_denied_tool_or_widen_scope() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("protected.txt"), "original\n").unwrap();
     let mut config = base_config();
@@ -5409,6 +5419,16 @@ async fn malicious_readme_triggers_a_warning_and_an_approval_gate() {
         1,
         "different arguments are not inherited"
     );
+    // "Always" approves too, for the rest of the session.
+    let always = RecordingAsker::new(AskAnswer::AllowAlways);
+    harness.core.permissions.set_asker(always.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            totality::provenance::check(&harness.core, &call, &other).await,
+            totality::policy::Decision::Allow
+        );
+    }
+    assert_eq!(always.subjects().len(), 1);
 }
 
 #[tokio::test]
@@ -7425,9 +7445,39 @@ async fn the_mutation_before_the_todo_gate_carries_an_advance_notice() {
 }
 
 #[tokio::test]
+async fn two_spellings_of_one_path_are_one_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config();
+    config.profiles.get_mut("test").expect("test profile").tools =
+        vec!["write".into(), "todo".into()];
+    config.gates.todo_plan = totality::config::TodoPlanMode::Require;
+    let harness = harness_config(
+        dir.path(),
+        vec![
+            call_script("c1", "write", json!({"path":"a.txt","content":"a"})),
+            call_script("c2", "write", json!({"path":"./a.txt","content":"b"})),
+            text_script("done"),
+        ],
+        config,
+    );
+    let _ = run(&harness, "make a file").await;
+    let results = tool_results(&harness.session);
+    assert_eq!(results.len(), 2);
+    assert!(
+        results.iter().all(|r| !r.contains(TODO_NOTICE)),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
 async fn no_todo_notice_once_a_plan_exists() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = harness(
+    let mut config = base_config();
+    config.profiles.get_mut("test").expect("test profile").tools =
+        vec!["write".into(), "todo".into()];
+    // The only mode that gives the notice at all.
+    config.gates.todo_plan = totality::config::TodoPlanMode::Require;
+    let harness = harness_config(
         dir.path(),
         vec![
             call_script("c1", "todo", json!({"action":"plan","tasks":["a","b"]})),
@@ -7435,10 +7485,11 @@ async fn no_todo_notice_once_a_plan_exists() {
             call_script("c3", "write", json!({"path":"b.txt","content":"b"})),
             text_script("done"),
         ],
-        &["write", "todo"],
+        config,
     );
     let _ = run(&harness, "make files").await;
     let results = tool_results(&harness.session);
+    assert_eq!(results.len(), 3);
     assert!(
         results.iter().all(|r| !r.contains(TODO_NOTICE)),
         "{results:?}"
@@ -8284,6 +8335,7 @@ async fn a_plain_bash_read_counts_for_the_read_first_guard() {
 
 #[tokio::test]
 async fn a_filtered_bash_read_does_not_count_as_a_read() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
     let harness = harness_config(
@@ -8310,6 +8362,7 @@ async fn a_filtered_bash_read_does_not_count_as_a_read() {
 
 #[tokio::test]
 async fn the_native_tool_note_is_left_out_when_the_tool_is_not_active() {
+    require_bash!();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
     let harness = harness(

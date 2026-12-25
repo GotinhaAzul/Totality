@@ -137,7 +137,14 @@ pub(super) fn install_panic_hook() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();
+        let ui_thread = std::thread::current().id();
         std::panic::set_hook(Box::new(move |info| {
+            // The runtime contains a panic in a worker task and the event
+            // loop reports the dead turn, so the TUI keeps the terminal.
+            if TERMINAL_ACTIVE.load(Ordering::SeqCst) && std::thread::current().id() != ui_thread {
+                tracing::error!(%info, "a background task panicked");
+                return;
+            }
             restore_terminal();
             previous(info);
         }));

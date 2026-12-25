@@ -340,7 +340,7 @@ impl Graph {
         visited: &mut BTreeSet<String>,
         paths: &mut Vec<Path>,
     ) {
-        if paths.len() >= MAX_PATHS || depth_left == 0 {
+        if paths.len() >= MAX_PATHS {
             return;
         }
         if current == target {
@@ -353,6 +353,9 @@ impl Graph {
                 nodes: stack.clone(),
                 risk,
             });
+            return;
+        }
+        if depth_left == 0 {
             return;
         }
         for (_, next) in self.edges.iter().filter(|(from, _)| from == current) {
@@ -737,5 +740,16 @@ mod tests {
             &Scope::default(),
         );
         assert!(graph.nodes.contains_key("asset:lonely.example"));
+    }
+
+    #[test]
+    fn depth_counts_hops() {
+        let graph = Graph::build(&surface(), &[], &[], &Scope::default());
+        let hops = |depth| {
+            graph
+                .paths("asset:example.com", "service:example.com:443/tcp", depth, 5)
+                .unwrap()
+        };
+        assert_eq!(hops(1).len(), 1, "a direct edge is one hop");
     }
 }

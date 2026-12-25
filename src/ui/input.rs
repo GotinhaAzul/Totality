@@ -257,8 +257,12 @@ impl InputState {
             .map(|index| self.stashed.remove(index))
             .is_some();
         if was_stashed {
-            // It is already the newest in-memory entry, but the file never
-            // saw it. Do not add an adjacent duplicate.
+            // It is already in memory, but the file never saw it. Prompts sent
+            // since then are newer than the stash, so move it to the end.
+            if let Some(index) = self.history.iter().rposition(|entry| entry == text) {
+                self.history.remove(index);
+            }
+            self.history.push(text.to_string());
             self.append_history_file(text);
         } else if self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
@@ -477,6 +481,10 @@ impl InputState {
     }
 
     pub fn insert_newline(&mut self) {
+        // Splitting a chip's marker would leave one that no longer expands.
+        if self.cursor_in_paste() {
+            self.expand_pastes();
+        }
         self.textarea.insert_newline();
         self.textarea.move_cursor(CursorMove::End);
         self.reset_completion();
@@ -881,5 +889,25 @@ mod tests {
         input.insert_text("!");
         assert!(input.text().ends_with("word!"), "{}", input.text());
         assert_eq!(input.visual_rows(40), 4);
+    }
+
+    #[test]
+    fn a_stashed_draft_sent_later_is_the_newest_history_entry() {
+        let mut input = InputState::new();
+        input.stash_in_history("draft");
+        input.push_history("other");
+        input.push_history("draft");
+        assert_eq!(input.history(), ["other", "draft"]);
+    }
+
+    #[test]
+    fn a_newline_inside_a_chip_expands_it_first() {
+        let mut input = InputState::new();
+        let body = "x".repeat(1500);
+        input.insert_paste(&body).expect("collapsed");
+        input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        input.insert_newline();
+        assert!(!input.has_collapsed_paste());
+        assert_eq!(input.text(), format!("{body}\n"));
     }
 }

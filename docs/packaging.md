@@ -82,7 +82,7 @@ sh install.sh
 | `TOT_VERSION` | Release to install; defaults to `latest` via the GitHub API |
 | `TOT_INSTALL_DIR` | Binary directory; defaults to `$HOME/.local/bin` |
 | `TOT_INSTALL_BASE_URL` | Release download root; defaults to the GitHub release URL |
-| `TOT_INSTALL_SOURCE_DIR` | Read artifacts from a local directory instead of downloading |
+| `TOT_INSTALL_SOURCE_DIR` | Read artifacts from a local directory instead of downloading; set `TOT_VERSION` too, or put the version in a `VERSION` file there |
 | `TOT_REPO` | `owner/name` to install from; defaults to `GotinhaAzul/Totality` |
 | `TOT_TARGET` | Force a target triple instead of detecting one |
 | `TOT_NO_EXTRAS` | Set to `1` to skip completions and the man page |

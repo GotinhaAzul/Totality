@@ -381,12 +381,6 @@ impl DoctorManifest {
             self.reasoning_field.as_deref().unwrap_or("unknown")
         ));
         out.push_str(&format!("structured output: {}\n", self.structured_output));
-        if let Some(tokens) = self.output_tokens {
-            out.push_str(&format!(
-                "output: {tokens} tokens ({})\n",
-                self.output_source.as_deref().unwrap_or("configured")
-            ));
-        }
         out.push_str(&format!(
             "cache: {}\n",
             self.cache_mode.as_deref().unwrap_or("unknown")
@@ -1055,6 +1049,7 @@ mod tests {
             text.contains("output: 32768 tokens (raised for a thinking model)"),
             "{text}"
         );
+        assert_eq!(text.matches("output: 32768").count(), 1, "{text}");
     }
 
     #[test]

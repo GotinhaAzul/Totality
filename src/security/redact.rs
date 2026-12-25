@@ -284,7 +284,7 @@ fn classify<'h>(caps: &Captures<'h>) -> Option<(&'static str, Match<'h>)> {
 /// An assignment can contain a provider token. Keep the more specific kind
 /// (for example `aws`) so evidence placeholders stay descriptive.
 fn refine_kind(kind: &str, value: &str) -> &'static str {
-    if kind != "env" {
+    if !matches!(kind, "env" | "env_generic") {
         return match kind {
             "private_key" => "private_key",
             "github" => "github",
@@ -808,5 +808,12 @@ mod tests {
             per_result < std::time::Duration::from_millis(5),
             "redaction took {per_result:?} per 61 KB result"
         );
+    }
+
+    #[test]
+    fn a_provider_token_in_any_assignment_keeps_its_kind() {
+        assert_eq!(refine_kind("env_generic", "AKIAIOSFODNN7EXAMPLE"), "aws");
+        assert_eq!(refine_kind("env", "AKIAIOSFODNN7EXAMPLE"), "aws");
+        assert_eq!(refine_kind("env_generic", "plain"), "env");
     }
 }

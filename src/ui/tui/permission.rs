@@ -352,8 +352,11 @@ impl App {
         let Some(mode) = self.overlay.pending_mode_confirm.take() else {
             return false;
         };
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => self.set_permission_mode(mode).await,
+            KeyCode::Char('y' | 'Y') if !chord => self.set_permission_mode(mode).await,
             _ => self.set_notice(
                 format!("{} not enabled; permissions unchanged", mode.label()),
                 Role::Muted,

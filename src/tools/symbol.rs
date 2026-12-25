@@ -415,16 +415,58 @@ fn indent_of(line: &str) -> usize {
         .sum()
 }
 
+/// The last line of the declaration header that starts at `line`, and whether
+/// its body is on that line too (`def f(): pass`). A signature can span lines
+/// while a bracket is open.
+fn header_end(lines: &[&str], line: usize) -> (usize, bool) {
+    let mut depth = 0usize;
+    let mut one_line = false;
+    for (index, text) in lines.iter().enumerate().skip(line - 1) {
+        let mut quote = None;
+        let mut colon = false;
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if let Some(open) = quote {
+                if c == '\\' {
+                    chars.next();
+                } else if c == open {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '#' => break,
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            // Anything after the header's own colon is its body.
+            if colon && !c.is_whitespace() {
+                one_line = true;
+            }
+            if c == ':' && depth == 0 {
+                colon = true;
+            }
+        }
+        if depth == 0 && !text.trim_end().ends_with('\\') {
+            return (index + 1, one_line);
+        }
+    }
+    (line, true)
+}
+
 /// Indentation languages: the block ends before the next non-blank line at
 /// or left of the declaration's indent (Ruby includes its closing `end`).
 fn indent_end(lines: &[&str], line: usize, include_end: bool) -> usize {
     let base = indent_of(lines[line - 1]);
-    // A Python signature can span lines; skip to the line ending in ':'.
     let mut body_from = line;
     if !include_end {
-        while body_from < lines.len() && !lines[body_from - 1].trim_end().ends_with(':') {
-            body_from += 1;
+        let (end, one_line) = header_end(lines, line);
+        if one_line {
+            return end;
         }
+        body_from = end;
     }
     let mut last = body_from;
     for (index, text) in lines.iter().enumerate().skip(body_from) {
@@ -716,5 +758,18 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    #[test]
+    fn a_one_line_python_body_ends_on_its_line() {
+        let extent = |text: &str| {
+            let lines: Vec<&str> = text.lines().collect();
+            indent_end(&lines, 1, false)
+        };
+        assert_eq!(extent("def f(): pass\nx = 1\ny = 2\n"), 1);
+        assert_eq!(extent("def f(a: int) -> int: return a\nx = 1\n"), 1);
+        assert_eq!(extent("def f():  # note\n    pass\nx = 1\n"), 2);
+        assert_eq!(extent("def f(a=':',\n      b={}):\n    pass\nx = 1\n"), 3);
+        assert_eq!(extent("def f(): return [\n    1,\n]\nx = 1\n"), 3);
     }
 }

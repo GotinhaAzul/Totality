@@ -55,17 +55,19 @@ const MUTATING_BRANCH_FLAGS: &[&str] = &[
 ];
 
 /// Flags that turn an otherwise read-only program into a writer or executor.
-const WRITING_FLAGS: &[(&str, &[&str])] = &[
+/// The last field lists the short options that take a value.
+const WRITING_FLAGS: &[(&str, &[&str], &str)] = &[
     (
         "find",
         &[
             "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
             "-fls",
         ],
+        "",
     ),
-    ("sort", &["-o", "--output"]),
-    ("rg", &["--pre"]),
-    ("fd", &["-x", "--exec", "-X", "--exec-batch"]),
+    ("sort", &["-o", "--output"], "kStT"),
+    ("rg", &["--pre"], ""),
+    ("fd", &["-x", "--exec", "-X", "--exec-batch"], "cdeEjSt"),
 ];
 
 /// Programs and git subcommands treated as network access by `network` rules.
@@ -244,11 +246,8 @@ fn git_lists(args: &[String], sub: &str) -> bool {
         "worktree" => rest.first().is_some_and(|op| op == "list"),
         "branch" => {
             let listed = rest.iter().any(|arg| arg == "--list");
-            !rest.iter().any(|arg| {
-                MUTATING_BRANCH_FLAGS
-                    .iter()
-                    .any(|flag| flag_matches(arg, flag))
-            }) && (listed || rest.iter().all(|arg| arg.starts_with('-')))
+            !selects(rest, MUTATING_BRANCH_FLAGS, "")
+                && (listed || rest.iter().all(|arg| arg.starts_with('-')))
         }
         _ => false,
     }
@@ -300,19 +299,11 @@ const WGET_WRITING_FLAGS: &[&str] = &[
 ];
 
 fn curl_reads(args: &[String]) -> bool {
-    !args.iter().any(|arg| {
-        CURL_WRITING_FLAGS
-            .iter()
-            .any(|flag| flag_matches(arg, flag))
-    })
+    !selects(args, CURL_WRITING_FLAGS, "AbCeEHmPQrtuUwxyYz")
 }
 
 fn wget_reads(args: &[String]) -> bool {
-    !args.iter().any(|arg| {
-        WGET_WRITING_FLAGS
-            .iter()
-            .any(|flag| flag_matches(arg, flag))
-    })
+    !selects(args, WGET_WRITING_FLAGS, "ABDeiIlQRtTUwX")
 }
 
 /// True when every simple command in `command` is on the read-only allowlist
@@ -376,10 +367,8 @@ fn classify_read_only(command: &str, remote_reads: bool) -> bool {
         if !READ_ONLY_PROGRAMS.contains(&name) {
             return false;
         }
-        if let Some((_, flags)) = WRITING_FLAGS.iter().find(|(p, _)| *p == name) {
-            return !args
-                .iter()
-                .any(|arg| flags.iter().any(|flag| flag_matches(arg, flag)));
+        if let Some((_, flags, with_value)) = WRITING_FLAGS.iter().find(|(p, ..)| *p == name) {
+            return !selects(args, flags, with_value);
         }
         true
     })
@@ -394,6 +383,36 @@ fn flag_matches(arg: &str, flag: &str) -> bool {
             && !flag.starts_with("--")
             && arg.len() > flag.len()
             && arg.starts_with(flag))
+}
+
+/// Whether `arg` is a cluster of short options that includes `flag`
+/// (`sort -ro out`). `with_value` lists the program's options that take a
+/// value: whatever follows one of those is its value, not more options.
+fn cluster_has(arg: &str, flag: &str, with_value: &str) -> bool {
+    let (Some(cluster), Some(flag)) = (arg.strip_prefix('-'), flag.strip_prefix('-')) else {
+        return false;
+    };
+    if cluster.starts_with('-') || flag.chars().count() != 1 {
+        return false;
+    }
+    for option in cluster.chars() {
+        if flag.starts_with(option) {
+            return true;
+        }
+        if !option.is_ascii_alphabetic() || with_value.contains(option) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether any argument selects one of `flags`, alone or in a cluster.
+fn selects(args: &[String], flags: &[&str], with_value: &str) -> bool {
+    args.iter().any(|arg| {
+        flags
+            .iter()
+            .any(|flag| flag_matches(arg, flag) || cluster_has(arg, flag, with_value))
+    })
 }
 
 /// `git reflog` is read-only only for `show` (or no action). `expire`,
@@ -636,5 +655,35 @@ mod tests {
         assert!(!touches_network("git status"));
         assert!(!touches_network("cargo test"));
         assert!(!touches_network("echo curl"));
+    }
+
+    #[test]
+    fn a_writing_flag_inside_a_cluster_is_seen() {
+        for writes in [
+            "sort -ro out in",
+            "sort -uno out in",
+            "fd -Hx rm",
+            "fd -HIX rm",
+            "curl -sSo out https://example.com",
+            "curl -sLO https://example.com/a",
+            "wget -qO out https://example.com",
+            "git branch -vD topic",
+        ] {
+            assert!(!is_read_only(writes), "{writes}");
+            assert!(!classify_read_only(writes, true), "{writes}");
+        }
+        for reads in [
+            "sort -rn in",
+            "sort -to -k2 in",
+            "fd -Hetxt",
+            "sort -k2,2n in",
+        ] {
+            assert!(is_read_only(reads), "{reads}");
+        }
+        assert!(classify_read_only("curl -sSfL https://example.com", true));
+        assert!(classify_read_only(
+            "curl -sHAccept:json https://example.com",
+            true
+        ));
     }
 }

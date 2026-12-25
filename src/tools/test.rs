@@ -330,7 +330,7 @@ fn argument_path(cwd: &Path, path: &Path) -> String {
     }
 }
 
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     if arg.is_empty() {
         return if cfg!(windows) {
             "\"\"".to_string()

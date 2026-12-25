@@ -176,6 +176,10 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
             return;
         }
         if id == "picker-close" && act == "close" {
+            // Esc clears a filter before it closes; the button always closes.
+            if let Some(ModalData::Picker(view)) = &mut app.overlay.modal {
+                view.filter.clear();
+            }
             app.handle_key(press(KeyCode::Esc)).await;
             return;
         }

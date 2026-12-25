@@ -161,6 +161,8 @@ pub struct Gathered {
     /// Current `.harness/verify.toml` text and its parsed steps.
     pub verify_toml: Option<String>,
     pub verify_steps: Vec<VerifyStep>,
+    /// `verify.toml` exists but does not parse.
+    pub verify_unreadable: bool,
     /// Problems worth showing, such as an unreadable `verify.toml`.
     pub notes: Vec<String>,
 }
@@ -224,10 +226,13 @@ pub fn gather(cwd: &Path) -> Gathered {
     if let Some(text) = read_plain(cwd, VERIFY_FILE) {
         match toml::from_str::<VerifyConfig>(&text) {
             Ok(config) => gathered.verify_steps = config.steps,
-            Err(error) => gathered.notes.push(format!(
-                "{VERIFY_FILE} does not parse ({}); it is left as it is",
-                error.message()
-            )),
+            Err(error) => {
+                gathered.verify_unreadable = true;
+                gathered.notes.push(format!(
+                    "{VERIFY_FILE} does not parse ({}); it is left as it is",
+                    error.message()
+                ));
+            }
         }
         gathered.verify_toml = Some(text);
     }
@@ -848,7 +853,7 @@ fn fallback_agents_md(steps: &[ProposedStep]) -> String {
 
 fn verify_file(gathered: &Gathered, steps: &[ProposedStep]) -> Option<ProposedFile> {
     // An unreadable file is left alone; the note says so.
-    if gathered.verify_toml.is_some() && gathered.verify_steps.is_empty() {
+    if gathered.verify_unreadable {
         return None;
     }
     let mut all: Vec<ProposedStep> = gathered
@@ -883,7 +888,16 @@ fn verify_file(gathered: &Gathered, steps: &[ProposedStep]) -> Option<ProposedFi
     let after = match &gathered.verify_toml {
         // Keep the file as written and append the new steps.
         Some(existing) => {
-            let mut text = existing.trim_end().to_string();
+            // `[[steps]]` cannot extend an inline empty array: drop that line.
+            let mut text = existing
+                .trim_end()
+                .lines()
+                .filter(|line| {
+                    let code = line.split('#').next().unwrap_or(line);
+                    code.split_whitespace().collect::<String>() != "steps=[]"
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             text.push('\n');
             for step in all
                 .iter()

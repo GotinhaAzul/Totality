@@ -145,7 +145,8 @@ fn looks_like_script(path: &Path, root: &Path) -> bool {
     {
         return false;
     }
-    if components
+    // The first component is the skill's own name, which may be `scripts`.
+    if components[1..]
         .iter()
         .any(|component| *component == "scripts" || *component == "bin")
     {
@@ -307,5 +308,19 @@ mod tests {
             bundled_script_in_command(&paths, false, dir.path(), &command).is_some(),
             "{command}"
         );
+    }
+
+    #[test]
+    fn a_skill_named_scripts_is_not_all_scripts() {
+        let root = Path::new("/skills");
+        assert!(!looks_like_script(
+            Path::new("/skills/scripts/references/notes.md"),
+            root
+        ));
+        assert!(looks_like_script(
+            Path::new("/skills/scripts/scripts/run"),
+            root
+        ));
+        assert!(looks_like_script(Path::new("/skills/demo/bin/run"), root));
     }
 }

@@ -344,12 +344,17 @@ fn strip_jpeg(bytes: &[u8]) -> Result<Vec<u8>, ImageError> {
             return Err(ImageError::Malformed("JPEG marker expected"));
         }
         let marker = bytes[at + 1];
+        if marker == 0xFF {
+            // A fill byte before the marker; it carries nothing to keep.
+            at += 1;
+            continue;
+        }
         if marker == 0xDA || marker == 0xD9 {
             // Start of scan: the rest is entropy-coded data; keep it whole.
             out.extend_from_slice(&bytes[at..]);
             return Ok(out);
         }
-        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) || marker == 0xFF {
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             out.extend_from_slice(&bytes[at..at + 2]);
             at += 2;
             continue;
@@ -578,5 +583,16 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn jpeg_fill_bytes_before_a_marker_are_accepted() {
+        let mut jpg = fixtures::jpeg_with_exif();
+        // A marker may be preceded by any number of 0xFF fill bytes.
+        jpg.splice(2..2, [0xFF, 0xFF]);
+        assert_eq!(jpeg_dimensions(&jpg).unwrap(), (16, 9));
+        let stripped = strip_jpeg(&jpg).unwrap();
+        assert_eq!(jpeg_dimensions(&stripped).unwrap(), (16, 9));
+        assert!(!stripped.windows(10).any(|part| part == b"GPS-SECRET"));
     }
 }

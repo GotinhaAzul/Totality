@@ -92,8 +92,7 @@ not because a Windows run is inconvenient:
 - `tests/serve.rs` — `icacls` token-file privacy; console Ctrl+Break shutdown.
 - `src/config.rs`, `src/session/store.rs`, `src/security/evidence.rs` — DACLs on
   config, session/lock, and evidence files.
-- `tests/installer_windows.rs` — parses `install.ps1` without executing it;
-  skips while the script is absent.
+- `tests/installer_windows.rs` — parses `install.ps1` without executing it.
 
 ## Running the Windows tests here with Wine
 

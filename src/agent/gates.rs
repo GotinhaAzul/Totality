@@ -7,6 +7,11 @@ use crate::tools::ToolResult;
 
 use super::limits::RunProgress;
 
+/// Longest call cycle [`LoopGuard`] looks for, and how often it must repeat.
+/// The history has to hold the whole product or long cycles never trip.
+const MAX_CYCLE: usize = 8;
+const CYCLE_REPEATS: usize = 4;
+
 /// Signature-based loop detection over recent calls. It only trips on genuine
 /// repetition: four identical calls in a row, or an exact 2-8 call cycle
 /// repeated four times in a row. Legitimate multi-step work (edit A, verify,
@@ -40,7 +45,7 @@ impl LoopGuard {
     pub fn new() -> Self {
         Self {
             history: VecDeque::new(),
-            capacity: 24,
+            capacity: MAX_CYCLE * CYCLE_REPEATS,
         }
     }
 
@@ -75,15 +80,15 @@ impl LoopGuard {
             };
         }
 
-        for period in 2..=8 {
-            if self.history.len() < period * 4 {
+        for period in 2..=MAX_CYCLE {
+            if self.history.len() < period * CYCLE_REPEATS {
                 continue;
             }
             let window: Vec<&String> = self
                 .history
                 .iter()
                 .rev()
-                .take(period * 4)
+                .take(period * CYCLE_REPEATS)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
@@ -1031,5 +1036,16 @@ mod tests {
         let facts = analyze_turn(&session, false);
         assert_eq!(facts.mutations, 0);
         assert!(facts.files.is_empty());
+    }
+
+    #[test]
+    fn every_advertised_cycle_length_trips() {
+        for period in 2..=MAX_CYCLE {
+            let mut guard = LoopGuard::new();
+            let tripped = (0..period * CYCLE_REPEATS).any(|call| {
+                guard.check_and_record(format!("call{}", call % period), false) != LoopDecision::Ok
+            });
+            assert!(tripped, "a {period}-call cycle must trip");
+        }
     }
 }

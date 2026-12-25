@@ -114,29 +114,29 @@ pub fn restore_interrupt(previous: &nix::sys::signal::SigAction) {
     }
 }
 
+/// The one handler both functions below name: Windows removes a handler by
+/// its address, so registering and removing must use the same function.
+#[cfg(windows)]
+unsafe extern "system" fn swallow_ctrl_c(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    i32::from(ctrl_type == CTRL_C_EVENT)
+}
+
 /// Windows console control handler that swallows Ctrl+C. The editor child
 /// inherits the console and handles its own Ctrl+C; the parent ignores it
 /// while the editor runs.
 #[cfg(windows)]
 pub fn ignore_interrupt() -> Option<()> {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    unsafe extern "system" fn ignore(ctrl_type: u32) -> i32 {
-        const CTRL_C_EVENT: u32 = 0;
-        i32::from(ctrl_type == CTRL_C_EVENT)
-    }
-    let ok = unsafe { SetConsoleCtrlHandler(Some(ignore), 1) };
+    let ok = unsafe { SetConsoleCtrlHandler(Some(swallow_ctrl_c), 1) };
     (ok != 0).then_some(())
 }
 
 #[cfg(windows)]
 pub fn restore_interrupt(_previous: &()) {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    unsafe extern "system" fn ignore(ctrl_type: u32) -> i32 {
-        const CTRL_C_EVENT: u32 = 0;
-        i32::from(ctrl_type == CTRL_C_EVENT)
-    }
     unsafe {
-        SetConsoleCtrlHandler(Some(ignore), 0);
+        SetConsoleCtrlHandler(Some(swallow_ctrl_c), 0);
     }
 }
 

@@ -1334,7 +1334,8 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
     let window = if manifest.context.effective > 0 {
         manifest.context.effective
     } else {
-        configured.max(8192)
+        // What a real session falls back to when nothing reports a window.
+        config.context_window()
     };
     let thinking =
         profile.thinking == crate::config::ThinkingPolicy::On || profile.reasoning_field.is_some();
@@ -1342,6 +1343,7 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
         crate::context::output_reservation(window, config.model.max_output_tokens, thinking);
     manifest.output_tokens = Some(reservation.tokens);
     manifest.output_source = Some(reservation.source.to_string());
+    manifest.reasoning_field = profile.reasoning_field.clone();
     let engine = diagnostic_engine(&config.model.engine, &manifest.engine);
     manifest.warn_unsupported_samplers(&profile_name, engine, &samplers);
     // `tot doctor` never sends a chat completion. Show the last conformance
@@ -1726,10 +1728,10 @@ fn skill_list(paths: &Paths, as_json: bool, frozen: bool) -> Result<i32> {
                 line.push_str(&format!(" · ref {reference}"));
             }
             if let Some(commit) = &row.resolved_commit {
-                line.push_str(&format!(" · {}", &commit[..12.min(commit.len())]));
+                line.push_str(&format!(" · {}", crate::text::short_hash(commit)));
             }
             if let Some(digest) = &row.digest {
-                line.push_str(&format!(" · sha256 {}", &digest[..12.min(digest.len())]));
+                line.push_str(&format!(" · sha256 {}", crate::text::short_hash(digest)));
             }
             if row.modified {
                 line.push_str(" · MODIFIED");

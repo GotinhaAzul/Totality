@@ -505,6 +505,15 @@ impl OpenAiCompatProvider {
         if let Some(err) = body.error {
             return Err(self.api_error(err));
         }
+        if body.choices.is_empty() {
+            return Err(ProviderError::new(
+                ErrorClass::Parse,
+                format!(
+                    "the completion body has no choices; provider is not speaking the OpenAI chat API. Body: {}",
+                    truncate_body(text)
+                ),
+            ));
+        }
         for choice in body.choices {
             let message = choice.message;
             if let Some(reasoning) = reasoning_text(&message, req.reasoning_field.as_deref())
@@ -1768,5 +1777,23 @@ mod tests {
         let p = OpenAiCompatProvider::new(&config, "qwen3-coder").unwrap();
         assert_eq!(p.url(), "http://model-host:8088/v1/chat/completions");
         assert_eq!(p.base_url(), "http://model-host:8088/v1");
+    }
+
+    #[test]
+    fn a_body_without_choices_is_an_error_not_an_empty_answer() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut yielded = false;
+        let error = provider()
+            .handle_full_body("{}", &request(vec![]), &tx, &mut yielded)
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::Parse);
+        provider()
+            .handle_full_body(
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                &request(vec![]),
+                &tx,
+                &mut yielded,
+            )
+            .unwrap();
     }
 }

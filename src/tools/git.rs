@@ -423,13 +423,19 @@ pub fn working_state(cwd: &Path) -> Option<String> {
     head.hash(&mut hasher);
     // Porcelain paths are repository-root relative even when run from a
     // subdirectory, so they resolve against the top level.
-    for entry in status.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-        // `XY path`; a rename or copy names the original path in the next
-        // entry, which the loop reaches on its own.
-        if entry.len() <= 3 {
+    let mut entries = status.stdout.split('\0').filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        // `XY path`; after a rename or copy the next entry is the original
+        // path alone, without the status prefix.
+        let Some((code, path)) = entry.split_at_checked(3) else {
             continue;
+        };
+        hash_path_metadata(&top.join(path), &mut hasher);
+        if code.contains(['R', 'C'])
+            && let Some(source) = entries.next()
+        {
+            hash_path_metadata(&top.join(source), &mut hasher);
         }
-        hash_path_metadata(&top.join(&entry[3..]), &mut hasher);
     }
     Some(format!("{:016x}", hasher.finish()))
 }
@@ -1476,7 +1482,7 @@ fn undo(ctx: &ToolContext) -> ToolResult {
             "GIT_MOVED",
             format!(
                 "HEAD is no longer {}, the commit made here; undo only reverts the latest commit it made",
-                &recorded[..recorded.len().min(12)]
+                crate::text::short_hash(&recorded)
             ),
         );
     }
@@ -2602,5 +2608,20 @@ mod tests {
         );
         let commit_message = call(&ctx, &config, json!({"action":"commit_message"}));
         assert!(!commit_message.is_error, "{}", commit_message.content);
+    }
+
+    #[test]
+    fn working_state_follows_a_rename_with_a_wide_character() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path());
+        std::fs::write(dir.path().join("abé.txt"), "one\ntwo\n").unwrap();
+        assert!(git(dir.path(), &["add", "."]).ok);
+        assert!(git(dir.path(), &["commit", "-qm", "x"]).ok);
+        assert!(git(dir.path(), &["mv", "abé.txt", "new.txt"]).ok);
+        let renamed = working_state(dir.path()).expect("state");
+        // The source is hashed under its real name.
+        std::fs::write(dir.path().join("abé.txt"), "back again\n").unwrap();
+        assert_ne!(renamed, working_state(dir.path()).expect("state"));
     }
 }
