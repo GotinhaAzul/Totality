@@ -1851,19 +1851,42 @@ async fn a_summary_reply_with_only_a_tool_call_is_dropped_and_stays_replayable()
             .any(|result| result.contains("present.txt")),
         "the summary reply's tool call must never run"
     );
-    let session = harness.session.lock().unwrap();
-    let last = session
-        .branch_entries()
-        .into_iter()
-        .rev()
-        .find_map(|entry| entry.assistant().cloned())
-        .expect("the summary assistant entry");
-    assert!(last.tool_calls.is_none(), "{:?}", last.tool_calls);
-    drop(session);
+    {
+        let session = harness.session.lock().unwrap();
+        let last = session
+            .branch_entries()
+            .into_iter()
+            .rev()
+            .find_map(|entry| entry.assistant().cloned())
+            .expect("the summary assistant entry");
+        assert!(last.tool_calls.is_none(), "{:?}", last.tool_calls);
+        assert!(
+            last.content
+                .as_deref()
+                .is_some_and(|text| text.starts_with("[totality] No final summary")),
+            "the empty, tool-only reply must not poison the next request: {last:?}"
+        );
+    }
 
     let (outcome, _) = run(&harness, "continue").await;
     assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
     assert_eq!(last_assistant(&harness.session), "next turn works");
+    let requests = harness.provider.requests.lock().unwrap();
+    let next = requests.last().expect("request for the next turn");
+    assert!(
+        next.messages.iter().any(|m| matches!(m,
+            ChatMessage::Assistant { content: Some(text), tool_calls, .. }
+                if text.starts_with("[totality] No final summary") && tool_calls.is_empty()
+        )),
+        "the fallback is replayed as assistant text"
+    );
+    assert!(
+        next.messages.iter().all(|m| !matches!(m,
+            ChatMessage::Assistant { content, tool_calls, .. }
+                if content.as_deref().is_none_or(|text| text.trim().is_empty()) && tool_calls.is_empty()
+        )),
+        "no assistant without content or tool calls may appear in the replay"
+    );
 }
 
 #[tokio::test]

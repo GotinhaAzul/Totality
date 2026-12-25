@@ -896,13 +896,21 @@ pub(super) async fn finish_with_summary(
                 .content
                 .as_deref()
                 .is_none_or(|text| text.trim().is_empty());
+            if empty {
+                // In particular, a server that ignores tool_choice: none may
+                // reply only with calls. After dropping them we still need a
+                // valid assistant message for the next turn (null content
+                // without calls is rejected by some chat endpoints).
+                assistant.content = Some(
+                    "[totality] No final summary was available; check the workspace state directly."
+                        .into(),
+                );
+                let _ = tx.send(AgentEvent::Notice(
+                    "the final summary came back empty (no usable answer text); check the workspace state directly".into(),
+                ));
+            }
             if let Err(error) = append_assistant(&core.session, assistant) {
                 tracing::warn!(%error, "cannot append the final summary");
-            }
-            if empty {
-                let _ = tx.send(AgentEvent::Notice(
-                    "the final summary came back empty (the reply was reasoning only); check the workspace state directly".into(),
-                ));
             }
         }
         Err(error) => {
