@@ -15,6 +15,10 @@ release may change defaults when the change is called out below.
 
 ### Fixed
 
+- The summary written when a stalled or over-budget turn ends keeps the tool
+  schemas in the request, so a local engine reuses its prompt cache instead of
+  reading the whole conversation again. A server that rejects this gets the old
+  request.
 - Short tool schemas say again that file paths are relative to the working
   directory. Without it a small model asked for `/app/server.py` instead of
   `app/server.py` and spent much of the session on refused calls.

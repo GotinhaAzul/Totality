@@ -63,6 +63,9 @@ enum Script {
     /// Stream some events, then fail (a connection that drops mid-reply).
     EventsThenError(Vec<StreamEvent>, ProviderError),
     Error(ProviderError),
+    /// Succeed with `text`, except when a request carries tools with
+    /// `tool_choice: "none"`, like a server that rejects that combination.
+    RejectToolChoiceNone(String),
 }
 
 struct ScriptedProvider {
@@ -117,6 +120,7 @@ impl Provider for ScriptedProvider {
             )));
             return;
         }
+        let tool_choice_none = req.tool_choice.as_deref() == Some("none") && !req.tools.is_empty();
         let (requests, scripts) = if is_note_request(&req) {
             (&self.note_requests, &self.notes)
         } else {
@@ -144,6 +148,17 @@ impl Provider for ScriptedProvider {
                     let _ = tx.send(Ok(event));
                 }
                 let _ = tx.send(Err(err));
+            }
+            Some(Script::RejectToolChoiceNone(text)) => {
+                if tool_choice_none {
+                    let _ = tx.send(Err(ProviderError::new(
+                        ErrorClass::BadRequest,
+                        "tool_choice none is not supported with tools",
+                    )));
+                } else {
+                    let _ = tx.send(Ok(StreamEvent::Delta(text)));
+                    let _ = tx.send(Ok(StreamEvent::Finish("stop".into())));
+                }
             }
             None => {
                 let _ = tx.send(Err(ProviderError::new(
@@ -1745,22 +1760,29 @@ async fn reasoning_only_length_stops_end_as_budget_never_done() {
     );
 }
 
+/// Scripts that make `count` missing reads, pivoting once and stalling.
+fn stalled_read_scripts(count: usize) -> Vec<Script> {
+    (0..count)
+        .map(|index| {
+            call_script(
+                &format!("call_{index}"),
+                "read",
+                json!({"path": format!("missing-{index}.txt")}),
+            )
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn a_stalled_turn_ends_with_a_tool_less_summary() {
+async fn a_stalled_turn_ends_with_a_summary_that_keeps_the_tool_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(
         dir.path(),
         // One new error, then eight that only echo another path: the first
         // stall pivots, eight more stop the run, and the harness asks for a
-        // summary in a tool-less request.
-        (0..17)
-            .map(|index| {
-                call_script(
-                    &format!("call_{index}"),
-                    "read",
-                    json!({"path": format!("missing-{index}.txt")}),
-                )
-            })
+        // summary that still advertises the session's tools with `none`.
+        stalled_read_scripts(17)
+            .into_iter()
             .chain(std::iter::once(text_script(
                 "I read a missing file three times; nothing changed.",
             )))
@@ -1776,8 +1798,18 @@ async fn a_stalled_turn_ends_with_a_tool_less_summary() {
     let requests = harness.provider.requests.lock().unwrap();
     let summary = requests.last().expect("a summary request");
     assert!(
-        summary.tools.is_empty(),
-        "the summary request carries no tools"
+        !summary.tools.is_empty(),
+        "the summary request keeps the tools so the prompt cache prefix matches"
+    );
+    assert_eq!(
+        totality::provider::tools_json(&summary.tools),
+        totality::provider::tools_json(&requests[0].tools),
+        "the summary request sends the same tool schema bytes as a normal request"
+    );
+    assert_eq!(
+        summary.tool_choice.as_deref(),
+        Some("none"),
+        "the summary request asks the server not to call a tool"
     );
     assert!(
         summary.messages.iter().any(|message| matches!(
@@ -1785,6 +1817,99 @@ async fn a_stalled_turn_ends_with_a_tool_less_summary() {
             ChatMessage::User { content, .. } if content.contains("the harness ended this turn")
         )),
         "the summary request explains why the turn stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_summary_reply_with_only_a_tool_call_is_dropped_and_stays_replayable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("present.txt"), "present\n").unwrap();
+    let harness = harness(
+        dir.path(),
+        stalled_read_scripts(17)
+            .into_iter()
+            .chain([
+                // The server ignored tool_choice: none and replied with a call.
+                tool_script("read", json!({"path": "present.txt"})),
+                text_script("next turn works"),
+            ])
+            .collect(),
+        &["read"],
+    );
+    let (outcome, events) = run(&harness, "look").await;
+    assert_eq!(outcome.status, TurnStatus::Stalled);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(notice) if notice.contains("final summary came back empty")
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !tool_results(&harness.session)
+            .iter()
+            .any(|result| result.contains("present.txt")),
+        "the summary reply's tool call must never run"
+    );
+    let session = harness.session.lock().unwrap();
+    let last = session
+        .branch_entries()
+        .into_iter()
+        .rev()
+        .find_map(|entry| entry.assistant().cloned())
+        .expect("the summary assistant entry");
+    assert!(last.tool_calls.is_none(), "{:?}", last.tool_calls);
+    drop(session);
+
+    let (outcome, _) = run(&harness, "continue").await;
+    assert_eq!(outcome.status, TurnStatus::Done, "{:?}", outcome.error);
+    assert_eq!(last_assistant(&harness.session), "next turn works");
+}
+
+#[tokio::test]
+async fn a_rejected_tool_choice_summary_falls_back_to_the_tool_less_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(
+        dir.path(),
+        stalled_read_scripts(17)
+            .into_iter()
+            .chain([
+                // Rejected only when the request carries tools with "none".
+                Script::RejectToolChoiceNone("the rejected reply".into()),
+                text_script("Summary after fallback."),
+            ])
+            .collect(),
+        &["read"],
+    );
+    let (outcome, events) = run(&harness, "look").await;
+    assert_eq!(outcome.status, TurnStatus::Stalled);
+    assert_eq!(
+        last_assistant(&harness.session),
+        "Summary after fallback.",
+        "the user keeps the summary the old tool-less request produced"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(notice) if notice.contains("could not be generated")
+        )),
+        "{events:?}"
+    );
+    let requests = harness.provider.requests.lock().unwrap();
+    let rejected = requests
+        .iter()
+        .rev()
+        .nth(1)
+        .expect("the first summary request");
+    let fallback = requests.last().expect("the fallback summary request");
+    assert!(
+        !rejected.tools.is_empty(),
+        "the first try keeps the cache prefix"
+    );
+    assert_eq!(rejected.tool_choice.as_deref(), Some("none"));
+    assert!(
+        fallback.tools.is_empty(),
+        "the fallback returns to the old tool-less request"
     );
 }
 
