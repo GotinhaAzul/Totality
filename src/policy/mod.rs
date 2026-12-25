@@ -1147,7 +1147,9 @@ mod tests {
         ] {
             assert_eq!(PermissionMode::parse(raw), Some(mode), "{raw}");
         }
-        assert_eq!(PermissionMode::parse("no-such-mode"), None);
+        for retired in ["bypass", "ask", "dont-ask", "dontask", "no-such-mode"] {
+            assert_eq!(PermissionMode::parse(retired), None, "{retired}");
+        }
     }
 
     #[test]
