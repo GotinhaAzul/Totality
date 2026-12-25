@@ -348,8 +348,9 @@ fn find_close_tag(src: &str, from: usize, name: &str) -> Option<usize> {
     let mut index = from;
     while index + 2 + name.len() <= bytes.len() {
         if bytes[index] == b'<' && bytes[index + 1] == b'/' {
-            let candidate = &src[index + 2..index + 2 + name.len()];
-            if candidate.eq_ignore_ascii_case(name) {
+            // Bytes, not `str`: the slice may end inside a multi-byte character.
+            let candidate = &bytes[index + 2..index + 2 + name.len()];
+            if candidate.eq_ignore_ascii_case(name.as_bytes()) {
                 let boundary = match bytes.get(index + 2 + name.len()) {
                     None => true,
                     Some(&byte) => matches!(byte, b'>' | b'/') || byte.is_ascii_whitespace(),
@@ -1492,5 +1493,14 @@ if a &amp;&amp; b {
                 assert!(guard <= total + 1);
             }
         }
+    }
+
+    #[test]
+    fn a_broken_closing_tag_with_a_wide_character_is_text() {
+        for html in ["<title></titlé", "<script></scripé>x", "<style></€"] {
+            html_to_text(html);
+        }
+        let text = html_to_text("<title>a</titlé></title><p>body</p>");
+        assert!(text.contains("body"), "{text:?}");
     }
 }

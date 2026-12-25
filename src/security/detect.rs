@@ -452,6 +452,9 @@ fn parse_selection(value: &Yaml) -> Result<Selection, String> {
     match value {
         Yaml::Mapping(mapping) => Ok(Selection::All(parse_field_map(mapping)?)),
         Yaml::Sequence(sequence) => {
+            if sequence.is_empty() {
+                return Err("selection list is empty; it would never match".into());
+            }
             if sequence.iter().all(|item| item.is_mapping()) {
                 let mut maps = Vec::new();
                 for item in sequence {
@@ -963,5 +966,11 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line, 2);
         assert_eq!(hits[0].source, "sample.log");
+    }
+
+    #[test]
+    fn an_empty_selection_list_is_refused() {
+        let error = parse_selection(&Yaml::Sequence(Vec::new())).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
     }
 }

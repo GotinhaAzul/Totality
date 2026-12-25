@@ -69,6 +69,19 @@ mod transcript_search;
 use support::*;
 use terminal::*;
 
+/// Refresh after completed turns and calls which may write. Static
+/// read-only classification is conservative for argument-dependent tools.
+fn git_event(event: &AgentEvent, app: &App) -> bool {
+    match event {
+        AgentEvent::TurnDone(_) => true,
+        AgentEvent::ToolFinished { name, .. } => app
+            .core()
+            .and_then(|core| core.surface.tools.iter().find(|tool| tool.name() == name))
+            .is_none_or(|tool| !tool.read_only()),
+        _ => false,
+    }
+}
+
 /// Every slash command: its `/help` summary and usage, and the completion list.
 /// Dispatch lives in `commands.rs`; `runs_during_turn` says what may run mid-turn.
 pub const COMMANDS: &[SlashCommand] = &[
@@ -409,7 +422,8 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
 
     let (git_tx, mut git_rx) = mpsc::unbounded_channel::<GitStatus>();
     let git_cwd = app.cwd_path();
-    tokio::spawn(git::watch(git_cwd, git_tx));
+    let git_refresh = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(git::watch(git_cwd, git_tx, git_refresh.clone()));
 
     // Warm the model list so `/model <Tab>` and the picker are instant.
     app.spawn_models_refresh();
@@ -466,6 +480,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                     None => std::future::pending::<Option<AgentEvent>>().await,
                 }
             } => {
+                let mut refresh_git = maybe.as_ref().is_none_or(|event| git_event(event, &app));
                 match maybe {
                     Some(event) => app.handle_agent_event(event),
                     None => app.finish_turn(None),
@@ -475,13 +490,19 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 while app.turn.turn_active && drained < 4096 {
                     let Some(rx) = agent_rx.as_mut() else { break };
                     match rx.try_recv() {
-                        Ok(event) => app.handle_agent_event(event),
+                        Ok(event) => {
+                            refresh_git |= git_event(&event, &app);
+                            app.handle_agent_event(event);
+                        }
                         Err(_) => break,
                     }
                     drained += 1;
                 }
                 if !app.turn.turn_active {
                     agent_rx = None;
+                }
+                if refresh_git {
+                    git_refresh.notify_one();
                 }
                 needs_draw = true;
             }
@@ -781,7 +802,7 @@ impl App {
         app.no_color = app.options.no_color;
         app.transcript = Transcript::new(app.config.ui.show_reasoning);
         app.refresh_session_blocks();
-        app.refresh_completion_sources(true);
+        app.refresh_completion_sources(true, true);
         app.spawn_files_refresh();
         app.attach_prompt_history();
         for warning in warnings {
@@ -823,7 +844,7 @@ impl App {
 
     /// Re-read what slash-command arguments complete to. Session previews
     /// read every session file, so they refresh only when asked.
-    fn refresh_completion_sources(&mut self, sessions: bool) {
+    fn refresh_completion_sources(&mut self, sessions: bool, startup: bool) {
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -839,7 +860,11 @@ impl App {
             .iter()
             .map(|(name, data)| (name.clone(), data.description.clone().unwrap_or_default()))
             .collect();
-        sources.skills = skill_choices(&paths, trust, &runtime.core.surface.tools);
+        sources.skills = if startup {
+            indexed_skill_choices(&runtime.startup_skills)
+        } else {
+            skill_choices(&paths, trust, &runtime.core.surface.tools)
+        };
         sources.workflows = available_workflows(&paths, trust)
             .into_iter()
             .map(|name| {
@@ -952,7 +977,7 @@ impl App {
                     }
                 };
                 self.apply_core(core);
-                self.refresh_completion_sources(false);
+                self.refresh_completion_sources(false, false);
                 match switch {
                     Switch::Model(name) => {
                         let window = self
@@ -1810,7 +1835,7 @@ impl App {
         self.telemetry.token_events.clear();
         self.notice = None;
         let (tx, rx) = mpsc::unbounded_channel();
-        self.reviewer.attach(tx.clone());
+        self.reviewer.attach(&tx);
         self.turn.agent_rx = Some(rx);
         let token = core.cancel.child_token();
         self.turn.turn_cancel = token.clone();

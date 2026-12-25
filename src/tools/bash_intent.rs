@@ -117,14 +117,23 @@ pub fn plain_reads(command: &str) -> Vec<PlainRead> {
     };
     let mut reads = Vec::new();
     let mut dir = PathBuf::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
     for pipeline in &pipelines {
         let kind = pipeline_kind(pipeline, command);
         if let [stage] = pipeline.as_slice()
             && let Some((program, args)) = program(&stage.words)
         {
-            if program == "cd" {
-                match args {
-                    [target] if plain_path(target) => dir.push(target),
+            if matches!(program, "cd" | "pushd" | "popd") {
+                match (program, args) {
+                    ("cd", [target]) if plain_path(target) => dir.push(target),
+                    ("pushd", [target]) if plain_path(target) => {
+                        stack.push(dir.clone());
+                        dir.push(target);
+                    }
+                    ("popd", []) => match stack.pop() {
+                        Some(previous) => dir = previous,
+                        None => return Vec::new(),
+                    },
                     _ => return Vec::new(),
                 }
                 continue;
@@ -310,15 +319,20 @@ fn parse(command: &str) -> Option<Vec<Pipeline>> {
                     chars.next();
                 }
                 if chars.peek() == Some(&'&') {
-                    // `2>&1`: a duplication, no file.
                     chars.next();
+                    let mut duplicates = false;
                     while chars
                         .peek()
                         .is_some_and(|next| next.is_ascii_digit() || *next == '-')
                     {
                         chars.next();
+                        duplicates = true;
                     }
-                    continue;
+                    if duplicates {
+                        // `2>&1`: a duplication, no file.
+                        continue;
+                    }
+                    // `>&file` writes stdout and stderr to a file.
                 }
                 pending = Some(match fd.as_deref() {
                     None | Some("1") => Redirect::Out,
@@ -788,5 +802,37 @@ mod tests {
         assert_eq!(Lines::From(9).resolve(5), None);
         assert_eq!(Lines::Range(2, 3).resolve(5), Some((2, 3)));
         assert_eq!(Lines::All.resolve(0), None);
+    }
+
+    #[test]
+    fn a_combined_redirect_to_a_file_is_an_output() {
+        for command in [
+            "cat a.rs >&out.txt",
+            "cat a.rs >& out.txt",
+            "cat a.rs &>out.txt",
+        ] {
+            let stage = &parse(command).unwrap()[0][0];
+            assert_eq!(stage.words, ["cat", "a.rs"], "{command}");
+            assert_eq!(stage.outputs, ["out.txt"], "{command}");
+            assert!(plain_reads(command).is_empty(), "{command}");
+        }
+        let stage = &parse("cat a.rs 2>&1").unwrap()[0][0];
+        assert_eq!(stage.words, ["cat", "a.rs"]);
+        assert!(stage.outputs.is_empty());
+    }
+
+    #[test]
+    fn pushd_and_popd_move_later_reads() {
+        let paths = |command: &str| -> Vec<PathBuf> {
+            plain_reads(command)
+                .into_iter()
+                .map(|read| read.path)
+                .collect()
+        };
+        assert_eq!(
+            paths("pushd sub && cat a.rs && popd && cat b.rs"),
+            [PathBuf::from("sub/a.rs"), PathBuf::from("b.rs")]
+        );
+        assert!(paths("popd && cat a.rs").is_empty());
     }
 }

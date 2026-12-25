@@ -1142,11 +1142,12 @@ mod tests {
             ("plan", PermissionMode::Plan),
             ("deny-all", PermissionMode::DenyAll),
             ("denyall", PermissionMode::DenyAll),
+            ("skip-ask", PermissionMode::SkipAsk),
             ("YOLO", PermissionMode::Yolo),
         ] {
             assert_eq!(PermissionMode::parse(raw), Some(mode), "{raw}");
         }
-        for retired in ["bypass", "ask", "dont-ask", "dontask"] {
+        for retired in ["bypass", "ask", "dont-ask", "dontask", "no-such-mode"] {
             assert_eq!(PermissionMode::parse(retired), None, "{retired}");
         }
     }
@@ -1158,6 +1159,7 @@ mod tests {
             PermissionMode::AcceptEdits,
             PermissionMode::Plan,
             PermissionMode::DenyAll,
+            PermissionMode::SkipAsk,
             PermissionMode::Yolo,
         ] {
             assert_eq!(PermissionMode::parse(mode.label()), Some(mode));

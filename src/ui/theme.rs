@@ -367,9 +367,16 @@ fn indexed_to_ansi16(index: u8) -> Color {
         13 => Color::LightMagenta,
         14 => Color::LightCyan,
         15 => Color::White,
-        other => {
-            let level = other % 16;
-            indexed_to_ansi16(level)
+        // The 6x6x6 color cube.
+        16..=231 => {
+            let level = |step: u8| if step == 0 { 0 } else { 55 + step * 40 };
+            let cube = index - 16;
+            rgb_to_ansi16(level(cube / 36), level(cube / 6 % 6), level(cube % 6))
+        }
+        // The grayscale ramp.
+        232..=255 => {
+            let gray = 8 + (index - 232) * 10;
+            rgb_to_ansi16(gray, gray, gray)
         }
     }
 }
@@ -450,7 +457,7 @@ pub fn parse_color(value: &str) -> Result<Color, String> {
                 let b = chars.next().unwrap().to_digit(16).ok_or("bad hex")? as u8 * 17;
                 Ok(Color::Rgb(r, g, b))
             }
-            6 => {
+            6 if hex.is_ascii() => {
                 let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "bad hex")?;
                 let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "bad hex")?;
                 let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "bad hex")?;
@@ -784,5 +791,23 @@ mod tests {
     fn ansi16_conversion_keeps_readable_colors() {
         let converted = convert(Color::Rgb(122, 162, 247), ColorMode::Ansi16);
         assert!(matches!(converted, Color::LightBlue | Color::Blue));
+    }
+
+    #[test]
+    fn a_color_with_wide_characters_is_an_error() {
+        for bad in ["#aééa", "#éab", "#ééé"] {
+            assert!(parse_color(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn palette_colors_keep_their_hue_in_sixteen_colors() {
+        assert_eq!(indexed_to_ansi16(196), Color::LightRed);
+        assert_eq!(indexed_to_ansi16(46), Color::LightGreen);
+        assert_eq!(indexed_to_ansi16(21), Color::LightBlue);
+        assert_eq!(indexed_to_ansi16(16), Color::Black);
+        assert_eq!(indexed_to_ansi16(231), Color::White);
+        assert_eq!(indexed_to_ansi16(232), Color::Black);
+        assert_eq!(indexed_to_ansi16(255), Color::White);
     }
 }

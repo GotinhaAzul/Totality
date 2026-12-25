@@ -215,6 +215,10 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
         shutdown.clone(),
     ));
 
+    // Install the stop handler before announcing readiness: a supervisor may
+    // send SIGTERM as soon as it reads the line below.
+    let mut stop = crate::platform::signal::Signals::new();
+
     // One machine-readable line on stdout; humans read stderr.
     println!(
         "{}",
@@ -232,7 +236,7 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
     tracing::info!(%local, "tot serve started");
 
     let mut connections = JoinSet::new();
-    let stop = stop_signal();
+    let stop = stop.recv();
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -293,10 +297,6 @@ pub async fn run(config: Config, paths: Paths, options: ServeOptions) -> Result<
     Ok(0)
 }
 
-async fn stop_signal() {
-    crate::platform::signal::shutdown().await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +316,8 @@ mod tests {
             assert!(check_bind(address, false).is_err(), "{bind}");
             let warning = check_bind(address, true).unwrap().unwrap();
             assert!(warning.starts_with("warning:"), "{warning}");
+            #[cfg(windows)]
+            assert!(warning.contains("Windows Defender Firewall"), "{warning}");
         }
         assert!(parse_bind("example.com:80").is_err());
     }
@@ -375,16 +377,6 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(write_token_file(&path, "secret").is_err());
         assert!(path.is_dir());
-    }
-
-    #[test]
-    fn non_loopback_advice_names_the_platform_firewall() {
-        let warning = check_bind("0.0.0.0:8080".parse().unwrap(), true)
-            .unwrap()
-            .unwrap();
-        assert!(warning.starts_with("warning:"), "{warning}");
-        #[cfg(windows)]
-        assert!(warning.contains("Windows Defender Firewall"), "{warning}");
     }
 
     #[test]

@@ -15,6 +15,20 @@ release may change defaults when the change is called out below.
 
 ### Fixed
 
+- `tot serve` handles SIGTERM and Ctrl+C before it announces that it is
+  listening. A supervisor that stopped it right after startup killed it without
+  a clean shutdown.
+- The summary written when a stalled or over-budget turn ends keeps the tool
+  schemas in the request, so a local engine reuses its prompt cache instead of
+  reading the whole conversation again. A server that rejects this gets the old
+  request.
+- A resumed session keeps the repository map it started with, so `--continue`
+  after an edit no longer makes a local engine read the whole conversation
+  again. The map refreshes in a new session and on the first resume after a
+  compaction; the `repo_map` tool always reads the current files.
+- `tot --continue` and `tot --rewind last` choose the newest session with a
+  user message from file metadata and read only candidates until the first
+  match, instead of opening and parsing every saved session file.
 - Short tool schemas say again that file paths are relative to the working
   directory. Without it a small model asked for `/app/server.py` instead of
   `app/server.py` and spent much of the session on refused calls.
@@ -23,6 +37,39 @@ release may change defaults when the change is called out below.
 - A turn no longer ends as "context truncated" because the harness's own
   estimate was too high, which could happen in a small window on an endpoint
   without `/tokenize`. It ends when the server does not count newly added text.
+- A crash inside a turn no longer freezes the terminal app: the turn ends with an
+  error and the session goes on.
+- Text with accented or other multi-byte characters no longer crashes the page
+  reader (a broken closing tag), the injection scanner, a theme color, or the
+  workspace fingerprint after a file rename.
+- IPv6 targets are checked against the engagement scope. A bare address used to
+  pass unchecked, and `http://[::1]:8080` was refused even when in scope.
+- `-h` and `-V` no longer switch the scope check off: `nikto -h <host>` was never
+  checked, because `-h` was taken for help.
+- After an injection warning, `read` with `paths`, `${HOME}`, and `$Home` need
+  approval like any other path outside the workspace. A hidden character early in
+  a page no longer masks a later hidden instruction.
+- `sort -ro out`, `fd -Hx`, `curl -sSo out` and other writing flags inside a
+  cluster of short options are no longer treated as read-only.
+- Only a plain `y` confirms `skip-ask` or `yolo`; Ctrl+Y and Alt+Y cancel.
+- `/settings permissions.mode plan` enters plan mode in the running session, and
+  `/settings <key> -` restores the default theme, model and profile.
+- The loop guard catches repeated cycles of 7 and 8 calls.
+- A reply cut off with `max_tokens` is continued like one cut off with `length`,
+  and a completion body without choices is an error, not an empty answer.
+- `undo` covers empty files a command created or deleted, and new files it also
+  staged.
+- A reviewed write to a BOM, UTF-16 or Latin-1 file no longer fails as "changed
+  while the review was open".
+- Structured output: keywords beside a `$ref` add to the referenced schema instead
+  of replacing it, and limits of the wrong type are refused.
+- `/init` proposes steps for an empty `verify.toml`; detected Python steps use the
+  interpreter that is installed.
+- `install.sh` with `TOT_INSTALL_SOURCE_DIR` never contacts GitHub.
+- Closing a finding frees a slot under the 50-finding cap, and attack paths of
+  exactly the maximum depth are found.
+- `tot doctor` prints its output limit once, with the value a session would use,
+  and shows the configured reasoning field.
 
 ## [0.7.0] - 2026-12-22
 

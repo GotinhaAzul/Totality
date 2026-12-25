@@ -2127,7 +2127,7 @@ async fn bare_rewind_opens_a_picker_of_messages() {
 }
 
 #[tokio::test]
-async fn retired_approval_commands_do_not_authorize_anything() {
+async fn mid_turn_commands_wait_and_prose_is_queued() {
     let (_dir, mut app) = test_app().await;
     let notice = |app: &App| {
         app.notice
@@ -2136,7 +2136,10 @@ async fn retired_approval_commands_do_not_authorize_anything() {
             .unwrap_or_default()
     };
 
-    // The retired standalone command does not redirect to another approval flow.
+    // The retired standalone alias may not redirect into a permission or
+    // plan approval command. The command-table snapshot alone does not
+    // exercise alias dispatch.
+    let prior = app.core().unwrap().permissions.mode();
     app.input.set_text("/approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert!(
@@ -2144,26 +2147,22 @@ async fn retired_approval_commands_do_not_authorize_anything() {
         "{}",
         notice(&app)
     );
-    assert!(app.input.is_empty(), "the idle command ran");
+    assert!(app.input.is_empty());
+    assert_eq!(app.core().unwrap().permissions.mode(), prior);
 
-    // Mid-turn the old spelling is not runnable: it stays in the prompt and
-    // only the generic busy notice is shown.
+    // State-changing commands wait for the turn and stay in the prompt.
     app.turn.turn_active = true;
     app.input.set_text("/approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(app.input.text(), "/approve");
-    assert!(
-        notice(&app).contains("waits for the turn"),
-        "{}",
-        notice(&app)
-    );
+    assert!(notice(&app).contains("waits for the turn"));
+    assert_eq!(app.core().unwrap().permissions.mode(), prior);
     app.input.set_text("/permissions approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(app.input.text(), "/permissions approve");
     assert!(notice(&app).contains("waits for the turn"));
     app.input.set_text("");
 
-    // State-changing commands still wait for the turn.
     for line in ["/model", "/trust confirm"] {
         app.input.set_text(line);
         app.handle_key(key(KeyCode::Enter)).await;
@@ -3433,4 +3432,82 @@ async fn contextual_decision_refuses_replaced_pending_action() {
         .unwrap(),
         "Replacement comment."
     );
+}
+
+#[tokio::test]
+async fn a_turn_whose_task_dies_closes_its_channel() {
+    let (_dir, mut app) = test_app().await;
+    app.turn.turn_active = true;
+    app.input.set_text("later task");
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT))
+        .await;
+    app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Done)));
+    assert!(app.turn.turn_active, "the queued prompt started a turn");
+    let mut events = app.turn.agent_rx.take().unwrap();
+    let task = app.turn.agent_task.take().unwrap();
+    task.abort();
+    let _ = task.await;
+    // The event loop ends the turn when the channel closes; the reviewer
+    // must not be what keeps it open.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .expect("the channel closes");
+}
+
+#[tokio::test]
+async fn only_a_plain_y_confirms_a_mode_that_stops_asking() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        app.overlay.pending_mode_confirm = Some(PermissionMode::Yolo);
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), modifiers))
+            .await;
+        assert_eq!(app.overlay.pending_mode_confirm, None);
+        assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Ask);
+    }
+    app.overlay.pending_mode_confirm = Some(PermissionMode::Yolo);
+    app.handle_key(key(KeyCode::Char('y'))).await;
+    assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Yolo);
+}
+
+#[tokio::test]
+async fn the_permission_setting_switches_plan_mode_now() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/settings permissions.mode plan").await;
+    assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Plan);
+    assert_eq!(app.config.permissions.mode, PermissionMode::Plan);
+    let writes = |app: &App| {
+        let core = app.core().unwrap();
+        core.surface.tools.iter().any(|tool| tool.name() == "write")
+    };
+    assert!(!writes(&app), "plan mode hides the writing tools");
+    app.run_command("/settings permissions.mode normal").await;
+    assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Ask);
+    assert!(writes(&app));
+}
+
+#[tokio::test]
+async fn a_dash_restores_settings_that_have_their_own_command() {
+    let (_dir, mut app) = test_app().await;
+    let default = Config::builtin();
+    app.run_command("/settings ui.theme light").await;
+    assert_eq!(app.theme.name, "light");
+    app.run_command("/settings ui.theme -").await;
+    assert_eq!(app.config.ui.theme, default.ui.theme);
+    assert_ne!(app.theme.name, "light");
+    app.run_command("/settings default_profile strict").await;
+    app.settle().await;
+    assert_eq!(app.config.profile_name(), "strict");
+    app.run_command("/settings default_profile -").await;
+    assert_eq!(app.config.profile_name(), default.profile_name());
+    // The running model stays until the next launch; the saved choice goes.
+    let file = app.core().unwrap().paths.config_file();
+    let value = Some(toml::Value::String("pinned".into()));
+    Config::save_key(&file, "model.model", value, false).unwrap();
+    app.run_command("/settings model.model -").await;
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("pinned"));
+    assert_eq!(app.config.model.model, "m");
 }

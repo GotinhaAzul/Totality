@@ -421,7 +421,7 @@ pub fn list(paths: &Paths) -> Result<Vec<ListedSkill>> {
         let mut paths_found: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         paths_found.sort();
         for path in paths_found {
-            if !path.is_dir() || !path.join("SKILL.md").is_file() {
+            if !path.join("SKILL.md").is_file() && !path.join("skill.md").is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1196,5 +1196,18 @@ mod tests {
             expand_path(&paths, "relative/skills"),
             paths.cwd.join("relative/skills")
         );
+    }
+
+    #[test]
+    fn a_hand_installed_lowercase_skill_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::discover(dir.path()).unwrap();
+        paths.config_dir = dir.path().join("config");
+        let skill = paths.skills_dir().join("demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("skill.md"), "---\nname: demo\n---\nBody\n").unwrap();
+        let rows = list(&paths).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "demo");
     }
 }

@@ -49,8 +49,17 @@ class CompareTest(unittest.TestCase):
         candidate["T0", 1] = result(score=0.0, status="Error")
         report = compare(base, candidate)
         self.assertEqual(report["pairs"], 15)
-        self.assertEqual(report["verdict"], "no clear difference")
+        self.assertEqual(report["verdict"], "incomplete comparison")
         self.assertIn("0 base, 1 candidate", render(report, ("a", "b")))
+
+    def test_survivor_bias_is_not_an_improvement(self):
+        base = results(lambda task, round_: result(score=0.5))
+        candidate = results(lambda task, round_: result(score=1.0, status="Done" if task < 2 else "Error"))
+        report = compare(base, candidate)
+        self.assertEqual(report["verdict"], "incomplete comparison")
+        self.assertEqual(report["finished"], [16, 4])
+        self.assertEqual(report["attempts"], [16, 16])
+        self.assertIn("16/16 base, 4/16 candidate", render(report, ("a", "b")))
 
     def test_nothing_in_common(self):
         report = compare({("A", 1): result()}, {("B", 1): result()})

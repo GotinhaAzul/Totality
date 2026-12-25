@@ -161,6 +161,8 @@ pub fn takes_args(command: &str) -> bool {
             | "profile"
             | "theme"
             | "settings"
+            | "bonk"
+            | "rewind"
             | "copy"
             | "resume"
             | "skill"
@@ -980,5 +982,21 @@ mod tests {
     fn multiline_prompts_are_not_commands() {
         let src = sources(Path::new("/"));
         assert!(complete("/theme\nd", COMMANDS, &src, false).is_none());
+    }
+
+    #[test]
+    fn every_command_with_required_or_optional_arguments_takes_args() {
+        for command in crate::ui::tui::COMMANDS {
+            // The syntax before the parenthesised explanation.
+            let usage = command.usage();
+            let syntax = usage.split("   (").next().unwrap_or_default().trim();
+            let has_arguments = syntax.contains(' ');
+            assert_eq!(
+                takes_args(command.name),
+                has_arguments,
+                "/{}: {usage}",
+                command.name
+            );
+        }
     }
 }

@@ -272,6 +272,10 @@ fn on_path(program: &str) -> Option<PathBuf> {
 
 /// Run the formatter on `input`; `None` on any failure.
 fn run(formatter: &Formatter, input: &str) -> Option<String> {
+    run_with_timeout(formatter, input, TIMEOUT)
+}
+
+fn run_with_timeout(formatter: &Formatter, input: &str, timeout: Duration) -> Option<String> {
     let mut command = crate::platform::program::std_command(&formatter.program, &formatter.args);
     command
         .current_dir(&formatter.dir)
@@ -295,7 +299,7 @@ fn run(formatter: &Formatter, input: &str) -> Option<String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < TIMEOUT => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
@@ -324,7 +328,59 @@ mod tests {
     }
 
     fn have(program: &str) -> bool {
-        on_path(program).is_some()
+        let Some(_path) = on_path(program) else {
+            return false;
+        };
+        // Resolve a cold rustup shim outside the measured formatting call on
+        // Windows. The real tool and its test then use the very same deadline.
+        #[cfg(windows)]
+        if program == "rustfmt" {
+            static WARM: std::sync::Once = std::sync::Once::new();
+            WARM.call_once(|| {
+                let mut child = crate::platform::program::std_command(&_path, ["--version"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("start rustfmt");
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Some(status) = child.try_wait().expect("poll rustfmt") {
+                        assert!(status.success(), "rustfmt --version failed: {status}");
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("rustfmt --version timed out");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_formatter_which_outlives_its_deadline_does_not_supply_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut formatter = Formatter {
+            name: "fixture",
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "printf changed".into()],
+            dir: dir.path().to_path_buf(),
+            configured: true,
+        };
+        // Establish that we can launch the fixture and consume its stdout.
+        assert_eq!(run(&formatter, "original"), Some("changed".into()));
+        // The child emits plausible output but cannot complete before the
+        // deadline. Do not treat partly formatted text as a successful edit.
+        formatter.args[1] = "printf partial; exec sleep 30".into();
+        assert_eq!(
+            run_with_timeout(&formatter, "original", Duration::from_millis(100)),
+            None
+        );
     }
 
     #[test]

@@ -278,13 +278,15 @@ mod windows {
         std::thread::sleep(std::time::Duration::from_millis(300));
 
         kill_group(pid, Signal::Kill);
-        // `taskkill /T /F` includes the `ping` grandchild. Waiting here would
-        // hang if the parent survived, so the timeout is the assertion.
-        let status = child.try_wait().ok().flatten();
-        if status.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        // `taskkill /T /F` includes the `ping` grandchild, which runs for a
+        // minute, so an exit inside this window means the kill worked. A busy
+        // runner can take seconds to start `taskkill` itself.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut status = child.try_wait().expect("poll child");
+        while status.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            status = child.try_wait().expect("poll child");
         }
-        let status = child.try_wait().expect("poll child");
         assert!(status.is_some(), "the process survived taskkill /T /F");
         // A missing or own-process id is ignored rather than killing us.
         kill_group(0, Signal::Kill);

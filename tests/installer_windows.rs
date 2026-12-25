@@ -1,25 +1,17 @@
 //! The Windows installer entry point.
 //!
-//! `install.ps1` is written by a parallel workstream. Until it lands this test
-//! skips instead of failing, and once it exists it parses the script without
-//! executing it: no network, no writing outside a temporary directory, and no
-//! assumptions about switches the script may grow.
+//! Parses `install.ps1` without executing it: no network, no writing outside a
+//! temporary directory, and no assumptions about switches the script may grow.
 
 #![cfg(windows)]
 
 use std::path::Path;
 
-fn powershell_available() -> bool {
-    totality::platform::program::resolve("powershell").is_some()
-}
+use totality::platform::testkit::powershell_available;
 
 #[test]
 fn install_ps1_is_a_parseable_powershell_script() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
-    if !script.is_file() {
-        eprintln!("SKIP: install.ps1 is not in this tree yet (parallel workstream)");
-        return;
-    }
     if !powershell_available() {
         eprintln!("SKIP: powershell.exe is not installed");
         return;

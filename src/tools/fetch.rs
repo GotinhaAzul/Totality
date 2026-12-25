@@ -615,7 +615,8 @@ async fn read_capped(
             return Ok((body, false));
         };
         let room = MAX_BYTES - body.len();
-        if chunk.len() >= room {
+        // A body that ends exactly at the cap is whole.
+        if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
             return Ok((body, true));
         }
@@ -1022,5 +1023,18 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ends_at_the_cap_is_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        for (extra, cut) in [(0, false), (1, true)] {
+            let body = "a".repeat(MAX_BYTES + extra);
+            let addr = serve(vec![http("200 OK", "Content-Type: text/plain\r\n", &body)]).await;
+            let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
+            let (read, clipped) = read_capped(response, &ctx).await.unwrap();
+            assert_eq!((read.len(), clipped), (MAX_BYTES, cut));
+        }
     }
 }

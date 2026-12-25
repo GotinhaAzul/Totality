@@ -21,13 +21,17 @@ Scope is set only by the user:
 ```
 
 Project files cannot grant scope. There is no model tool for scope.
+An exact IPv6 literal includes any specified interface zone; CIDR entries
+authorize the address range.
 
 The scope gate checks `bash`, `bg`, and external tools marked
 `scope_gate = true` against a list of active-testing tools (nmap, masscan,
 sqlmap, nikto, nuclei, ffuf, gobuster, feroxbuster, dirb, dirsearch, hydra,
 medusa, msfconsole, msfvenom, meterpreter, responder, impacket-*, crackmapexec,
 netexec, bloodhound, certipy, rubeus, chisel, ligolo, pangolin). Targets are
-extracted best-effort from the command; `--help` and `--version` are allowed.
+extracted best-effort from the command; a command that names no target
+(`nmap --help`) is allowed, including literal help queries through simple
+text filters. Help flags do not waive scope for commands with an actual target.
 
 **The gate is a speed bump, not a sandbox.** Unlisted tools, scripts, and
 obfuscation can bypass it. The rules of engagement are the real control. For
@@ -205,7 +209,7 @@ finding {action:"report"}
 ```
 
 Severities: critical, high, medium, low, info. Statuses: open, fixed, accepted,
-false-positive. Caps: 50 findings, 2000 characters of evidence, 1000 of
+false-positive. Caps: 50 open findings, 2000 characters of evidence, 1000 of
 impact/remediation. `add` auto-attaches the last tool result and its engagement
 evidence entry when none is given; `evidence_id:"e3"` links a specific entry.
 

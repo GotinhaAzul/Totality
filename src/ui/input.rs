@@ -42,6 +42,109 @@ pub struct InputState {
     stashed: Vec<String>,
 }
 
+/// Convert a textarea's character-wise row/column to a UTF-8 byte offset.
+fn paste_byte_offset(text: &str, (row, col): (usize, usize)) -> usize {
+    let mut offset = 0;
+    for (index, line) in text.split('\n').enumerate() {
+        if index == row {
+            return offset + line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+        }
+        offset += line.len() + 1;
+    }
+    text.len()
+}
+
+/// Map a caret (or selection endpoint) through one chip replacement pass.
+/// Positions inside the placeholder snap to its start or end; positions
+/// outside it stay at the same text boundary, even across multiple copies.
+fn expanded_paste_offset(
+    text: &str,
+    chip: &str,
+    content: &str,
+    position: usize,
+    inside_to_end: bool,
+) -> usize {
+    let (mut source, mut expanded) = (0, 0);
+    for (start, _) in text.match_indices(chip) {
+        let at = expanded + start - source;
+        if position <= start {
+            return at - (start - position);
+        }
+        source = start + chip.len();
+        expanded = at + content.len();
+        if position < source {
+            return if inside_to_end { expanded } else { at };
+        }
+    }
+    expanded + position - source
+}
+
+fn move_to_paste_offset(textarea: &mut TextArea<'_>, text: &str, offset: usize) {
+    let before = &text[..offset];
+    let row = before.matches('\n').count();
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    // TextArea::insert_str normalizes line-ending CRs.
+    let col = if offset == text.len() || text.as_bytes().get(offset) == Some(&b'\n') {
+        line.strip_suffix('\r').unwrap_or(line)
+    } else {
+        line
+    }
+    .chars()
+    .count();
+
+    if textarea.cursor().0 == row && textarea.cursor().1 == col {
+        return;
+    }
+    if let (Ok(row), Ok(col)) = (u16::try_from(row), u16::try_from(col)) {
+        textarea.move_cursor(CursorMove::Jump(row, col));
+        return;
+    }
+
+    // Jump takes u16 coordinates. Use logical line movements for positions
+    // in large pasted documents instead of wrapping/truncating coordinates.
+    if textarea.lines().len() - 1 - row < row.saturating_sub(u16::MAX as usize) {
+        textarea.move_cursor(CursorMove::Bottom);
+        while textarea.cursor().0 > row {
+            textarea.move_cursor(CursorMove::Head);
+            let previous = textarea.cursor();
+            textarea.move_cursor(CursorMove::Back);
+            if textarea.cursor() == previous {
+                break;
+            }
+        }
+    } else {
+        textarea.move_cursor(CursorMove::Jump(row.min(u16::MAX as usize) as u16, 0));
+        while textarea.cursor().0 < row {
+            textarea.move_cursor(CursorMove::End);
+            let previous = textarea.cursor();
+            textarea.move_cursor(CursorMove::Forward);
+            if textarea.cursor() == previous {
+                break;
+            }
+        }
+    }
+    let len = textarea.lines()[row].chars().count();
+    if col > len / 2 {
+        textarea.move_cursor(CursorMove::End);
+        while textarea.cursor().1 > col {
+            let previous = textarea.cursor();
+            textarea.move_cursor(CursorMove::Back);
+            if textarea.cursor() == previous {
+                break;
+            }
+        }
+    } else {
+        textarea.move_cursor(CursorMove::Head);
+        while textarea.cursor().1 < col {
+            let previous = textarea.cursor();
+            textarea.move_cursor(CursorMove::Forward);
+            if textarea.cursor() == previous {
+                break;
+            }
+        }
+    }
+}
+
 impl Default for InputState {
     fn default() -> Self {
         Self::new()
@@ -106,7 +209,6 @@ impl InputState {
 
     /// Would replacing this byte range cut a displayed paste marker? A zero
     /// width insertion at either edge is fine; one inside the marker is not.
-    #[cfg(unix)]
     pub(super) fn overlaps_paste_marker(&self, text: &str, from: usize, to: usize) -> bool {
         self.pastes.iter().any(|(chip, _)| {
             text.match_indices(chip.as_str())
@@ -122,25 +224,29 @@ impl InputState {
             .any(|(chip, _)| !text.contains(chip.as_str()))
     }
 
-    /// Whether the cursor is inside or at either edge of a collapsed paste.
-    fn cursor_in_paste(&self) -> bool {
-        let cursor = self.textarea.cursor();
-        let (row, col) = (cursor.0, cursor.1);
-        let text = self.text();
-        let mut offset = 0;
-        for (index, line) in text.split('\n').enumerate() {
-            if index == row {
-                offset += col;
-                break;
-            }
-            offset += line.chars().count() + 1;
+    /// Does the pending edit intersect a chip? Inserts at either edge keep
+    /// it intact, whereas Backspace/Delete can consume the adjacent marker.
+    fn edit_overlaps_paste(&self, backward: bool, forward: bool) -> bool {
+        if self.pastes.is_empty() {
+            return false;
         }
-        self.pastes.iter().any(|(chip, _)| {
-            text.match_indices(chip.as_str()).any(|(byte, _)| {
-                let start = text[..byte].chars().count();
-                start <= offset && offset <= start + chip.chars().count()
-            })
-        })
+        let text = self.text();
+        let cursor = self.textarea.cursor();
+        let (start, end) = self
+            .textarea
+            .selection_range()
+            .unwrap_or(((cursor.0, cursor.1), (cursor.0, cursor.1)));
+        let mut from = paste_byte_offset(&text, start);
+        let mut to = paste_byte_offset(&text, end);
+        if from == to {
+            if backward {
+                from -= text[..from].chars().next_back().map_or(0, char::len_utf8);
+            }
+            if forward {
+                to += text[to..].chars().next().map_or(0, char::len_utf8);
+            }
+        }
+        self.overlaps_paste_marker(&text, from, to)
     }
 
     /// Insert pasted text at the cursor. A large paste becomes a chip like
@@ -148,7 +254,7 @@ impl InputState {
     /// returns the chip when it collapsed.
     pub fn insert_paste(&mut self, text: &str) -> Option<String> {
         // A paste inside a chip would corrupt its marker; expand first.
-        if self.cursor_in_paste() {
+        if self.edit_overlaps_paste(false, false) {
             self.expand_pastes();
         }
         // `lines()` already ignores the single trailing newline editors add;
@@ -178,8 +284,32 @@ impl InputState {
         if !self.has_collapsed_paste() {
             return false;
         }
-        let text = self.expanded_text();
+        let mut text = self.text();
+        let cursor = self.textarea.cursor();
+        let caret = (cursor.0, cursor.1);
+        let selection = self.textarea.selection_range();
+        let (start, end) = selection.unwrap_or((caret, caret));
+        let mut from = paste_byte_offset(&text, start);
+        let mut to = paste_byte_offset(&text, end);
+        let cursor_at_start = caret == start;
+        for (chip, content) in &self.pastes {
+            from = expanded_paste_offset(&text, chip, content, from, start == end);
+            to = expanded_paste_offset(&text, chip, content, to, true);
+            text = text.replace(chip.as_str(), content);
+        }
         self.set_text(&text);
+        if selection.is_some() {
+            let (anchor, caret) = if cursor_at_start {
+                (to, from)
+            } else {
+                (from, to)
+            };
+            move_to_paste_offset(&mut self.textarea, &text, anchor);
+            self.textarea.start_selection();
+            move_to_paste_offset(&mut self.textarea, &text, caret);
+        } else {
+            move_to_paste_offset(&mut self.textarea, &text, to);
+        }
         true
     }
 
@@ -218,6 +348,9 @@ impl InputState {
 
     pub fn set_text(&mut self, text: &str) {
         self.pastes.clear();
+        // clear() respects an active selection. Cancel it first to replace
+        // the whole draft instead of deleting only the selected range.
+        self.textarea.cancel_selection();
         self.textarea.clear();
         self.textarea.insert_str(text);
         self.textarea.move_cursor(CursorMove::End);
@@ -257,8 +390,12 @@ impl InputState {
             .map(|index| self.stashed.remove(index))
             .is_some();
         if was_stashed {
-            // It is already the newest in-memory entry, but the file never
-            // saw it. Do not add an adjacent duplicate.
+            // It is already in memory, but the file never saw it. Prompts sent
+            // since then are newer than the stash, so move it to the end.
+            if let Some(index) = self.history.iter().rposition(|entry| entry == text) {
+                self.history.remove(index);
+            }
+            self.history.push(text.to_string());
             self.append_history_file(text);
         } else if self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
@@ -437,7 +574,9 @@ impl InputState {
         // full text back first, then apply the key to it.
         let edits = matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
             || (matches!(key.code, KeyCode::Char(_)) && !ctrl && !alt);
-        if edits && self.cursor_in_paste() {
+        if edits
+            && self.edit_overlaps_paste(key.code == KeyCode::Backspace, key.code == KeyCode::Delete)
+        {
             self.expand_pastes();
         }
         if ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
@@ -477,8 +616,11 @@ impl InputState {
     }
 
     pub fn insert_newline(&mut self) {
+        // Splitting a chip's marker would leave one that no longer expands.
+        if self.edit_overlaps_paste(false, false) {
+            self.expand_pastes();
+        }
         self.textarea.insert_newline();
-        self.textarea.move_cursor(CursorMove::End);
         self.reset_completion();
     }
 
@@ -881,5 +1023,71 @@ mod tests {
         input.insert_text("!");
         assert!(input.text().ends_with("word!"), "{}", input.text());
         assert_eq!(input.visual_rows(40), 4);
+    }
+
+    #[test]
+    fn a_stashed_draft_sent_later_is_the_newest_history_entry() {
+        let mut input = InputState::new();
+        input.stash_in_history("draft");
+        input.push_history("other");
+        input.push_history("draft");
+        assert_eq!(input.history(), ["other", "draft"]);
+    }
+
+    #[test]
+    fn a_newline_inside_a_chip_expands_it_first() {
+        let mut input = InputState::new();
+        let body = "x".repeat(1500);
+        input.insert_paste(&body).expect("collapsed");
+        input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        input.insert_newline();
+        assert!(!input.has_collapsed_paste());
+        assert_eq!(input.text(), format!("{body}\n"));
+    }
+
+    #[test]
+    fn inserting_a_newline_at_a_chip_edge_preserves_the_suffix_and_caret() {
+        let mut input = InputState::new();
+        input.set_text("suffix");
+        input.textarea.move_cursor(CursorMove::Head);
+        let body = "é".repeat(1500);
+        input.insert_paste(&body).expect("collapsed");
+        input.insert_newline();
+        input.insert_text("marker");
+        assert_eq!(input.expanded_text(), format!("{body}\nmarkersuffix"));
+        assert!(input.has_collapsed_paste());
+    }
+
+    #[test]
+    fn inserting_a_newline_inside_a_chip_preserves_the_suffix_and_caret() {
+        let mut input = InputState::new();
+        input.set_text("before suffix");
+        input.textarea.move_cursor(CursorMove::Jump(0, 7));
+        let body = "é\n".repeat(1500);
+        input.insert_paste(&body).expect("collapsed");
+        input.textarea.move_cursor(CursorMove::Back);
+        input.insert_newline();
+        input.insert_text("marker");
+        assert_eq!(
+            input.expanded_text(),
+            format!("before {body}\nmarkersuffix")
+        );
+        assert!(!input.has_collapsed_paste());
+    }
+
+    #[test]
+    fn expanding_preserves_a_selection_and_the_surrounding_unicode_text() {
+        let mut input = InputState::new();
+        let body = "á".repeat(1500);
+        input.set_text("→SELECTIONtail");
+        input.textarea.move_cursor(CursorMove::Jump(0, 1));
+        let chip = input.insert_paste(&body).expect("collapsed");
+        let start = 1 + chip.chars().count() as u16;
+        input.textarea.move_cursor(CursorMove::Jump(0, start));
+        input.textarea.start_selection();
+        input.textarea.move_cursor(CursorMove::Jump(0, start + 9));
+        assert!(input.expand_pastes());
+        input.insert_text("✓");
+        assert_eq!(input.text(), format!("→{body}✓tail"));
     }
 }

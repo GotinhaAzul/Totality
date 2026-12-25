@@ -16,7 +16,7 @@ use super::support::{
     CacheWatch, append_custom, append_error, append_tool_result, append_user, append_user_with,
     assemble_context, compact_session, end_budget_context, end_context_truncated,
     exact_prompt_tokens, finish_with_summary, leading_system, record_prompt_prefix, report_error,
-    report_renewal, request_pivot, static_prompt_failure, thinking_policy_error,
+    report_renewal, request_pivot, request_tools, static_prompt_failure, thinking_policy_error,
 };
 use super::{
     AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
@@ -603,16 +603,12 @@ impl<'a> TurnState<'a> {
                 }
             }
         };
+        let (tools, tool_choice) = request_tools(core);
         Step::Next(ChatRequest {
             model: core.model.provider.model().to_string(),
             messages,
-            tools: core.surface.tool_specs.clone(),
-            tool_choice: core
-                .model
-                .model_profile
-                .tool_choice
-                .clone()
-                .or(Some("auto".into())),
+            tools,
+            tool_choice,
             parallel_tool_calls: core.model.model_profile.parallel_tool_calls,
             samplers: crate::provider::SamplerSettings::resolve(
                 &core.config.model,

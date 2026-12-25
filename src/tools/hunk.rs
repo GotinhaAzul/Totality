@@ -32,6 +32,8 @@ use crate::tools::write::{atomic_restore, atomic_write, file_mode};
 pub struct PendingWrite {
     pub path: PathBuf,
     pub before: Option<String>,
+    /// Hash of the exact bytes represented by `before`, not just the decoded text.
+    pub before_sha256: Option<String>,
     pub after: String,
     /// The existing file's encoding, so a reviewed write keeps it.
     pub encoding: crate::tools::encoding::Encoding,
@@ -75,6 +77,7 @@ pub(crate) fn mutation_write(
     mutation_write_encoded(
         path,
         before,
+        before.map(str::as_bytes),
         after,
         after.as_bytes(),
         mode,
@@ -88,6 +91,7 @@ pub(crate) fn mutation_write(
 pub(crate) fn mutation_write_encoded(
     path: &Path,
     before: Option<&str>,
+    before_bytes: Option<&[u8]>,
     after: &str,
     bytes: &[u8],
     mode: u32,
@@ -107,6 +111,7 @@ pub(crate) fn mutation_write_encoded(
         writes.push(PendingWrite {
             path: path.to_path_buf(),
             before: before.map(str::to_string),
+            before_sha256: before_bytes.map(crate::tools::undo::content_hash),
             after: after.to_string(),
             encoding,
             mode,
@@ -285,8 +290,9 @@ impl HunkSet {
         }
         for proposal in &self.proposals {
             let current = std::fs::read(&proposal.write.path);
-            match (&proposal.write.before, current) {
-                (Some(before), Ok(bytes)) if bytes == before.as_bytes() => {}
+            match (&proposal.write.before_sha256, current) {
+                (Some(before), Ok(bytes))
+                    if crate::tools::undo::content_hash(&bytes) == *before => {}
                 (Some(_), Ok(_)) => {
                     return Err(format!(
                         "{} changed while the review was open; nothing was written. Read it and \
@@ -547,6 +553,7 @@ mod tests {
         PendingWrite {
             path: path.to_path_buf(),
             before: before.map(str::to_string),
+            before_sha256: before.map(|text| crate::tools::undo::content_hash(text.as_bytes())),
             after: after.to_string(),
             encoding: crate::tools::encoding::Encoding::Utf8,
             mode: 0o600,
@@ -736,5 +743,69 @@ mod tests {
         assert!(error.contains("b.txt"), "{error}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "old\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "changed\n");
+    }
+
+    #[test]
+    fn a_reviewed_write_keeps_the_encoding_and_still_sees_a_real_change() {
+        use crate::tools::encoding::Encoding;
+        let dir = tempfile::tempdir().unwrap();
+        for (encoding, before, after) in [
+            (
+                Encoding::Utf8Bom,
+                &b"\xef\xbb\xbfone\n"[..],
+                &b"\xef\xbb\xbftwo\n"[..],
+            ),
+            (
+                Encoding::Utf16Le,
+                &b"\xff\xfeo\0n\0e\0\n\0"[..],
+                &b"\xff\xfet\0w\0o\0\n\0"[..],
+            ),
+        ] {
+            let path = dir.path().join("a.txt");
+            std::fs::write(&path, before).unwrap();
+            let mut write = proposal(&path, Some("one\n"), "two\n");
+            write.encoding = encoding;
+            write.before_sha256 = Some(crate::tools::undo::content_hash(before));
+            let set = HunkSet::new(vec![write], dir.path());
+            set.commit(&HunkDecision::accept_all(1)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), after);
+            let error = set.commit(&HunkDecision::accept_all(1)).unwrap_err();
+            assert!(
+                error.contains("changed while the review was open"),
+                "{error}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn review_aborts_on_encoding_only_and_lossy_equivalent_changes() {
+        use crate::tools::encoding::Encoding;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let before = "name=\u{fffd}\nmode=0\n";
+        let after = "name=\u{fffd}\nmode=1\n";
+        for external in [
+            Encoding::Utf16Le.bom().to_vec(),
+            b"name=\xe9\nmode=0\n".to_vec(),
+        ] {
+            std::fs::write(&path, before.as_bytes()).unwrap();
+            let capture = Capture::default();
+            with_capture(capture.clone(), async {
+                mutation_write(&path, Some(before), after, 0o600).unwrap();
+            })
+            .await;
+            let set = HunkSet::new(capture.lock().unwrap().clone(), dir.path());
+            let modified = if external == Encoding::Utf16Le.bom() {
+                crate::tools::encoding::encode(before, Encoding::Utf16Le).unwrap()
+            } else {
+                external
+            };
+            std::fs::write(&path, &modified).unwrap();
+            assert!(
+                set.commit(&HunkDecision::accept_all(set.views().len()))
+                    .unwrap_err()
+                    .contains("changed while the review was open")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), modified);
+        }
     }
 }

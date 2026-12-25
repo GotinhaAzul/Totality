@@ -301,7 +301,6 @@ impl Batch<'_> {
                 .map(|resolved| inside_workspace(&ctx.cwd, &resolved))
                 .unwrap_or(false);
             self.state.inferred_mutations += 1;
-            self.state.inferred_files.insert(path.clone());
             let display = if run.repaired.is_some() {
                 display_path(&ctx.cwd, &ctx.cwd.join(path))
             } else {
@@ -311,6 +310,9 @@ impl Batch<'_> {
                 .resolve(path)
                 .map(|resolved| display_path(&ctx.cwd, &resolved))
                 .unwrap_or_else(|_| display.clone());
+            // The same spelling the session facts use, so `./a.rs` and `a.rs`
+            // count as one file.
+            self.state.inferred_files.insert(ordered.clone());
             if !self.state.batch_files.contains(&ordered) {
                 self.state.batch_files.push(ordered);
             }

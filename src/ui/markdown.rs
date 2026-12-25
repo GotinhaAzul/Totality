@@ -56,13 +56,17 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }
-    let indent: String = text
+    let mut indent: String = text
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
-    let indent_width = UnicodeWidthStr::width(indent.as_str());
-    let available = width.saturating_sub(indent_width).max(1);
     let body = &text[indent.len()..];
+    let mut indent_width = UnicodeWidthStr::width(indent.as_str());
+    if indent_width >= width && !body.is_empty() {
+        indent.clear();
+        indent_width = 0;
+    }
+    let available = width.saturating_sub(indent_width).max(1);
     let glyphs: Vec<Glyph> = body
         .chars()
         .map(|c| Glyph {
@@ -751,9 +755,7 @@ impl<'t> Renderer<'t> {
             line_spans.extend(glyphs_to_spans(chunk));
             self.lines.push(Line::from(line_spans));
         }
-        if let Some(list) = self.lists.last_mut() {
-            list.started = true;
-        }
+        self.mark_list_started();
     }
 
     fn blank(&mut self) {
@@ -814,7 +816,15 @@ impl<'t> Renderer<'t> {
                 self.lines.push(Line::from(line_spans));
             }
         }
+        self.mark_list_started();
         self.blank();
+    }
+
+    /// The current item's bullet has been drawn; later blocks continue it.
+    fn mark_list_started(&mut self) {
+        if let Some(list) = self.lists.last_mut() {
+            list.started = true;
+        }
     }
 
     fn emit_table(&mut self, table: TableFrame) {
@@ -841,8 +851,10 @@ impl<'t> Renderer<'t> {
 
         let separator = " │ ";
         let separator_width = UnicodeWidthStr::width(separator);
+        let (mut prefix, cont) = self.line_prefixes();
         let available = self
             .width
+            .saturating_sub(spans_width(&cont))
             .saturating_sub(separator_width.saturating_mul(columns.saturating_sub(1)))
             .max(columns);
         let mut widths = natural.clone();
@@ -868,7 +880,9 @@ impl<'t> Renderer<'t> {
         for (row_index, row) in table.rows.iter().enumerate() {
             if row_index == table.header_rows && table.header_rows > 0 {
                 let separator_line = self.table_separator(&widths);
-                self.lines.push(separator_line);
+                let mut spans = std::mem::replace(&mut prefix, cont.clone());
+                spans.extend(separator_line.spans);
+                self.lines.push(Line::from(spans));
             }
             let mut wrapped: Vec<Vec<Vec<Glyph>>> = Vec::with_capacity(columns);
             for (column, width) in widths.iter().enumerate().take(columns) {
@@ -886,7 +900,7 @@ impl<'t> Renderer<'t> {
             }
             let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
             for physical in 0..height {
-                let mut spans: Vec<Span<'static>> = Vec::new();
+                let mut spans = std::mem::replace(&mut prefix, cont.clone());
                 for column in 0..columns {
                     if column > 0 {
                         spans.push(Span::styled(separator, self.theme.style(Role::Border)));
@@ -924,6 +938,7 @@ impl<'t> Renderer<'t> {
                 self.lines.push(Line::from(spans));
             }
         }
+        self.mark_list_started();
     }
 
     fn table_separator(&self, widths: &[usize]) -> Line<'static> {
@@ -1080,11 +1095,45 @@ mod tests {
     }
 
     #[test]
-    fn no_color_theme_still_renders_text() {
-        let mut theme = theme();
-        theme.no_color = true;
-        for line in render_markdown("# h\n\ntext", 40, &theme) {
-            assert!(line.width() <= 40);
+    fn an_indent_wider_than_the_width_is_dropped() {
+        assert_eq!(wrap_plain("        x", 4), ["x"]);
+        assert_eq!(wrap_plain("  abcd", 4), ["  ab", "  cd"]);
+        for line in wrap_plain("          a long deeply indented line", 6) {
+            assert!(UnicodeWidthStr::width(line.as_str()) <= 6, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_code_or_table_block_uses_the_list_bullet_once() {
+        let theme = Theme::bundled("dark");
+        let text = |source: &str| -> Vec<String> {
+            render_markdown(source, 40, &theme)
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect()
+        };
+        for block in ["```\n  code\n  ```", "| a | b |\n  |---|---|\n  | 1 | 2 |"] {
+            let lines = text(&format!("- {block}\n\n  after\n"));
+            let bullets = lines
+                .iter()
+                .filter(|line| line.contains('•') || line.contains("- "))
+                .count();
+            assert_eq!(bullets, 1, "{lines:?}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("  ") && line.contains("after")),
+                "{lines:?}"
+            );
+        }
+        let quoted = text("> | a | b |\n> |---|---|\n> | 1 | 2 |\n");
+        for line in quoted.iter().filter(|line| !line.is_empty()) {
+            assert!(line.starts_with("│ "), "{quoted:?}");
         }
     }
 }

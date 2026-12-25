@@ -1,7 +1,7 @@
 //! Build the runtime core: resolve the model, open or create a session, load
 //! external tools, and compute the active tool list and system prompt.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,6 +56,8 @@ impl std::fmt::Debug for RuntimeOptions {
 pub struct Runtime {
     pub core: Arc<Core>,
     pub session: SessionHandle,
+    /// Skills advertised when this runtime's startup prompt was assembled.
+    pub startup_skills: SkillIndex,
 }
 
 const START_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -447,6 +449,7 @@ async fn open_fresh_runtime(
             .wake_sleeping_model(&tokio_util::sync::CancellationToken::new())
             .await?
     {
+        probe::invalidate_metadata();
         startup_warnings.push(format!(
             "llama.cpp model woke in {:.1}s",
             elapsed.as_secs_f32()
@@ -568,11 +571,14 @@ async fn build_fresh_surface(
         &mut fresh.session.warnings,
     )
     .await?;
+    let RepoBriefPlan {
+        text: repo_brief,
+        pending_entry,
+    } = session_repo_brief(&fresh.session, &fresh.registry, &fresh.paths.cwd);
     let planned = plan_prompt(PromptPlanning {
         config: &fresh.config,
         paths: &fresh.paths,
         provider: fresh.provider.as_ref(),
-        registry: &fresh.registry,
         tools: &tools,
         mcp: &fresh.mcp,
         tool_specs: &mut tool_specs,
@@ -582,8 +588,10 @@ async fn build_fresh_surface(
         context_window: fresh.resolved.window,
         output: fresh.output,
         chars_per_token: None,
+        repo_brief,
     })
     .await;
+    record_repo_brief(&mut fresh.session, pending_entry);
     Ok((
         FreshSurface {
             tools,
@@ -742,6 +750,7 @@ async fn assemble_fresh_runtime(
     Ok(Runtime {
         core: Arc::new(core),
         session: session_handle,
+        startup_skills: planned.skills,
     })
 }
 
@@ -758,7 +767,10 @@ pub async fn create_runtime(
     paths: Paths,
     options: RuntimeOptions,
 ) -> Result<Runtime> {
-    finish_fresh_runtime(open_fresh_runtime(config, paths, options).await?).await
+    probe::metadata_cycle(async {
+        finish_fresh_runtime(open_fresh_runtime(config, paths, options).await?).await
+    })
+    .await
 }
 
 /// Built-in tools with the configured git, fetch, and LSP gates.
@@ -846,6 +858,7 @@ fn sampler_warnings(config: &Config, profile: &ModelProfile, engine: Engine) -> 
 }
 
 struct PlannedPrompt {
+    skills: SkillIndex,
     system_prompt: String,
     repo_brief: String,
     budget: TokenBudget,
@@ -860,7 +873,6 @@ struct PromptPlanning<'a> {
     config: &'a Config,
     paths: &'a Paths,
     provider: &'a dyn Provider,
-    registry: &'a ToolRegistry,
     tools: &'a [Arc<dyn crate::tools::Tool>],
     mcp: &'a crate::mcp::McpManager,
     tool_specs: &'a mut Vec<ToolSpec>,
@@ -870,6 +882,7 @@ struct PromptPlanning<'a> {
     context_window: u32,
     output: OutputReservation,
     chars_per_token: Option<f64>,
+    repo_brief: String,
 }
 
 /// Build the prompt, calibrate the budget, choose the schema shape, and
@@ -879,10 +892,7 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
     let tool_specs = plan.tool_specs;
     let skills = SkillIndex::load(plan.paths, plan.config.trust)
         .advertised_for(&crate::tools::active_packs(plan.tools));
-    let repo_brief = plan
-        .registry
-        .repo()
-        .brief(&plan.paths.cwd, crate::tools::repo_map::BRIEF_BUDGET);
+    let repo_brief = plan.repo_brief;
     let agents = AgentsMd::load(&plan.paths.cwd, plan.config.prompt.agents_md);
     let mut system_prompt = prompt::build_system_prompt_with_agents(
         plan.config,
@@ -942,6 +952,7 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         Some(repo_brief.as_str()),
     );
     PlannedPrompt {
+        skills,
         system_prompt,
         repo_brief,
         budget,
@@ -950,6 +961,104 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         tool_specs_json,
         tool_specs_cost,
         static_prompt,
+    }
+}
+
+/// Repository map entry kind recorded when the map is first used in a session.
+const REPO_MAP_ENTRY: &str = "repo-map";
+
+// A rebuild must not change the live session while the candidate is being
+// prepared. Carry a prospective record alongside the exact text, and write
+// it only when the prepared core is accepted.
+struct RepoBriefPlan {
+    text: String,
+    pending_entry: Option<CustomData>,
+}
+
+/// The repository brief for this session. A map recorded earlier on the branch
+/// for the same working directory is reused verbatim, even after files change:
+/// the map is already frozen for the life of a process, and a resume must send
+/// the system prompt bytes the engine has cached. A session with no recorded
+/// map, a different working directory, or a compaction since the recording gets
+/// a fresh map and records it. When the persisted copy no longer matches its
+/// hash (secret redaction changed it), the fresh map is used instead of the
+/// altered text, so the request never switches to a redacted placeholder.
+fn session_repo_brief(session: &Session, registry: &ToolRegistry, cwd: &Path) -> RepoBriefPlan {
+    if session.path.is_none() {
+        return RepoBriefPlan {
+            text: registry
+                .repo()
+                .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET),
+            pending_entry: None,
+        };
+    }
+    let cwd_text = crate::platform::fs::display_path(cwd).display().to_string();
+    let recorded = session
+        .latest_custom_on_path(REPO_MAP_ENTRY)
+        .and_then(|entry| match &entry.kind {
+            EntryKind::Custom(data) => {
+                let stored_cwd = data.payload.get("cwd")?.as_str()?;
+                let hash = data.payload.get("hash")?.as_str()?;
+                let text = data.payload.get("text")?.as_str()?;
+                (stored_cwd == cwd_text).then(|| (text.to_string(), hash.to_string()))
+            }
+            _ => None,
+        })
+        // The conversation is rebuilt after a compaction, so the first resume
+        // after one refreshes the map while the invalidated prefix is short.
+        .filter(|_| {
+            let Some(map) = session.latest_custom_on_path(REPO_MAP_ENTRY) else {
+                return false;
+            };
+            !session
+                .branch_entries()
+                .iter()
+                .any(|entry| matches!(&entry.kind, EntryKind::Compaction(_)) && entry.seq > map.seq)
+        });
+    if let Some((text, hash)) = recorded {
+        if brief_hash(&text) == hash {
+            return RepoBriefPlan {
+                text,
+                pending_entry: None,
+            };
+        }
+        let fresh = registry
+            .repo()
+            .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET);
+        if brief_hash(&fresh) == hash {
+            return RepoBriefPlan {
+                text: fresh,
+                pending_entry: None,
+            };
+        }
+        return fresh_repo_brief(&cwd_text, fresh);
+    }
+    let fresh = registry
+        .repo()
+        .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET);
+    fresh_repo_brief(&cwd_text, fresh)
+}
+
+fn fresh_repo_brief(cwd: &str, text: String) -> RepoBriefPlan {
+    let entry = CustomData::new(REPO_MAP_ENTRY)
+        .with("cwd", cwd)
+        .with("hash", brief_hash(&text))
+        .with("text", text.as_str());
+    RepoBriefPlan {
+        text,
+        pending_entry: Some(entry),
+    }
+}
+
+fn brief_hash(text: &str) -> String {
+    crate::security::evidence::sha256_hex(text.as_bytes())
+}
+
+fn record_repo_brief(session: &mut Session, pending_entry: Option<CustomData>) {
+    if let Some(entry) = pending_entry
+        && let Err(error) = session.append(EntryKind::Custom(entry))
+    {
+        tracing::warn!(%error, "cannot record the repository map in the session");
     }
 }
 
@@ -1071,6 +1180,8 @@ struct RebuiltSurface {
     mcp_warnings: Vec<String>,
     mcp: Arc<crate::mcp::McpManager>,
     derived_notice: Option<String>,
+    repo_map_entry: Option<CustomData>,
+    repo_map_leaf: Option<String>,
 }
 
 /// Probe the new target, choose the surface and tools, and plan the prompt.
@@ -1150,11 +1261,26 @@ async fn rebuild_surface(
         &mut structured_warnings,
     )
     .await?;
+    let (
+        RepoBriefPlan {
+            text: repo_brief,
+            pending_entry: repo_map_entry,
+        },
+        repo_map_leaf,
+    ) = {
+        let session = old
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cannot lock session to read the repository map"))?;
+        (
+            session_repo_brief(&session, registry, &old.paths.cwd),
+            session.tree.active_leaf_id(),
+        )
+    };
     let planned = plan_prompt(PromptPlanning {
         config,
         paths: &old.paths,
         provider,
-        registry,
         tools: &tools,
         mcp: &mcp,
         tool_specs: &mut tool_specs,
@@ -1165,6 +1291,7 @@ async fn rebuild_surface(
         output,
         // The tokenizer calibration only holds for the same model.
         chars_per_token: same_target.then_some(old.model.budget.chars_per_token),
+        repo_brief,
     })
     .await;
     Ok(RebuiltSurface {
@@ -1180,6 +1307,8 @@ async fn rebuild_surface(
         mcp_warnings,
         mcp,
         derived_notice,
+        repo_map_entry,
+        repo_map_leaf,
     })
 }
 
@@ -1193,6 +1322,8 @@ pub(crate) struct PreparedRebuild {
     derived_notice: Option<String>,
     agent_warnings: Vec<String>,
     warnings: Vec<String>,
+    repo_map_entry: Option<CustomData>,
+    repo_map_leaf: Option<String>,
 }
 
 impl PreparedRebuild {
@@ -1208,6 +1339,9 @@ impl PreparedRebuild {
                 .session
                 .lock()
                 .map_err(|_| anyhow::anyhow!("cannot lock session to commit the configuration"))?;
+            if session.tree.active_leaf_id() != self.repo_map_leaf {
+                bail!("the session changed while preparing this switch; try again");
+            }
             if self.permissions_changed {
                 let permissions = &self.core.permissions;
                 session.append(EntryKind::Custom(
@@ -1226,6 +1360,7 @@ impl PreparedRebuild {
                 }
             }
             session.warnings.extend(self.warnings);
+            record_repo_brief(&mut session, self.repo_map_entry);
         }
         Ok(self.core)
     }
@@ -1237,10 +1372,11 @@ pub async fn rebuild_core(old: &Arc<Core>, config: Config) -> Result<Arc<Core>> 
 }
 
 /// Prepare a model or profile switch without modifying running session state.
-pub(crate) async fn prepare_rebuild(
-    old: &Arc<Core>,
-    mut config: Config,
-) -> Result<PreparedRebuild> {
+pub(crate) async fn prepare_rebuild(old: &Arc<Core>, config: Config) -> Result<PreparedRebuild> {
+    probe::metadata_cycle(prepare_rebuild_inner(old, config)).await
+}
+
+async fn prepare_rebuild_inner(old: &Arc<Core>, mut config: Config) -> Result<PreparedRebuild> {
     let previous_mode = old.permissions.mode();
     let model = if config.model.model.trim().is_empty() {
         old.model.provider.model().to_string()
@@ -1292,6 +1428,8 @@ pub(crate) async fn prepare_rebuild(
         mcp_warnings,
         mcp,
         derived_notice,
+        repo_map_entry,
+        repo_map_leaf,
     } = rebuild_surface(
         old,
         &mut config,
@@ -1385,6 +1523,8 @@ pub(crate) async fn prepare_rebuild(
         previous_mode,
         derived_notice,
         agent_warnings: planned.agents.warnings,
+        repo_map_entry,
+        repo_map_leaf,
         warnings: mcp_warnings
             .into_iter()
             .chain(sampler_warnings)
@@ -1685,6 +1825,9 @@ async fn resolve_tool_probe_with_cache(
         probe::probe_tool_conformance(provider, &metadata),
     )
     .await;
+    // The forced call may have loaded a model behind a gateway; don't reuse
+    // stale pre-call metadata or its exhausted time budget.
+    probe::invalidate_metadata();
     match probed {
         Ok(Ok(result)) => {
             if use_cache && let Err(error) = probe::store_tool_probe(&cache_path, &key, &result) {
@@ -1874,20 +2017,25 @@ fn structured_protocol(request: Option<&crate::provider::StructuredRequest>) -> 
     ))
 }
 
-fn warn_if_remote(endpoint: &str) {
-    let host = endpoint
+/// Whether an endpoint URL points at this machine.
+fn is_local_endpoint(endpoint: &str) -> bool {
+    let authority = endpoint
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(endpoint)
         .split('/')
         .next()
         .unwrap_or("");
-    let host = host.split(':').next().unwrap_or(host);
-    let local = matches!(
-        host,
-        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
-    ) || host.starts_with("127.");
-    if !local {
+    // A bracketed IPv6 host has colons of its own before the port.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    matches!(host, "localhost" | "::1" | "0.0.0.0") || host.starts_with("127.")
+}
+
+fn warn_if_remote(endpoint: &str) {
+    if !is_local_endpoint(endpoint) {
         tracing::warn!(%endpoint, "non-local inference endpoint configured");
         eprintln!(
             "warning: inference endpoint {endpoint} is not local; prompts and tool output leave this machine"
@@ -2323,6 +2471,404 @@ mod tests {
         endpoint
     }
 
+    fn offline_config(endpoint: &str) -> Config {
+        let mut config = Config::builtin();
+        config.model.endpoint = endpoint.to_string();
+        config.model.model = "qwen3-coder".into();
+        config.model.context_window = Some(32_768);
+        config
+    }
+
+    async fn open_offline(
+        paths: Paths,
+        config: Config,
+        resume: Option<PathBuf>,
+        no_redact: bool,
+    ) -> Runtime {
+        create_runtime(
+            config,
+            paths,
+            RuntimeOptions {
+                resume,
+                no_redact,
+                ..RuntimeOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resume_and_rebuild_keep_the_recorded_repository_map_after_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(
+            paths.cwd.join("src/main.rs"),
+            "fn alpha() {}\nfn beta() {}\n",
+        )
+        .unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let before = runtime.core.system_prompt.clone();
+        assert!(before.contains("fn alpha (line 1)"), "{before}");
+        assert!(before.contains("fn beta (line 2)"), "{before}");
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        {
+            let session = runtime.session.lock().unwrap();
+            assert!(session.is_untouched(), "the map is a startup entry");
+            let entry = session
+                .latest_custom_on_path("repo-map")
+                .expect("the map is recorded on first use");
+            let EntryKind::Custom(data) = &entry.kind else {
+                panic!("wrong entry type");
+            };
+            assert_eq!(data.payload["cwd"], paths.cwd.display().to_string());
+            assert!(data.payload["hash"].as_str().is_some());
+            assert!(data.payload["text"].as_str().is_some());
+        }
+        drop(runtime);
+
+        // Inserting lines moves beta down and adds gamma: a fresh map would
+        // rewrite the system message the engine cached the conversation behind.
+        std::fs::write(
+            paths.cwd.join("src/main.rs"),
+            "// header one\n// header two\n// header three\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n",
+        )
+        .unwrap();
+        let resumed = open_offline(paths.clone(), config, Some(path), false).await;
+        assert_eq!(resumed.core.system_prompt, before);
+        assert!(resumed.core.repo_brief.contains("fn beta (line 2)"));
+        assert!(
+            resumed
+                .core
+                .surface
+                .registry
+                .repo()
+                .brief(&paths.cwd, crate::tools::repo_map::BRIEF_BUDGET)
+                .contains("fn beta (line 5)"),
+            "the live repository tool must still see current files"
+        );
+
+        // A core rebuild inside the same session (profile/model switch) also
+        // keeps the map bytes while the repo keeps changing.
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn gamma() {}\n").unwrap();
+        let config = resumed.core.config.clone();
+        let rebuilt = rebuild_core(&resumed.core, config).await.unwrap();
+        assert_eq!(rebuilt.system_prompt, before);
+    }
+
+    #[tokio::test]
+    async fn a_redacted_repository_map_resumes_with_the_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(
+            paths.cwd.join("src/AKIAIOSFODNN7EXAMPLE.rs"),
+            "fn secret_holder() {}\n",
+        )
+        .unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let before = runtime.core.system_prompt.clone();
+        assert!(before.contains("AKIAIOSFODNN7EXAMPLE"), "{before}");
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("[REDACTED:aws:"),
+            "the session copy must be redacted on disk: {saved}"
+        );
+        assert!(!saved.contains("AKIAIOSFODNN7EXAMPLE"), "{saved}");
+
+        // The stored text no longer hashes to the recorded value, so it must
+        // not be sent back as a placeholder; recomputing recovers the bytes.
+        let resumed = open_offline(paths.clone(), config, Some(path), false).await;
+        assert_eq!(resumed.core.system_prompt, before);
+        assert!(resumed.core.system_prompt.contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[tokio::test]
+    async fn deleted_or_renamed_files_keep_the_recorded_repository_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(paths.cwd.join("src/old.rs"), "fn old_name() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let before = runtime.core.system_prompt.clone();
+        assert!(before.contains("src/old.rs"));
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        std::fs::remove_file(paths.cwd.join("src/old.rs")).unwrap();
+        std::fs::write(paths.cwd.join("src/new.rs"), "fn new_name() {}\n").unwrap();
+        let resumed = open_offline(paths.clone(), config, Some(path), false).await;
+        assert_eq!(resumed.core.system_prompt, before);
+        assert!(resumed.core.system_prompt.contains("src/old.rs"));
+        assert!(!resumed.core.system_prompt.contains("src/new.rs"));
+    }
+
+    #[tokio::test]
+    async fn an_old_session_without_a_map_records_one_and_then_reuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn alpha() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let old: String = saved
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|entry| entry["data"]["kind"].as_str().map(str::to_string))
+                    .as_deref()
+                    != Some("repo-map")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, old).unwrap();
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn beta() {}\n").unwrap();
+
+        let first = open_offline(paths.clone(), config.clone(), Some(path.clone()), false).await;
+        let first_prompt = first.core.system_prompt.clone();
+        assert!(first_prompt.contains("fn beta (line 1)"), "{first_prompt}");
+        assert!(
+            first
+                .session
+                .lock()
+                .unwrap()
+                .latest_custom_on_path("repo-map")
+                .is_some()
+        );
+        drop(first);
+
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn gamma() {}\n").unwrap();
+        let second = open_offline(paths.clone(), config, Some(path), false).await;
+        assert_eq!(second.core.system_prompt, first_prompt);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_final_map_entry_resumes_with_a_fresh_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn alpha() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (body, last) = saved
+            .trim_end_matches('\n')
+            .rsplit_once('\n')
+            .expect("the saved session contains startup entries and a map");
+        assert!(last.contains("repo-map"), "last line: {last}");
+        let half: String = last.chars().take(last.chars().count() / 2).collect();
+        let truncated = format!("{body}\n{half}\n");
+        std::fs::write(&path, truncated).unwrap();
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn beta() {}\n").unwrap();
+
+        let resumed = open_offline(paths.clone(), config.clone(), Some(path.clone()), false).await;
+        let prompt = resumed.core.system_prompt.clone();
+        assert!(prompt.contains("fn beta (line 1)"), "{prompt}");
+        assert!(
+            resumed
+                .session
+                .lock()
+                .unwrap()
+                .latest_custom_on_path("repo-map")
+                .is_some()
+        );
+        drop(resumed);
+
+        // Once recorded again, the next resume keeps those bytes.
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn gamma() {}\n").unwrap();
+        let again = open_offline(paths, config, Some(path), false).await;
+        assert_eq!(again.core.system_prompt, prompt);
+    }
+
+    #[tokio::test]
+    async fn the_first_resume_after_compaction_refreshes_the_map() {
+        use crate::session::{CompactionData, Session};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn alpha() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let before = runtime.core.system_prompt.clone();
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        {
+            let mut session = Session::open_with(&path, Some(false)).unwrap();
+            session
+                .append(EntryKind::Compaction(CompactionData {
+                    summary: "[totality] deterministic compaction\n\nsummary".into(),
+                    tokens_before: 9000,
+                    reason: "auto".into(),
+                    thread_id: None,
+                    keep_from: None,
+                    sources: Vec::new(),
+                    note: None,
+                }))
+                .unwrap();
+        }
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn beta() {}\n").unwrap();
+        let first = open_offline(paths.clone(), config.clone(), Some(path.clone()), false).await;
+        let first_prompt = first.core.system_prompt.clone();
+        assert_ne!(first_prompt, before);
+        assert!(first_prompt.contains("fn beta (line 1)"), "{first_prompt}");
+        drop(first);
+
+        std::fs::write(paths.cwd.join("src/main.rs"), "fn gamma() {}\n").unwrap();
+        let second = open_offline(paths, config, Some(path), false).await;
+        assert_eq!(second.core.system_prompt, first_prompt);
+    }
+
+    #[tokio::test]
+    async fn repository_map_rebuild_is_recorded_only_when_committed() {
+        use crate::session::CompactionData;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let source = paths.cwd.join("src/main.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "fn alpha() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let old = runtime.core.clone();
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+
+        {
+            let mut session = runtime.session.lock().unwrap();
+            session
+                .append(EntryKind::Compaction(CompactionData {
+                    summary: "[totality] deterministic compaction\n\nsummary".into(),
+                    tokens_before: 9000,
+                    reason: "auto".into(),
+                    thread_id: None,
+                    keep_from: None,
+                    sources: Vec::new(),
+                    note: None,
+                }))
+                .unwrap();
+        }
+
+        let saved = std::fs::read(&path).unwrap();
+        let count = || {
+            runtime
+                .session
+                .lock()
+                .unwrap()
+                .customs_on_path(REPO_MAP_ENTRY)
+                .len()
+        };
+        assert_eq!(count(), 1);
+
+        // Cancelling/dropping the prepared switch may not persist the
+        // prospective map, even when compaction requires a refresh.
+        std::fs::write(&source, "fn beta() {}\n").unwrap();
+        let cancelled = prepare_rebuild(&old, config.clone()).await.unwrap();
+        assert!(cancelled.core.repo_brief.contains("fn beta (line 1)"));
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        drop(cancelled);
+
+        // A stale candidate is rejected by the commit guard, also without
+        // recording the map. An invalidated plan must not alter disk or memory.
+        std::fs::write(&source, "fn gamma() {}\n").unwrap();
+        let rejected = prepare_rebuild(&old, config.clone()).await.unwrap();
+        let prior_mode = old.permissions.mode();
+        let different_mode = if prior_mode == crate::policy::PermissionMode::Plan {
+            crate::policy::PermissionMode::Ask
+        } else {
+            crate::policy::PermissionMode::Plan
+        };
+        old.permissions.set_mode(different_mode);
+        assert!(rejected.commit(&old).is_err());
+        old.permissions.set_mode(prior_mode);
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // A session change also makes the pending map stale.
+        let stale = prepare_rebuild(&old, config.clone()).await.unwrap();
+        runtime
+            .session
+            .lock()
+            .unwrap()
+            .append(EntryKind::User(crate::session::UserData {
+                content: "new turn on the active branch".into(),
+                attachments: Vec::new(),
+            }))
+            .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(stale.commit(&old).is_err());
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // Only the accepted switch records its exact brief, which is then
+        // frozen on disk and reused by a subsequent resume.
+        std::fs::write(&source, "fn accepted() {}\n").unwrap();
+        let accepted = prepare_rebuild(&old, config.clone()).await.unwrap();
+        assert!(accepted.core.repo_brief.contains("fn accepted (line 1)"));
+        assert_eq!(count(), 1);
+        let installed = accepted.commit(&old).unwrap();
+        assert_eq!(count(), 2);
+        let frozen = installed.repo_brief.clone();
+        assert_ne!(old.repo_brief, frozen);
+        drop(installed);
+        drop(old);
+        drop(runtime);
+
+        std::fs::write(&source, "fn later() {}\n").unwrap();
+        let resumed = open_offline(paths, config, Some(path), false).await;
+        assert_eq!(resumed.core.repo_brief, frozen);
+    }
+
+    #[tokio::test]
+    async fn a_different_cwd_gets_a_fresh_map_and_no_session_records_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        std::fs::create_dir_all(paths.cwd.join("src")).unwrap();
+        std::fs::write(paths.cwd.join("src/one.rs"), "fn one() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+        drop(runtime);
+
+        let mut other = paths.clone();
+        other.cwd = dir.path().join("other");
+        std::fs::create_dir_all(other.cwd.join("src")).unwrap();
+        std::fs::write(other.cwd.join("src/two.rs"), "fn two() {}\n").unwrap();
+        let resumed = open_offline(other, config.clone(), Some(path), false).await;
+        assert!(resumed.core.system_prompt.contains("src/two.rs"));
+        assert!(!resumed.core.system_prompt.contains("src/one.rs"));
+
+        let ephemeral = create_runtime(
+            config,
+            paths,
+            RuntimeOptions {
+                no_session: true,
+                ..RuntimeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let session = ephemeral.session.lock().unwrap();
+        assert!(session.path.is_none());
+        assert!(session.latest_custom_on_path("repo-map").is_none());
+        assert!(ephemeral.core.system_prompt.contains("src/one.rs"));
+    }
+
     #[tokio::test]
     async fn explicit_no_sandbox_is_recorded_in_the_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -2615,5 +3161,21 @@ mod tests {
         assert!(warning.contains(local), "{warning}");
         assert!(foreign_cwd_warning(local, std::path::Path::new(local)).is_none());
         assert!(foreign_cwd_warning("", std::path::Path::new(local)).is_none());
+    }
+
+    #[test]
+    fn loopback_endpoints_are_local_in_every_spelling() {
+        for local in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:11434",
+            "http://127.1.2.3",
+            "http://[::1]:8080/v1",
+            "http://[::1]",
+        ] {
+            assert!(is_local_endpoint(local), "{local}");
+        }
+        for remote in ["https://api.example.com/v1", "http://[2001:db8::1]:8080"] {
+            assert!(!is_local_endpoint(remote), "{remote}");
+        }
     }
 }

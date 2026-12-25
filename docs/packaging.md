@@ -82,7 +82,7 @@ sh install.sh
 | `TOT_VERSION` | Release to install; defaults to `latest` via the GitHub API |
 | `TOT_INSTALL_DIR` | Binary directory; defaults to `$HOME/.local/bin` |
 | `TOT_INSTALL_BASE_URL` | Release download root; defaults to the GitHub release URL |
-| `TOT_INSTALL_SOURCE_DIR` | Read artifacts from a local directory instead of downloading |
+| `TOT_INSTALL_SOURCE_DIR` | Read artifacts from a local directory instead of downloading; set `TOT_VERSION` too, or put the version in a `VERSION` file there |
 | `TOT_REPO` | `owner/name` to install from; defaults to `GotinhaAzul/Totality` |
 | `TOT_TARGET` | Force a target triple instead of detecting one |
 | `TOT_NO_EXTRAS` | Set to `1` to skip completions and the man page |
@@ -314,9 +314,9 @@ terminal (`-it`); use `--print` for one-shot headless runs.
 | Completion and man-page generation | `tests/completions.rs` |
 | Installer happy path and checksum refusal | `tests/installer.rs` (offline, Linux and macOS) |
 | Installer on real Linux artifacts in a clean container | `verify-installer` in `release.yml` |
-| Static x86_64 and aarch64 Linux builds | `build` matrix in `release.yml` |
-| Native arm64 and Intel macOS builds | `macos` jobs in `ci.yml`, `build` matrix in `release.yml` |
-| Windows x86_64 compile, fmt, clippy, library unit tests, release build | `windows` job in `ci.yml`; does not execute integration tests |
+| Static x86_64 and aarch64 Linux builds | `release-build` on main/dispatch in `ci.yml`, `build` matrix in `release.yml` |
+| Native arm64 and Intel macOS builds | `macos` jobs and `release-build` (pushes to `main`) in `ci.yml`, `build` matrix in `release.yml` |
+| Windows x86_64 compile, fmt, clippy, library unit tests | `windows` job in `ci.yml` also runs focused CLI smoke tests. `release-build` builds the binary on pushes to `main` and manual dispatch |
 | Windows release zip and `install.ps1` | `build` matrix and `verify-installer-windows` in `release.yml`; not yet run from this branch |
 | Docker image builds, runs, and has no shell | `docker` in `release.yml` |
 | Shell syntax and shellcheck | `packaging` job in `ci.yml` |

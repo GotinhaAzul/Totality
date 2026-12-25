@@ -161,6 +161,8 @@ pub struct Gathered {
     /// Current `.harness/verify.toml` text and its parsed steps.
     pub verify_toml: Option<String>,
     pub verify_steps: Vec<VerifyStep>,
+    /// `verify.toml` exists but does not parse.
+    pub verify_unreadable: bool,
     /// Problems worth showing, such as an unreadable `verify.toml`.
     pub notes: Vec<String>,
 }
@@ -224,10 +226,13 @@ pub fn gather(cwd: &Path) -> Gathered {
     if let Some(text) = read_plain(cwd, VERIFY_FILE) {
         match toml::from_str::<VerifyConfig>(&text) {
             Ok(config) => gathered.verify_steps = config.steps,
-            Err(error) => gathered.notes.push(format!(
-                "{VERIFY_FILE} does not parse ({}); it is left as it is",
-                error.message()
-            )),
+            Err(error) => {
+                gathered.verify_unreadable = true;
+                gathered.notes.push(format!(
+                    "{VERIFY_FILE} does not parse ({}); it is left as it is",
+                    error.message()
+                ));
+            }
         }
         gathered.verify_toml = Some(text);
     }
@@ -848,7 +853,7 @@ fn fallback_agents_md(steps: &[ProposedStep]) -> String {
 
 fn verify_file(gathered: &Gathered, steps: &[ProposedStep]) -> Option<ProposedFile> {
     // An unreadable file is left alone; the note says so.
-    if gathered.verify_toml.is_some() && gathered.verify_steps.is_empty() {
+    if gathered.verify_unreadable {
         return None;
     }
     let mut all: Vec<ProposedStep> = gathered
@@ -883,19 +888,40 @@ fn verify_file(gathered: &Gathered, steps: &[ProposedStep]) -> Option<ProposedFi
     let after = match &gathered.verify_toml {
         // Keep the file as written and append the new steps.
         Some(existing) => {
-            let mut text = existing.trim_end().to_string();
-            text.push('\n');
-            for step in all
+            // An inline array cannot be extended with [[steps]], even when
+            // it is empty or spans several lines. Append inline tables in
+            // that case, keeping comments and existing entries intact.
+            let mut document = existing.parse::<toml_edit::DocumentMut>().ok()?;
+            let additions = all
                 .iter()
-                .filter(|step| step.source != StepSource::Existing)
+                .filter(|step| step.source != StepSource::Existing);
+            if let Some(array) = document
+                .get_mut("steps")
+                .and_then(toml_edit::Item::as_array_mut)
             {
+                for step in additions {
+                    let config = step.to_config();
+                    let mut table = toml_edit::InlineTable::new();
+                    table.insert("name", config.name.into());
+                    let command: toml_edit::Array = config.command.into_iter().collect();
+                    table.insert("command", toml_edit::Value::Array(command));
+                    array.push(table);
+                }
+                document.to_string()
+            } else {
+                let mut text = existing.trim_end().to_string();
                 text.push('\n');
-                text.push_str(&render_step(step));
+                for step in additions {
+                    text.push('\n');
+                    text.push_str(&render_step(step));
+                }
+                text
             }
-            text
         }
         None => render_verify_toml(&all),
     };
+    // Never offer a config that the verifier cannot read.
+    toml::from_str::<VerifyConfig>(&after).ok()?;
     Some(ProposedFile {
         path: VERIFY_FILE.into(),
         before: gathered.verify_toml.clone(),

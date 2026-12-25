@@ -550,3 +550,17 @@ async fn the_working_row_names_the_running_call_and_its_selected_answer_is_enter
     assert_eq!(find(&doc, &no).unwrap()["p"]["hint"], json!(["enter"]));
     assert_eq!(find(&doc, &no).unwrap()["p"]["actions"]["click"], "answer");
 }
+#[tokio::test]
+async fn the_close_button_closes_a_filtered_picker() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.run_command("/permissions").await;
+    app.handle_key(press(KeyCode::Char('d'))).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Picker(view)) if view.filter == "d"));
+    host(
+        &mut app,
+        &json!({"sf":wire::SF,"ev":"action","act":"close","id":"picker-close"}),
+        None,
+    )
+    .await;
+    assert!(app.overlay.modal.is_none());
+}

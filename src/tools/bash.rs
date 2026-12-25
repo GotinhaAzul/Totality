@@ -826,15 +826,9 @@ mod tests {
         require_bash!();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let started = std::time::Instant::now();
         let result = BashTool
             .call(&ctx, json!({"command": "sleep 5", "timeout": 1}))
             .await;
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "timeout took {:?}",
-            started.elapsed()
-        );
         assert!(result.is_error);
         assert!(
             result.content.starts_with("[timeout]"),

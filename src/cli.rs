@@ -524,8 +524,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             let ui_options = UiOptions {
                 no_color: no_color || config.ui.color_mode == ColorMode::Ansi16,
                 trust,
-                skills: crate::skills::SkillIndex::load(&paths, trust)
-                    .advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools)),
+                skills: runtime.startup_skills.clone(),
             };
             ui::run(runtime, ui_options).await.map(|()| 0)
         }
@@ -1310,6 +1309,10 @@ fn doctor_surface(config: &Config, probe: Option<&crate::provider::probe::ToolPr
 }
 
 async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Result<i32> {
+    crate::provider::probe::metadata_cycle(run_doctor_inner(config, paths, json, fix)).await
+}
+
+async fn run_doctor_inner(config: &Config, paths: &Paths, json: bool, fix: bool) -> Result<i32> {
     let mut model = config.model.model.trim().to_string();
     let probe_provider = crate::provider::OpenAiCompatProvider::new(&config.model, model.clone())?;
     if model.is_empty() {
@@ -1321,7 +1324,11 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
             model = models[0].clone();
         }
     }
-    let provider = crate::provider::OpenAiCompatProvider::new(&config.model, model)?;
+    let provider = crate::provider::OpenAiCompatProvider::new(&config.model, model.clone())?;
+    // Match the startup path: profile matching and its context fallback need
+    // the resolved model ID, even when it was not configured explicitly.
+    let mut config = config.clone();
+    config.model.model = model;
     let (profile_name, profile) = config.model_profile();
     let configured = profile
         .context_window
@@ -1334,7 +1341,8 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
     let window = if manifest.context.effective > 0 {
         manifest.context.effective
     } else {
-        configured.max(8192)
+        // What a real session falls back to when nothing reports a window.
+        config.context_window()
     };
     let thinking =
         profile.thinking == crate::config::ThinkingPolicy::On || profile.reasoning_field.is_some();
@@ -1342,6 +1350,7 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
         crate::context::output_reservation(window, config.model.max_output_tokens, thinking);
     manifest.output_tokens = Some(reservation.tokens);
     manifest.output_source = Some(reservation.source.to_string());
+    manifest.reasoning_field = profile.reasoning_field.clone();
     let engine = diagnostic_engine(&config.model.engine, &manifest.engine);
     manifest.warn_unsupported_samplers(&profile_name, engine, &samplers);
     // `tot doctor` never sends a chat completion. Show the last conformance
@@ -1352,14 +1361,7 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
         manifest.tool_dialect = cached.mode.clone();
         manifest.tool_probe = Some(cached);
     }
-    // Judged for the model doctor actually resolved: an empty `[model] model`
-    // may have been auto-selected above.
-    let mut surface_config = config.clone();
-    surface_config.model.model = crate::provider::Provider::model(&provider).to_string();
-    manifest.surface = Some(doctor_surface(
-        &surface_config,
-        manifest.tool_probe.as_ref(),
-    ));
+    manifest.surface = Some(doctor_surface(&config, manifest.tool_probe.as_ref()));
     manifest.verify = Some(crate::doctor::VerifyStatus {
         configured: if config.verify.is_detected() {
             0
@@ -1726,10 +1728,10 @@ fn skill_list(paths: &Paths, as_json: bool, frozen: bool) -> Result<i32> {
                 line.push_str(&format!(" · ref {reference}"));
             }
             if let Some(commit) = &row.resolved_commit {
-                line.push_str(&format!(" · {}", &commit[..12.min(commit.len())]));
+                line.push_str(&format!(" · {}", crate::text::short_hash(commit)));
             }
             if let Some(digest) = &row.digest {
-                line.push_str(&format!(" · sha256 {}", &digest[..12.min(digest.len())]));
+                line.push_str(&format!(" · sha256 {}", crate::text::short_hash(digest)));
             }
             if row.modified {
                 line.push_str(" · MODIFIED");

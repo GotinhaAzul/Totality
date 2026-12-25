@@ -1194,6 +1194,7 @@ mod tests {
         let schema = schema_for("read");
         let repaired = repair_with_notes("read", r#"{"path":"a.rs","bogus":1}"#, &schema).unwrap();
         assert_eq!(repaired.ignored, vec!["bogus".to_string()]);
+        assert!(repaired.args.get("bogus").is_none());
         let note = repaired.note("read", &schema).unwrap();
         assert!(note.contains("ignored unknown argument(s) bogus"), "{note}");
         assert!(note.contains("path"), "{note}");
@@ -1319,13 +1320,6 @@ mod tests {
         assert_eq!(repaired.args["path"], "tests/parser.rs");
         assert_eq!(repaired.args["test"], "parses");
         assert_eq!(repaired.args["timeout"], 30);
-    }
-
-    #[test]
-    fn unknown_keys_are_dropped() {
-        let schema = schema_for("read");
-        let value = repair("read", r#"{"path":"a.rs","bogus":1}"#, &schema).unwrap();
-        assert!(value.get("bogus").is_none());
     }
 
     #[test]

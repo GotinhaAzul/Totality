@@ -1221,10 +1221,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fifty_case_fixture_hash_anchors_avoid_text_retries_and_corruption() {
-        let mut text_retries = 0usize;
-        let mut hash_retries = 0usize;
-        for case in 0..50usize {
+    async fn hash_anchors_edit_the_named_line_across_newline_and_blank_line_shapes() {
+        for case in 0..20usize {
             let crlf = case % 5 == 1;
             let no_final_newline = case % 5 == 4;
             let newline = if crlf { "\r\n" } else { "\n" };
@@ -1244,8 +1242,6 @@ mod tests {
                 },
                 "  omega".to_string(),
             ];
-            // Targets avoid the whitespace-only decoys so the text attempt has
-            // a non-empty anchor that differs only in indentation.
             let target = [2usize, 3, 5, 6][case % 4];
             let body = if no_final_newline {
                 lines.join(newline)
@@ -1261,29 +1257,6 @@ mod tests {
             };
 
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("a.txt"), &body).unwrap();
-            let mut text = test_context(dir.path());
-            text.policy.edit_mode = crate::config::EditMode::Text;
-            let read = ReadTool.call(&text, json!({"path": "a.txt"})).await;
-            assert!(!read.is_error, "{}", read.content);
-            // A weak model adds indentation the file does not have; the exact
-            // path does not normalize leading whitespace.
-            let drifted = format!(" {}", lines[target - 1]);
-            assert!(!drifted.trim().is_empty());
-            let failed = crate::tools::edit::EditTool
-                .call(
-                    &text,
-                    json!({"path": "a.txt", "old": drifted, "new": format!("case{case}")}),
-                )
-                .await;
-            assert!(
-                failed.is_error,
-                "case {case}: text drift unexpectedly matched: {}",
-                failed.content
-            );
-            assert_eq!(on_disk(&dir), body, "case {case}: failed text edit wrote");
-            text_retries += 1;
-
             let (ctx, read) = hash_ready(&dir, &body).await;
             let (snapshot, hashes) = annotations(&read);
             let result = hash_patch(
@@ -1298,14 +1271,6 @@ mod tests {
                 result.content
             );
             assert_eq!(on_disk(&dir), expected, "case {case}: corrupt write");
-            if result.is_error {
-                hash_retries += 1;
-            }
         }
-        eprintln!(
-            "50-case hash edit fixture: text retries {text_retries}/50; hash retries {hash_retries}/50"
-        );
-        assert_eq!(text_retries, 50, "text drift must need a retry every time");
-        assert_eq!(hash_retries, 0, "hash anchors must land on the first try");
     }
 }

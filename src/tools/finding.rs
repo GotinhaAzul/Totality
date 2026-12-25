@@ -82,9 +82,15 @@ impl FindingTool {
                     format!("no evidence {id:?}; `evidence list` shows ids"),
                 ));
             }
-            if evidence.is_none()
-                && let Ok((_, content)) = engagement.evidence.read(id)
-            {
+            if evidence.is_none() {
+                let (_, content) = engagement.evidence.read(id).map_err(|err| {
+                    ToolResult::err(
+                        "EVIDENCE_UNREADABLE",
+                        format!(
+                            "cannot read evidence {id:?}: {err:#}. Pass evidence= with the text, or record the evidence again."
+                        ),
+                    )
+                })?;
                 evidence = Some(clip(&content, MAX_EVIDENCE_CHARS));
             }
         }
@@ -1129,6 +1135,28 @@ mod tests {
             bad.content.contains("EVIDENCE_NOT_FOUND"),
             "{}",
             bad.content
+        );
+
+        // The ledger still lists the entry, but its file is gone.
+        let name = ctx
+            .services
+            .security
+            .lock()
+            .unwrap()
+            .engagement_name
+            .clone();
+        std::fs::remove_dir_all(ctx.paths.engagement_dir(&name).join("evidence")).unwrap();
+        let unreadable = FindingTool
+            .call(
+                &ctx,
+                json!({"action": "add", "title": "t", "severity": "low", "target": "app.test", "evidence_id": "e1"}),
+            )
+            .await;
+        assert!(unreadable.is_error, "{}", unreadable.content);
+        assert!(
+            unreadable.content.contains("EVIDENCE_UNREADABLE"),
+            "{}",
+            unreadable.content
         );
     }
 

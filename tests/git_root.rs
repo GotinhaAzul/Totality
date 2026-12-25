@@ -130,7 +130,13 @@ async fn git_read_actions_name_the_bash_equivalent() {
         "{}",
         status.content
     );
-    assert!(status.content.contains("bash"), "{}", status.content);
+    assert!(
+        status
+            .content
+            .contains("{\"command\":\"git status --short\"}"),
+        "{}",
+        status.content
+    );
 
     let diff = tool
         .call(&fixture.ctx, json!({"action": "diff", "staged": true}))
@@ -245,37 +251,6 @@ async fn a_read_action_never_runs_git_and_points_at_bash() {
     );
     // The tool itself ran nothing, so no repository output reached the model.
     assert!(!diff.content.contains("DIRTY"), "{}", diff.content);
-}
-
-#[tokio::test]
-async fn pathspec_magic_is_only_a_bash_concern_now() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
-    run_git(
-        &fixture.parent,
-        &["commit", "-q", "-m", "parent only subject", "unrelated.md"],
-    );
-    let tool = GitTool::new(GitConfig::default());
-
-    // The tool never runs a log, so a pathspec cannot reach the parent
-    // history; the error names the bash command instead.
-    for path in [":/", ":(top)", ":/unrelated.md"] {
-        let log = tool
-            .call(&fixture.ctx, json!({"action": "log", "path": path}))
-            .await;
-        assert!(log.is_error, "{path}: {}", log.content);
-        assert!(
-            log.content.contains("GIT_READ_VIA_BASH"),
-            "{path}: {}",
-            log.content
-        );
-        assert!(
-            !log.content.contains("parent only subject"),
-            "{path}: {}",
-            log.content
-        );
-    }
 }
 
 #[tokio::test]

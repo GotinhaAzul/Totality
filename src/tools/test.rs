@@ -13,7 +13,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 
 use crate::text::clip;
 use crate::tools::project::{
-    Runner, detect_runner, is_executable, is_python_test_file, python_program, unittest_discovery,
+    Runner, detect_runner, is_executable, is_python_test_file, python_program, unittest_discoveries,
 };
 use crate::tools::{ToolContext, ToolResult, display_path};
 
@@ -65,9 +65,9 @@ async fn run_inner(
         .clamp(1, MAX_TIMEOUT_SECS);
 
     let runner = detect_runner(&ctx.cwd, path.as_deref())?;
-    let mut invocation = build_invocation(&ctx.cwd, runner, path.as_deref(), test);
-    let limit = Duration::from_secs(seconds);
-    let mut output = run_invocation(&invocation, &ctx.cwd, limit).await?;
+    let mut invocations = build_invocations(&ctx.cwd, runner, path.as_deref(), test);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut output = run_invocations(&invocations, &ctx.cwd, deadline, test.is_some()).await?;
     // A model often names the source file it edited, which holds no tests. Run
     // the project's tests then, rather than report that none ran.
     let mut without_tests = None;
@@ -77,15 +77,20 @@ async fn run_inner(
         && no_python_tests(runner, &output)
     {
         without_tests = Some(display_path(&ctx.cwd, file));
-        invocation = build_invocation(&ctx.cwd, runner, None, test);
-        output = run_invocation(&invocation, &ctx.cwd, limit).await?;
+        invocations = build_invocations(&ctx.cwd, runner, None, test);
+        output = run_invocations(&invocations, &ctx.cwd, deadline, test.is_some()).await?;
     }
+    let display = invocations
+        .iter()
+        .map(|invocation| invocation.display.as_str())
+        .collect::<Vec<_>>()
+        .join(" && ");
     if output.timed_out {
         return Err(ToolResult::err(
             "TEST_TIMEOUT",
             format!(
                 "{} did not finish within {seconds}s; the process group was killed. Narrow the run with \"test\", pass a single \"path\", or raise \"timeout\" (max {MAX_TIMEOUT_SECS}).",
-                invocation.display
+                display
             ),
         ));
     }
@@ -105,7 +110,7 @@ async fn run_inner(
             )
         }
     };
-    let mut content = format!("{summary}\nrerun: {}", invocation.display);
+    let mut content = format!("{summary}\nrerun: {display}");
     if let Some(file) = without_tests {
         content.push_str(&format!(
             "\nnote: {file} has no matching tests; ran the project's tests instead"
@@ -119,7 +124,7 @@ async fn run_inner(
 
     Ok(ToolResult::ok(content).with_details(json!({
         "runner": runner.name(),
-        "command": invocation.display,
+        "command": display,
         "exit_code": output.status,
         "timed_out": output.timed_out,
         "passed": count_matches(&cleaned, r"(\d+)\s+passed"),
@@ -165,6 +170,35 @@ struct Invocation {
     program: OsString,
     args: Vec<OsString>,
     display: String,
+}
+
+fn build_invocations(
+    cwd: &Path,
+    runner: Runner,
+    path: Option<&Path>,
+    test: Option<&str>,
+) -> Vec<Invocation> {
+    if runner != Runner::Unittest || path.is_some() {
+        return vec![build_invocation(cwd, runner, path, test)];
+    }
+    unittest_discoveries(cwd)
+        .into_iter()
+        .map(|discovery| {
+            let mut invocation = build_invocation(cwd, runner, None, test);
+            invocation
+                .args
+                .splice(2..2, discovery.into_iter().map(OsString::from));
+            let mut display = vec![quote(&invocation.program.to_string_lossy())];
+            display.extend(
+                invocation
+                    .args
+                    .iter()
+                    .map(|arg| quote(&arg.to_string_lossy())),
+            );
+            invocation.display = display.join(" ");
+            invocation
+        })
+        .collect()
 }
 
 fn build_invocation(
@@ -244,11 +278,6 @@ fn build_invocation(
         Runner::Unittest => {
             let mut builder = Builder::new(python_program());
             builder.arg("-m").arg("unittest");
-            if path.is_none() {
-                for arg in unittest_discovery(cwd) {
-                    builder.arg(arg);
-                }
-            }
             if let Some(test) = test {
                 builder.arg("-k").arg(test);
             }
@@ -330,7 +359,7 @@ fn argument_path(cwd: &Path, path: &Path) -> String {
     }
 }
 
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     if arg.is_empty() {
         return if cfg!(windows) {
             "\"\"".to_string()
@@ -368,6 +397,55 @@ struct RunOutput {
     success: bool,
     text: String,
     timed_out: bool,
+}
+
+/// Use one wall-time budget for all discovered suites (and any fallback).
+/// No matches for a name filter in one suite is fine if another suite ran it.
+async fn run_invocations(
+    invocations: &[Invocation],
+    cwd: &Path,
+    deadline: tokio::time::Instant,
+    filtered: bool,
+) -> Result<RunOutput, ToolResult> {
+    let mut result = RunOutput {
+        status: Some(0),
+        success: true,
+        text: String::new(),
+        timed_out: false,
+    };
+    let mut ran = false;
+    for invocation in invocations {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            result.timed_out = true;
+            result.success = false;
+            result.status = None;
+            break;
+        }
+        let output = run_invocation(invocation, cwd, remaining).await?;
+        let mut combined = std::mem::take(&mut result.text).into_bytes();
+        extend_capped(&mut combined, output.text.as_bytes(), MAX_CAPTURE_BYTES);
+        result.text = String::from_utf8_lossy(&combined).into_owned();
+        if filtered
+            && invocations.len() > 1
+            && no_python_tests(Runner::Unittest, &output)
+            && !output.timed_out
+        {
+            continue;
+        }
+        ran = true;
+        if !output.success {
+            result.success = false;
+            result.status = output.status;
+            result.timed_out = output.timed_out;
+            break;
+        }
+    }
+    if !ran && !result.timed_out {
+        result.success = false;
+        result.status = Some(5);
+    }
+    Ok(result)
 }
 
 async fn run_invocation(
@@ -647,15 +725,6 @@ mod tests {
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.starts_with("FAIL"), "{}", result.content);
         assert_ne!(result.details.unwrap()["exit_code"].as_i64(), Some(0));
-    }
-
-    #[test]
-    fn ansi_noise_is_stripped() {
-        let raw = "\u{1b}[31mFAILED\u{1b}[0m test_x\r\nprogress\rdone\n";
-        assert_eq!(
-            crate::sanitize::terminal_output(raw),
-            "FAILED test_x\ndone\n"
-        );
     }
 
     #[test]
