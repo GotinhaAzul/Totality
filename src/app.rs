@@ -568,7 +568,10 @@ async fn build_fresh_surface(
         &mut fresh.session.warnings,
     )
     .await?;
-    let repo_brief = session_repo_brief(&mut fresh.session, &fresh.registry, &fresh.paths.cwd);
+    let RepoBriefPlan {
+        text: repo_brief,
+        pending_entry,
+    } = session_repo_brief(&fresh.session, &fresh.registry, &fresh.paths.cwd);
     let planned = plan_prompt(PromptPlanning {
         config: &fresh.config,
         paths: &fresh.paths,
@@ -585,6 +588,7 @@ async fn build_fresh_surface(
         repo_brief,
     })
     .await;
+    record_repo_brief(&mut fresh.session, pending_entry);
     Ok((
         FreshSurface {
             tools,
@@ -954,6 +958,14 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
 /// Repository map entry kind recorded when the map is first used in a session.
 const REPO_MAP_ENTRY: &str = "repo-map";
 
+// A rebuild must not change the live session while the candidate is being
+// prepared. Carry a prospective record alongside the exact text, and write
+// it only when the prepared core is accepted.
+struct RepoBriefPlan {
+    text: String,
+    pending_entry: Option<CustomData>,
+}
+
 /// The repository brief for this session. A map recorded earlier on the branch
 /// for the same working directory is reused verbatim, even after files change:
 /// the map is already frozen for the life of a process, and a resume must send
@@ -962,11 +974,14 @@ const REPO_MAP_ENTRY: &str = "repo-map";
 /// a fresh map and records it. When the persisted copy no longer matches its
 /// hash (secret redaction changed it), the fresh map is used instead of the
 /// altered text, so the request never switches to a redacted placeholder.
-fn session_repo_brief(session: &mut Session, registry: &ToolRegistry, cwd: &Path) -> String {
+fn session_repo_brief(session: &Session, registry: &ToolRegistry, cwd: &Path) -> RepoBriefPlan {
     if session.path.is_none() {
-        return registry
-            .repo()
-            .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET);
+        return RepoBriefPlan {
+            text: registry
+                .repo()
+                .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET),
+            pending_entry: None,
+        };
     }
     let cwd_text = crate::platform::fs::display_path(cwd).display().to_string();
     let recorded = session
@@ -993,34 +1008,47 @@ fn session_repo_brief(session: &mut Session, registry: &ToolRegistry, cwd: &Path
         });
     if let Some((text, hash)) = recorded {
         if brief_hash(&text) == hash {
-            return text;
+            return RepoBriefPlan {
+                text,
+                pending_entry: None,
+            };
         }
         let fresh = registry
             .repo()
             .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET);
         if brief_hash(&fresh) == hash {
-            return fresh;
+            return RepoBriefPlan {
+                text: fresh,
+                pending_entry: None,
+            };
         }
-        record_repo_brief(session, &cwd_text, &fresh);
-        return fresh;
+        return fresh_repo_brief(&cwd_text, fresh);
     }
     let fresh = registry
         .repo()
         .brief(cwd, crate::tools::repo_map::BRIEF_BUDGET);
-    record_repo_brief(session, &cwd_text, &fresh);
-    fresh
+    fresh_repo_brief(&cwd_text, fresh)
+}
+
+fn fresh_repo_brief(cwd: &str, text: String) -> RepoBriefPlan {
+    let entry = CustomData::new(REPO_MAP_ENTRY)
+        .with("cwd", cwd)
+        .with("hash", brief_hash(&text))
+        .with("text", text.as_str());
+    RepoBriefPlan {
+        text,
+        pending_entry: Some(entry),
+    }
 }
 
 fn brief_hash(text: &str) -> String {
     crate::security::evidence::sha256_hex(text.as_bytes())
 }
 
-fn record_repo_brief(session: &mut Session, cwd: &str, text: &str) {
-    let entry = CustomData::new(REPO_MAP_ENTRY)
-        .with("cwd", cwd)
-        .with("hash", brief_hash(text))
-        .with("text", text);
-    if let Err(error) = session.append(EntryKind::Custom(entry)) {
+fn record_repo_brief(session: &mut Session, pending_entry: Option<CustomData>) {
+    if let Some(entry) = pending_entry
+        && let Err(error) = session.append(EntryKind::Custom(entry))
+    {
         tracing::warn!(%error, "cannot record the repository map in the session");
     }
 }
@@ -1143,6 +1171,8 @@ struct RebuiltSurface {
     mcp_warnings: Vec<String>,
     mcp: Arc<crate::mcp::McpManager>,
     derived_notice: Option<String>,
+    repo_map_entry: Option<CustomData>,
+    repo_map_leaf: Option<String>,
 }
 
 /// Probe the new target, choose the surface and tools, and plan the prompt.
@@ -1222,12 +1252,21 @@ async fn rebuild_surface(
         &mut structured_warnings,
     )
     .await?;
-    let repo_brief = {
-        let mut session = old
+    let (
+        RepoBriefPlan {
+            text: repo_brief,
+            pending_entry: repo_map_entry,
+        },
+        repo_map_leaf,
+    ) = {
+        let session = old
             .session
             .lock()
             .map_err(|_| anyhow::anyhow!("cannot lock session to read the repository map"))?;
-        session_repo_brief(&mut session, registry, &old.paths.cwd)
+        (
+            session_repo_brief(&session, registry, &old.paths.cwd),
+            session.tree.active_leaf_id(),
+        )
     };
     let planned = plan_prompt(PromptPlanning {
         config,
@@ -1259,6 +1298,8 @@ async fn rebuild_surface(
         mcp_warnings,
         mcp,
         derived_notice,
+        repo_map_entry,
+        repo_map_leaf,
     })
 }
 
@@ -1272,6 +1313,8 @@ pub(crate) struct PreparedRebuild {
     derived_notice: Option<String>,
     agent_warnings: Vec<String>,
     warnings: Vec<String>,
+    repo_map_entry: Option<CustomData>,
+    repo_map_leaf: Option<String>,
 }
 
 impl PreparedRebuild {
@@ -1287,6 +1330,9 @@ impl PreparedRebuild {
                 .session
                 .lock()
                 .map_err(|_| anyhow::anyhow!("cannot lock session to commit the configuration"))?;
+            if session.tree.active_leaf_id() != self.repo_map_leaf {
+                bail!("the session changed while preparing this switch; try again");
+            }
             if self.permissions_changed {
                 let permissions = &self.core.permissions;
                 session.append(EntryKind::Custom(
@@ -1305,6 +1351,7 @@ impl PreparedRebuild {
                 }
             }
             session.warnings.extend(self.warnings);
+            record_repo_brief(&mut session, self.repo_map_entry);
         }
         Ok(self.core)
     }
@@ -1371,6 +1418,8 @@ pub(crate) async fn prepare_rebuild(
         mcp_warnings,
         mcp,
         derived_notice,
+        repo_map_entry,
+        repo_map_leaf,
     } = rebuild_surface(
         old,
         &mut config,
@@ -1464,6 +1513,8 @@ pub(crate) async fn prepare_rebuild(
         previous_mode,
         derived_notice,
         agent_warnings: planned.agents.warnings,
+        repo_map_entry,
+        repo_map_leaf,
         warnings: mcp_warnings
             .into_iter()
             .chain(sampler_warnings)
@@ -2469,7 +2520,17 @@ mod tests {
         .unwrap();
         let resumed = open_offline(paths.clone(), config, Some(path), false).await;
         assert_eq!(resumed.core.system_prompt, before);
-        assert!(resumed.core.repo_brief.contains("fn beta (line 5)"));
+        assert!(resumed.core.repo_brief.contains("fn beta (line 2)"));
+        assert!(
+            resumed
+                .core
+                .surface
+                .registry
+                .repo()
+                .brief(&paths.cwd, crate::tools::repo_map::BRIEF_BUDGET)
+                .contains("fn beta (line 5)"),
+            "the live repository tool must still see current files"
+        );
 
         // A core rebuild inside the same session (profile/model switch) also
         // keeps the map bytes while the repo keeps changing.
@@ -2589,11 +2650,12 @@ mod tests {
 
         let saved = std::fs::read_to_string(&path).unwrap();
         let (body, last) = saved
+            .trim_end_matches('\n')
             .rsplit_once('\n')
-            .map(|(b, l)| (b, l))
-            .unwrap_or((&saved, ""));
+            .expect("the saved session contains startup entries and a map");
         assert!(last.contains("repo-map"), "last line: {last}");
-        let truncated = format!("{body}\n{}\n", &last[..last.len() / 2]);
+        let half: String = last.chars().take(last.chars().count() / 2).collect();
+        let truncated = format!("{body}\n{half}\n");
         std::fs::write(&path, truncated).unwrap();
         std::fs::write(paths.cwd.join("src/main.rs"), "fn beta() {}\n").unwrap();
 
@@ -2653,6 +2715,105 @@ mod tests {
         std::fs::write(paths.cwd.join("src/main.rs"), "fn gamma() {}\n").unwrap();
         let second = open_offline(paths, config, Some(path), false).await;
         assert_eq!(second.core.system_prompt, first_prompt);
+    }
+
+    #[tokio::test]
+    async fn repository_map_rebuild_is_recorded_only_when_committed() {
+        use crate::session::CompactionData;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let source = paths.cwd.join("src/main.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "fn alpha() {}\n").unwrap();
+        let config = offline_config(&unreachable_endpoint());
+        let runtime = open_offline(paths.clone(), config.clone(), None, false).await;
+        let old = runtime.core.clone();
+        let path = runtime.session.lock().unwrap().path.clone().unwrap();
+
+        {
+            let mut session = runtime.session.lock().unwrap();
+            session
+                .append(EntryKind::Compaction(CompactionData {
+                    summary: "[totality] deterministic compaction\n\nsummary".into(),
+                    tokens_before: 9000,
+                    reason: "auto".into(),
+                    thread_id: None,
+                    keep_from: None,
+                    sources: Vec::new(),
+                    note: None,
+                }))
+                .unwrap();
+        }
+
+        let saved = std::fs::read(&path).unwrap();
+        let count = || {
+            runtime
+                .session
+                .lock()
+                .unwrap()
+                .customs_on_path(REPO_MAP_ENTRY)
+                .len()
+        };
+        assert_eq!(count(), 1);
+
+        // Cancelling/dropping the prepared switch may not persist the
+        // prospective map, even when compaction requires a refresh.
+        std::fs::write(&source, "fn beta() {}\n").unwrap();
+        let cancelled = prepare_rebuild(&old, config.clone()).await.unwrap();
+        assert!(cancelled.core.repo_brief.contains("fn beta (line 1)"));
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        drop(cancelled);
+
+        // A stale candidate is rejected by the commit guard, also without
+        // recording the map. An invalidated plan must not alter disk or memory.
+        std::fs::write(&source, "fn gamma() {}\n").unwrap();
+        let rejected = prepare_rebuild(&old, config.clone()).await.unwrap();
+        let prior_mode = old.permissions.mode();
+        let different_mode = if prior_mode == crate::policy::PermissionMode::Plan {
+            crate::policy::PermissionMode::Ask
+        } else {
+            crate::policy::PermissionMode::Plan
+        };
+        old.permissions.set_mode(different_mode);
+        assert!(rejected.commit(&old).is_err());
+        old.permissions.set_mode(prior_mode);
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // A session change also makes the pending map stale.
+        let stale = prepare_rebuild(&old, config.clone()).await.unwrap();
+        runtime
+            .session
+            .lock()
+            .unwrap()
+            .append(EntryKind::User(crate::session::UserData {
+                content: "new turn on the active branch".into(),
+                attachments: Vec::new(),
+            }))
+            .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(stale.commit(&old).is_err());
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // Only the accepted switch records its exact brief, which is then
+        // frozen on disk and reused by a subsequent resume.
+        std::fs::write(&source, "fn accepted() {}\n").unwrap();
+        let accepted = prepare_rebuild(&old, config.clone()).await.unwrap();
+        assert!(accepted.core.repo_brief.contains("fn accepted (line 1)"));
+        assert_eq!(count(), 1);
+        let installed = accepted.commit(&old).unwrap();
+        assert_eq!(count(), 2);
+        let frozen = installed.repo_brief.clone();
+        assert_ne!(old.repo_brief, frozen);
+        drop(installed);
+        drop(old);
+        drop(runtime);
+
+        std::fs::write(&source, "fn later() {}\n").unwrap();
+        let resumed = open_offline(paths, config, Some(path), false).await;
+        assert_eq!(resumed.core.repo_brief, frozen);
     }
 
     #[tokio::test]
