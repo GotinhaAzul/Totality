@@ -315,8 +315,8 @@ terminal (`-it`); use `--print` for one-shot headless runs.
 | Installer happy path and checksum refusal | `tests/installer.rs` (offline, Linux and macOS) |
 | Installer on real Linux artifacts in a clean container | `verify-installer` in `release.yml` |
 | Static x86_64 and aarch64 Linux builds | `build` matrix in `release.yml` |
-| Native arm64 and Intel macOS builds | `macos` jobs in `ci.yml`, `build` matrix in `release.yml` |
-| Windows x86_64 compile, fmt, clippy, library unit tests, release build | `windows` job in `ci.yml`; does not execute integration tests |
+| Native arm64 and Intel macOS builds | `macos` jobs and `release-build` (pushes to `main`) in `ci.yml`, `build` matrix in `release.yml` |
+| Windows x86_64 compile, fmt, clippy, library unit tests | `windows` job in `ci.yml`; does not execute integration tests. `release-build` builds the binary on pushes to `main` |
 | Windows release zip and `install.ps1` | `build` matrix and `verify-installer-windows` in `release.yml`; not yet run from this branch |
 | Docker image builds, runs, and has no shell | `docker` in `release.yml` |
 | Shell syntax and shellcheck | `packaging` job in `ci.yml` |

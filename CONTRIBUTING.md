@@ -58,13 +58,16 @@ CI runs these and they are all required on Linux and macOS:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
-cargo build --release --locked
 ```
 
-The Windows job runs the same format, clippy, and release-build steps, but uses
-`cargo check --all-targets --locked` while the Linux-only integration tests are
-ported. Do not replace that step with `cargo test` until the suite actually
-passes on `windows-latest`; a green compile is not a green test run.
+The release profile (`cargo build --release --locked`) builds for every target
+on each push to `main`, not on pull requests. Run it yourself when a change
+touches `[profile.release]`, `build` settings or linking.
+
+The Windows job runs the same format and clippy steps, then the library unit
+tests; clippy keeps the Linux-only integration tests compiling while they are
+ported. Do not widen that to `cargo test` until the suite actually passes on
+`windows-latest`; a green compile is not a green test run.
 
 Advisories and licenses run alongside CI and are advisory today:
 

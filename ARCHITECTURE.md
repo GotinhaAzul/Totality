@@ -2486,12 +2486,12 @@ Build:
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test`
-- `cargo audit` and `cargo deny` (advisory)
+- `cargo deny` advisories, bans, licenses and sources (advisory)
 - Build on Linux x86_64 and aarch64.
 - Build and test on macOS arm64 (`macos-15`) and x86_64 (`macos-15-intel`).
-- Format, clippy, and release-build on Windows x86_64 (`windows-latest`). The
-  Windows integration suite is still being ported, so CI runs
-  `cargo check --all-targets` there instead of `cargo test`.
+- Format, clippy, and library unit tests on Windows x86_64 (`windows-latest`).
+  The Windows integration suite is still being ported, so it is only compiled.
+- Release-profile builds of all five targets on each push to `main`.
 - No cloud credentials or network-dependent tests.
 
 ---
@@ -2594,8 +2594,8 @@ These do not block implementation; defaults are specified.
 - **Windows.** x86_64 builds with the MSVC target and ships as a zip; shell
   tools need Git for Windows or MSYS2 bash, config and data use
   `%APPDATA%\totality` and `%LOCALAPPDATA%\totality`; `--sandbox` fails closed
-  until the AppContainer backend lands. The CI job uses
-  `cargo check --all-targets` while the integration suite is ported; see
+  until the AppContainer backend lands. The CI job
+  compiles the integration suite but does not run it yet; see
   [docs/platforms.md](docs/platforms.md).
 - **macOS.** Builds and the full test suite run on Apple silicon and Intel
   in CI, with per-architecture release artifacts. Config and data use separate
