@@ -59,6 +59,11 @@ macro_rules! require_git {
 
 enum Script {
     Events(Vec<StreamEvent>),
+    /// Wait for an external test fixture before sending these model events.
+    EventsAfter(
+        Vec<StreamEvent>,
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ),
     EventsThenWait(Vec<StreamEvent>),
     /// Stream some events, then fail (a connection that drops mid-reply).
     EventsThenError(Vec<StreamEvent>, ProviderError),
@@ -126,6 +131,12 @@ impl Provider for ScriptedProvider {
         let script = scripts.lock().unwrap().pop_front();
         match script {
             Some(Script::Events(events)) => {
+                for event in events {
+                    let _ = tx.send(Ok(event));
+                }
+            }
+            Some(Script::EventsAfter(events, ready)) => {
+                ready.await;
                 for event in events {
                     let _ = tx.send(Ok(event));
                 }
@@ -2739,42 +2750,84 @@ async fn successful_reads_and_status_checks_do_not_trip() {
     assert_eq!(results, 33, "every read and status check ran");
 }
 
+/// A background shell emits one line for each signal from the test. The
+/// control directory is outside the workspace so signaling is not an edit
+/// that could buy the ProgressLedger another allowance.
+fn controlled_bg(control: &std::path::Path) -> Script {
+    let control = control.to_string_lossy().replace('\'', "'\\''");
+    let command = format!(
+        "control='{control}'; n=0; while true; do \
+         while [ ! -f \"$control/$n\" ]; do sleep 0.01; done; \
+         printf 'build step %s complete\\n' \"$n\"; n=$((n+1)); done"
+    );
+    call_script(
+        "start",
+        "bg",
+        json!({"action": "start", "command": command}),
+    )
+}
+
+fn bg_poll_after_progress(harness: &Harness, control: &std::path::Path, index: usize) -> Script {
+    let registry = harness.core.services.bg.clone();
+    let trigger = control.join(index.to_string());
+    let expected: String = (0..=index)
+        .map(|step| format!("build step {step} complete\n"))
+        .collect();
+    let Script::Events(events) = call_script(
+        &format!("poll_{index}"),
+        "bg",
+        json!({"action": "logs", "id": "bg-1", "lines": 1}),
+    ) else {
+        unreachable!()
+    };
+    Script::EventsAfter(
+        events,
+        Box::pin(async move {
+            let log = registry.lock().unwrap().processes["bg-1"].log_path.clone();
+            std::fs::write(&trigger, "").expect("signal the producer");
+            // Wait until the real background pump has persisted the new line.
+            // A busy runner cannot make the next model poll precede its output.
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    if tokio::fs::read_to_string(&log).await.unwrap() == expected {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("background fixture failed to produce a log line");
+        }),
+    )
+}
+
+async fn shutdown_bg_fixture(harness: &Harness) {
+    let mut registry = std::mem::take(&mut *harness.core.services.bg.lock().unwrap());
+    registry.shutdown().await;
+}
+
 /// Polling a background job that keeps producing output is a build advancing,
-/// not a repeated call: `bg logs` is read-only, and the coarse `bg` family must
-/// not lump the poll in with the `start` that began the work.
+/// not a repeated call. Do not flood the bounded log or rely on the relative
+/// speed of the background writer and the scripted provider.
 #[tokio::test]
 async fn polling_a_background_job_does_not_stop_the_turn() {
     require_bash!();
     let dir = tempfile::tempdir().unwrap();
-    let mut scripts = vec![call_script(
-        "start",
-        "bg",
-        // No sleep: the job writes faster than the scripted model polls, so
-        // every poll sees new lines. A poll with static output is idle.
-        json!({"action": "start", "command": "while true; do echo $RANDOM$RANDOM; done"}),
-    )];
-    // Let the shell start and write before the first poll: a real turn polls a
-    // job that has been running, not one that has not spawned yet.
-    scripts.push(call_script(
-        "settle",
-        "bash",
-        json!({"command": "sleep 0.3"}),
-    ));
-    for index in 0..30 {
-        scripts.push(call_script(
-            &format!("poll_{index}"),
+    let control = tempfile::tempdir().unwrap();
+    let harness = harness(dir.path(), vec![controlled_bg(control.path())], &["bg"]);
+    {
+        let mut scripts = harness.provider.scripts.lock().unwrap();
+        scripts
+            .extend((0..30).map(|index| bg_poll_after_progress(&harness, control.path(), index)));
+        scripts.push_back(call_script(
+            "stop",
             "bg",
-            json!({"action": "logs", "id": "bg-1", "lines": 20}),
+            json!({"action": "stop", "id": "bg-1"}),
         ));
+        scripts.push_back(text_script("done"));
     }
-    scripts.push(call_script(
-        "stop",
-        "bg",
-        json!({"action": "stop", "id": "bg-1"}),
-    ));
-    scripts.push(text_script("done"));
-    let harness = harness(dir.path(), scripts, &["bg", "bash"]);
     let (outcome, events) = run(&harness, "watch the build").await;
+    shutdown_bg_fixture(&harness).await;
     assert_eq!(
         outcome.status,
         TurnStatus::Done,
@@ -2785,6 +2838,56 @@ async fn polling_a_background_job_does_not_stop_the_turn() {
             .iter()
             .any(|event| matches!(event, AgentEvent::Guard { .. })),
         "no guard may fire while the job keeps writing"
+    );
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolFinished {
+                name,
+                is_error: false,
+                preview,
+                ..
+            } if name == "bg" => Some(preview),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports.len(), 32, "start, thirty polls and stop");
+    for (index, report) in reports[1..31].iter().enumerate() {
+        assert!(
+            report.contains(&format!("build step {index} complete")),
+            "poll {index}: {report}"
+        );
+    }
+}
+
+/// A live job with a static log is not an exception to the idle budget.
+#[tokio::test]
+async fn polling_a_background_job_with_no_new_output_stalls() {
+    require_bash!();
+    let dir = tempfile::tempdir().unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let harness = harness(dir.path(), vec![controlled_bg(control.path())], &["bg"]);
+    {
+        let mut scripts = harness.provider.scripts.lock().unwrap();
+        scripts.push_back(bg_poll_after_progress(&harness, control.path(), 0));
+        scripts.extend((1..30).map(|index| {
+            call_script(
+                &format!("poll_{index}"),
+                "bg",
+                json!({"action": "logs", "id": "bg-1", "lines": 1}),
+            )
+        }));
+        scripts.push_back(text_script("done"));
+    }
+    let (outcome, events) = run(&harness, "watch the build").await;
+    let running = harness.core.services.bg.lock().unwrap().running();
+    shutdown_bg_fixture(&harness).await;
+    assert!(!running.is_empty(), "fixture must still be alive");
+    assert_eq!(outcome.status, TurnStatus::Stalled);
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::Guard { code, message } if code == "stalled" && message.contains("returned nothing new") && message.contains("bg"))), "the real idle guard must stop unchanged logs");
+    assert!(
+        harness.provider.requests.lock().unwrap().len() < 30,
+        "do not exhaust all scripted polls"
     );
 }
 
