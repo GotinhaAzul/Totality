@@ -888,28 +888,40 @@ fn verify_file(gathered: &Gathered, steps: &[ProposedStep]) -> Option<ProposedFi
     let after = match &gathered.verify_toml {
         // Keep the file as written and append the new steps.
         Some(existing) => {
-            // `[[steps]]` cannot extend an inline empty array: drop that line.
-            let mut text = existing
-                .trim_end()
-                .lines()
-                .filter(|line| {
-                    let code = line.split('#').next().unwrap_or(line);
-                    code.split_whitespace().collect::<String>() != "steps=[]"
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            text.push('\n');
-            for step in all
+            // An inline array cannot be extended with [[steps]], even when
+            // it is empty or spans several lines. Append inline tables in
+            // that case, keeping comments and existing entries intact.
+            let mut document = existing.parse::<toml_edit::DocumentMut>().ok()?;
+            let additions = all
                 .iter()
-                .filter(|step| step.source != StepSource::Existing)
+                .filter(|step| step.source != StepSource::Existing);
+            if let Some(array) = document
+                .get_mut("steps")
+                .and_then(toml_edit::Item::as_array_mut)
             {
+                for step in additions {
+                    let config = step.to_config();
+                    let mut table = toml_edit::InlineTable::new();
+                    table.insert("name", config.name.into());
+                    let command: toml_edit::Array = config.command.into_iter().collect();
+                    table.insert("command", toml_edit::Value::Array(command));
+                    array.push(table);
+                }
+                document.to_string()
+            } else {
+                let mut text = existing.trim_end().to_string();
                 text.push('\n');
-                text.push_str(&render_step(step));
+                for step in additions {
+                    text.push('\n');
+                    text.push_str(&render_step(step));
+                }
+                text
             }
-            text
         }
         None => render_verify_toml(&all),
     };
+    // Never offer a config that the verifier cannot read.
+    toml::from_str::<VerifyConfig>(&after).ok()?;
     Some(ProposedFile {
         path: VERIFY_FILE.into(),
         before: gathered.verify_toml.clone(),

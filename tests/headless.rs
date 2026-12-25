@@ -893,6 +893,37 @@ async fn doctor_reports_generic_and_failed_probes() {
     assert_eq!(value["output_tokens"], 4096);
 }
 
+#[tokio::test]
+async fn doctor_resolves_the_profile_for_the_autodetected_model() {
+    let (base, fake) = spawn().await;
+    let env = env();
+    std::fs::create_dir_all(&env.config_dir).unwrap();
+    std::fs::write(
+        env.config_dir.join("config.toml"),
+        "[model_profile.review]\nmatch = [\"test-model\"]\ncontext_window = 65536\nreasoning_field = \"reasoning_content\"\n",
+    )
+    .unwrap();
+    let automatic = run_lh_no_model(&env, &base, &["doctor", "--json"]).await;
+    let explicit = run_tot(&env, &base, &["doctor", "--json"]).await;
+    assert!(automatic.status.success(), "{automatic:?}");
+    assert!(explicit.status.success(), "{explicit:?}");
+    let automatic: serde_json::Value = serde_json::from_slice(&automatic.stdout).unwrap();
+    let explicit: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(automatic["model"], "test-model");
+    assert_eq!(automatic["reasoning_field"], "reasoning_content");
+    assert_eq!(automatic["output_tokens"], explicit["output_tokens"]);
+    assert_eq!(automatic["output_tokens"], 16384);
+    assert!(
+        fake.bodies.lock().unwrap().is_empty(),
+        "doctor must not generate"
+    );
+    let real = run_lh_no_model(&env, &base, &["--print", "Hello."]).await;
+    assert!(real.status.success(), "{real:?}");
+    let bodies = fake.bodies.lock().unwrap();
+    let sent = bodies.last().unwrap();
+    assert_eq!(sent["max_tokens"], automatic["output_tokens"]);
+}
+
 #[derive(Clone, Default)]
 struct RepoFake {
     requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,

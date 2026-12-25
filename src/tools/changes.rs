@@ -15,7 +15,7 @@
 //! it is a bounded walk of sizes and mtimes. Nothing is read or hashed until
 //! a path is known to have changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -80,14 +80,88 @@ enum New {
     Staged,
 }
 
-/// Whether the file at `path` was created after `started`. False when the
-/// filesystem does not record it: calling a file new lets undo delete it.
-fn born_since(path: &Path, started: SystemTime) -> bool {
-    // File times come from a coarser clock than `SystemTime::now`.
-    const CLOCK_SLACK: std::time::Duration = std::time::Duration::from_millis(20);
-    std::fs::metadata(path)
-        .and_then(|meta| meta.created())
-        .is_ok_and(|born| born + CLOCK_SLACK >= started)
+/// A cheap, bounded inventory used only to prove that a path was absent.
+/// Git status omits ignored and clean paths, and a new inode is not proof of
+/// a new path: a generator may replace an existing file by rename. Remember
+/// directory entries even when ignored, but never infer absence in an unread,
+/// skipped or partially scanned directory. No file contents are read.
+#[derive(Debug)]
+struct PriorPaths {
+    present: BTreeSet<PathBuf>,
+    complete: BTreeSet<PathBuf>,
+}
+
+impl PriorPaths {
+    fn key(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(crate::platform::fs::canonical_key(path))
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_path_buf()
+        }
+    }
+
+    fn capture(root: &Path) -> Self {
+        Self::capture_bounded(root, MAX_WALK_ENTRIES)
+    }
+
+    fn capture_bounded(root: &Path, budget: usize) -> Self {
+        let mut result = Self {
+            present: BTreeSet::new(),
+            complete: BTreeSet::new(),
+        };
+        let mut dirs = VecDeque::from([root.to_path_buf()]);
+        let mut seen = 0;
+        'walk: while let Some(dir) = dirs.pop_front() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut complete = true;
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
+                if seen >= budget {
+                    break 'walk;
+                }
+                seen += 1;
+                result.present.insert(Self::key(&entry.path()));
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && !SKIPPED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+                {
+                    dirs.push_back(entry.path());
+                }
+            }
+            if complete {
+                result.complete.insert(Self::key(&dir));
+            }
+        }
+        result
+    }
+
+    fn absent(&self, path: &Path) -> bool {
+        // A new directory, too, may be proof of absence for a nested file.
+        // An existing symlink or skipped directory stops the walk: its
+        // contents were never enumerated.
+        let mut current = Self::key(path);
+        loop {
+            if self.present.contains(&current) {
+                return false;
+            }
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            if self.complete.contains(parent) {
+                return true;
+            }
+            if !current.pop() {
+                return false;
+            }
+        }
+    }
 }
 
 /// One file a command changed.
@@ -119,6 +193,7 @@ pub(crate) struct WorkspaceWatch {
     root: PathBuf,
     started: SystemTime,
     mode: Mode,
+    prior: PriorPaths,
 }
 
 impl WorkspaceWatch {
@@ -149,6 +224,7 @@ impl WorkspaceWatch {
             root: root.to_path_buf(),
             started,
             mode,
+            prior: PriorPaths::capture(root),
         })
     }
 
@@ -170,20 +246,14 @@ impl WorkspaceWatch {
                         Some((before, _)) => note(
                             &mut out,
                             path,
-                            !before.exists && after.exists,
+                            !before.exists && after.exists && self.prior.absent(path),
                             !after.exists,
                         ),
                         // Clean before, listed now: changed on disk, unless
                         // only the index moved (`git add` of an untouched
                         // file cannot happen: a clean file is not listed).
                         None => {
-                            let created = match new {
-                                New::Untracked => true,
-                                // `git add -f` also lists an ignored file
-                                // that was there all along.
-                                New::Staged => born_since(path, self.started),
-                                New::No => false,
-                            };
+                            let created = !matches!(new, New::No) && self.prior.absent(path);
                             note(&mut out, path, created, !after.exists);
                         }
                     }
@@ -237,7 +307,7 @@ impl WorkspaceWatch {
                     match files.get(path) {
                         Some(before) if before == after => {}
                         Some(_) => note(&mut out, path, false, false),
-                        None => note(&mut out, path, true, false),
+                        None => note(&mut out, path, self.prior.absent(path), false),
                     }
                 }
                 // A walk capped at its bound cannot tell a deleted file from
@@ -482,21 +552,49 @@ mod tests {
         std::fs::write(root.join("old.log"), "kept\n").unwrap();
         git(&root, &["add", ".gitignore"]);
         git(&root, &["commit", "-qm", "ignore"]);
-        std::thread::sleep(std::time::Duration::from_millis(60));
         let watch = WorkspaceWatch::capture(&root).unwrap();
         std::fs::write(root.join("new.rs"), "x\n").unwrap();
         git(&root, &["add", "new.rs"]);
         git(&root, &["add", "-f", "old.log"]);
-        let records_birth = std::fs::metadata(root.join("new.rs"))
-            .unwrap()
-            .created()
-            .is_ok();
         assert_eq!(
             names(&root, &watch.changes()),
             [
-                ("new.rs".into(), records_birth, false),
+                ("new.rs".into(), true, false),
                 ("old.log".into(), false, false),
             ]
         );
+    }
+    #[test]
+    fn replacing_an_ignored_file_does_not_make_it_new() {
+        require_git!();
+        let dir = repo();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("old.log"), "kept\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-qm", "ignore"]);
+        let watch = WorkspaceWatch::capture(&root).unwrap();
+        std::fs::write(root.join("replacement"), "kept\n").unwrap();
+        crate::platform::fs::atomic_replace(&root.join("replacement"), &root.join("old.log"))
+            .unwrap();
+        git(&root, &["add", "-f", "old.log"]);
+        assert_eq!(
+            names(&root, &watch.changes()),
+            [("old.log".into(), false, false)]
+        );
+    }
+
+    #[test]
+    fn absence_requires_a_complete_directory_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("present.txt"), "x").unwrap();
+        let complete = PriorPaths::capture(root);
+        assert!(complete.absent(&root.join("new/file.txt")));
+        assert!(!complete.absent(&root.join("present.txt")));
+        assert!(!complete.absent(&root.join("target/maybe.txt")));
+        let partial = PriorPaths::capture_bounded(root, 1);
+        assert!(!partial.absent(&root.join("unseen.txt")));
     }
 }

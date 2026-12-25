@@ -20,7 +20,7 @@ use crate::tools::write::{atomic_write, file_mode, record_own_write};
 use crate::tools::{Tool, ToolContext, ToolPack, ToolResult, display_path, required_str};
 
 /// Previous contents larger than this are not snapshotted.
-const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIFF_LINES: usize = 200;
 
 /// `fs-change` payload keys that tools report in their result details.

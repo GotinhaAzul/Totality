@@ -412,7 +412,13 @@ fn the_reply_schema_lowers_for_every_engine() {
 
 #[test]
 fn an_empty_verify_file_still_gets_the_detected_steps() {
-    for existing in ["", "# checks go here\n", "steps = []  # none yet\n"] {
+    for existing in [
+        "",
+        "# checks go here\n",
+        "steps = []  # none yet\n",
+        "steps = [\n  # no commands yet\n]\n",
+        "\"steps\" = [\n]\n",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "Makefile", MAKEFILE);
         write(dir.path(), VERIFY_FILE, existing);
@@ -426,4 +432,23 @@ fn an_empty_verify_file_still_gets_the_detected_steps() {
     write(dir.path(), VERIFY_FILE, "steps = [");
     let gathered = gather(dir.path());
     assert!(verify_file(&gathered, &gathered.seeds()).is_none());
+}
+
+#[test]
+fn adding_to_an_inline_steps_array_preserves_an_existing_step_and_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "Makefile", MAKEFILE);
+    let existing =
+        "# mine\nsteps = [ { name = \"custom\", command = [\"run-check\"], timeout_secs = 8 } ]\n";
+    write(dir.path(), VERIFY_FILE, existing);
+    let gathered = gather(dir.path());
+    let file = verify_file(&gathered, &gathered.seeds()).expect("proposal");
+    let config: VerifyConfig = toml::from_str(&file.after).unwrap();
+    assert_eq!(config.steps.len(), 3, "{}", file.after);
+    assert_eq!(config.steps[0].command, ["run-check"]);
+    assert_eq!(config.steps[0].timeout_secs, 8);
+    assert!(file.after.starts_with("# mine\n"));
+    apply(dir.path(), &[&file]).unwrap();
+    let reread = gather(dir.path());
+    assert!(verify_file(&reread, &reread.seeds()).is_none());
 }

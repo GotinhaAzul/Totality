@@ -1321,7 +1321,11 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
             model = models[0].clone();
         }
     }
-    let provider = crate::provider::OpenAiCompatProvider::new(&config.model, model)?;
+    let provider = crate::provider::OpenAiCompatProvider::new(&config.model, model.clone())?;
+    // Match the startup path: profile matching and its context fallback need
+    // the resolved model ID, even when it was not configured explicitly.
+    let mut config = config.clone();
+    config.model.model = model;
     let (profile_name, profile) = config.model_profile();
     let configured = profile
         .context_window
@@ -1354,14 +1358,7 @@ async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Re
         manifest.tool_dialect = cached.mode.clone();
         manifest.tool_probe = Some(cached);
     }
-    // Judged for the model doctor actually resolved: an empty `[model] model`
-    // may have been auto-selected above.
-    let mut surface_config = config.clone();
-    surface_config.model.model = crate::provider::Provider::model(&provider).to_string();
-    manifest.surface = Some(doctor_surface(
-        &surface_config,
-        manifest.tool_probe.as_ref(),
-    ));
+    manifest.surface = Some(doctor_surface(&config, manifest.tool_probe.as_ref()));
     manifest.verify = Some(crate::doctor::VerifyStatus {
         configured: if config.verify.is_detected() {
             0

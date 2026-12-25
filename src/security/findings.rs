@@ -293,6 +293,19 @@ impl Engagement {
             finding.severity = severity;
         }
         if let Some(status) = patch.status {
+            if status == Status::Open
+                && finding.status != Status::Open
+                && self
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.status == Status::Open)
+                    .count()
+                    >= MAX_FINDINGS
+            {
+                return Err(format!(
+                    "engagement already has {MAX_FINDINGS} open findings; close one before reopening this finding"
+                ));
+            }
             finding.status = status;
         }
         if let Some(target) = patch.target {
@@ -541,6 +554,38 @@ mod tests {
         };
         engagement.update("f1", close).unwrap();
         engagement.add(new()).unwrap();
+        assert!(
+            engagement
+                .update(
+                    "f1",
+                    FindingPatch {
+                        status: Some(Status::Open),
+                        ..FindingPatch::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(engagement.get("f1").unwrap().status, Status::Fixed);
+        assert_eq!(engagement.counts().0, MAX_FINDINGS);
+        engagement
+            .update(
+                "f2",
+                FindingPatch {
+                    status: Some(Status::Fixed),
+                    ..FindingPatch::default()
+                },
+            )
+            .unwrap();
+        engagement
+            .update(
+                "f1",
+                FindingPatch {
+                    status: Some(Status::Open),
+                    ..FindingPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(engagement.counts().0, MAX_FINDINGS);
         let blank = FindingPatch {
             target: Some("  ".into()),
             ..FindingPatch::default()

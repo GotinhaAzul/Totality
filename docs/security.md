@@ -21,6 +21,8 @@ Scope is set only by the user:
 ```
 
 Project files cannot grant scope. There is no model tool for scope.
+An exact IPv6 literal includes any specified interface zone; CIDR entries
+authorize the address range.
 
 The scope gate checks `bash`, `bg`, and external tools marked
 `scope_gate = true` against a list of active-testing tools (nmap, masscan,

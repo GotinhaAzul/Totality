@@ -258,47 +258,24 @@ impl ToolContext {
                 "path is empty; pass the file path, for example {\"path\":\"src/main.rs\"}",
             ));
         }
-        let joined = if PathBuf::from(path).is_absolute() || PathBuf::from(path).has_root() {
-            PathBuf::from(path)
-        } else {
-            self.cwd.join(path)
-        };
-        let normalized = normalize(&joined);
-        if self.path_jail {
-            let real = normalized
-                .canonicalize()
-                .or_else(|_| {
-                    normalized
-                        .parent()
-                        .map(|parent| {
-                            parent.canonicalize().map(|parent| {
-                                parent.join(normalized.file_name().unwrap_or_default())
-                            })
-                        })
-                        .unwrap_or_else(|| Ok(normalized.clone()))
-                })
-                .unwrap_or_else(|_| normalized.clone());
-            let cwd = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
-            // Case-insensitive and junction-aware on Windows; `starts_with`
-            // alone would let `C:\` vs `c:\` or a junction escape through.
-            if !crate::platform::fs::contains(&cwd, &real) {
-                let next = match self.workspace_match(&normalized) {
-                    Some(found) => format!(
-                        "The working directory has {found}; if that is the file you mean, retry with path {found:?}."
-                    ),
-                    None => format!(
-                        "Use a path under {} or restart without --path-jail.",
-                        self.cwd.display()
-                    ),
-                };
-                return Err(ToolResult::err(
-                    "path_jail",
-                    format!(
-                        "{} is outside the working directory; --path-jail is active. {next}",
-                        normalized.display(),
-                    ),
-                ));
-            }
+        let normalized = resolve_path(&self.cwd, std::path::Path::new(path));
+        if self.path_jail && !resolved_inside_workspace(&self.cwd, &normalized) {
+            let next = match self.workspace_match(&normalized) {
+                Some(found) => format!(
+                    "The working directory has {found}; if that is the file you mean, retry with path {found:?}."
+                ),
+                None => format!(
+                    "Use a path under {} or restart without --path-jail.",
+                    self.cwd.display()
+                ),
+            };
+            return Err(ToolResult::err(
+                "path_jail",
+                format!(
+                    "{} is outside the working directory; --path-jail is active. {next}",
+                    normalized.display(),
+                ),
+            ));
         }
         Ok(normalized)
     }
@@ -413,6 +390,38 @@ pub(crate) fn edit_notes(located: Option<&str>, formatted_by: Option<&str>) -> S
         + &formatted_by
             .map(|by| format!("; formatted by {by}"))
             .unwrap_or_default()
+}
+
+/// Resolve paths the same way regardless of the active permission or provenance gate.
+/// `join` replaces the base for absolute paths and retains the workspace drive
+/// for rooted Windows paths without a drive prefix.
+pub(crate) fn resolve_path(cwd: &std::path::Path, path: &std::path::Path) -> PathBuf {
+    normalize(&cwd.join(path))
+}
+
+/// Containment for a resolved path, using the same nearest existing parent
+/// for a write to a missing file/directory as for a read. Symlinks in that
+/// parent must not make the jail or provenance classifier disagree.
+pub(crate) fn resolved_inside_workspace(cwd: &std::path::Path, path: &std::path::Path) -> bool {
+    let mut parent = path;
+    let mut suffix = Vec::new();
+    let real = loop {
+        if let Ok(mut real) = parent.canonicalize() {
+            for part in suffix.iter().rev() {
+                real.push(part);
+            }
+            break real;
+        }
+        let Some(name) = parent.file_name() else {
+            break path.to_path_buf();
+        };
+        suffix.push(name);
+        let Some(next) = parent.parent() else {
+            break path.to_path_buf();
+        };
+        parent = next;
+    };
+    crate::platform::fs::contains(cwd, &real)
 }
 
 pub fn normalize(path: &std::path::Path) -> PathBuf {

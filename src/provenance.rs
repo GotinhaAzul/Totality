@@ -824,11 +824,22 @@ pub fn path_outside(raw: &str, cwd: &Path) -> bool {
     {
         return true;
     }
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        return !crate::platform::fs::contains(cwd, path);
+    if raw.split(['/', '\\']).any(|segment| segment == "..") {
+        return true;
     }
-    raw.split(['/', '\\']).any(|segment| segment == "..")
+    let path = Path::new(raw);
+    // A drive-relative Windows spelling depends on process/drive state rather
+    // than the workspace. Be conservative even if it names the same drive.
+    if !path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return true;
+    }
+    let resolved = crate::tools::resolve_path(cwd, path);
+    !crate::tools::resolved_inside_workspace(cwd, &resolved)
 }
 
 /// Classify one call. `None` means it is not gated by a provenance warning.
@@ -1193,7 +1204,8 @@ mod tests {
 
     #[test]
     fn sensitive_actions_are_classified() {
-        let cwd = Path::new("/work/project");
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
         let call = |name: &str, args: Value| ToolCall {
             id: "c1".into(),
             name: name.into(),
@@ -1303,13 +1315,13 @@ mod tests {
         assert!(ProvenanceState::restore(&session).pending().is_none());
     }
 
-    fn sensitive(name: &str, args: Value) -> Option<Sensitivity> {
+    fn sensitive(cwd: &Path, name: &str, args: Value) -> Option<Sensitivity> {
         let call = ToolCall {
             id: "1".into(),
             name: name.into(),
             arguments: args.clone(),
         };
-        sensitivity(&call, &args, Path::new("/work"))
+        sensitivity(&call, &args, cwd)
     }
 
     #[test]
@@ -1337,6 +1349,9 @@ mod tests {
 
     #[test]
     fn every_spelling_of_an_outside_path_is_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = &dir.path().join("work");
+        std::fs::create_dir(cwd).unwrap();
         for command in [
             "cat $HOME/.ssh/id_rsa",
             "cat ${HOME}/.ssh/id_rsa",
@@ -1344,17 +1359,56 @@ mod tests {
             "cat $Home/x",
         ] {
             assert!(
-                sensitive("bash", serde_json::json!({"command": command})).is_some(),
+                sensitive(cwd, "bash", serde_json::json!({"command": command})).is_some(),
                 "{command}"
             );
         }
         assert!(
             sensitive(
-                "read",
-                serde_json::json!({"paths": ["a.rs", "/etc/shadow"]})
+                cwd, "read",
+                serde_json::json!({"paths": ["a.rs", dir.path().join("outside.txt").to_str().unwrap()]})
             )
             .is_some()
         );
-        assert!(sensitive("read", serde_json::json!({"paths": ["a.rs", "b.rs:1-4"]})).is_none());
+        assert!(
+            sensitive(
+                cwd,
+                "read",
+                serde_json::json!({"paths": ["a.rs", "b.rs:1-4"]})
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn containment_matches_the_file_tool_for_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "fixture").unwrap();
+        let context = crate::tools::test_session_context(cwd.clone());
+        for path in [cwd.join("inside.txt"), outside, cwd.join("new/nested.txt")] {
+            let raw = path.to_str().unwrap();
+            assert_eq!(
+                path_outside(raw, &cwd),
+                context.resolve(raw).is_err(),
+                "{raw}"
+            );
+        }
+        assert!(!path_outside("inside.txt", &cwd));
+        #[cfg(windows)]
+        {
+            let outside = dir.path().join("outside.txt");
+            let rooted = outside.components().skip(1).collect::<std::path::PathBuf>();
+            let rooted = rooted.to_str().unwrap();
+            assert!(Path::new(rooted).has_root() && !Path::new(rooted).is_absolute());
+            assert!(path_outside(rooted, &cwd));
+            assert!(context.resolve(rooted).is_err());
+            let inside = cwd.join("inside.txt");
+            let rooted = inside.components().skip(1).collect::<std::path::PathBuf>();
+            assert!(!path_outside(rooted.to_str().unwrap(), &cwd));
+            assert!(context.resolve(rooted.to_str().unwrap()).is_ok());
+            assert!(path_outside("C:relative.txt", &cwd));
+        }
     }
 }

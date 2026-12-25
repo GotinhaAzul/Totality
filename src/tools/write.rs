@@ -149,11 +149,16 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
     } else {
         new_file_mode()
     };
-    let target_encoding = if existed {
-        match crate::tools::encoding::decode(&std::fs::read(&path).map_err(|err| {
+    let original = if existed {
+        Some(std::fs::read(&path).map_err(|err| {
             ToolResult::err("WRITE_FAILED", format!("cannot read {display}: {err}"))
-        })?) {
-            crate::tools::encoding::Decoded::Text { encoding, .. } => encoding,
+        })?)
+    } else {
+        None
+    };
+    let (before_text, target_encoding) = match original.as_deref() {
+        Some(original) => match crate::tools::encoding::decode(original) {
+            crate::tools::encoding::Decoded::Text { text, encoding } => (Some(text), encoding),
             crate::tools::encoding::Decoded::Binary => {
                 return Err(ToolResult::err(
                     "ENCODING",
@@ -162,25 +167,17 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
                     ),
                 ));
             }
-        }
-    } else {
-        crate::tools::encoding::Encoding::Utf8
+        },
+        None => (None, crate::tools::encoding::Encoding::Utf8),
     };
     // Format UTF-8 text only; another encoding is written exactly as given.
     let formatted = if target_encoding == crate::tools::encoding::Encoding::Utf8 {
-        let before = if existed {
-            std::fs::read_to_string(&path).ok()
-        } else {
-            None
-        };
-        if existed && before.is_none() {
-            crate::tools::format::Formatted {
-                content: content.to_string(),
-                by: None,
-            }
-        } else {
-            crate::tools::format::format_content(ctx, &path, before.as_deref(), content.to_string())
-        }
+        crate::tools::format::format_content(
+            ctx,
+            &path,
+            before_text.as_deref(),
+            content.to_string(),
+        )
     } else {
         crate::tools::format::Formatted {
             content: content.to_string(),
@@ -202,7 +199,7 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
     // into LF. Formatters emit LF, so convert after formatting, not before the
     // diff shown to the model.
     let final_content = if existed {
-        match dominant_newline(&path) {
+        match before_text.as_deref().and_then(dominant_newline) {
             Some(Newline::Crlf) => convert_newlines(&formatted.content, Newline::Crlf),
             _ => formatted.content.clone(),
         }
@@ -219,31 +216,19 @@ fn run(ctx: &ToolContext, args: &Value) -> Result<ToolResult, ToolResult> {
             ),
         )
     })?;
-    let previous = crate::tools::undo::previous_snapshot(&path);
-    // A read failure (not text, or over 4 MB) cannot be diffed for review;
-    // keep the lossy text so `mutation_write` knows the file exists.
-    let before_text = match &previous {
-        Ok(Some((text, _))) => Some(text.clone()),
-        _ => std::fs::read(&path)
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+    let snapshot = if original
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() as u64 > crate::tools::undo::MAX_SNAPSHOT_BYTES)
+    {
+        Err("the previous file was larger than 4 MB".into())
+    } else {
+        Ok(before_text.as_deref().map(|text| (text, target_encoding)))
     };
-    let change = crate::tools::undo::record_change_encoded(
-        ctx,
-        previous
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .as_ref()
-                    .map(|(text, encoding)| (text.as_str(), *encoding))
-            })
-            .map_err(Clone::clone),
-        &bytes,
-        target_encoding,
-    );
+    let change = crate::tools::undo::record_change_encoded(ctx, snapshot, &bytes, target_encoding);
     crate::tools::hunk::mutation_write_encoded(
         &path,
         before_text.as_deref(),
+        original.as_deref(),
         content,
         &bytes,
         mode,
@@ -361,12 +346,7 @@ enum Newline {
 }
 
 /// The file's dominant newline, from its decoded text so UTF-16 is covered.
-fn dominant_newline(path: &Path) -> Option<Newline> {
-    let bytes = std::fs::read(path).ok()?;
-    let text = match crate::tools::encoding::decode(&bytes) {
-        crate::tools::encoding::Decoded::Text { text, .. } => text,
-        crate::tools::encoding::Decoded::Binary => return None,
-    };
+fn dominant_newline(text: &str) -> Option<Newline> {
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count().saturating_sub(crlf);
     if crlf > lf {
@@ -1023,5 +1003,35 @@ mod tests {
 
         let denied = coverage_denied(&ctx).await;
         assert!(denied.content.contains("truncated"), "{}", denied.content);
+    }
+    #[tokio::test]
+    async fn reviewed_write_uses_original_bytes_instead_of_decoded_text() {
+        use crate::tools::hunk::{Capture, HunkDecision, HunkSet, with_capture};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let ctx = test_context(dir.path());
+        let original = b"\xef\xbb\xbfmode=0\n";
+        std::fs::write(&path, original).unwrap();
+        let capture = Capture::default();
+        let read = ReadTool.call(&ctx, json!({"path":"a.txt"})).await;
+        assert!(!read.is_error, "{}", read.content);
+        let written = with_capture(
+            capture.clone(),
+            WriteTool.call(&ctx, json!({"path":"a.txt","content":"mode=1\n"})),
+        )
+        .await;
+        assert!(!written.is_error, "{}", written.content);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let set = HunkSet::new(capture.lock().unwrap().clone(), dir.path());
+        std::fs::write(&path, b"mode=0\n").unwrap();
+        assert!(
+            set.commit(&HunkDecision::accept_all(set.views().len()))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"mode=0\n");
+        std::fs::write(&path, original).unwrap();
+        set.commit(&HunkDecision::accept_all(set.views().len()))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xef\xbb\xbfmode=1\n");
     }
 }
