@@ -1272,7 +1272,7 @@ recorded. This is the documented non-blocking auto-accept.
 | `bash` | 600 s maximum, 1 MiB captured plus the last 256 KiB per stream, 64 KB preview (start and end) |
 | `grep` | 200 matches, 5 lines of context |
 | `glob` | 200 paths |
-| `bg` | 4 live processes, 16 MB log per process |
+| `bg` | 4 live processes, first 16 MiB of log per process; later bytes are drained but discarded, so `logs` stops advancing even if the job keeps writing |
 | `verify` | 1 MiB combined output, 1400-char failure excerpt |
 | `recall` | 4000 chars per call |
 | `lsp` | 200 outline symbols, 20 references, 5 definitions, 40 diagnostics, 25 hover lines |
