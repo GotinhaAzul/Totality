@@ -824,10 +824,17 @@ pub fn path_outside(raw: &str, cwd: &Path) -> bool {
     {
         return true;
     }
-    if raw.split(['/', '\\']).any(|segment| segment == "..") {
+    let path = Path::new(raw);
+    let traversal = raw.split(['/', '\\']).any(|segment| segment == "..");
+    // Keep the existing conservative rule for relative parent traversal.
+    // Absolute paths are different: an ordinary absolute path containing
+    // `..` can stay inside the project. Check its physical, non-normalized
+    // spelling too, in case a symlink changes what `..` refers to in bash.
+    if traversal
+        && (!path.has_root() || !crate::tools::resolved_inside_workspace(cwd, &cwd.join(path)))
+    {
         return true;
     }
-    let path = Path::new(raw);
     // A drive-relative Windows spelling depends on process/drive state rather
     // than the workspace. Be conservative even if it names the same drive.
     if !path.is_absolute()
@@ -1410,5 +1417,21 @@ mod tests {
             assert!(context.resolve(rooted.to_str().unwrap()).is_ok());
             assert!(path_outside("C:relative.txt", &cwd));
         }
+    }
+    #[test]
+    fn absolute_paths_may_normalize_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("notes.txt"), "fixture").unwrap();
+        let path = cwd.join("sub/../notes.txt");
+        assert!(!path_outside(path.to_str().unwrap(), &cwd));
+        // Outside absolute paths and ambiguous relative traversal keep their
+        // existing conservative treatment. No external file is accessed.
+        assert!(path_outside(
+            cwd.join("../outside.txt").to_str().unwrap(),
+            &cwd
+        ));
+        assert!(path_outside("sub/../notes.txt", &cwd));
     }
 }

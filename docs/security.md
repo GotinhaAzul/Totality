@@ -30,7 +30,8 @@ sqlmap, nikto, nuclei, ffuf, gobuster, feroxbuster, dirb, dirsearch, hydra,
 medusa, msfconsole, msfvenom, meterpreter, responder, impacket-*, crackmapexec,
 netexec, bloodhound, certipy, rubeus, chisel, ligolo, pangolin). Targets are
 extracted best-effort from the command; a command that names no target
-(`nmap --help`) is allowed.
+(`nmap --help`) is allowed, including literal help queries through simple
+text filters. Help flags do not waive scope for commands with an actual target.
 
 **The gate is a speed bump, not a sandbox.** Unlisted tools, scripts, and
 obfuscation can bypass it. The rules of engagement are the real control. For

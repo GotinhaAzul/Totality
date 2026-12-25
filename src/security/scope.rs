@@ -273,10 +273,46 @@ pub fn is_security_command(command: &str) -> bool {
         })
 }
 
+/// A narrow, literal help/description query that cannot start another
+/// command through shell syntax. Keep the ordinary scope gate for unknown
+/// commands, substitutions, alternate continuations, and any actual target
+/// argument on a security tool. This only restores unambiguous help output
+/// that is displayed as text or passed through ordinary text filters.
+fn literal_help_query(command: &str) -> bool {
+    if command.chars().any(|ch| {
+        !ch.is_ascii_alphanumeric() && !matches!(ch, ' ' | '\t' | '-' | '_' | '.' | '/' | '|')
+    }) {
+        return false;
+    }
+    let mut help = false;
+    for stage in command.split('|') {
+        let words: Vec<_> = stage.split_whitespace().collect();
+        let Some((program, args)) = words.split_first() else {
+            return false;
+        };
+        if SECURITY_TOOLS.contains(program) {
+            if !matches!(args, ["--help" | "--version"]) {
+                return false;
+            }
+            help = true;
+        } else if matches!(
+            *program,
+            "echo" | "printf" | "cat" | "grep" | "head" | "tail" | "wc"
+        ) {
+            help |= args
+                .iter()
+                .any(|arg| matches!(*arg, "--help" | "--version"));
+        } else {
+            return false;
+        }
+    }
+    help
+}
+
 /// Scope gate for `bash` and `bg`. A command that names no target, such as
 /// `nmap --help`, is allowed. Flags never lift the gate: `nikto -h` is a host.
 pub fn gate_command(command: &str, scope: &Scope) -> Result<(), String> {
-    if !is_security_command(command) {
+    if !is_security_command(command) || literal_help_query(command) {
         return Ok(());
     }
     let targets = extract_targets(command);
@@ -378,5 +414,19 @@ mod tests {
         // Explicitly authorizing a network remains range-based.
         scope.add("2001:db8::/32").unwrap();
         assert!(scope.allows("2001:db8::1"));
+    }
+    #[test]
+    fn literal_help_and_description_queries_do_not_require_an_engagement_target() {
+        let scope = Scope::default();
+        // These are classification-only tests. No commands/network run.
+        for command in [
+            "echo nmap --help README.md",
+            "nmap --help | grep example.test",
+            "echo nmap --version VERSION.txt",
+        ] {
+            assert!(gate_command(command, &scope).is_ok(), "{command}");
+        }
+        assert!(!literal_help_query("nmap --help | unknown-filter"));
+        assert!(!literal_help_query("nmap --help; echo README.md"));
     }
 }

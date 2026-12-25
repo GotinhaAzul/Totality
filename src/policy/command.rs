@@ -368,10 +368,72 @@ fn classify_read_only(command: &str, remote_reads: bool) -> bool {
             return false;
         }
         if let Some((_, flags, with_value)) = WRITING_FLAGS.iter().find(|(p, ..)| *p == name) {
-            return !selects(args, flags, with_value);
+            // `find` parses expressions after its path list; its `--` is not
+            // a general end-of-options marker. The getopt-style readers can
+            // safely treat a leading `--` as an explicit operand boundary.
+            let options = match name {
+                "sort" => sort_options(args),
+                "fd" | "rg" if args.first().is_some_and(|arg| arg == "--") => &[],
+                _ => args,
+            };
+            return !selects(options, flags, with_value);
         }
         true
     })
+}
+
+/// Sort's operands after a real `--` are filenames, even when their names
+/// begin with `-`. A `--` supplied as the value of an option is not the
+/// terminator. For unfamiliar options, keep the conservative scan.
+fn sort_options(args: &[String]) -> &[String] {
+    const NO_VALUE_SHORT: &str = "bdfghiMnRrVcCmsuz";
+    const NO_VALUE_LONG: &[&str] = &[
+        "--ignore-leading-blanks",
+        "--dictionary-order",
+        "--ignore-case",
+        "--general-numeric-sort",
+        "--human-numeric-sort",
+        "--ignore-nonprinting",
+        "--month-sort",
+        "--numeric-sort",
+        "--random-sort",
+        "--reverse",
+        "--version-sort",
+        "--check",
+        "--debug",
+        "--merge",
+        "--stable",
+        "--unique",
+        "--zero-terminated",
+        "--help",
+        "--version",
+    ];
+    let mut takes_value = false;
+    for (index, arg) in args.iter().enumerate() {
+        if takes_value {
+            takes_value = false;
+            continue;
+        }
+        if arg == "--" {
+            return &args[..index];
+        }
+        if arg.starts_with("--") {
+            takes_value = !arg.contains('=') && !NO_VALUE_LONG.contains(&arg.as_str());
+        } else if let Some(cluster) = arg.strip_prefix('-') {
+            let mut flags = cluster.chars().peekable();
+            while let Some(flag) = flags.next() {
+                if "kStTo".contains(flag) {
+                    takes_value = flags.peek().is_none();
+                    break;
+                }
+                if !NO_VALUE_SHORT.contains(flag) {
+                    takes_value = true;
+                    break;
+                }
+            }
+        }
+    }
+    args
 }
 
 /// Whether `arg` selects `flag`, including an attached short-option value
@@ -685,5 +747,24 @@ mod tests {
             "curl -sHAccept:json https://example.com",
             true
         ));
+    }
+    #[test]
+    fn clustered_write_flags_do_not_treat_explicit_filename_operands_as_options() {
+        for command in [
+            "sort -- -report.txt",
+            "sort -r -- -folder.txt",
+            "sort --reverse -- -folder.txt",
+            "sort -k 1 -- -report.txt",
+            "sort -k1 -- -report.txt",
+            "fd -- -ax.txt",
+        ] {
+            assert!(is_read_only(command), "{command}");
+            assert!(reads_only(command), "{command}");
+        }
+        // Real options before the marker must still count, including those
+        // after an attached/separate option argument.
+        assert!(!is_read_only("sort -ro report.txt -- input.txt"));
+        assert!(!is_read_only("sort -k 1 -ro report.txt -- input.txt"));
+        assert!(!is_read_only("sort -t : -o report.txt -- input.txt"));
     }
 }
