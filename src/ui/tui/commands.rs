@@ -71,7 +71,7 @@ impl App {
             }
             other => self.unknown_command(other),
         }
-        self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"));
+        self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"), false);
     }
 
     pub(super) fn command_help(&mut self, topic: &str) {
@@ -1498,14 +1498,10 @@ impl App {
         let advertised =
             skills.advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools));
         if name.is_empty() {
-            let items = skill_choices(
-                &runtime.core.paths,
-                self.config.trust,
-                &runtime.core.surface.tools,
-            )
-            .into_iter()
-            .map(|(name, description)| PickItem::run("skill", name, description))
-            .collect();
+            let items = indexed_skill_choices(&advertised)
+                .into_iter()
+                .map(|(name, description)| PickItem::run("skill", name, description))
+                .collect();
             let picker = PickerModal::new("skill", "Skills · appends instructions", items, "");
             self.open_picker(picker, "no skills are available in this profile");
             return;

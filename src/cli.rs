@@ -524,8 +524,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             let ui_options = UiOptions {
                 no_color: no_color || config.ui.color_mode == ColorMode::Ansi16,
                 trust,
-                skills: crate::skills::SkillIndex::load(&paths, trust)
-                    .advertised_for(&crate::tools::active_packs(&runtime.core.surface.tools)),
+                skills: runtime.startup_skills.clone(),
             };
             ui::run(runtime, ui_options).await.map(|()| 0)
         }
@@ -1310,6 +1309,10 @@ fn doctor_surface(config: &Config, probe: Option<&crate::provider::probe::ToolPr
 }
 
 async fn run_doctor(config: &Config, paths: &Paths, json: bool, fix: bool) -> Result<i32> {
+    crate::provider::probe::metadata_cycle(run_doctor_inner(config, paths, json, fix)).await
+}
+
+async fn run_doctor_inner(config: &Config, paths: &Paths, json: bool, fix: bool) -> Result<i32> {
     let mut model = config.model.model.trim().to_string();
     let probe_provider = crate::provider::OpenAiCompatProvider::new(&config.model, model.clone())?;
     if model.is_empty() {

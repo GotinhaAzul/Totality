@@ -108,16 +108,27 @@ impl WorkspaceWatch {
         let started = SystemTime::now();
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let root = root.as_path();
-        let mode = if crate::tools::git::is_repo(root) {
-            let top = crate::tools::git::git(root, &["rev-parse", "--show-toplevel"]);
-            if !top.ok || top.stdout.trim().is_empty() {
-                return None;
-            }
+        // Asking for the work-tree root and HEAD together replaces the
+        // is_repo, top-level and HEAD calls. A fresh repository reports only
+        // the top-level path with exit 1; its unborn HEAD is still None.
+        let repo = crate::tools::git::git(
+            root,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--verify",
+                "--quiet",
+                "HEAD",
+            ],
+        );
+        let mut lines = repo.stdout.lines();
+        let mode = if let Some(top) = lines.next().filter(|line| !line.is_empty()) {
             // Git reports a regular path, while the canonical workspace
             // uses a verbatim prefix on Windows. Compare like with like.
-            let top = std::fs::canonicalize(top.stdout.trim()).ok()?;
+            let top = std::fs::canonicalize(top).ok()?;
+            let head = repo.ok.then(|| lines.next().map(str::to_string)).flatten();
             Mode::Git {
-                head: head(root),
+                head,
                 listed: git_listed(root, &top)?,
                 top,
             }
@@ -437,6 +448,22 @@ mod tests {
                 ("b.txt".into(), true, false),
                 ("gone.txt".into(), false, true),
             ]
+        );
+    }
+
+    #[test]
+    fn an_unborn_worktree_still_uses_git_status_and_reports_new_files() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join(".hidden"), "old").unwrap();
+        let watch = WorkspaceWatch::capture(&root).unwrap();
+        assert!(matches!(&watch.mode, Mode::Git { head: None, .. }));
+        std::fs::write(root.join(".hidden"), "changed").unwrap();
+        assert_eq!(
+            names(&root, &watch.changes()),
+            [(".hidden".into(), false, false)]
         );
     }
 }

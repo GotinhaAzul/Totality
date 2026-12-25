@@ -56,6 +56,8 @@ impl std::fmt::Debug for RuntimeOptions {
 pub struct Runtime {
     pub core: Arc<Core>,
     pub session: SessionHandle,
+    /// Skills advertised when this runtime's startup prompt was assembled.
+    pub startup_skills: SkillIndex,
 }
 
 const START_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -447,6 +449,7 @@ async fn open_fresh_runtime(
             .wake_sleeping_model(&tokio_util::sync::CancellationToken::new())
             .await?
     {
+        probe::invalidate_metadata();
         startup_warnings.push(format!(
             "llama.cpp model woke in {:.1}s",
             elapsed.as_secs_f32()
@@ -742,6 +745,7 @@ async fn assemble_fresh_runtime(
     Ok(Runtime {
         core: Arc::new(core),
         session: session_handle,
+        startup_skills: planned.skills,
     })
 }
 
@@ -758,7 +762,10 @@ pub async fn create_runtime(
     paths: Paths,
     options: RuntimeOptions,
 ) -> Result<Runtime> {
-    finish_fresh_runtime(open_fresh_runtime(config, paths, options).await?).await
+    probe::metadata_cycle(async {
+        finish_fresh_runtime(open_fresh_runtime(config, paths, options).await?).await
+    })
+    .await
 }
 
 /// Built-in tools with the configured git, fetch, and LSP gates.
@@ -846,6 +853,7 @@ fn sampler_warnings(config: &Config, profile: &ModelProfile, engine: Engine) -> 
 }
 
 struct PlannedPrompt {
+    skills: SkillIndex,
     system_prompt: String,
     repo_brief: String,
     budget: TokenBudget,
@@ -942,6 +950,7 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
         Some(repo_brief.as_str()),
     );
     PlannedPrompt {
+        skills,
         system_prompt,
         repo_brief,
         budget,
@@ -1237,10 +1246,11 @@ pub async fn rebuild_core(old: &Arc<Core>, config: Config) -> Result<Arc<Core>> 
 }
 
 /// Prepare a model or profile switch without modifying running session state.
-pub(crate) async fn prepare_rebuild(
-    old: &Arc<Core>,
-    mut config: Config,
-) -> Result<PreparedRebuild> {
+pub(crate) async fn prepare_rebuild(old: &Arc<Core>, config: Config) -> Result<PreparedRebuild> {
+    probe::metadata_cycle(prepare_rebuild_inner(old, config)).await
+}
+
+async fn prepare_rebuild_inner(old: &Arc<Core>, mut config: Config) -> Result<PreparedRebuild> {
     let previous_mode = old.permissions.mode();
     let model = if config.model.model.trim().is_empty() {
         old.model.provider.model().to_string()
@@ -1685,6 +1695,9 @@ async fn resolve_tool_probe_with_cache(
         probe::probe_tool_conformance(provider, &metadata),
     )
     .await;
+    // The forced call may have loaded a model behind a gateway; don't reuse
+    // stale pre-call metadata or its exhausted time budget.
+    probe::invalidate_metadata();
     match probed {
         Ok(Ok(result)) => {
             if use_cache && let Err(error) = probe::store_tool_probe(&cache_path, &key, &result) {

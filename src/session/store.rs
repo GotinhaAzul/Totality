@@ -201,9 +201,8 @@ pub fn read_entries(path: &Path) -> Result<Vec<Entry>, StoreError> {
     })?;
     let mut entries = Vec::new();
     let reader = BufReader::new(file);
-    let lines: Vec<_> = reader.lines().collect();
-    let total = lines.len();
-    for (i, line) in lines.into_iter().enumerate() {
+    let mut lines = reader.lines().enumerate().peekable();
+    while let Some((i, line)) = lines.next() {
         let line = match line {
             Ok(line) => line,
             Err(source) => {
@@ -220,7 +219,7 @@ pub fn read_entries(path: &Path) -> Result<Vec<Entry>, StoreError> {
         match serde_json::from_str::<Entry>(trimmed) {
             Ok(entry) => entries.push(entry),
             Err(err) => {
-                let is_last = i + 1 == total;
+                let is_last = lines.peek().is_none();
                 if is_last {
                     tracing::warn!(line = i + 1, %err, "ignoring malformed final session line");
                 } else {
@@ -321,5 +320,28 @@ mod tests {
         drop(first);
         let err = SessionStore::create(&path).unwrap_err();
         assert!(matches!(err, StoreError::Io { .. }));
+    }
+
+    #[test]
+    fn streaming_reader_preserves_entries_around_malformed_and_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let before = entry(1, None, "first");
+        let after = entry(2, Some("e1"), "second");
+        let jsonl = format!(
+            "{}\nnot json\n\n{}\n{{\"truncated\":",
+            serde_json::to_string(&before).unwrap(),
+            serde_json::to_string(&after).unwrap()
+        );
+        std::fs::write(&path, jsonl).unwrap();
+        let read = read_entries(&path).unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["e1", "e2"]
+        );
+        std::fs::write(&path, b"\xff\n").unwrap();
+        assert!(matches!(read_entries(&path), Err(StoreError::Io { .. })));
     }
 }

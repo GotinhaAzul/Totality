@@ -129,6 +129,104 @@ fn client_and_urls(
     Ok((client, endpoint_urls(provider.endpoint())))
 }
 
+/// Metadata is only reused within a discovery cycle, never between turns
+/// or across a model wake. In particular a temporarily missing gateway route
+/// is not a persistent negative capability result.
+#[derive(Default)]
+struct MetadataCycle {
+    replies: std::collections::HashMap<
+        (String, String, String, String),
+        Result<serde_json::Value, ProviderError>,
+    >,
+}
+
+tokio::task_local! {
+    static METADATA_CYCLE: std::cell::RefCell<MetadataCycle>;
+}
+
+pub(crate) async fn metadata_cycle<T>(work: impl std::future::Future<Output = T>) -> T {
+    if METADATA_CYCLE.try_with(|_| ()).is_ok() {
+        work.await
+    } else {
+        METADATA_CYCLE.scope(Default::default(), work).await
+    }
+}
+
+/// A successful model wake/forced completion can change the live backend.
+pub(crate) fn invalidate_metadata() {
+    let _ = METADATA_CYCLE.try_with(|cycle| *cycle.borrow_mut() = MetadataCycle::default());
+}
+
+/// Raw JSON from a read-only metadata request, with request identity including
+/// method/body and authorization. No tokenization or chat is cached.
+async fn metadata_json(
+    provider: &dyn Provider,
+    url: &str,
+    body: Option<serde_json::Value>,
+    timeout: Duration,
+) -> Result<serde_json::Value, ProviderError> {
+    let key = (
+        provider.endpoint().to_string(),
+        provider.api_key().to_string(),
+        url.to_string(),
+        body.as_ref()
+            .map(serde_json::Value::to_string)
+            .unwrap_or_default(),
+    );
+    if let Some(result) = METADATA_CYCLE
+        .try_with(|cycle| cycle.borrow().replies.get(&key).cloned())
+        .ok()
+        .flatten()
+    {
+        return result;
+    }
+
+    let result = async {
+        let (client, _) = client_and_urls(provider)?;
+        let mut req = if let Some(body) = body {
+            client.post(url).json(&body)
+        } else {
+            client.get(url)
+        };
+        req = req.timeout(timeout);
+        if !provider.api_key().is_empty() {
+            req = req.bearer_auth(provider.api_key());
+        }
+        let response = req.send().await.map_err(|err| {
+            ProviderError::new(
+                ErrorClass::Connection,
+                format!("metadata request {url} failed: {err}"),
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(ProviderError::with_status(
+                ErrorClass::BadRequest,
+                response.status().as_u16(),
+                format!("metadata request {url} returned {}", response.status()),
+            ));
+        }
+        response.json().await.map_err(|err| {
+            ProviderError::new(
+                ErrorClass::Parse,
+                format!("metadata request {url} is not JSON: {err}"),
+            )
+        })
+    }
+    .await;
+    // Keep the original deadlines and retry transient failures on any later
+    // probe just as before; a gateway may recover or finish loading.
+    if result.is_ok()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(error.status, Some(401 | 403 | 404 | 405 | 501)))
+    {
+        let _ =
+            METADATA_CYCLE.try_with(|cycle| cycle.borrow_mut().replies.insert(key, result.clone()));
+    }
+    result
+}
+
 fn request_with_timeout(
     provider: &dyn Provider,
     url: &str,
@@ -142,31 +240,13 @@ fn request_with_timeout(
     Ok(req)
 }
 
-fn request(provider: &dyn Provider, url: &str) -> Result<reqwest::RequestBuilder, ProviderError> {
-    request_with_timeout(provider, url, Duration::from_secs(10))
-}
-
 /// `GET` a JSON metadata endpoint. Shared with `tot doctor`.
 pub(crate) async fn get_json_with_timeout(
     provider: &dyn Provider,
     url: &str,
     timeout: Duration,
 ) -> Result<serde_json::Value, ProviderError> {
-    let response = request_with_timeout(provider, url, timeout)?
-        .send()
-        .await
-        .map_err(|err| {
-            ProviderError::new(ErrorClass::Connection, format!("GET {url} failed: {err}"))
-        })?;
-    if !response.status().is_success() {
-        return Err(ProviderError::new(
-            ErrorClass::BadRequest,
-            format!("GET {url} returned {}", response.status()),
-        ));
-    }
-    response.json().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Parse, format!("GET {url} is not JSON: {err}"))
-    })
+    metadata_json(provider, url, None, timeout).await
 }
 
 /// `GET` a metadata endpoint and report only whether it answered successfully.
@@ -208,21 +288,7 @@ async fn models_json(
 ) -> Result<serde_json::Value, ProviderError> {
     let (_, urls) = client_and_urls(provider)?;
     let url = format!("{}/models", urls.api);
-    let response = request_with_timeout(provider, &url, timeout)?
-        .send()
-        .await
-        .map_err(|err| {
-            ProviderError::new(ErrorClass::Connection, format!("/v1/models failed: {err}"))
-        })?;
-    if !response.status().is_success() {
-        return Err(ProviderError::new(
-            ErrorClass::BadRequest,
-            format!("/v1/models returned {}", response.status()),
-        ));
-    }
-    response.json().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Parse, format!("/v1/models is not JSON: {err}"))
-    })
+    metadata_json(provider, &url, None, timeout).await
 }
 
 fn model_ids(value: &serde_json::Value) -> Vec<String> {
@@ -375,18 +441,7 @@ pub async fn detect_vision(provider: &dyn Provider) -> Option<bool> {
 pub async fn llama_props(provider: &dyn Provider) -> Result<LlamaProps, ProviderError> {
     let (_, urls) = client_and_urls(provider)?;
     let url = format!("{}/props", urls.root);
-    let response = request(provider, &url)?.send().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Connection, format!("/props failed: {err}"))
-    })?;
-    if !response.status().is_success() {
-        return Err(ProviderError::new(
-            ErrorClass::BadRequest,
-            format!("/props returned {}", response.status()),
-        ));
-    }
-    let value: serde_json::Value = response.json().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Parse, format!("/props is not JSON: {err}"))
-    })?;
+    let value = metadata_json(provider, &url, None, Duration::from_secs(10)).await?;
     let n_ctx = value["default_generation_settings"]["n_ctx"]
         .as_u64()
         .or_else(|| value["n_ctx"].as_u64())
@@ -463,27 +518,15 @@ pub async fn ollama_show(
     provider: &dyn Provider,
     model: &str,
 ) -> Result<OllamaModel, ProviderError> {
-    let (client, urls) = client_and_urls(provider)?;
+    let (_, urls) = client_and_urls(provider)?;
     let url = format!("{}/api/show", urls.root);
-    let mut req = client
-        .post(&url)
-        .json(&json!({"name": model}))
-        .timeout(Duration::from_secs(10));
-    if !provider.api_key().is_empty() {
-        req = req.bearer_auth(provider.api_key());
-    }
-    let response = req.send().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Connection, format!("/api/show failed: {err}"))
-    })?;
-    if !response.status().is_success() {
-        return Err(ProviderError::new(
-            ErrorClass::BadRequest,
-            format!("/api/show returned {}", response.status()),
-        ));
-    }
-    let value: serde_json::Value = response.json().await.map_err(|err| {
-        ProviderError::new(ErrorClass::Parse, format!("/api/show is not JSON: {err}"))
-    })?;
+    let value = metadata_json(
+        provider,
+        &url,
+        Some(json!({"name": model})),
+        Duration::from_secs(10),
+    )
+    .await?;
     let context_length = value["model_info"]
         .as_object()
         .and_then(|info| {
@@ -906,15 +949,9 @@ pub async fn detect(provider: &dyn Provider) -> Capabilities {
 pub async fn slots_window(provider: &dyn Provider) -> Option<u32> {
     let (_, urls) = client_and_urls(provider).ok()?;
     let url = format!("{}/slots", urls.root);
-    let response = request_with_timeout(provider, &url, Duration::from_secs(3))
-        .ok()?
-        .send()
+    let value = metadata_json(provider, &url, None, Duration::from_secs(3))
         .await
         .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let value: serde_json::Value = response.json().await.ok()?;
     value
         .as_array()?
         .iter()
@@ -950,11 +987,9 @@ pub fn window_from_overflow(message: &str) -> Option<u32> {
 pub async fn ollama_loaded_context(provider: &dyn Provider, model: &str) -> Option<u32> {
     let (_, urls) = client_and_urls(provider).ok()?;
     let url = format!("{}/api/ps", urls.root);
-    let response = request(provider, &url).ok()?.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let value: serde_json::Value = response.json().await.ok()?;
+    let value = metadata_json(provider, &url, None, Duration::from_secs(10))
+        .await
+        .ok()?;
     value["models"]
         .as_array()?
         .iter()
@@ -1026,6 +1061,10 @@ fn props_match(props: &LlamaProps, model: &str, listed: &[String]) -> bool {
 /// (Ollama's documented 4096-token default is the one exception, marked with
 /// the `"ollama default"` source so callers can warn).
 pub async fn probe_context_truth(provider: &dyn Provider) -> Option<WindowTruth> {
+    metadata_cycle(probe_context_truth_inner(provider)).await
+}
+
+async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTruth> {
     let model = provider.model().trim().to_string();
     if model.is_empty() {
         return None;
