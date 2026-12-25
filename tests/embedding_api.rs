@@ -102,6 +102,7 @@ fn fixed_batch_cap_archives_overflow_and_preserves_full_artifact_handles() {
 fn temperature_only_sampler_does_not_enable_other_options() {
     use totality::provider::{SamplerField, SamplerSettings};
     let sampler = SamplerSettings::with_temperature(0.25);
+    assert_eq!(sampler.temperature, Some(0.25));
     assert_eq!(sampler.requested(), [SamplerField::Temperature]);
 }
 

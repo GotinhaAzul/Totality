@@ -2136,8 +2136,27 @@ async fn mid_turn_commands_wait_and_prose_is_queued() {
             .unwrap_or_default()
     };
 
+    // The retired standalone alias may not redirect into a permission or
+    // plan approval command. The command-table snapshot alone does not
+    // exercise alias dispatch.
+    let prior = app.core().unwrap().permissions.mode();
+    app.input.set_text("/approve");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(
+        notice(&app).contains("unknown command /approve"),
+        "{}",
+        notice(&app)
+    );
+    assert!(app.input.is_empty());
+    assert_eq!(app.core().unwrap().permissions.mode(), prior);
+
     // State-changing commands wait for the turn and stay in the prompt.
     app.turn.turn_active = true;
+    app.input.set_text("/approve");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "/approve");
+    assert!(notice(&app).contains("waits for the turn"));
+    assert_eq!(app.core().unwrap().permissions.mode(), prior);
     app.input.set_text("/permissions approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(app.input.text(), "/permissions approve");
