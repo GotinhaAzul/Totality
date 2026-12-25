@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use crate::tools::ToolContext;
 
 /// A formatter gets this long per run.
-const TIMEOUT: Duration = Duration::from_secs(5);
+// A cold Windows runner can need longer than 5 s to start rustfmt, and a
+// timeout there looks like a formatter that did nothing.
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 /// Files larger than this are written as given.
 const MAX_BYTES: usize = 512 * 1024;
 

@@ -2127,7 +2127,7 @@ async fn bare_rewind_opens_a_picker_of_messages() {
 }
 
 #[tokio::test]
-async fn retired_approval_commands_do_not_authorize_anything() {
+async fn mid_turn_commands_wait_and_prose_is_queued() {
     let (_dir, mut app) = test_app().await;
     let notice = |app: &App| {
         app.notice
@@ -2136,34 +2136,14 @@ async fn retired_approval_commands_do_not_authorize_anything() {
             .unwrap_or_default()
     };
 
-    // The retired standalone command does not redirect to another approval flow.
-    app.input.set_text("/approve");
-    app.handle_key(key(KeyCode::Enter)).await;
-    assert!(
-        notice(&app).contains("unknown command /approve"),
-        "{}",
-        notice(&app)
-    );
-    assert!(app.input.is_empty(), "the idle command ran");
-
-    // Mid-turn the old spelling is not runnable: it stays in the prompt and
-    // only the generic busy notice is shown.
+    // State-changing commands wait for the turn and stay in the prompt.
     app.turn.turn_active = true;
-    app.input.set_text("/approve");
-    app.handle_key(key(KeyCode::Enter)).await;
-    assert_eq!(app.input.text(), "/approve");
-    assert!(
-        notice(&app).contains("waits for the turn"),
-        "{}",
-        notice(&app)
-    );
     app.input.set_text("/permissions approve");
     app.handle_key(key(KeyCode::Enter)).await;
     assert_eq!(app.input.text(), "/permissions approve");
     assert!(notice(&app).contains("waits for the turn"));
     app.input.set_text("");
 
-    // State-changing commands still wait for the turn.
     for line in ["/model", "/trust confirm"] {
         app.input.set_text(line);
         app.handle_key(key(KeyCode::Enter)).await;

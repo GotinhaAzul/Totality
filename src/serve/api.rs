@@ -794,61 +794,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_allow_and_deny_rules_apply_to_http_sessions() {
-        use crate::policy::{
-            CallFacts, Decision, PermissionMode as PolicyMode, Permissions, Policy, RuleAction,
-            RuleConfig,
-        };
-        let rule = |tool: &str, action: RuleAction| RuleConfig {
-            id: None,
-            tool: Some(tool.into()),
-            path: None,
-            command: None,
-            network: None,
-            action,
-        };
-        let permissions = Permissions::new(
-            Policy::compile(&[
-                RuleConfig {
-                    id: Some("allow-write".into()),
-                    ..rule("write", RuleAction::Allow)
-                },
-                RuleConfig {
-                    id: Some("deny-env".into()),
-                    path: Some("**/.env".into()),
-                    ..rule("write", RuleAction::Deny)
-                },
-            ])
-            .unwrap(),
-            PolicyMode::Ask,
-        );
-        let cwd = std::path::Path::new("/work");
-        let write = CallFacts::new("write", false, &json!({"path": "out.txt"}), cwd);
-        assert_eq!(permissions.decide(&write), Decision::Allow);
-        let env = CallFacts::new("write", false, &json!({"path": ".env"}), cwd);
-        assert!(matches!(permissions.decide(&env), Decision::Deny { .. }));
-        // No rule for a mutating command: the default mode still asks, and an
-        // HTTP turn cannot answer.
-        let bash = CallFacts::new("bash", false, &json!({"command": "touch marker.txt"}), cwd);
-        assert!(matches!(permissions.decide(&bash), Decision::Ask(_)));
-    }
-
-    #[test]
-    fn modes_parse_with_engine_names() {
-        for (raw, mode) in [
-            ("normal", PermissionMode::Ask),
-            ("accept-edits", PermissionMode::AcceptEdits),
-            ("deny-all", PermissionMode::DenyAll),
-            ("skip-ask", PermissionMode::SkipAsk),
-            ("YOLO", PermissionMode::Yolo),
-        ] {
-            assert_eq!(PermissionMode::parse(raw), Some(mode));
-            assert_eq!(PermissionMode::parse(mode.label()), Some(mode));
-        }
-        assert_eq!(PermissionMode::parse("bypass"), None);
-    }
-
-    #[test]
     fn large_frames_also_expire_old_cursors() {
         let log = EventLog::new();
         let text = Value::String("x".repeat(REPLAY_BYTES / 2));

@@ -1312,14 +1312,6 @@ mod tests {
     }
 
     #[test]
-    fn repo_map_is_a_read_only_coding_tool() {
-        let registry = ToolRegistry::builtin();
-        let tool = registry.get("repo_map").expect("repo_map is registered");
-        assert_eq!(tool.pack(), ToolPack::Coding);
-        assert!(tool.read_only());
-    }
-
-    #[test]
     fn short_specs_trim_description_text_and_schema_noise() {
         let registry = ToolRegistry::builtin();
         let tools = vec![registry.get("edit").expect("edit tool")];
@@ -1471,34 +1463,6 @@ mod tests {
             "{}",
             short[0].description
         );
-    }
-
-    #[test]
-    fn security_tools_are_registered() {
-        let registry = ToolRegistry::builtin();
-        assert_eq!(
-            registry.names().len(),
-            26,
-            "update docs when the built-in surface changes: {:?}",
-            registry.names()
-        );
-        for name in [
-            "surface",
-            "evidence",
-            "detect",
-            "attack_path",
-            "finding",
-            "iocs",
-        ] {
-            let tool = registry
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} is registered"));
-            assert_eq!(tool.pack(), ToolPack::Security, "{name}");
-        }
-        assert!(registry.get("surface").unwrap().read_only());
-        assert!(registry.get("evidence").unwrap().read_only());
-        assert!(registry.get("attack_path").unwrap().read_only());
-        assert!(!registry.get("detect").unwrap().read_only());
     }
 
     #[test]

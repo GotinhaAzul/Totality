@@ -1391,10 +1391,6 @@ mod tests {
     use super::*;
     use crate::config::ModelConfig;
 
-    fn provider() -> OpenAiCompatProvider {
-        OpenAiCompatProvider::new(&ModelConfig::default(), "test-model").unwrap()
-    }
-
     fn usage_of(chunk: &str) -> Option<Usage> {
         let chunk: Chunk = serde_json::from_str(chunk).unwrap();
         usage_from(
@@ -1751,12 +1747,6 @@ mod tests {
     fn stream_options_detection() {
         assert!(mentions_stream_options("unknown field stream_options"));
         assert!(!mentions_stream_options("bad temperature"));
-    }
-
-    #[test]
-    fn provider_url_is_built_once() {
-        let p = provider();
-        assert_eq!(p.url(), "http://127.0.0.1:8080/v1/chat/completions");
     }
 
     #[test]

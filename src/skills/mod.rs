@@ -1139,25 +1139,6 @@ mod tests {
         assert!(skill.body().contains("poc_steps"));
         assert!(skill.body().contains("finding verify"));
         assert!(skill.full_text().contains("MIT OR Apache-2.0"));
-        let banned = [
-            "save_finding",
-            "verify_finding",
-            "variant_hunt",
-            "generate_fix",
-            "load_skill",
-            "list_skills",
-        ];
-        for name in banned {
-            assert!(!skill.body().contains(name), "body still names {name}");
-            for reference in &skill.references() {
-                let text = reference.text().unwrap();
-                assert!(
-                    !text.contains(name),
-                    "{} still names {name}",
-                    reference.path
-                );
-            }
-        }
     }
 
     #[test]

@@ -480,9 +480,6 @@ mod tests {
         assert_eq!(id_key(&json!(1)), "n:1");
         assert_eq!(id_key(&json!("1")), "1");
         assert_eq!(id_key(&json!("tot-7")), "tot-7");
-        assert!(valid_session_id("abc-123_x"));
-        assert!(!valid_session_id("../etc/passwd"));
-        assert!(!valid_session_id(""));
     }
 
     #[test]

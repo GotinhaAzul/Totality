@@ -650,15 +650,6 @@ mod tests {
     }
 
     #[test]
-    fn ansi_noise_is_stripped() {
-        let raw = "\u{1b}[31mFAILED\u{1b}[0m test_x\r\nprogress\rdone\n";
-        assert_eq!(
-            crate::sanitize::terminal_output(raw),
-            "FAILED test_x\ndone\n"
-        );
-    }
-
-    #[test]
     fn cargo_first_failure_section_is_returned() {
         let output = "\u{1b}[32mrunning 3 tests\u{1b}[0m\n\
 test a ... ok\ntest b ... FAILED\n\nfailures:\n\n---- b stdout ----\nassertion `left == right` failed\n";

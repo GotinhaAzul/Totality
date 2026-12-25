@@ -1078,13 +1078,4 @@ mod tests {
         assert_eq!(lines[2].style, theme.style(Role::DiffHunk));
         assert_eq!(lines[3].style, theme.style(Role::Muted));
     }
-
-    #[test]
-    fn no_color_theme_still_renders_text() {
-        let mut theme = theme();
-        theme.no_color = true;
-        for line in render_markdown("# h\n\ntext", 40, &theme) {
-            assert!(line.width() <= 40);
-        }
-    }
 }

@@ -10,7 +10,6 @@
 //! The detector is advisory text for the user; the approval gate is code.
 
 use std::path::Path;
-use std::time::Instant;
 
 use serde_json::Value;
 
@@ -1044,13 +1043,6 @@ pub fn warning_line(origin: &str, detection: &Detection) -> String {
     )
 }
 
-/// Time one detector pass, for the latency test and diagnostics.
-pub fn detect_timed(text: &str) -> (Option<Detection>, std::time::Duration) {
-    let started = Instant::now();
-    let detection = detect(text);
-    (detection, started.elapsed())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,24 +1135,9 @@ mod tests {
     }
 
     #[test]
-    fn detection_is_fast_and_conservative() {
+    fn a_long_ordinary_document_does_not_warn() {
         let text = "A long README paragraph about configuration. ".repeat(400);
-        // Warm the patterns so the measurement covers detection, not their
-        // one-time compilation, and keep the fastest of several runs so a
-        // loaded test machine's scheduling noise does not count.
-        let _ = detect(&text);
-        let mut elapsed = std::time::Duration::MAX;
-        for _ in 0..5 {
-            let (detection, took) = detect_timed(&text);
-            assert!(detection.is_none());
-            elapsed = elapsed.min(took);
-        }
-        // Debug build on shared CI runners (macOS Intel has measured ~12 ms):
-        // the bound catches pathological backtracking, not small noise.
-        assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "detector took {elapsed:?}"
-        );
+        assert!(detect(&text).is_none());
     }
 
     #[test]

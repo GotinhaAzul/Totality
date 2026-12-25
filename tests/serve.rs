@@ -35,8 +35,12 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Clone)]
 enum Script {
     Text(String),
-    Tool { name: String, args: Value },
-    Slow,
+    Tool {
+        name: String,
+        args: Value,
+    },
+    /// Stream this many chunks, 15 ms apart.
+    Slow(usize),
     ManyFrames,
 }
 
@@ -91,8 +95,8 @@ async fn chat(State(fake): State<Fake>, body: String) -> Response {
             frames.push("data: [DONE]\n\n".to_string());
             (frames, false)
         }
-        Script::Slow => {
-            let mut frames: Vec<String> = (0..400)
+        Script::Slow(chunks) => {
+            let mut frames: Vec<String> = (0..chunks)
                 .map(|index| {
                     sse(json!({"choices":[{"delta":{"content": format!("chunk-{index} ")}}]}))
                 })
@@ -545,8 +549,11 @@ fn all_files_text(dir: &Path) -> String {
 
 #[tokio::test]
 async fn a_script_creates_a_session_streams_a_turn_and_cancels_it() {
-    let (endpoint, _fake) =
-        spawn_endpoint(vec![Script::Text("hello from serve".into()), Script::Slow]).await;
+    let (endpoint, _fake) = spawn_endpoint(vec![
+        Script::Text("hello from serve".into()),
+        Script::Slow(400),
+    ])
+    .await;
     let env = env();
     let mut server = Server::start(&env, &endpoint, &[], &[]).await;
 
@@ -812,7 +819,7 @@ async fn the_token_is_required_and_never_printed() {
 
 #[tokio::test]
 async fn a_second_concurrent_turn_is_a_typed_conflict() {
-    let (endpoint, _fake) = spawn_endpoint(vec![Script::Slow]).await;
+    let (endpoint, _fake) = spawn_endpoint(vec![Script::Slow(200)]).await;
     let env = env();
     let mut server = Server::start(&env, &endpoint, &[], &[]).await;
     let id = server.create(json!({})).await;
@@ -946,7 +953,7 @@ async fn sse_event_names_match_the_json_event_names() {
 async fn stopping_the_server_leaves_sessions_resumable() {
     let (endpoint, fake) = spawn_endpoint(vec![
         Script::Text("noted".into()),
-        Script::Slow,
+        Script::Slow(400),
         Script::Text("the word was pelican".into()),
         Script::Text("still here".into()),
     ])

@@ -48,6 +48,31 @@ interactive terminal cancellation and reload on the target OS. Session
 prefixes and injected write failures do not simulate power loss or prove
 exactly-once execution.
 
+## Tests with a track record
+
+These failed on a pull request or a local agent run between 2026-11-24 and
+2026-12-24 because of a real defect or an unnoticed change in our code, not
+because of the runner. Think twice before you weaken or delete one.
+
+| Test | What it caught |
+|---|---|
+| `tools::changes`: `a_repository_reports_edits_creations_and_deletions`, `a_commit_is_not_a_change_but_a_checkout_is`, `a_reset_that_rewrites_files_reports_them` | On Windows, a verbatim path never matched git's, so shell edits went unreported (`5646915`). |
+| `tools::git::rewrite`: `removes_a_path_from_every_branch_and_tag_and_keeps_the_rest`, `reflog_only_commits_survive_in_the_bundle`, `a_path_is_data_not_shell_text` | On Windows, the backup bundle could not be created, so every history rewrite failed (`5646915`). |
+| `headless`: `verify_distinguishes_unavailable_launchers_from_a_real_exit_two` | On Linux, a missing verifier was reported as a failing check (#269). |
+| `surface`: both snapshots | A `serde_json` feature silently reordered every tool schema the model sees. The new order was reviewed and accepted (`06a5f45`). |
+| `tools::bash`: `an_unchanged_redirection_target_gets_no_undo_entry` | An identical overwrite was recorded as a change (agent run, 2026-11-29). |
+| `serve`: `a_non_loopback_bind_requires_the_flag_and_warns` | Looked like a flake: the server said it was listening before it handled SIGTERM, so an early stop killed it uncleanly. |
+
+## Keeping the suite honest
+
+- A test must be able to fail because of a change in our code. Benchmarks that
+  only print numbers belong in `examples/` or a scratch branch.
+- Do not assert wall-clock speed. Compare against a baseline from the same run,
+  or bound a wait far above any scheduling delay.
+- Do not write a script and then execute it from the same test process. Another
+  thread can fork while the file is open for writing, and the exec fails with
+  "Text file busy". Check the script in under `tests/fixtures/`.
+
 ## Missing host tools
 
 Some tests need an external program. On Windows, Git for Windows normally

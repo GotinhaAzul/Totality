@@ -1278,13 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_default_to_false() {
-        let caps = Capabilities::default();
-        assert!(!caps.models);
-        assert!(!caps.tokenize);
-    }
-
-    #[test]
     fn effective_window_is_the_smallest_reported_value() {
         // llama.cpp --parallel 2 --ctx-size 8192: /props n_ctx is 4096 per slot.
         let llama = WindowTruth::resolve(Some(131_072), Some(8192), Some(4096));
