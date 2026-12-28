@@ -668,6 +668,8 @@ impl Transcript {
         }
     }
 
+    /// Read by the native Tern view, which exists only on Unix.
+    #[cfg(unix)]
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
