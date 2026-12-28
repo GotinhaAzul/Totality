@@ -41,6 +41,8 @@ tot --endpoint http://127.0.0.1:8000 --model Qwen/Qwen3-35B-A3B
 
 `/login` validates `GET /v1/models` and saves `endpoint`, `model`, and `api_key` to the global config with `0600` permissions (a private DACL on Windows). `/model` opens a filterable picker over every model the endpoint exposes, including gateways such as LiteLLM or OpenRouter. Headless `--print` requires a selected model.
 
+The picker reuses the startup model list when available and refreshes in the background. You can type to filter or press Esc even while the first list is loading. If the endpoint offers multiple models and none is selected, startup skips model-specific probes until you pick one.
+
 Point at another endpoint with `--endpoint` or `TOT_ENDPOINT` (default `http://127.0.0.1:8080`). Both `http://host:8080` and `http://host:8080/v1` work, so you can paste the base URL an engine prints. A non-local endpoint is allowed but warned about; see [model-setup.md](model-setup.md) for a tailnet example.
 
 Facts come from optional endpoints (`/v1/models`, `/props`, `/tokenize`, `/api/show`). Missing probes only degrade estimates; they never fail a turn. The harness does not launch servers on its own, but `[model] start_command` can start one once when the endpoint is unreachable.

@@ -1141,6 +1141,124 @@ async fn new_and_resume_switch_sessions() {
 }
 
 #[tokio::test]
+async fn cold_model_picker_filters_while_joining_the_startup_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["alpha", "beta"]).await;
+    config.model.model = "beta".into();
+    let mut runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    runtime.startup_models = None;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let startup = app.completion.models_scan;
+    app.command_model("").await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Picker(p)) if p.items.is_empty()));
+    app.handle_modal_key(key(KeyCode::Char('l'))).await;
+    assert_eq!(app.completion.models_scan, startup);
+    while app.completion.models_pending {
+        let event = app.jobs.bg_rx.as_mut().unwrap().recv().await.unwrap();
+        app.handle_bg(event).await;
+    }
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("expected model choices");
+    };
+    assert_eq!(p.filter, "l");
+    assert_eq!(p.selected_label().as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
+async fn fresh_runtime_supersedes_pending_model_scan_without_startup_listing() {
+    let (_dir, mut app) = test_app().await;
+    app.install_models(vec!["old-model".into()]);
+    app.spawn_models_refresh();
+    let old_scan = app.completion.models_scan;
+    // A replacement runtime can lack a listing (e.g. a transient startup
+    // failure). Its background scan must not join the previous runtime's.
+    app.runtime.as_mut().unwrap().startup_models = None;
+    app.after_session_switch();
+    assert!(app.completion.models_pending);
+    assert_ne!(app.completion.models_scan, old_scan);
+    assert!(app.completion.completion_sources.models.is_empty());
+    app.handle_bg(BgEvent::Models {
+        endpoint: app.config.model.endpoint.clone(),
+        scan: old_scan,
+        result: Ok(vec!["stale-model".into()]),
+    })
+    .await;
+    assert!(app.completion.models_pending);
+    assert!(app.completion.completion_sources.models.is_empty());
+}
+
+#[tokio::test]
+async fn cold_model_picker_reports_failures_only_while_open() {
+    let (_dir, mut app) = test_app().await;
+    app.install_models(Vec::new());
+    for (dismiss, result, message) in [
+        (true, Err("dismissed probe".to_string()), "dismissed probe"),
+        (false, Ok(Vec::new()), "the endpoint reports none"),
+        (
+            false,
+            Err("offline".to_string()),
+            "cannot list models: offline",
+        ),
+    ] {
+        app.command_model("").await;
+        if dismiss {
+            app.handle_modal_key(key(KeyCode::Esc)).await;
+        }
+        app.handle_bg(BgEvent::Models {
+            endpoint: app.config.model.endpoint.clone(),
+            scan: app.completion.models_scan,
+            result,
+        })
+        .await;
+        assert!(app.overlay.modal.is_none());
+        assert_eq!(app.transcript_text().contains(message), !dismiss);
+    }
+}
+
+#[tokio::test]
+async fn same_endpoint_login_supersedes_old_model_probe() {
+    let (_dir, mut app) = test_app().await;
+    let endpoint = app.config.model.endpoint.clone();
+    app.spawn_models_refresh();
+    let old_scan = app.completion.models_scan;
+    app.command_login(&format!("{endpoint} m replacement-key"))
+        .await;
+    assert_eq!(app.config.model.api_key, "replacement-key");
+    app.command_model("").await;
+    app.handle_bg(BgEvent::Models {
+        endpoint,
+        scan: old_scan,
+        result: Ok(vec!["private-old-model".into()]),
+    })
+    .await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("expected model choices");
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("m"));
+    assert!(app.completion.models_pending);
+}
+
+#[tokio::test]
+async fn failed_login_keeps_startup_model_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["alpha"]).await;
+    config.model.model = "alpha".into();
+    let mut runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    runtime.startup_models = Some(vec!["alpha".into()]);
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    assert!(!app.completion.models_pending);
+    let candidate = model_endpoint(&["beta"]).await;
+    app.command_login(&format!("{candidate} missing")).await;
+    app.command_model("").await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("expected cached model choices");
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
 async fn login_configures_a_model_and_model_command_lists_choices() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config").join("config.toml");

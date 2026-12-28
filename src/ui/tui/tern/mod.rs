@@ -262,7 +262,6 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
     }
 }
 pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
-    app.spawn_models_refresh();
     let mut bg = app
         .jobs
         .bg_rx

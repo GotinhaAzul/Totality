@@ -272,6 +272,7 @@ enum BgEvent {
     /// A `/v1/models` listing for `endpoint`.
     Models {
         endpoint: String,
+        scan: u64,
         result: std::result::Result<Vec<String>, String>,
     },
     /// A project file index built off the event loop.
@@ -425,8 +426,6 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let git_refresh = Arc::new(tokio::sync::Notify::new());
     tokio::spawn(git::watch(git_cwd, git_tx, git_refresh.clone()));
 
-    // Warm the model list so `/model <Tab>` and the picker are instant.
-    app.spawn_models_refresh();
     let mut bg_rx = app
         .jobs
         .bg_rx
@@ -593,6 +592,9 @@ struct CompletionState {
     completion_dismissed: RefCell<Option<String>>,
     /// The newest project file scan, so stale scans do not overwrite it.
     files_scan: u64,
+    /// A login supersedes even a pending scan of the same URL with an old key.
+    models_scan: u64,
+    models_pending: bool,
 }
 
 /// Background work in flight: its channel, switches, and cancellable drafts.
@@ -762,6 +764,8 @@ impl App {
                 completion_cache: RefCell::new(None),
                 completion_dismissed: RefCell::new(None),
                 files_scan: 0,
+                models_scan: 0,
+                models_pending: false,
             },
             jobs: Jobs {
                 bg_tx,
@@ -803,6 +807,7 @@ impl App {
         app.transcript = Transcript::new(app.config.ui.show_reasoning);
         app.refresh_session_blocks();
         app.refresh_completion_sources(true, true);
+        app.warm_models();
         app.spawn_files_refresh();
         app.attach_prompt_history();
         for warning in warnings {
@@ -900,13 +905,36 @@ impl App {
         });
     }
 
-    /// List the endpoint's models off the event loop; the result lands in
-    /// [`App::handle_bg`].
-    fn spawn_models_refresh(&self) {
+    /// Both frontends use the listing from runtime setup when available.
+    fn warm_models(&mut self) {
+        if let Some(models) = self.runtime.as_mut().and_then(|r| r.startup_models.take()) {
+            self.install_models(models);
+        } else {
+            // A fresh runtime supersedes both the previous listing and any
+            // pending scan, even when the endpoint URL did not change.
+            self.install_models(Vec::new());
+            self.spawn_models_refresh();
+        }
+    }
+
+    fn install_models(&mut self, models: Vec<String>) {
+        self.completion.models_pending = false;
+        self.completion.completion_sources.models = models;
+        self.completion.completion_cache.replace(None);
+    }
+
+    /// The picker can join a startup scan or a refresh from a dismissed picker.
+    fn spawn_models_refresh(&mut self) {
+        if self.completion.models_pending {
+            return;
+        }
         let Some(core) = self.core() else {
             return;
         };
         let config = core.config.model.clone();
+        self.completion.models_scan += 1;
+        let scan = self.completion.models_scan;
+        self.completion.models_pending = true;
         let tx = self.jobs.bg_tx.clone();
         tokio::spawn(async move {
             let result = probe_endpoint_models(&config)
@@ -914,6 +942,7 @@ impl App {
                 .map_err(|error| error.to_string());
             let _ = tx.send(BgEvent::Models {
                 endpoint: config.endpoint,
+                scan,
                 result,
             });
         });
@@ -930,24 +959,22 @@ impl App {
                 self.completion.completion_sources.files = Arc::new(files);
                 self.completion.completion_cache.replace(None);
             }
-            BgEvent::Models { endpoint, result } => {
-                let current = self
+            BgEvent::Models {
+                endpoint,
+                scan,
+                result,
+            } => {
+                if !self.completion.models_pending || scan != self.completion.models_scan {
+                    return;
+                }
+                self.completion.models_pending = false;
+                if self
                     .core()
-                    .map(|core| core.config.model.endpoint.clone())
-                    .unwrap_or_default();
-                let Ok(models) = result else {
-                    return;
-                };
-                if endpoint != current {
-                    return;
-                }
-                self.completion.completion_sources.models = models.clone();
-                self.completion.completion_cache.replace(None);
-                if let Some(ModalData::Picker(view)) = &mut self.overlay.modal
-                    && view.command == "model"
+                    .is_none_or(|core| core.config.model.endpoint != endpoint)
                 {
-                    view.replace_items(model_items(&models));
+                    return;
                 }
+                self.finish_models_refresh(result);
             }
             BgEvent::Permission(pending) => {
                 self.close_queue_for_turn_control();

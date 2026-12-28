@@ -908,6 +908,12 @@ pub(super) fn picker_index(app: &App) -> usize {
 }
 fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     let (title, rows) = picker_rows(app)?;
+    let empty = match &app.overlay.modal {
+        Some(ModalData::Picker(p)) if p.command == "model" && p.items.is_empty() => {
+            "Loading models…"
+        }
+        _ => "No matches. Edit the filter or go back to chat.",
+    };
     let current = picker_index(app);
     let start = current.saturating_sub(4);
     let filter = match &app.overlay.modal {
@@ -961,12 +967,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
             ));
         }
         if rows.is_empty() {
-            children.push(txt(
-                "picker.empty",
-                "No matches. Edit the filter or go back to chat.",
-                "tot.scope",
-                "muted",
-            ));
+            children.push(txt("picker.empty", empty, "tot.scope", "muted"));
         }
         children.extend(items);
         children.push(btn("picker-close", "Back to chat", "close"));
@@ -976,8 +977,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
             children,
         ));
     }
-    let mut list =
-        json!({"role":"tot.choices","empty":"No matches. Edit the filter or go back to chat."});
+    let mut list = json!({"role":"tot.choices","empty":empty});
     if let Some(f) = filter.as_ref().filter(|f| !f.is_empty()) {
         list["filter"] = json!(plain(f));
     }

@@ -19,6 +19,8 @@ release may change defaults when the change is called out below.
   rebuilds only the transcript blocks that changed, streams Markdown as
   appended text, and no longer sends a frame ten times a second while a tool
   runs or an approval waits. See [Totality in Tern](docs/tern.md).
+- Startup and model switches overlap independent server probes. `/model`
+  accepts filtering and Esc while the endpoint is still listing models.
 
 ### Added
 

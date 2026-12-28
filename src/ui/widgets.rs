@@ -1170,7 +1170,9 @@ pub fn picker_lines(view: &PickerModal, width: usize, theme: &Theme) -> Vec<Line
     }
     if lines.is_empty() {
         lines.push(Line::styled(
-            if view.items.is_empty() {
+            if view.command == "model" && view.items.is_empty() {
+                "Loading models…"
+            } else if view.items.is_empty() {
                 "(nothing to choose from)"
             } else {
                 "(nothing matches the filter · Backspace to widen)"

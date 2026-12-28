@@ -77,89 +77,105 @@ impl Engine {
         Engine::detect(provider).await
     }
 
-    /// Fingerprint the engine from metadata endpoints. Order matches
-    /// `tot doctor`; detection stops at the first engine that answers. Every
-    /// probe is best-effort and bounded by [`DETECT_TIMEOUT`].
+    /// Poll metadata concurrently, but consume results in `tot doctor`
+    /// priority order. Dropping the stream cancels lower-priority reads.
     pub async fn detect(provider: &dyn Provider) -> Self {
-        let model = provider.model().trim().to_string();
-        let props = tokio::time::timeout(DETECT_TIMEOUT, probe::llama_props(provider)).await;
-        if matches!(props, Ok(Ok(_))) {
-            return Engine::LlamaCpp;
-        }
-        if !model.is_empty() {
-            let ollama =
-                tokio::time::timeout(DETECT_TIMEOUT, probe::ollama_show(provider, &model)).await;
-            if matches!(ollama, Ok(Ok(_))) {
-                return Engine::Ollama;
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+
+        let model = provider.model().trim();
+        let mut mlx = model.to_ascii_lowercase().contains("mlx");
+        let urls = endpoint_urls(provider.endpoint());
+        let candidates = [
+            Self::LlamaCpp,
+            Self::Ollama,
+            Self::Vllm,
+            Self::Sglang,
+            Self::LmStudio,
+            Self::KoboldCpp,
+            Self::TabbyApi,
+        ];
+        let mut probes: FuturesOrdered<_> = candidates
+            .into_iter()
+            .map(|engine| engine.fingerprint(provider, model, &urls))
+            .collect();
+        while let Some(result) = probes.next().await {
+            match result {
+                Some(Self::Mlx) => mlx = true,
+                Some(engine) => return engine,
+                None => {}
             }
         }
+        if mlx { Self::Mlx } else { Self::Generic }
+    }
 
-        let urls = endpoint_urls(provider.endpoint());
-        let models_url = format!("{}/models", urls.api);
-        let health_url = format!("{}/health", urls.root);
-        let server_info_url = format!("{}/server_info", urls.root);
-        let lmstudio_url = format!("{}/api/v1/models", urls.root);
-        let kobold_url = format!("{}/api/extra/version", urls.root);
-        let tabby_url = format!("{}/model", urls.api);
-        let (models, health, sglang, lmstudio, kobold, tabby) = tokio::join!(
-            probe::get_json_with_timeout(provider, &models_url, DETECT_TIMEOUT),
-            probe::get_ok_with_timeout(provider, &health_url, DETECT_TIMEOUT),
-            probe::get_json_with_timeout(provider, &server_info_url, DETECT_TIMEOUT),
-            probe::get_json_with_timeout(provider, &lmstudio_url, DETECT_TIMEOUT),
-            probe::get_json_with_timeout(provider, &kobold_url, DETECT_TIMEOUT),
-            probe::get_json_with_timeout(provider, &tabby_url, DETECT_TIMEOUT),
-        );
-
-        if health
-            && models.as_ref().ok().is_some_and(|value| {
-                value["data"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item["max_model_len"].as_u64().is_some_and(|n| n > 0))
-                })
-            })
-        {
-            return Engine::Vllm;
-        }
-        if sglang.as_ref().ok().is_some_and(|value| {
-            value.get("max_context_length").is_some()
-                || value.get("context_length").is_some()
-                || value.get("version").is_some()
-        }) {
-            return Engine::Sglang;
-        }
-        if lmstudio.as_ref().ok().is_some_and(|value| {
-            let entries = value["data"]
-                .as_array()
-                .or_else(|| value["models"].as_array())
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            entries.iter().any(|entry| {
-                entry.get("max_context_length").is_some()
-                    || entry.get("loaded_context_length").is_some()
-            })
-        }) {
-            return Engine::LmStudio;
-        }
-        if kobold.as_ref().ok().is_some_and(|value| {
-            value["result"]
-                .as_str()
-                .is_some_and(|result| result.to_ascii_lowercase().contains("kobold"))
-        }) {
-            return Engine::KoboldCpp;
-        }
-        if tabby
-            .as_ref()
-            .ok()
-            .is_some_and(|value| value["parameters"].is_object())
-        {
-            return Engine::TabbyApi;
-        }
-        // MLX-LM identifies itself only through the model id it serves.
-        if model.to_ascii_lowercase().contains("mlx") || entries_name_mlx(models.as_ref().ok()) {
-            return Engine::Mlx;
-        }
-        Engine::Generic
+    async fn fingerprint(
+        self,
+        provider: &dyn Provider,
+        model: &str,
+        urls: &super::EndpointUrls,
+    ) -> Option<Self> {
+        let get = async |url: String| {
+            probe::get_json_with_timeout(provider, &url, DETECT_TIMEOUT)
+                .await
+                .ok()
+        };
+        let matched = match self {
+            Self::LlamaCpp => tokio::time::timeout(DETECT_TIMEOUT, probe::llama_props(provider))
+                .await
+                .ok()?
+                .is_ok(),
+            Self::Ollama if !model.is_empty() => {
+                tokio::time::timeout(DETECT_TIMEOUT, probe::ollama_show(provider, model))
+                    .await
+                    .ok()?
+                    .is_ok()
+            }
+            Self::Vllm => {
+                let models = get(format!("{}/models", urls.api)).await?;
+                if has_vllm_signature(&models)
+                    && probe::get_ok_with_timeout(
+                        provider,
+                        &format!("{}/health", urls.root),
+                        DETECT_TIMEOUT,
+                    )
+                    .await
+                {
+                    return Some(self);
+                }
+                // MLX is a last resort, not a higher-priority vLLM match.
+                return entries_name_mlx(Some(&models)).then_some(Self::Mlx);
+            }
+            Self::Sglang => {
+                let value = get(format!("{}/server_info", urls.root)).await?;
+                ["max_context_length", "context_length", "version"]
+                    .iter()
+                    .any(|key| value.get(*key).is_some())
+            }
+            Self::LmStudio => {
+                let value = get(format!("{}/api/v1/models", urls.root)).await?;
+                value["data"]
+                    .as_array()
+                    .or_else(|| value["models"].as_array())?
+                    .iter()
+                    .any(|entry| {
+                        entry.get("max_context_length").is_some()
+                            || entry.get("loaded_context_length").is_some()
+                    })
+            }
+            Self::KoboldCpp => {
+                let value = get(format!("{}/api/extra/version", urls.root)).await?;
+                value["result"]
+                    .as_str()?
+                    .to_ascii_lowercase()
+                    .contains("kobold")
+            }
+            Self::TabbyApi => {
+                let value = get(format!("{}/model", urls.api)).await?;
+                value["parameters"].is_object()
+            }
+            _ => return None,
+        };
+        matched.then_some(self)
     }
 
     /// Fields the engine maps with a known wire name. `None` means the field
@@ -213,6 +229,14 @@ impl Engine {
     pub fn supports_tools_with_strict_output(self) -> bool {
         matches!(self, Engine::Vllm | Engine::Sglang | Engine::KoboldCpp)
     }
+}
+
+fn has_vllm_signature(value: &serde_json::Value) -> bool {
+    value["data"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["max_model_len"].as_u64().is_some_and(|n| n > 0))
+    })
 }
 
 /// Structured-output capability recorded in the `tot doctor` manifest.
@@ -296,5 +320,66 @@ mod tests {
         assert_eq!(Engine::Vllm.structured_output().label(), "json_schema");
         assert!(!Engine::LlamaCpp.supports_tools_with_strict_output());
         assert!(Engine::Vllm.supports_tools_with_strict_output());
+    }
+
+    async fn provider_for(app: axum::Router) -> super::super::OpenAiCompatProvider {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::config::ModelConfig {
+            endpoint,
+            ..Default::default()
+        };
+        super::super::OpenAiCompatProvider::new(&config, "served-model").unwrap()
+    }
+
+    #[tokio::test]
+    async fn detection_preserves_precedence_when_lower_priority_answers_first() {
+        use axum::routing::get;
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wait = started.clone();
+        let app = axum::Router::new()
+            .route(
+                "/props",
+                get(move || async move {
+                    wait.notified().await;
+                    axum::Json(serde_json::json!({"total_slots": 2}))
+                }),
+            )
+            .route(
+                "/server_info",
+                get(move || async move {
+                    started.notify_one();
+                    axum::Json(serde_json::json!({"version":"1"}))
+                }),
+            );
+        let provider = provider_for(app).await;
+        assert_eq!(Engine::detect(&provider).await, Engine::LlamaCpp);
+    }
+
+    #[tokio::test]
+    async fn detection_skips_unneeded_health_and_reuses_metadata_cache() {
+        use std::sync::{Arc, Mutex};
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            use axum::response::IntoResponse;
+            seen.lock().unwrap().push(uri.path().to_owned());
+            match uri.path() {
+                "/v1/models" => {
+                    axum::Json(serde_json::json!({"data":[{"id":"mlx-example"}]})).into_response()
+                }
+                _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        });
+        let provider = provider_for(app).await;
+        probe::metadata_cycle(async {
+            assert_eq!(Engine::detect(&provider).await, Engine::Mlx);
+            assert_eq!(Engine::detect(&provider).await, Engine::Mlx);
+        })
+        .await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.iter().filter(|p| *p == "/v1/models").count(), 1);
+        assert!(!requests.iter().any(|p| p == "/health"));
     }
 }
