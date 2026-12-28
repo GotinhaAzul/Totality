@@ -1,9 +1,11 @@
 //! Negotiation, bounded input, credit-based rendering and tty ownership.
 use super::*;
 use nix::poll::{PollFd, PollFlags, poll};
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 
 pub(super) const SF: &str = "totality";
 #[derive(Debug)]
@@ -15,6 +17,8 @@ pub(super) struct Caps {
     pub reduce: bool,
     pub limit: usize,
     pub credits: u64,
+    /// Counts host changes, so cached nodes built for older ones are dropped.
+    pub revision: u64,
 }
 fn strings(v: &Value) -> HashSet<String> {
     v.as_array()
@@ -47,6 +51,7 @@ impl Caps {
             reduce: reduce_motion(v["reduceMotion"].as_bool().unwrap_or(false)),
             limit: v["apc"].as_u64().unwrap_or(65536).min(65536) as usize,
             credits: v["credits"].as_u64().unwrap_or(2).min(8),
+            revision: 0,
         };
         (c.valid() && c.limit >= 512 && c.credits > 0).then_some(c)
     }
@@ -57,6 +62,7 @@ impl Caps {
                 .all(|k| self.kinds.contains(*k))
     }
     pub fn update(&mut self, e: &Value) {
+        self.revision += 1;
         match e["ev"].as_str() {
             Some("resize") => {
                 if let Some(px) = e["cell"]["w"].as_f64() {
@@ -101,6 +107,70 @@ pub(super) fn read(dec: &mut input::Decoder, wait: u16) -> Result<()> {
     }
     dec.feed(&b[..n])
 }
+/// Wakes the event loop the moment the terminal has input, instead of on the
+/// next tick of a timer. It only polls: the loop still does every read, so
+/// stdin can change hands as soon as this is dropped.
+pub(super) struct Watch {
+    ready: tokio::sync::mpsc::Receiver<()>,
+    resume: std::sync::mpsc::Sender<()>,
+    stop: Option<UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Watch {
+    pub fn new() -> Result<Self> {
+        let (stop, stopped) = UnixStream::pair()?;
+        let (tx, ready) = tokio::sync::mpsc::channel(1);
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("tern-input".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                loop {
+                    let mut fds = [
+                        PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+                        PollFd::new(stopped.as_fd(), PollFlags::POLLIN),
+                    ];
+                    match poll(&mut fds[..], nix::poll::PollTimeout::NONE) {
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        // The loop's own read reports a broken terminal.
+                        Err(_) => {}
+                        Ok(_) if fds[1].any() != Some(false) => return,
+                        Ok(_) => {}
+                    }
+                    // Wait for the read, or poll would report the same bytes.
+                    if tx.blocking_send(()).is_err() || resumed.recv().is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            ready,
+            resume,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+    /// Cancel-safe. Call [`Watch::resume`] after reading.
+    pub async fn ready(&mut self) {
+        if self.ready.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+    pub fn resume(&self) {
+        let _ = self.resume.send(());
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Closing both ends releases the thread wherever it waits.
+        self.stop = None;
+        self.resume = std::sync::mpsc::channel().0;
+        self.ready.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 fn write_frame(verb: &str, value: &Value, limit: usize, tag: u64) -> Result<()> {
     let body = serde_json::to_string(value)?;
     let mut out = std::io::stdout().lock();
@@ -129,8 +199,7 @@ pub(in crate::ui::tui) struct Wire {
     seq: u64,
     ack: u64,
     tag: u64,
-    doc: Vec<Value>,
-    focus: Option<String>,
+    doc: view::Doc,
     raw: bool,
     open: bool,
 }
@@ -201,8 +270,7 @@ pub(in crate::ui::tui) fn connect() -> Result<(Option<Wire>, Vec<Event>)> {
                             seq: 0,
                             ack: 0,
                             tag: 0,
-                            doc: vec![],
-                            focus: None,
+                            doc: view::Doc::default(),
                             raw: raw.0,
                             open: true,
                         };
@@ -268,24 +336,43 @@ impl Wire {
     pub fn available(&self) -> bool {
         self.seq - self.ack < self.caps.credits
     }
-    pub fn render(&mut self, new: Vec<Value>, focus: Option<String>) -> Result<()> {
+    pub(super) fn render(&mut self, new: view::Doc) -> Result<()> {
         if !self.available() {
             return Ok(());
         }
-        let mut ops = vec![];
-        reconcile(SF, &self.doc, &new, &mut ops);
-        if self.focus != focus || ops.iter().any(|v| v[0] == "add" && v[1] == "dock") {
-            ops.push(json!(["focus", focus]));
-        }
+        let ops = changes(&self.doc, &new, self.seq == 0);
         if ops.is_empty() {
             return Ok(());
         }
         self.seq += 1;
         self.send("f", &json!({"sf":SF,"s":self.seq,"ops":ops}))?;
         self.doc = new;
-        self.focus = focus;
         Ok(())
     }
+}
+/// The ops that turn `old` into `new`. `main` and `dock` live as long as the
+/// surface; `layer` exists only while something floats.
+fn changes(old: &view::Doc, new: &view::Doc, first: bool) -> Vec<Value> {
+    let region =
+        |id: &str, kids: Value| json!(["add", id, SF, null, {"id":id,"k":"col","p":{},"c":kids}]);
+    let mut ops = vec![];
+    if first {
+        let main: Vec<&Value> = new.main.iter().map(|v| &**v).collect();
+        ops.push(region("main", json!(main)));
+        ops.push(region("dock", json!(new.dock)));
+    } else {
+        reconcile("main", &old.main, &new.main, &mut ops);
+        reconcile("dock", &old.dock, &new.dock, &mut ops);
+    }
+    match (old.layer.is_empty(), new.layer.is_empty()) {
+        (true, false) => ops.push(region("layer", json!(new.layer))),
+        (false, true) => ops.push(json!(["del", "layer"])),
+        _ => reconcile("layer", &old.layer, &new.layer, &mut ops),
+    }
+    if first || old.focus != new.focus {
+        ops.push(json!(["focus", new.focus]));
+    }
+    ops
 }
 fn children(v: &Value) -> &[Value] {
     v["c"].as_array().map_or(&[], Vec::as_slice)
@@ -297,6 +384,12 @@ fn update_props(i: &str, o: &Value, n: &Value, ops: &mut Vec<Value>) {
     if o["p"] != n["p"] {
         let mut p = n["p"].as_object().cloned().unwrap_or_default();
         let oldp = o["p"].as_object();
+        // The host counts an age up by itself. Sending it again restarts the
+        // timer and costs a frame, so it goes out only with a new status.
+        if o["p"]["age"].is_u64() && n["p"]["age"].is_u64() && o["p"]["status"] == n["p"]["status"]
+        {
+            p.remove("age");
+        }
         p.retain(|k, v| oldp.and_then(|m| m.get(k)) != Some(v));
         for k in oldp.into_iter().flatten().map(|(k, _)| k) {
             if n["p"].get(k).is_none() {
@@ -307,7 +400,10 @@ fn update_props(i: &str, o: &Value, n: &Value, ops: &mut Vec<Value>) {
             && let Some(prev) = o["p"]["text"].as_str()
             && let Some(rest) = s.strip_prefix(prev)
             && !rest.is_empty()
-            && n["k"] == "text"
+            // `append` is the streaming path: Tern parses on from the last
+            // open block instead of drawing the whole reply again.
+            && matches!(n["k"].as_str(), Some("text" | "md" | "code"))
+            && o["p"].get("spans").is_none()
         {
             ops.push(json!(["text", i, "append", rest]));
             p.remove("text");
@@ -319,16 +415,20 @@ fn update_props(i: &str, o: &Value, n: &Value, ops: &mut Vec<Value>) {
 }
 // Typing and streaming normally preserve every sibling ID and kind. Walk
 // that common path in O(n): no order vectors, hash tables or move searches.
-fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
+// A block the view took from its cache is the same allocation, so it costs one
+// pointer comparison however long its text is.
+fn reconcile<T: Borrow<Value>>(parent: &str, old: &[T], new: &[T], ops: &mut Vec<Value>) {
     use std::collections::HashMap;
+    let old: Vec<&Value> = old.iter().map(Borrow::borrow).collect();
+    let new: Vec<&Value> = new.iter().map(Borrow::borrow).collect();
     if old.len() == new.len()
         && old
             .iter()
-            .zip(new)
+            .zip(&new)
             .all(|(o, n)| id(o) == id(n) && o["k"] == n["k"])
     {
-        for (o, n) in old.iter().zip(new) {
-            if o == n {
+        for (o, n) in old.into_iter().zip(new) {
+            if std::ptr::eq(o, n) || o == n {
                 continue;
             }
             let i = id(n);
@@ -337,9 +437,9 @@ fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
         }
         return;
     }
-    let old_map: HashMap<_, _> = old.iter().map(|v| (id(v), v)).collect();
-    let new_map: HashMap<_, _> = new.iter().map(|v| (id(v), v)).collect();
-    for o in old {
+    let old_map: HashMap<_, _> = old.iter().map(|v| (id(v), *v)).collect();
+    let new_map: HashMap<_, _> = new.iter().map(|v| (id(v), *v)).collect();
+    for o in &old {
         if new_map.get(id(o)).is_none_or(|n| n["k"] != o["k"]) {
             ops.push(json!(["del", id(o)]));
         }
@@ -348,12 +448,14 @@ fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
     let mut order: Vec<_> = old
         .iter()
         .filter(|o| new_map.get(id(o)).is_some_and(|n| n["k"] == o["k"]))
-        .map(id)
+        .map(|o| id(o))
         .collect();
     for n in new.iter().rev() {
         let i = id(n);
         if let Some(o) = old_map.get(i).filter(|v| v["k"] == n["k"]) {
-            update_props(i, o, n, ops);
+            if !std::ptr::eq(*o, *n) {
+                update_props(i, o, n, ops);
+            }
             let at = order.iter().position(|k| *k == i).unwrap();
             if order.get(at + 1).copied() != next {
                 ops.push(json!(["move", i, parent, next]));
@@ -363,7 +465,9 @@ fn reconcile(parent: &str, old: &[Value], new: &[Value], ops: &mut Vec<Value>) {
                     .unwrap_or(order.len());
                 order.insert(at, i);
             }
-            reconcile(i, children(o), children(n), ops);
+            if !std::ptr::eq(*o, *n) {
+                reconcile(i, children(o), children(n), ops);
+            }
         } else {
             ops.push(json!(["add", i, parent, next, n]));
             let at = next
@@ -402,5 +506,38 @@ mod diff_tests {
             &mut ops,
         );
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn streamed_markdown_appends_and_a_running_timer_is_left_alone() {
+        let doc = |text: &str, age: u64, status: &str| {
+            vec![
+                json!({"id":"a","k":"md","p":{"text":text,"stream":true}}),
+                json!({"id":"t","k":"tool","p":{"status":status,"age":age}}),
+            ]
+        };
+        let mut ops = vec![];
+        let old = doc("**one", 100, "running");
+        reconcile(SF, &old, &doc("**one** two", 900, "running"), &mut ops);
+        assert_eq!(ops, vec![json!(["text", "a", "append", "** two"])]);
+        ops.clear();
+        // Text that was rewritten, not extended, is replaced whole.
+        reconcile(SF, &old, &doc("two", 900, "ask"), &mut ops);
+        assert_eq!(ops[0], json!(["set", "a", {"text":"two"}]));
+        assert_eq!(ops[1], json!(["set", "t", {"status":"ask","age":900}]));
+    }
+
+    #[test]
+    fn a_layer_comes_and_goes_without_touching_the_other_regions() {
+        let base = view::Doc::default();
+        let open = view::Doc {
+            layer: vec![json!({"id":"pop","k":"overlay","p":{}})],
+            ..Default::default()
+        };
+        assert_eq!(changes(&base, &open, false)[0][1], "layer");
+        assert_eq!(changes(&open, &base, false), vec![json!(["del", "layer"])]);
+        assert!(changes(&open, &open, false).is_empty());
+        let first = changes(&base, &base, true);
+        assert_eq!([&first[0][1], &first[1][1]], ["main", "dock"]);
     }
 }

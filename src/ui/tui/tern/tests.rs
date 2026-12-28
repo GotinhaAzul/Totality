@@ -26,6 +26,17 @@ fn pending(
         rx,
     )
 }
+/// A frame built from nothing, as one tree per region.
+fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>) {
+    let doc = view::document(app, c, &mut view::Cache::default());
+    let main: Vec<&Value> = doc.main.iter().map(|v| &**v).collect();
+    let regions = vec![
+        json!({"id":"main","k":"col","c":main}),
+        json!({"id":"dock","k":"col","c":doc.dock}),
+        json!({"id":"layer","k":"col","c":doc.layer}),
+    ];
+    (regions, doc.focus)
+}
 fn caps() -> wire::Caps {
     wire::Caps {
         kinds: [
@@ -40,6 +51,7 @@ fn caps() -> wire::Caps {
         credits: 2,
         limit: 65536,
         reduce: false,
+        revision: 0,
     }
 }
 #[test]
@@ -118,7 +130,7 @@ async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
     app.on_tick();
     app.notice = None;
     app.transcript.mark_dirty();
-    let _ = view::document(&app, &caps());
+    let _ = document(&app, &caps());
     assert!(app.transcript.is_dirty()); // The future classic handoff still needs this.
     for _ in 0..3 {
         assert!(
@@ -230,7 +242,7 @@ async fn stale_permission_click_or_send_cannot_answer_a_new_request() {
     .await;
     assert!(second.try_recv().is_err());
     assert_eq!(app.input.text(), "my draft");
-    let (doc, focus) = view::document(&app, &caps());
+    let (doc, focus) = document(&app, &caps());
     assert!(focus.is_none());
     let doc = serde_json::to_string(&doc).unwrap();
     assert!(doc.contains("two.txt"));
@@ -251,7 +263,7 @@ async fn surface_uses_real_state_and_never_treats_output_as_markup() {
     let (_dir, mut app) = super::super::tests::test_app().await;
     app.transcript.clear_view();
     let c = caps();
-    let (doc, f) = view::document(&app, &c);
+    let (doc, f) = document(&app, &c);
     assert_eq!(f.as_deref(), Some("editor"));
     let s = serde_json::to_string(&doc).unwrap();
     assert!(s.contains("tot.wordmark"));
@@ -261,7 +273,7 @@ async fn surface_uses_real_state_and_never_treats_output_as_markup() {
         render::Block::user("hello"),
         render::Block::assistant("literal <img src=x> and \x1b]52;c;x\x07ok", None),
     ]);
-    let (doc, _) = view::document(&app, &c);
+    let (doc, _) = document(&app, &c);
     let s = serde_json::to_string(&doc).unwrap();
     assert!(!s.contains("tot.wordmark"));
     assert!(s.contains("&lt;") || s.contains("literal <img src=x>"));
@@ -304,7 +316,7 @@ async fn provenance_with_a_preexisting_draft_never_defaults_to_allow() {
     app.input.set_text("keep this unfinished question");
     let (a, rx) = pending("draft.md", true);
     app.show_permission_request(a);
-    let (doc, _) = view::document(&app, &caps());
+    let (doc, _) = document(&app, &caps());
     let no = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
     assert_eq!(find(&doc, &no).unwrap()["p"]["mark"], "pick");
     app.handle_key(press(KeyCode::Enter)).await;
@@ -327,7 +339,7 @@ async fn review_shows_one_diff_a_precise_scope_and_restores_the_audit_note() {
         None,
     )]);
     app.show_permission_request(a);
-    let (doc, _) = view::document(&app, &caps());
+    let (doc, _) = document(&app, &caps());
     let selected = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
     assert_eq!(find(&doc, &selected).unwrap()["p"]["mark"], "pick");
     assert!(
@@ -344,7 +356,7 @@ async fn review_shows_one_diff_a_precise_scope_and_restores_the_audit_note() {
         1
     );
     app.handle_key(press(KeyCode::Esc)).await;
-    let (doc, _) = view::document(&app, &caps());
+    let (doc, _) = document(&app, &caps());
     assert!(find(&doc, "review").is_none());
     assert!(
         serde_json::to_string(&doc)
@@ -358,7 +370,7 @@ async fn presentation_is_responsive_without_animation_when_motion_is_reduced() {
     let (_dir, mut app) = super::super::tests::test_app().await;
     app.transcript.clear_view();
     let mut c = caps();
-    let (wide, _) = view::document(&app, &c);
+    let (wide, _) = document(&app, &c);
     assert_eq!(find(&wide, "welcome").unwrap()["k"], "card");
     assert_eq!(find(&wide, "orbit").unwrap()["p"]["role"], "tot.orbit");
     let dock = find(&wide, "dock").unwrap();
@@ -371,7 +383,7 @@ async fn presentation_is_responsive_without_animation_when_motion_is_reduced() {
     );
     c.update(&json!({"ev":"resize", "cols":38}));
     c.update(&json!({"ev":"motion", "reduce":true}));
-    let (narrow, focus) = view::document(&app, &c);
+    let (narrow, focus) = document(&app, &c);
     assert_eq!(focus.as_deref(), Some("editor"));
     assert_eq!(
         find(&narrow, "orbit").unwrap()["p"]["role"],
@@ -383,7 +395,7 @@ async fn presentation_is_responsive_without_animation_when_motion_is_reduced() {
     c.update(&json!({"ev":"resize","cols":66,"cell":{"w":11.0}}));
     assert!(!c.compact());
     app.turn.turn_active = true;
-    let (active, _) = view::document(&app, &c);
+    let (active, _) = document(&app, &c);
     assert!(find(&active, "stop").is_some());
     assert!(find(&active, "pulse").is_none());
 }
@@ -429,17 +441,17 @@ async fn launch_stays_mounted_while_typing_and_across_a_resize() {
     app.transcript.clear_view();
     let mut c = caps();
     c.features.insert("styles".into());
-    let (wide, _) = view::document(&app, &c);
-    assert!(find(&wide, "orbit.moon").is_some());
+    let (wide, _) = document(&app, &c);
+    assert!(find(&wide, "orbit.sun").is_some());
     assert_eq!(find(&wide, "submit").unwrap()["p"]["disabled"], true);
     app.input.set_text("look around");
-    let (draft, focus) = view::document(&app, &c);
+    let (draft, focus) = document(&app, &c);
     assert_eq!(find(&draft, "welcome"), find(&wide, "welcome"));
     assert_eq!(find(&draft, "submit").unwrap()["p"]["disabled"], false);
     assert_eq!(focus.as_deref(), Some("editor"));
     c.update(&json!({"ev":"resize","cols":38}));
     c.update(&json!({"ev":"motion","reduce":true}));
-    let (compact, focus) = view::document(&app, &c);
+    let (compact, focus) = document(&app, &c);
     assert_eq!(find(&compact, "bar").unwrap()["p"]["hostChips"], json!([]));
     assert_eq!(find(&compact, "navigation"), find(&wide, "navigation"));
     assert_eq!(
@@ -455,7 +467,7 @@ async fn launch_stays_mounted_while_typing_and_across_a_resize() {
         render::Block::user("a"),
         render::Block::assistant("b", None),
     ]);
-    let (log, _) = view::document(&app, &c);
+    let (log, _) = document(&app, &c);
     let main = find(&log, "main").unwrap();
     assert_eq!(main["c"][0]["p"]["chatPart"], "prompt");
     assert_eq!(main["c"][1]["p"]["chatPart"], "reply");
@@ -492,7 +504,7 @@ async fn host_kinds_draw_markdown_inertly_and_fall_back_to_text() {
         render::Block::user("hi"),
         render::Block::assistant("**bold** ![x](https://e.test/a.png) <img src=y>", None),
     ]);
-    let (doc, _) = view::document(&app, &rich());
+    let (doc, _) = document(&app, &rich());
     let reply = find(&doc, "msg1").unwrap();
     assert_eq!(reply["k"], "message");
     assert_eq!(find(&doc, "msg0").unwrap()["p"]["side"], "end");
@@ -503,7 +515,7 @@ async fn host_kinds_draw_markdown_inertly_and_fall_back_to_text() {
     assert!(text.contains("**bold**"));
     assert!(text.contains("\\![x]") && text.contains("&lt;img"));
     // A host without the chat kinds still gets every word as plain text.
-    let (plain, _) = view::document(&app, &caps());
+    let (plain, _) = document(&app, &caps());
     assert_eq!(find(&plain, "msg1").unwrap()["k"], "col");
 }
 
@@ -511,7 +523,7 @@ async fn host_kinds_draw_markdown_inertly_and_fall_back_to_text() {
 async fn starters_fill_an_empty_draft_but_never_send_or_replace() {
     let (_dir, mut app) = super::super::tests::test_app().await;
     app.transcript.clear_view();
-    let (doc, _) = view::document(&app, &rich());
+    let (doc, _) = document(&app, &rich());
     assert_eq!(find(&doc, view::STARTERS).unwrap()["k"], "suggestions");
     let pick = json!({"sf":wire::SF,"ev":"activate","id":view::STARTERS,"item":"bug"});
     host(&mut app, &pick, None).await;
@@ -534,7 +546,7 @@ async fn the_working_row_names_the_running_call_and_its_selected_answer_is_enter
         started: Instant::now(),
     });
     let c = rich();
-    let (doc, _) = view::document(&app, &c);
+    let (doc, _) = document(&app, &c);
     assert_eq!(find(&doc, "state").unwrap()["p"]["text"], "Run cargo test");
     assert_eq!(find(&doc, "state").unwrap()["k"], "shimmer");
     assert_eq!(find(&doc, "mini").unwrap()["p"]["role"], "tot.mini");
@@ -543,7 +555,7 @@ async fn the_working_row_names_the_running_call_and_its_selected_answer_is_enter
     // row is the fail-closed default that Enter takes.
     let (a, _rx) = pending("file.md", false);
     app.show_permission_request(a);
-    let (doc, _) = view::document(&app, &c);
+    let (doc, _) = document(&app, &c);
     assert_eq!(find(&doc, "mini").unwrap()["p"]["role"], "tot.mini-still");
     let no = view::opt_id(app.overlay.ask_generation, permission::Choice::Deny);
     assert_eq!(find(&doc, "answers").unwrap()["p"]["selected"], no);
@@ -563,4 +575,91 @@ async fn the_close_button_closes_a_filtered_picker() {
     )
     .await;
     assert!(app.overlay.modal.is_none());
+}
+
+#[tokio::test]
+async fn typing_reuses_every_transcript_node_and_a_new_block_builds_only_itself() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let mut session: Vec<_> = (0..40)
+        .flat_map(|n| {
+            [
+                render::Block::user(format!("question {n}")),
+                render::Block::assistant(format!("answer {n}"), None),
+            ]
+        })
+        .collect();
+    app.transcript.set_session(session.clone());
+    let (c, mut cache) = (rich(), view::Cache::default());
+    let first = view::document(&app, &c, &mut cache);
+    app.input.set_text("draft");
+    let typed = view::document(&app, &c, &mut cache);
+    let shared = |a: &view::Doc, b: &view::Doc| {
+        a.main
+            .iter()
+            .zip(&b.main)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count()
+    };
+    assert_eq!(shared(&first, &typed), 80);
+    session.push(render::Block::user("one more"));
+    app.transcript.set_session(session);
+    let next = view::document(&app, &c, &mut cache);
+    assert_eq!((next.main.len(), shared(&typed, &next)), (81, 80));
+    // A host that changed (kinds, width, motion) gets nothing from the cache.
+    let mut c = c;
+    c.update(&json!({"ev":"motion","reduce":true}));
+    let still = view::document(&app, &c, &mut cache);
+    assert_eq!(shared(&next, &still), 0);
+}
+
+#[tokio::test]
+async fn one_turn_names_its_speaker_once_and_only_answers_offer_actions() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let tool = || {
+        render::Block::tool(
+            Some("c".into()),
+            "read",
+            "a.rs",
+            render::ToolStatus::Ok,
+            Some(3),
+            "",
+            None,
+        )
+    };
+    app.transcript.set_session(vec![
+        render::Block::user("go"),
+        render::Block::assistant("looking", None),
+        tool(),
+        render::Block::assistant("done", None),
+        render::Block::user("again"),
+        render::Block::assistant("sure", None),
+    ]);
+    let (doc, _) = document(&app, &rich());
+    let prop = |id: &str, name: &str| find(&doc, id).unwrap()["p"][name].clone();
+    assert_eq!(prop("msg1", "continued"), Value::Null);
+    assert_eq!(prop("msg1", "actions"), Value::Null);
+    assert_eq!(prop("msg3", "continued"), true);
+    assert_eq!(prop("msg3", "actions"), json!([{"act":"copy"}]));
+    assert_eq!(prop("msg5", "continued"), Value::Null);
+}
+
+#[tokio::test]
+async fn completions_float_and_a_click_takes_the_named_row_or_nothing() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let mut c = rich();
+    c.kinds.insert("overlay".into());
+    app.input.set_text("/mod");
+    let doc = view::document(&app, &c, &mut view::Cache::default());
+    let row = find(&doc.layer, "completions").unwrap()["c"][0]["id"].clone();
+    assert!(find(&doc.dock, "completions").is_none());
+    let click = |id: &Value| json!({"sf":wire::SF,"ev":"action","act":"complete","id":id});
+    host(&mut app, &click(&json!("candbeef")), None).await;
+    assert_eq!(app.input.text(), "/mod");
+    host(&mut app, &click(&row), None).await;
+    assert_eq!(app.input.text().trim_end(), "/model");
+    assert!(!app.turn.turn_active && app.overlay.modal.is_none());
+    // The same click after the draft moved on completes nothing.
+    app.input.set_text("plain words");
+    host(&mut app, &click(&row), None).await;
+    assert_eq!(app.input.text(), "plain words");
 }

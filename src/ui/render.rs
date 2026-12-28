@@ -22,14 +22,14 @@ use crate::ui::markdown::{render_diff, render_markdown, wrap_plain};
 use crate::ui::theme::{Role, Theme};
 use crate::ui::widgets::{FooterData, HeaderData, ModalData, clip_end, footer_line, header_line};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolStatus {
     Running,
     Ok,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub enum BlockKind {
     User(String),
     Assistant {
@@ -216,6 +216,9 @@ pub struct Transcript {
     dirty: bool,
     /// Only the live turn changed.
     tail_dirty: bool,
+    /// Counts every change, so a view that keeps its own copy of the blocks
+    /// can tell whether it is stale without reading them.
+    revision: u64,
     pub scroll: usize,
     pub follow: bool,
     pub new_output: bool,
@@ -252,6 +255,7 @@ impl Transcript {
             tool_rows: Vec::new(),
             dirty: true,
             tail_dirty: true,
+            revision: 0,
             scroll: 0,
             follow: true,
             new_output: false,
@@ -647,6 +651,7 @@ impl Transcript {
 
     /// The stable prefix changed: rebuild everything on the next frame.
     pub fn mark_dirty(&mut self) {
+        self.revision += 1;
         self.dirty = true;
         self.tail_dirty = true;
         if !self.follow {
@@ -656,10 +661,15 @@ impl Transcript {
 
     /// Only the live turn changed: the prefix lines are reused.
     fn mark_tail_dirty(&mut self) {
+        self.revision += 1;
         self.tail_dirty = true;
         if !self.follow {
             self.new_output = true;
         }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_dirty(&self) -> bool {
