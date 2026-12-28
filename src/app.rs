@@ -594,6 +594,7 @@ async fn build_fresh_surface(
         context_window: fresh.resolved.window,
         output: fresh.output,
         previous: None,
+        reuse_measurements: false,
         repo_brief,
     })
     .await;
@@ -754,7 +755,11 @@ async fn assemble_fresh_runtime(
     };
 
     Ok(Runtime {
-        startup_models: probe::cached_models(core.model.provider.as_ref()),
+        startup_models: if deferred_start {
+            None
+        } else {
+            probe::cached_models(core.model.provider.as_ref())
+        },
         core: Arc::new(core),
         session: session_handle,
         startup_skills: planned.skills,
@@ -890,6 +895,8 @@ struct PromptPlanning<'a> {
     output: OutputReservation,
     /// Only supplied for the same model, endpoint, credentials and engine.
     previous: Option<&'a Core>,
+    /// False when a fresh forced tool probe may have woken or switched the backend.
+    reuse_measurements: bool,
     repo_brief: String,
 }
 
@@ -921,7 +928,9 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
     if let Some(old) = plan.previous {
         budget.chars_per_token = old.model.budget.chars_per_token;
     }
-    let calibrated = plan.previous.filter(|old| old.model.tokenize);
+    let calibrated = plan
+        .previous
+        .filter(|old| plan.reuse_measurements && old.model.tokenize);
     let tokenize = if plan.provider.model().is_empty() {
         false
     } else if calibrated.is_some_and(|old| old.system_prompt == system_prompt) {
@@ -942,7 +951,7 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
                 tokens.min(u32::MAX as usize) as u32,
             );
         }
-        sampled.is_some()
+        sampled.is_some_and(|tokens| tokens > 0)
     };
     if plan.profile.tool_schemas() == crate::config::ToolSchemas::Auto
         && let Some(choice) =
@@ -957,9 +966,13 @@ async fn plan_prompt(plan: PromptPlanning<'_>) -> PlannedPrompt {
     };
     let mut tool_specs_cost = ToolSpecCost::from_json(&tool_specs_json, &budget);
     if tokenize && !tool_specs_json.is_empty() {
-        tool_specs_cost = if let Some(old) =
-            calibrated.filter(|old| old.surface.tool_specs_json == tool_specs_json)
-        {
+        // A successful system-prompt sample does not prove the separate
+        // schema request succeeded. An estimate must be retried; an exact
+        // count equal to the estimate is harmlessly remeasured too.
+        tool_specs_cost = if let Some(old) = calibrated.filter(|old| {
+            old.surface.tool_specs_json == tool_specs_json
+                && old.surface.tool_specs_cost != tool_specs_cost
+        }) {
             old.surface.tool_specs_cost
         } else {
             measure_tool_specs(plan.provider, &tool_specs_json, tool_specs_cost).await
@@ -1318,6 +1331,9 @@ async fn rebuild_surface(
         context_window,
         output,
         previous: same_target.then_some(old),
+        reuse_measurements: same_target
+            && (old.model.tool_probe.is_some()
+                || crate::paths::env_os("SKIP_TOOL_PROBE").is_some()),
         repo_brief,
     })
     .await;
@@ -2972,6 +2988,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_target_rebuild_retries_an_unmeasured_tool_schema_cost() {
+        use axum::{
+            Json,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({"data":[{"id":"m","max_model_len":32768}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(serde_json::json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"probe_echo","arguments":"{\"value\":\"ok\"}"}}]}}]}))
+                }),
+            )
+            .route(
+                "/tokenize",
+                post(move |Json(body): Json<serde_json::Value>| async move {
+                    let text = body["content"].as_str().unwrap_or_default();
+                    if text.starts_with('[') {
+                        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        return Json(serde_json::json!({"count": 7})).into_response();
+                    }
+                    Json(serde_json::json!({"count": (text.len()/4).max(1)})).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::builtin();
+        config.model.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        config.model.model = "m".into();
+        config.model.engine = "generic".into();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let core = create_runtime(
+            config,
+            test_paths(dir.path()),
+            RuntimeOptions {
+                no_session: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .core;
+        assert!(core.model.tokenize);
+        assert!(!core.surface.tool_specs_json.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_ne!(core.surface.tool_specs_cost.tokens, 7);
+        let rebuilt = rebuild_core(&core, core.config.clone()).await.unwrap();
+        assert_eq!(
+            core.surface.tool_specs_json,
+            rebuilt.surface.tool_specs_json
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "failed measurement must not be cached as exact"
+        );
+        assert_eq!(rebuilt.surface.tool_specs_cost.tokens, 7);
+        let rebuilt_again = rebuild_core(&rebuilt, rebuilt.config.clone())
+            .await
+            .unwrap();
+        assert_eq!(rebuilt_again.surface.tool_specs_cost.tokens, 7);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "unchanged measured schema should be reused"
+        );
+    }
+
+    #[tokio::test]
     async fn unselected_gateway_only_lists_models_and_seeds_the_picker() {
         use axum::response::IntoResponse;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -3003,6 +3100,30 @@ mod tests {
         assert!(!runtime.core.logged_in());
         assert_eq!(runtime.startup_models.unwrap(), ["one", "two"]);
         assert_eq!(*requests.lock().unwrap(), ["/v1/models"]);
+    }
+
+    #[tokio::test]
+    async fn deferred_start_does_not_seed_models_from_before_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::builtin();
+        config.model.endpoint = gateway(8192).await;
+        config.model.model = "gemma".into();
+        config.model.start_command = "exit 7".into();
+        let runtime = create_runtime(
+            config,
+            test_paths(dir.path()),
+            RuntimeOptions {
+                no_session: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(runtime.core.startup.is_some());
+        assert!(
+            runtime.startup_models.is_none(),
+            "listing predates the startup gate"
+        );
     }
 
     #[tokio::test]

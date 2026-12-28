@@ -1166,6 +1166,29 @@ async fn cold_model_picker_filters_while_joining_the_startup_probe() {
 }
 
 #[tokio::test]
+async fn fresh_runtime_supersedes_pending_model_scan_without_startup_listing() {
+    let (_dir, mut app) = test_app().await;
+    app.install_models(vec!["old-model".into()]);
+    app.spawn_models_refresh();
+    let old_scan = app.completion.models_scan;
+    // A replacement runtime can lack a listing (e.g. a transient startup
+    // failure). Its background scan must not join the previous runtime's.
+    app.runtime.as_mut().unwrap().startup_models = None;
+    app.after_session_switch();
+    assert!(app.completion.models_pending);
+    assert_ne!(app.completion.models_scan, old_scan);
+    assert!(app.completion.completion_sources.models.is_empty());
+    app.handle_bg(BgEvent::Models {
+        endpoint: app.config.model.endpoint.clone(),
+        scan: old_scan,
+        result: Ok(vec!["stale-model".into()]),
+    })
+    .await;
+    assert!(app.completion.models_pending);
+    assert!(app.completion.completion_sources.models.is_empty());
+}
+
+#[tokio::test]
 async fn cold_model_picker_reports_failures_only_while_open() {
     let (_dir, mut app) = test_app().await;
     app.install_models(Vec::new());

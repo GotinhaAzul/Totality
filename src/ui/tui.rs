@@ -910,6 +910,9 @@ impl App {
         if let Some(models) = self.runtime.as_mut().and_then(|r| r.startup_models.take()) {
             self.install_models(models);
         } else {
+            // A fresh runtime supersedes both the previous listing and any
+            // pending scan, even when the endpoint URL did not change.
+            self.install_models(Vec::new());
             self.spawn_models_refresh();
         }
     }
