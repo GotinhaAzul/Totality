@@ -3,6 +3,7 @@
 use super::*;
 use input::Input;
 use serde_json::{Value, json};
+mod ascii;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -239,6 +240,19 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "model", "models") => app.run_command("/model").await,
         (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
         (Some("action"), "history", "history") => app.open_history_search(),
+        (Some("action"), "mode", "permissions") => app.run_command("/permissions").await,
+        // The row names its candidate, so a click on a list that has moved on
+        // completes nothing instead of whatever took its place.
+        (Some("action"), row, "complete") => {
+            if let Some(completion) = app.current_completion()
+                && let Some(index) = completion
+                    .candidates
+                    .iter()
+                    .position(|c| view::candidate_id(c) == row)
+            {
+                app.accept_candidate(&completion, index);
+            }
+        }
         (Some("action"), "retry", "retry") => {
             if let Some(prompt) = view::retry_prompt(app).map(str::to_owned) {
                 app.input.set_text(&prompt);
@@ -253,6 +267,9 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
         .bg_rx
         .take()
         .context("Tern background channel already in use")?;
+    let mut watch = wire::Watch::new()?;
+    let mut cache = view::Cache::default();
+    // Only for what no new byte announces: a lone Esc, or a full batch.
     let mut input_tick = tokio::time::interval(Duration::from_millis(16));
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clock = tokio::time::interval(Duration::from_millis(100));
@@ -260,6 +277,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
     let mut signals = crate::platform::signal::Signals::new();
     let mut dirty = true;
     let mut shown = None;
+    let mut mode_shown = None;
     loop {
         if app.quit {
             break;
@@ -269,8 +287,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
             return Ok(Exit::Classic(Handoff::new(app, &mut wire)));
         }
         if dirty && wire.available() {
-            let (doc, focus) = view::document(app, &wire.caps);
-            wire.render(doc, focus)?;
+            wire.render(view::document(app, &wire.caps, &mut cache))?;
             let next = app
                 .overlay
                 .pending_ask
@@ -279,13 +296,23 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
             if shown.map(|(g, _)| g) != next {
                 shown = next.map(|g| (g, wire.sequence()));
             }
+            let pending_mode = app.overlay.pending_mode_confirm;
+            if mode_shown.map(|(mode, _)| mode) != pending_mode {
+                mode_shown = pending_mode.map(|mode| (mode, wire.sequence()));
+            }
             dirty = false;
         }
         let mut rx = app.turn.agent_rx.take();
         let mut classic = false;
+        let pending = wire.parser.has_partial() || !wire.parser.ready.is_empty();
         tokio::select! {
-            _=input_tick.tick()=>{
-                wire.poll()?;
+            woken=async{tokio::select!{
+                _=watch.ready()=>true,
+                _=input_tick.tick(),if pending=>false,
+            }}=>{
+                let read=wire.poll();
+                if woken{watch.resume()}
+                read?;
                 for _ in 0..64{let Some(input)=wire.parser.ready.pop_front() else{break};
                     // A decision is interactive only after the host has displayed it.
                     let visible = shown.filter(|(_, frame)| wire.visible(*frame)).map(|(g, _)| g);
@@ -309,9 +336,18 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                         Input::Key(e)=>{
                             if app.overlay.pending_ask.is_some() && visible != Some(app.overlay.ask_generation)
                                 && !matches!(&e, Event::Key(k) if k.code == KeyCode::Esc || ctrl_char(k,'c')) {continue}
+                            // A buffered y (including one following a picker click)
+                            // cannot confirm a guard removal before its warning is visible.
+                            if let Some(mode) = app.overlay.pending_mode_confirm
+                                && !mode_shown.is_some_and(|(m, frame)| m == mode && wire.visible(frame))
+                                && matches!(&e, Event::Key(k) if matches!(k.code, KeyCode::Char('y' | 'Y'))) {continue}
                             app.handle_event(e).await;dirty=true;
                         }
                         _=>{}
+                    }
+                    // A reopened warning for the same mode must earn its own ack.
+                    if mode_shown.is_some_and(|(mode,_)| Some(mode) != app.overlay.pending_mode_confirm) {
+                        mode_shown = None;
                     }
                     if app.quit || view::extended(app){break}
                 }

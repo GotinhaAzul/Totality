@@ -5,9 +5,11 @@
 //! `suggestions`, `shimmer`), so the host draws Totality the way it draws
 //! its native agents: its chat styles, work folding, Markdown, diffs and
 //! themes apply unchanged. Every rich kind has a plain fallback for a host
-//! that does not list it in `hello`.
+//! that does not list it in `hello`. Totality's own voice is ASCII: the art,
+//! the transit beside live work, the context meter and the status tags.
 use super::*;
 use render::{BlockKind, ToolStatus};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) const EDITOR: &str = "editor";
@@ -187,8 +189,8 @@ fn prose(id: &str, s: &str, c: &wire::Caps, stream: bool) -> Value {
     }
 }
 
-// The eclipse: small, immutable, surface-owned shapes. No image to fetch,
-// timer to tick, bitmap to upload or artwork change while typing.
+/// The chase, in ASCII: three inert text leaves the sheet lays side by side.
+/// Nothing to fetch, no timer to tick, and no change while typing.
 fn mark(c: &wire::Caps) -> Value {
     let role = if c.reduce {
         "tot.orbit-still"
@@ -196,22 +198,24 @@ fn mark(c: &wire::Caps) -> Value {
         "tot.orbit"
     };
     if !c.features.contains("styles") {
-        return txt("orbit", "◐", role, "accent");
+        return txt("orbit", ascii::TOTAL, role, "accent");
     }
-    // Empty layout nodes are elided by the native renderer. A text leaf is a
-    // paintable, inert primitive; its glyph is hidden by the scoped sheet.
-    let r = |id: &str| {
+    let art = |id: &str, art: &str| {
         txt(
             &format!("orbit.{id}"),
-            "·",
-            &format!("tot.orbit-{id}"),
+            art,
+            &format!("tot.art-{id}"),
             "neutral",
         )
     };
     wrap(
         "orbit",
-        json!({"role":role,"aria":"Solar eclipse"}),
-        vec![r("halo"), r("sun"), r("moon"), r("stars")],
+        json!({"role":role,"aria":"Two wolves closing in on a solar eclipse"}),
+        vec![
+            art("skoll", ascii::SKOLL),
+            art("sun", ascii::ECLIPSE),
+            art("hati", ascii::HATI),
+        ],
     )
 }
 fn welcome(app: &App, c: &wire::Caps) -> Value {
@@ -219,16 +223,16 @@ fn welcome(app: &App, c: &wire::Caps) -> Value {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut meta = vec![("Local coding workbench", "muted")];
+    let mut meta = vec![("Local-first coding agent", "muted")];
     if !place.is_empty() {
-        meta.push(("  ·  ", "dim"));
-        meta.push((place.as_str(), "muted mono"));
+        meta.push(("  in  ", "dim"));
+        meta.push((place.as_str(), "strong"));
     }
     let copy = wrap(
         "intro.copy",
         json!({"role":"tot.intro-copy","gap":"none","align":"center"}),
         vec![
-            txt("brand", "Totality", "tot.wordmark", "neutral"),
+            txt("brand", "TOTALITY", "tot.wordmark", "neutral"),
             spans("subtitle", "tot.subtitle", &meta),
         ],
     );
@@ -240,12 +244,12 @@ fn welcome(app: &App, c: &wire::Caps) -> Value {
     if has(c, "suggestions") && app.header.logged_in {
         let items: Vec<Value> = STARTER_PROMPTS
             .iter()
-            .map(|(id, text)| json!({"id":id,"text":text}))
+            .map(|(id, text)| json!({"id":id,"text":text,"keys":[]}))
             .collect();
         children.push(node(
             STARTERS,
             "suggestions",
-            json!({"variant":"chips","items":items,"role":"tot.starters"}),
+            json!({"variant":"rows","items":items,"role":"tot.starters"}),
             vec![],
         ));
     }
@@ -300,19 +304,13 @@ fn assistant_message(
     reasoning: Option<&str>,
     c: &wire::Caps,
     live: bool,
+    continued: bool,
+    interim: bool,
 ) -> Value {
     if !has(c, "message") {
         return text_part(id, "Totality", text, "reply");
     }
     let mut body = vec![];
-    if has(c, "avatar") {
-        body.push(node(
-            &format!("{id}.av"),
-            "avatar",
-            json!({"text":"Totality","icon":"moon","variant":"square","size":"sm","seed":"totality"}),
-            vec![],
-        ));
-    }
     if let Some(r) = reasoning.filter(|r| !r.trim().is_empty())
         && has(c, "section")
     {
@@ -331,10 +329,13 @@ fn assistant_message(
         body.push(prose(&format!("{id}.body"), text, c, live));
     }
     let mut p = json!({"side":"start","variant":"auto","author":"Totality","chatPart":"reply","role":"tot.assistant","key":id});
-    if has(c, "avatar") {
-        p["avatar"] = json!(format!("{id}.av"));
+    // One turn is one voice: only its first reply carries the name.
+    if continued {
+        p["continued"] = json!(true);
     }
-    if !live && !text.is_empty() {
+    // The action row takes space even while hidden, so a remark between two
+    // steps goes without one.
+    if !live && !interim && !text.is_empty() {
         p["actions"] = json!([{"act":"copy"}]);
     }
     node(id, "message", p, body)
@@ -473,19 +474,27 @@ fn notice_card(id: &str, head: &str, body: &str, tone: &str, icon: &str, c: &wir
     if !body.trim().is_empty() {
         kids.push(output(&format!("{id}.body"), body, c));
     }
-    node(
-        id,
-        "card",
-        json!({"head":plain(head),"icon":icon,"tone":tone,"chatPart":"notice","role":"tot.notice-card",
-            "collapsible":!kids.is_empty(),"collapsed":false,"preview":{"lines":8},"key":id}),
-        kids,
-    )
+    let mut p = json!({"head":plain(head),"icon":icon,"tone":tone,"chatPart":"notice","role":"tot.notice-card",
+        "collapsible":!kids.is_empty(),"collapsed":false,"preview":{"lines":8},"key":id});
+    // An answered question repeats the call above it: keep the record, one
+    // line tall, with the exact words a click away.
+    if head.starts_with("permission · ") || head.starts_with("untrusted instructions · ") {
+        p["icon"] = json!("shield");
+        p["tone"] = json!("muted");
+        p["collapsed"] = json!(true);
+        p["preview"] = Value::Null;
+    }
+    node(id, "card", p, kids)
 }
 #[derive(Clone, Copy)]
 struct Context<'a> {
     reviewing: Option<&'a str>,
     live: bool,
     reasoning: bool,
+    /// This turn already spoke, so its next reply needs no name.
+    continued: bool,
+    /// A tool call follows: this reply is a remark on the way, not an answer.
+    interim: bool,
     running: &'a [RunningTool],
 }
 fn block(index: usize, b: &BlockKind, c: &wire::Caps, cx: &Context) -> Option<Value> {
@@ -493,6 +502,8 @@ fn block(index: usize, b: &BlockKind, c: &wire::Caps, cx: &Context) -> Option<Va
         reviewing,
         live,
         reasoning,
+        continued,
+        interim,
         running,
     } = *cx;
     let id = format!("msg{index}");
@@ -502,7 +513,15 @@ fn block(index: usize, b: &BlockKind, c: &wire::Caps, cx: &Context) -> Option<Va
             if !text.is_empty()
                 || (reasoning && r.as_deref().is_some_and(|r| !r.trim().is_empty())) =>
         {
-            assistant_message(&id, text, r.as_deref().filter(|_| reasoning), c, live)
+            assistant_message(
+                &id,
+                text,
+                r.as_deref().filter(|_| reasoning),
+                c,
+                live,
+                continued,
+                interim,
+            )
         }
         BlockKind::Tool {
             name,
@@ -604,8 +623,10 @@ fn block(index: usize, b: &BlockKind, c: &wire::Caps, cx: &Context) -> Option<Va
                 node(
                     &id,
                     "rule",
-                    json!({"label":[{"t":plain(&label),"s":"muted"}],"icon":if *failed > 0 {"warn"} else {"check"},
-                        "tone":if *failed > 0 {"warning"} else {"success"},"role":"tot.summary","chatPart":"note"}),
+                    json!({"label":[
+                            {"t":if *failed > 0 {"[!] "} else {"[ok] "},"s":if *failed > 0 {"warning"} else {"success"}},
+                            {"t":plain(&label),"s":"muted"}],
+                        "role":"tot.summary","chatPart":"note"}),
                     vec![],
                 )
             } else {
@@ -646,7 +667,10 @@ pub(super) fn extended(app: &App) -> bool {
         || app.transcript_search.is_some()
         || app.queue.is_editing()
         || match app.overlay.modal.as_ref() {
-            Some(ModalData::Picker(m)) => !matches!(m.command.as_str(), "model" | "history"),
+            Some(ModalData::Picker(m)) => !matches!(
+                m.command.as_str(),
+                "model" | "history" | "permissions" | "profile" | "skill"
+            ),
             Some(ModalData::Sessions(_)) | None => false,
             _ => true,
         }
@@ -695,6 +719,13 @@ fn permission(app: &App, c: &wire::Caps) -> Option<Value> {
     let mut selected_id = None;
     for (i, (choice, long)) in app.ask_choices().iter().enumerate() {
         let id = opt_id(g, *choice);
+        let key = match choice {
+            Choice::Allow => "y",
+            Choice::AllowSession => "s",
+            Choice::AllowAlways => "a",
+            Choice::Deny => "n",
+            Choice::DenyWithNote => "",
+        };
         let (label, icon, tone) = match choice {
             Choice::Allow => ("Allow once", "check", "success"),
             Choice::AllowSession => {
@@ -717,12 +748,11 @@ fn permission(app: &App, c: &wire::Caps) -> Option<Value> {
         if native {
             let mut p = json!({"label":plain(label),"icon":icon,"tone":tone,
                 "role":"tot.choice","aria":plain(long),"actions":{"click":"answer"}});
-            if !matches!(long.as_str(), "Yes" | "No" | "Yes, just this once") {
-                p["detail"] = json!(plain(long));
-            }
             if selected == i {
                 p["hint"] = json!(["enter"]);
                 p["mark"] = json!("pick");
+            } else if !key.is_empty() {
+                p["hint"] = json!(["alt", key]);
             }
             choices.push(node(&id, "item", p, vec![]));
         } else {
@@ -739,7 +769,14 @@ fn permission(app: &App, c: &wire::Caps) -> Option<Value> {
     let (head, icon) = if pending.provenance {
         ("Untrusted instructions want to act", "shield-alert")
     } else {
-        ("Permission required", "shield")
+        let head = match request.tool.as_str() {
+            "bash" | "bg" => "Run this command?",
+            "edit" | "patch" | "hunk" => "Make this edit?",
+            "write" => "Write this file?",
+            "fetch" => "Fetch this address?",
+            _ => "Allow this action?",
+        };
+        (head, "shield")
     };
     let mut content = vec![];
     if !has(c, "card") {
@@ -883,6 +920,10 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         Some(ModalData::Picker(p)) => Some(p.filter.clone()),
         _ => None,
     };
+    let active = match &app.overlay.modal {
+        Some(ModalData::Picker(p)) => p.current.as_str(),
+        _ => "",
+    };
     let native = has(c, "list") && has(c, "item") && has(c, "card");
     let mut items = vec![];
     for (i, id, label, note) in rows
@@ -892,6 +933,9 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     {
         if native {
             let mut p = json!({"label":plain(label),"detail":plain(note),"role":"tot.choice","actions":{"click":"choose"}});
+            if !active.is_empty() && label == active {
+                p["value"] = json!([{"t":"in use","s":"success"}]);
+            }
             if i == &current {
                 p["hint"] = json!(["enter"]);
                 p["mark"] = json!("pick");
@@ -959,6 +1003,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     ));
     let meta = match &filter {
         Some(f) if !f.is_empty() => format!("filter “{f}”"),
+        _ if rows.len() == 1 => "1 item".into(),
         _ => format!("{} items", rows.len()),
     };
     Some(node(
@@ -971,12 +1016,12 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
 }
 /// What the harness is doing at this moment, in words: the call it runs,
 /// else the model's phase. Never the model's own text.
-fn activity(app: &App) -> (String, &'static str) {
+fn activity(app: &App) -> String {
     if app.turn.cancelling {
-        return ("Stopping…".into(), "stop");
+        return "Stopping…".into();
     }
     if app.overlay.pending_ask.is_some() {
-        return ("Waiting for your decision".into(), "shield");
+        return "Waiting for your answer".into();
     }
     if let Some(t) = app.turn.running_tools.last() {
         let (_, verb, _) = tool_face(&t.name);
@@ -985,58 +1030,31 @@ fn activity(app: &App) -> (String, &'static str) {
         if more > 0 {
             line.push_str(&format!("  +{more} more"));
         }
-        let icon = match t.name.as_str() {
-            "bash" | "bg" | "git" | "test" | "verify" => "terminal",
-            "read" => "doc",
-            "edit" | "patch" | "write" | "hunk" => "pen",
-            "grep" | "glob" => "search",
-            "fetch" => "globe",
-            _ => "wrench",
-        };
-        return (line, icon);
+        return line;
     }
     match app.turn.stream_phase {
-        StreamPhase::Thinking => ("Thinking".into(), "brain"),
-        StreamPhase::Writing => ("Writing the reply".into(), "pen"),
-        StreamPhase::Waiting => ("Waiting for the model".into(), "clock"),
+        StreamPhase::Thinking => "Thinking",
+        StreamPhase::Writing => "Writing the reply",
+        StreamPhase::Waiting => "Waiting for the model",
     }
+    .into()
 }
-/// The live row over the composer: a small eclipse in transit, the current
-/// step (shimmering), how long the turn has run, and Stop.
+/// The live row over the composer: the moon crossing the sun in ASCII, the
+/// current step, how long the turn has run, and Stop.
 fn working(app: &App, c: &wire::Caps) -> Value {
-    let (label, icon) = activity(app);
+    let label = activity(app);
     let calm = c.reduce || app.overlay.pending_ask.is_some() || app.turn.cancelling;
-    let mut work = vec![];
-    if c.features.contains("styles") {
-        let r = |id: &str| {
-            txt(
-                &format!("mini.{id}"),
-                "·",
-                &format!("tot.mini-{id}"),
-                "neutral",
-            )
-        };
-        work.push(wrap(
-            "mini",
-            json!({"role":if calm {"tot.mini-still"} else {"tot.mini"},"aria":"Totality is working"}),
-            vec![r("sun"), r("moon")],
-        ));
-    } else if !calm && has(c, "spinner") {
-        work.push(node(
-            "pulse",
-            "spinner",
-            json!({"style":"dots","aria":"Working"}),
-            vec![],
-        ));
-    }
-    if has(c, "icon") {
-        work.push(node(
-            "work.icon",
-            "icon",
-            json!({"name":icon,"role":"tot.work-icon","tone":"muted"}),
-            vec![],
-        ));
-    }
+    let moving = !calm && c.features.contains("styles");
+    let mut work = vec![wrap(
+        "mini",
+        json!({"role":if moving {"tot.mini"} else {"tot.mini-still"},"aria":"Totality is working"}),
+        vec![txt(
+            "mini.sky",
+            if moving { ascii::TRANSIT } else { ascii::TOTAL },
+            "tot.mini-sky",
+            "neutral",
+        )],
+    )];
     if !calm && has(c, "shimmer") {
         work.push(node(
             "state",
@@ -1062,9 +1080,11 @@ fn working(app: &App, c: &wire::Caps) -> Value {
     }
     let mut stop = btn("stop", "Stop", "stop");
     stop["p"]["variant"] = json!("quiet");
-    stop["p"]["icon"] = json!("stop");
     stop["p"]["size"] = json!("sm");
-    stop["p"]["keys"] = json!(["esc"]);
+    // While a question is open Esc answers it instead.
+    if app.overlay.pending_ask.is_none() {
+        stop["p"]["keys"] = json!(["esc"]);
+    }
     stop["p"]["aria"] = json!("Stop turn");
     work.push(stop);
     node(
@@ -1074,26 +1094,159 @@ fn working(app: &App, c: &wire::Caps) -> Value {
         work,
     )
 }
-pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>) {
-    let all = app.transcript.surface_blocks();
-    let start = all.len().saturating_sub(160);
-    let mut main = vec![];
-    if start > 0 {
-        main.push(txt(
-            "older",
-            &format!("{start} earlier entries · Alt+T opens the full classic transcript"),
-            "tot.history",
-            "muted",
-        ));
+/// A one-line notice led by an ASCII tag, so its kind reads without color.
+fn notice(text: &str, role: Role) -> Value {
+    let (tag, tone) = match role {
+        Role::Success => ("[ok] ", "success"),
+        Role::Warning => ("[!] ", "warning"),
+        Role::Error => ("[x] ", "error"),
+        _ => ("[i] ", "muted"),
+    };
+    match text.strip_prefix("untrusted: ") {
+        Some(rest) => spans(
+            "notice",
+            "tot.notice",
+            &[
+                ("[!] ", "warning"),
+                ("Untrusted workspace  ", "warning strong"),
+                (rest, "muted"),
+            ],
+        ),
+        // A message that brings its own tag keeps it.
+        None if text.starts_with('[') => spans("notice", "tot.notice", &[(text, "muted")]),
+        None => spans("notice", "tot.notice", &[(tag, tone), (text, "muted")]),
     }
+}
+/// The completion row's id carries the candidate's value: a click on a list
+/// that changed under the pointer then names nothing.
+pub(super) fn candidate_id(candidate: &crate::ui::complete::Candidate) -> String {
+    format!("cand{:x}", finger(&candidate.value))
+}
+/// Rows of completions around the highlighted one.
+const COMPLETIONS: usize = 8;
+fn floating_completions(c: &wire::Caps) -> bool {
+    has(c, "overlay") && has(c, "list") && has(c, "item")
+}
+/// Completions float over the composer, so opening them moves nothing. Every
+/// row takes a click; Tab, the arrows and Enter work as in the classic view.
+fn completions(app: &App, c: &wire::Caps) -> Option<Value> {
+    let co = app.current_completion().filter(|_| simple(app))?;
+    let selected = app
+        .input
+        .completion_index
+        .min(co.candidates.len().checked_sub(1)?);
+    if !floating_completions(c) {
+        return None;
+    }
+    let start = selected
+        .saturating_sub(COMPLETIONS / 2)
+        .min(co.candidates.len().saturating_sub(COMPLETIONS));
+    let rows = co
+        .candidates
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(COMPLETIONS)
+        .map(|(i, o)| {
+            let mut p = json!({"label":plain(&o.label),"detail":plain(&o.description),
+                "role":"tot.choice","actions":{"click":"complete"}});
+            if i == selected {
+                p["hint"] = json!(["tab"]);
+                p["mark"] = json!("pick");
+            }
+            node(&candidate_id(o), "item", p, vec![])
+        })
+        .collect();
+    let list = node(
+        "completions",
+        "list",
+        json!({"role":"tot.choices","aria":"Completions","filter":plain(&co.token),
+            "selected":candidate_id(&co.candidates[selected])}),
+        rows,
+    );
+    Some(node(
+        "complete",
+        "overlay",
+        json!({"anchor":{"node":"composer","side":"above"},"size":"md","role":"tot.complete","aria":"Completions"}),
+        vec![list],
+    ))
+}
+fn mode_chip(mode: crate::policy::PermissionMode) -> Value {
+    use crate::policy::PermissionMode as Mode;
+    let label = match mode {
+        Mode::Ask => "Asks first",
+        Mode::AcceptEdits => "Accepts edits",
+        Mode::Plan => "Plan only",
+        Mode::DenyAll => "Denies all",
+        Mode::SkipAsk => "Skips asking",
+        Mode::Yolo => "Unrestricted",
+    };
+    let mut b = btn("mode", label, "permissions");
+    b["p"]["variant"] = json!("quiet");
+    b["p"]["icon"] = json!("shield");
+    b["p"]["title"] = json!(format!("Permissions: {}. Click to change", mode.label()));
+    b["p"]["aria"] = json!(format!("Permissions: {}", mode.label()));
+    if matches!(mode, Mode::SkipAsk | Mode::Yolo) {
+        b["p"]["role"] = json!("tot.control-hot");
+    }
+    b
+}
+/// One frame's content. `main` holds shared nodes: a block that did not change
+/// is the very node the wire last sent.
+#[derive(Default)]
+pub(super) struct Doc {
+    pub main: Vec<Arc<Value>>,
+    pub dock: Vec<Value>,
+    pub layer: Vec<Value>,
+    pub focus: Option<String>,
+}
+/// Transcript nodes from the previous frame. Typing reuses the whole list;
+/// a streaming reply rebuilds the blocks whose content changed, usually one.
+#[derive(Default)]
+pub(super) struct Cache {
+    stamp: Option<u64>,
+    main: Vec<Arc<Value>>,
+    blocks: HashMap<usize, (u64, Arc<Value>)>,
+}
+fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>, bool) {
+    let all = app.transcript.surface_blocks();
     let conversational = all.iter().any(|b| {
         matches!(
             &b.kind,
             BlockKind::User(_) | BlockKind::Assistant { .. } | BlockKind::Tool { .. }
         )
     });
+    let reasoning = app.transcript.shows_reasoning();
+    let reviewing = app
+        .overlay
+        .pending_ask
+        .as_ref()
+        .map(|a| a.request.call_id.as_str());
+    let running = &app.turn.running_tools;
+    let stamp = finger((
+        app.transcript.revision(),
+        c.revision,
+        app.turn.turn_active,
+        reasoning,
+        (reviewing, app.overlay.ask_generation),
+        running.iter().map(|r| &r.call_id).collect::<Vec<_>>(),
+        (&app.header.cwd, app.header.logged_in),
+    ));
+    if cache.stamp == Some(stamp) {
+        return (cache.main.clone(), conversational);
+    }
+    let start = all.len().saturating_sub(160);
+    let mut main = vec![];
     if !conversational {
-        main.insert(0, welcome(app, c));
+        main.push(Arc::new(welcome(app, c)));
+    }
+    if start > 0 {
+        main.push(Arc::new(txt(
+            "older",
+            &format!("{start} earlier entries · Alt+T opens the full classic transcript"),
+            "tot.history",
+            "muted",
+        )));
     }
     let gate = pending_note(app);
     let hidden = gate.as_ref().and_then(|(t, v)| {
@@ -1102,29 +1255,57 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
         )
     });
     let last = all.len().saturating_sub(1);
-    let reasoning = app.transcript.shows_reasoning();
-    for (i, b) in all.into_iter().enumerate().skip(start) {
-        let live = app.turn.turn_active && i == last;
-        if Some(i) != hidden
-            && let Some(v) = block(
-                i,
-                &b.kind,
-                c,
-                &Context {
-                    reviewing: app
-                        .overlay
-                        .pending_ask
-                        .as_ref()
-                        .map(|a| a.request.call_id.as_str()),
-                    live,
-                    reasoning,
-                    running: &app.turn.running_tools,
-                },
-            )
-        {
-            main.push(v)
+    let mut blocks = HashMap::with_capacity(all.len() - start);
+    let mut continued = false;
+    for (i, b) in all.iter().enumerate().skip(start) {
+        if Some(i) == hidden {
+            continue;
+        }
+        let cx = Context {
+            reviewing,
+            live: app.turn.turn_active && i == last,
+            reasoning,
+            continued,
+            interim: matches!(
+                all.get(i + 1).map(|b| &b.kind),
+                Some(BlockKind::Tool { .. })
+            ),
+            running,
+        };
+        let call = match &b.kind {
+            BlockKind::Tool { call_id, .. } => call_id.as_deref(),
+            _ => None,
+        };
+        let key = finger((
+            &b.kind,
+            c.revision,
+            (cx.live, reasoning, continued, cx.interim),
+            call.is_some() && call == reviewing,
+            running.iter().any(|r| call == Some(r.call_id.as_str())),
+        ));
+        let built = match cache.blocks.remove(&i) {
+            Some((old, node)) if old == key => Some(node),
+            _ => block(i, &b.kind, c, &cx).map(Arc::new),
+        };
+        match &b.kind {
+            BlockKind::User(_) => continued = false,
+            BlockKind::Assistant { .. } if built.is_some() => continued = true,
+            _ => {}
+        }
+        if let Some(node) = built {
+            main.push(node.clone());
+            blocks.insert(i, (key, node));
         }
     }
+    *cache = Cache {
+        stamp: Some(stamp),
+        main: main.clone(),
+        blocks,
+    };
+    (main, conversational)
+}
+pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
+    let (main, conversational) = transcript(app, c, cache);
     let mut dock = vec![];
     if let Some(p) = permission(app, c) {
         dock.push(p);
@@ -1181,37 +1362,20 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
         dock.push(working(app, c));
     }
     if app.overlay.pending_mode_confirm.is_none()
-        && let Some((s, _, _)) = &app.notice
+        && let Some((s, role, _)) = &app.notice
     {
-        dock.push(match s.strip_prefix("untrusted: ") {
-            Some(rest) => spans(
-                "notice",
-                "tot.notice",
-                &[("Untrusted workspace  ", "warning strong"), (rest, "muted")],
-            ),
-            None => spans("notice", "tot.notice", &[(s.as_str(), "muted")]),
-        });
+        dock.push(notice(s, *role));
     } else if !conversational && idle && !app.header.trust {
         // The idle status timer should neither suppress the actual restriction
         // nor move a centered editor while the user starts typing.
-        dock.push(spans(
-            "notice",
-            "tot.notice",
-            &[
-                ("Untrusted workspace  ", "warning strong"),
-                (
-                    UNTRUSTED_NOTICE
-                        .strip_prefix("untrusted: ")
-                        .unwrap_or(UNTRUSTED_NOTICE),
-                    "muted",
-                ),
-            ],
-        ));
+        dock.push(notice(UNTRUSTED_NOTICE, Role::Warning));
     }
     let mut composer = vec![];
     if editable {
-        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else if conversational{"Continue the conversation…"}else{"Ask about this workspace, or describe a change…"},"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
-        if let Some(co) = app.current_completion() {
+        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else if conversational{"Reply, or type / for commands"}else{"Describe a change, or type / for commands"},"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
+        if !floating_completions(c)
+            && let Some(co) = app.current_completion()
+        {
             let selected = app
                 .input
                 .completion_index
@@ -1263,10 +1427,15 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
             b["p"]["title"] = json!(label);
             b
         };
-        let mut navigation = vec![
+        let mut navigation: Vec<Value> = app
+            .core()
+            .map(|core| mode_chip(core.permissions.mode()))
+            .into_iter()
+            .collect();
+        navigation.extend([
             nav("sessions", "Sessions", "sessions", "history"),
             nav("history", "History", "history", "prompt"),
-        ];
+        ]);
         if retry_prompt(app).is_some() {
             navigation.push(nav("retry", "Edit and retry", "retry", "redo"));
         }
@@ -1298,19 +1467,25 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
             } else {
                 "muted"
             };
+            let (on, off) = ascii::meter(pct);
             let mut usage = spans(
                 "usage",
                 "tot.usage",
                 &[
-                    (&compact_count(app.header.used), &format!("mono {tone}")),
-                    (
-                        &format!(" / {}", compact_count(app.header.window)),
-                        "dim mono",
-                    ),
+                    ("[", "dim"),
+                    (&on, tone),
+                    (&off, "dim"),
+                    ("] ", "dim"),
+                    (&format!("{pct}%"), tone),
                 ],
             );
+            usage["p"]["aria"] = json!(format!("Context window {pct}% used"));
             usage["p"]["composerPart"] = json!("usage");
-            usage["p"]["title"] = json!(format!("Context window {pct}% used"));
+            usage["p"]["title"] = json!(format!(
+                "Context: {} of {} tokens",
+                compact_count(app.header.used),
+                compact_count(app.header.window)
+            ));
             bar.push(usage);
         }
         bar.push(send);
@@ -1318,7 +1493,7 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
         // explicit second row, never an overflowing or hidden action.
         composer.push(node("bar", kind(c,"row","col"),json!({
             "composerPart":"bar","responsive":false,"role":if compact {"tot.controls-compact"} else {"tot.controls"},
-            "hostChips":if compact {vec![]} else {vec!["place","git"]}
+            "hostChips":if compact {vec![]} else {vec!["git"]}
         }),bar));
     }
     let mut dock_root = vec![];
@@ -1336,15 +1511,14 @@ pub(super) fn document(app: &App, c: &wire::Caps) -> (Vec<Value>, Option<String>
             composer,
         ));
     }
-    (
-        vec![
-            wrap("main", json!({}), main),
-            // Keep the native composer a direct child of dock: this is how
-            // floating chat layouts attach its keyboard and workspace decorations.
-            wrap("dock", json!({}), dock_root),
-        ],
-        editable.then(|| EDITOR.to_string()),
-    )
+    Doc {
+        main,
+        // Keep the native composer a direct child of dock: this is how
+        // floating chat layouts attach its keyboard and workspace decorations.
+        dock: dock_root,
+        layer: completions(app, c).into_iter().collect(),
+        focus: editable.then(|| EDITOR.to_string()),
+    }
 }
 
 #[cfg(test)]

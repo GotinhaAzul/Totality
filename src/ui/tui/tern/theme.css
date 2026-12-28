@@ -1,70 +1,82 @@
 /* Totality draws with Tern's own kinds (message, md, tool, list, card), so
-   the host's chat style, type and theme do the work. This sheet only adds
-   the brand mark, one reading measure and a few comfortable hit targets. */
+   the host's chat style, type and theme do the work. This sheet adds one
+   column for the whole page, Totality's ASCII voice and quick feedback. */
 
-/* One readable measure for the launch, the transcript, the lane and the draft. */
+/* One column, 760 px: the welcome, every transcript block, the lane and the
+   draft share both edges, and prose keeps a readable line. */
 .sf[data-role="tot.welcome"][data-chat-part="welcome"],
+.sf-message, .sf-work-head, .sf-work-line, .sf-tool.sf-work,
+.sf[data-role="tot.tool"], .sf[data-role="tot.notice-card"], .sf[data-role="tot.compaction"],
+.sf[data-role="tot.summary"], .sf[data-role="tot.history"],
 .sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"] {
-  width: 100% !important; max-width: 760px !important; min-width: 0; box-sizing: border-box;
+  max-width: 760px !important; min-width: 0; box-sizing: border-box;
   margin-left: auto !important; margin-right: auto !important;
 }
+.sf[data-role="tot.welcome"][data-chat-part="welcome"] { width: 100% !important; }
 .sf[data-role="tot.lane"], .sf[data-role="tot.composer"][data-composer-part="composer"] {
   width: calc(100% - 32px) !important;
 }
 
-/* Launch: the eclipse over the wordmark, then a few starters. */
+/* Launch: the chase over the wordmark, then a few starters. */
 .sf-card[data-role="tot.welcome"][data-chat-part="welcome"],
 .sf-card[data-role="tot.welcome"][data-chat-part="welcome"] > .sf-card-body {
   padding: 0 !important; background: transparent !important;
   border: 0 !important; outline: none !important; box-shadow: none !important;
-  align-items: center; gap: 22px;
+  align-items: center; gap: 20px;
 }
+.sf-card[data-role="tot.welcome"][data-chat-part="welcome"] { padding-top: 7vh !important; }
+.sf[data-role="tot.welcome"] { container-type: inline-size; container-name: tot-welcome; }
 .sf[data-role="tot.hero"], .sf[data-role="tot.hero-still"] {
-  flex-direction: column; align-items: center; gap: 14px; width: 100%; min-width: 0; overflow: hidden;
+  flex-direction: column; align-items: center; gap: 18px; width: 100%; min-width: 0; overflow: hidden;
 }
-.sf[data-role="tot.intro-copy"] { align-items: center; gap: 4px; min-width: 0; text-align: center; }
+.sf[data-role="tot.intro-copy"] { align-items: center; gap: 6px; min-width: 0; text-align: center; }
 .sf[data-role="tot.wordmark"] {
-  color: var(--t1); font-size: 30px; line-height: 1.1; font-weight: 650; letter-spacing: -0.035em;
+  font: 650 17px/1.2 var(--mono); letter-spacing: .5em; margin-right: -.5em; color: transparent;
+  background: linear-gradient(90deg, light-dark(#b9611c,#ffd27a), light-dark(#c0573f,#f0a07a) 48%, light-dark(#5a6fa6,#c6d3f2));
+  background-clip: text;
 }
 .sf[data-role="tot.subtitle"] { font-size: 13px; line-height: 1.4; }
-.sf[data-role="tot.starters"] { justify-content: center; max-width: 620px; }
+.sf[data-role="tot.starters"] { width: 100%; max-width: 420px; }
+.sf[data-role="tot.starters"] .sf-sug { animation-duration: 160ms; }
 
+/* The art is text: three leaves in the mono face, each inked by a gradient. */
 .sf[data-role="tot.orbit"], .sf[data-role="tot.orbit-still"] {
-  position: relative; box-sizing: border-box; width: 112px; height: 112px; flex-shrink: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 0; flex-shrink: 0;
 }
-.sf[data-role="tot.orbit-halo"], .sf[data-role="tot.orbit-sun"], .sf[data-role="tot.orbit-moon"] {
-  position: absolute; left: 50%; top: 50%; border-radius: 50%; box-sizing: border-box;
+.sf[data-role="tot.art-skoll"], .sf[data-role="tot.art-sun"], .sf[data-role="tot.art-hati"] {
+  font: 600 9px/10px var(--mono); letter-spacing: 0; white-space: pre; flex-shrink: 0; user-select: none;
+  color: transparent; background-clip: text;
 }
-.sf[data-role="tot.orbit-halo"] {
-  width: 112px; height: 112px; margin: -56px 0 0 -56px;
-  background: radial-gradient(circle, light-dark(#f3b86a55,#f0a85a40) 0%, transparent 68%);
+.sf[data-role="tot.art-skoll"] {
+  background-image: linear-gradient(170deg, light-dark(#c98a1e,#ffe08c), light-dark(#c2521f,#ec7c42) 85%);
+  margin-right: -12px;
 }
-.sf[data-role="tot.orbit-sun"] {
-  width: 58px; height: 58px; margin: -29px 0 0 -29px;
-  background: linear-gradient(135deg, #ffe9a8, #f0a85c 60%, #d9786a);
-  box-shadow: 0 0 18px light-dark(#e8964f88,#e8964f66), 0 0 3px #f6cf8c;
+.sf[data-role="tot.art-sun"] {
+  background-image: linear-gradient(100deg, light-dark(#d07f1f,#ffc468) 20%, light-dark(#c9705c,#f3ab8b) 50%, light-dark(#6d80b4,#b0c4ec) 82%);
 }
-.sf[data-role="tot.orbit-moon"] {
-  width: 56px; height: 56px; margin: -28px 0 0 -28px;
-  background: radial-gradient(circle at 38% 34%, light-dark(#3a3646,#34303f), light-dark(#17161f,#121119) 70%);
-  border: 1px solid light-dark(#2a2734,#3d3747); transform: translate(-3px,-1px);
+.sf[data-role="tot.art-hati"] {
+  background-image: linear-gradient(190deg, light-dark(#7486b5,#e8eefa), light-dark(#4a5c93,#768ac0) 85%);
+  margin-left: -12px;
 }
-.sf[data-role="tot.orbit-stars"] {
-  position: absolute; left: 14px; top: 22px; width: 3px; height: 3px; border-radius: 50%;
-  background: light-dark(#c79a5c,#dabe96);
-  box-shadow: 70px -6px 0 light-dark(#b9a7b8,#8f8191), 82px 58px 0 light-dark(#d8b27a,#ecd3a4), 4px 62px 0 light-dark(#c4b6c4,#77697a);
+@container tot-welcome (width < 620px) {
+  .sf[data-role="tot.art-skoll"], .sf[data-role="tot.art-hati"] { display: none; }
+  .sf[data-role="tot.art-sun"] { font-size: 10px; line-height: 11px; }
 }
-.sf[data-role="tot.orbit-halo"], .sf[data-role="tot.orbit-sun"], .sf[data-role="tot.orbit-moon"],
-.sf[data-role="tot.orbit-stars"], .sf[data-role="tot.spring"] { color: transparent; font-size: 0; line-height: 0; }
 
-/* A single eclipse crossing. Focus, actions and text are readable in frame one:
-   no late mount, perpetual animation, animation on a token or timer traffic. */
-.sf[data-role="tot.orbit"] .sf[data-role="tot.orbit-moon"] { animation: tot-cross 620ms cubic-bezier(.2,.68,.2,1) 1 both; }
-.sf[data-role="tot.orbit"] .sf[data-role="tot.orbit-halo"] { animation: tot-glow 620ms ease-out 1 both; }
-.sf[data-role="tot.hero"] .sf[data-role="tot.intro-copy"] { animation: tot-arrive 320ms ease-out 1 both; }
-@keyframes tot-cross { from { transform: translate(-38px,4px); } to { transform: translate(-3px,-1px); } }
-@keyframes tot-glow { from { opacity: .35; } to { opacity: 1; } }
-@keyframes tot-arrive { from { opacity: .7; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+/* One arrival, 360 ms. Text, focus and actions are there in the first frame:
+   nothing mounts late, loops at rest or answers to typing. */
+.sf[data-role="tot.orbit"] .sf[data-role="tot.art-skoll"] { animation: tot-chase 360ms var(--out) 1 both; }
+.sf[data-role="tot.orbit"] .sf[data-role="tot.art-hati"] { animation: tot-flee 360ms var(--out) 1 both; }
+.sf[data-role="tot.orbit"] .sf[data-role="tot.art-sun"] { animation: tot-fade 360ms ease-out 1 both; }
+@keyframes tot-chase { from { opacity: 0; transform: translateX(-36px); } to { opacity: 1; transform: none; } }
+@keyframes tot-flee { from { opacity: 0; transform: translateX(36px); } to { opacity: 1; transform: none; } }
+
+/* Transcript: the speaker's name wears the eclipse. */
+.sf-message[data-role="tot.assistant"] .sf-msg-author::before {
+  content: "(#) "; white-space: pre; font: 600 12px/1 var(--mono); color: light-dark(#b9611c,#f2a65a);
+}
+.sf[data-role="tot.summary"] { font-family: var(--mono); font-size: 12px; }
+.sf[data-role="tot.summary"] .sf-rule-label { font-family: var(--mono); }
 
 /* Composer: Tern's field look, our controls in one quiet bar. */
 .sf[data-role="tot.composer"] {
@@ -85,14 +97,20 @@
 .sf[data-role="tot.controls"], .sf[data-role="tot.controls-compact"], .sf[data-role="tot.working"] { width: 100%; }
 .sf[data-role="tot.controls-compact"] { flex-wrap: wrap; }
 .sf[data-role="tot.controls-compact"] .sf[data-role="tot.nav"] { order: 4; width: 100%; }
-.sf[data-role="tot.spring"] { flex: 1; min-width: 0; }
+.sf[data-role="tot.spring"] { flex: 1; min-width: 0; color: transparent; font-size: 0; line-height: 0; }
 .sf[data-role="tot.nav"] { flex-shrink: 0; }
-.sf[data-role="tot.usage"] { flex-shrink: 0; padding: 0 6px; font-size: 12px; }
-.sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 32px; max-width: 100%; }
+.sf[data-role="tot.usage"] { flex-shrink: 0; padding: 0 6px; font: 400 12px/16px var(--mono); white-space: pre; }
+.sf[data-role="tot.control"], .sf[data-role="tot.control-hot"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] {
+  min-height: 32px; max-width: 100%; transition: transform 90ms var(--ease), background-color 90ms var(--ease);
+}
+.sf[data-role="tot.control-hot"] { color: var(--bad-ink, var(--bad)); }
+/* Every press answers at once, before the program has heard of it. */
+.sf-button[data-role^="tot."]:active { transform: scale(.96); }
+.sf-item[data-role="tot.choice"]:active, .sf[data-role="tot.starters"] .sf-sug:active { background-color: var(--row-press); }
 .sf[data-role="tot.model"] { font-weight: 550; }
 .sf[data-role="tot.submit"] { order: 3; min-width: 64px; }
 .sf[data-role="tot.controls"] .sf-caption, .sf[data-role="tot.controls-compact"] .sf-caption { display: none; }
-.sf[data-mark="compact"] .sf[data-role="tot.choice"], .sf[data-mark="compact"] .sf[data-role="tot.control"],
+.sf[data-mark="compact"] .sf[data-role="tot.choice"], .sf[data-mark="compact"] .sf[data-role="tot.control"], .sf[data-mark="compact"] .sf[data-role="tot.control-hot"],
 .sf[data-mark="compact"] .sf[data-role="tot.model"], .sf[data-mark="compact"] .sf[data-role="tot.submit"] { min-height: 44px; }
 /* The pane's width in CSS px is the composer's own: a container query reads
    it at any display scale (a hello's cell size is in device pixels, so a
@@ -103,17 +121,23 @@
   .sf[data-role="tot.controls"] .sf[data-role="tot.nav"] { order: 4; width: 100%; }
   .sf[data-role="tot.controls"] .sf-place, .sf[data-role="tot.controls"] .sf-git { display: none; }
   .sf[data-role="tot.model"] { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sf[data-role="tot.control"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 44px; }
+  .sf[data-role="tot.control"], .sf[data-role="tot.control-hot"], .sf[data-role="tot.model"], .sf[data-role="tot.submit"] { min-height: 44px; }
 }
 
 /* Lane over the composer: decisions, pickers, notices, the working row. */
 .sf[data-role="tot.lane"] { gap: 8px; padding-bottom: 2px; }
 .sf[data-role="tot.working"] { padding: 0 4px; }
-.sf[data-role="tot.notice"] { font-size: 12px; padding: 2px 4px; }
-.sf[data-role="tot.subject"] { overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.4; }
+.sf[data-role="tot.notice"] { font-size: 12px; line-height: 16px; padding: 2px 4px; }
+/* Tern's row is the reading height; an answer is a target. */
+.sf-item[data-role="tot.choice"] { min-height: 30px; border-radius: var(--r-ctl); }
+.sf[data-role="tot.subject"] {
+  overflow-wrap: anywhere; white-space: pre-wrap; font: 500 12.5px/1.5 var(--mono);
+  padding: 8px 10px; border-radius: var(--r-ctl); background: var(--fill-2);
+}
 .sf[data-role="tot.scope"], .sf[data-role="tot.keys"] { font-size: 12px; overflow-wrap: anywhere; }
 .sf[data-role="tot.review-title"] { font-weight: 600; }
 .sf[data-role="tot.choice"][data-mark="pick"] { font-weight: 600; }
+.sf[data-role="tot.choice"] .sf-item-detail { font-weight: 400; }
 /* Plain-host fallbacks: a framed lane and stacked answers. */
 .sf.sf-col[data-role="tot.review"], .sf.sf-col[data-role="tot.list"] {
   gap: 8px; padding: 12px 14px; border: 1px solid var(--l3); border-radius: 12px;
@@ -121,45 +145,28 @@
 .sf.sf-col[data-role="tot.choices"] { gap: 4px; align-items: stretch; }
 .sf.sf-button[data-role="tot.choice"] { justify-content: flex-start; text-align: left; }
 
-/* Live work. A small eclipse transits while the harness acts: the one
-   repeating motion, present only during a turn and never under reduced
-   motion or while a decision waits (its role is then tot.mini-still). */
+/* Live work: eight ASCII frames in a one-line window. The host steps through
+   them, so motion costs no redraw. It is the one repeating motion, and its
+   role is tot.mini-still under reduced motion or while a decision waits. */
 .sf[data-role="tot.mini"], .sf[data-role="tot.mini-still"] {
-  position: relative; width: 18px; height: 18px; flex-shrink: 0;
+  height: 16px; overflow: hidden; flex-shrink: 0;
 }
-.sf[data-role="tot.mini-sun"], .sf[data-role="tot.mini-moon"] {
-  position: absolute; left: 50%; top: 50%; border-radius: 50%; box-sizing: border-box;
-  color: transparent; font-size: 0; line-height: 0;
+.sf[data-role="tot.mini-sky"] {
+  font: 600 12px/16px var(--mono); white-space: pre; color: light-dark(#b9611c,#f2a65a);
 }
-.sf[data-role="tot.mini-sun"] {
-  width: 14px; height: 14px; margin: -7px 0 0 -7px;
-  background: linear-gradient(135deg, #ffe39c, #ee9f55 65%, #d9786a);
-  box-shadow: 0 0 7px light-dark(#e8964f99,#e8964f77);
-}
-.sf[data-role="tot.mini-moon"] {
-  width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px;
-  background: light-dark(#1d1b26,#0f0e15); border: 1px solid light-dark(#2a2734,#3d3747);
-  transform: translate(-2px,-1px);
-}
-.sf[data-role="tot.mini"] .sf[data-role="tot.mini-moon"] { animation: tot-transit 2.6s ease-in-out infinite alternate; }
-.sf[data-role="tot.mini"] .sf[data-role="tot.mini-sun"] { animation: tot-flare 2.6s ease-in-out infinite alternate; }
-@keyframes tot-transit { from { transform: translate(-9px,1px); } to { transform: translate(7px,-1px); } }
-@keyframes tot-flare {
-  0%, 100% { box-shadow: 0 0 9px light-dark(#e8964faa,#e8964f88); }
-  50% { box-shadow: 0 0 3px light-dark(#e8964f55,#e8964f44); }
-}
-.sf[data-role="tot.work-icon"] { flex-shrink: 0; opacity: .8; }
+.sf[data-role="tot.mini"] .sf[data-role="tot.mini-sky"] { animation: tot-transit 1.12s steps(8) infinite; }
+@keyframes tot-transit { from { transform: translateY(0); } to { transform: translateY(-128px); } }
 .sf[data-role="tot.state"] { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
 .sf[data-role="tot.elapsed"] { flex-shrink: 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--t3, var(--t2)); }
 
 /* Short entrances: a decision, a picker or the working row slides in once.
    Nothing waits on them; the content is usable in the first frame. */
-.sf[data-role="tot.review"], .sf[data-role="tot.list"] { animation: tot-rise 220ms cubic-bezier(.2,.7,.2,1) 1 both; }
-.sf[data-role="tot.working"], .sf[data-role="tot.notice"] { animation: tot-fade 260ms ease-out 1 both; }
-.sf[data-role="tot.summary"] { animation: tot-fade 400ms ease-out 1 both; }
-@keyframes tot-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.sf[data-role="tot.review"], .sf[data-role="tot.list"] { animation: tot-rise 140ms var(--out) 1 both; }
+.sf[data-role="tot.working"], .sf[data-role="tot.notice"], .sf[data-role="tot.summary"] { animation: tot-fade 140ms ease-out 1 both; }
+.sf[data-role="tot.complete"] .sf-ov-card { max-width: calc(100% - 32px); animation: tot-fade 80ms ease-out 1 both; }
+@keyframes tot-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes tot-fade { from { opacity: 0; } to { opacity: 1; } }
-.sf-still .sf[data-role^="tot."] { animation: none !important; }
+.sf-still .sf[data-role^="tot."], .sf-still .sf[data-role^="tot."] .sf-ov-card { animation: none !important; }
 @media (prefers-reduced-motion: reduce) {
-  .sf[data-role^="tot."] { animation: none !important; }
+  .sf[data-role^="tot."], .sf[data-role="tot.complete"] .sf-ov-card { animation: none !important; }
 }

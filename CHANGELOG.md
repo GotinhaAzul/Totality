@@ -9,6 +9,16 @@ release may change defaults when the change is called out below.
 
 ### Changed
 
+- The native Tern view is redesigned around one 760 px column and an ASCII
+  identity: Sköll and Hati chase the eclipse on the welcome, the moon crosses
+  the sun beside live work, and the context window is an ASCII meter. `/` and
+  `@` completions float over the composer and take clicks, the permission mode
+  is one click away, each answer to an approval shows its shortcut, and a turn
+  names its speaker once.
+- The native Tern view reacts to input at once instead of on a 16 ms timer,
+  rebuilds only the transcript blocks that changed, streams Markdown as
+  appended text, and no longer sends a frame ten times a second while a tool
+  runs or an approval waits. See [Totality in Tern](docs/tern.md).
 - Startup and model switches overlap independent server probes. `/model`
   accepts filtering and Esc while the endpoint is still listing models.
 

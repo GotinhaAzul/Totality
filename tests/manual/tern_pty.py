@@ -24,7 +24,7 @@ ST = b"\x1b\\"
 APC = b"\x1b_tsp;"
 SF = "totality"
 KINDS = ["col", "row", "card", "text", "button", "editor", "tool", "spinner", "message", "md", "avatar",
-         "section", "list", "item", "suggestions", "shimmer", "elapsed", "icon", "diff", "code", "rule"]
+         "section", "list", "item", "suggestions", "shimmer", "elapsed", "icon", "diff", "code", "rule", "overlay"]
 
 
 def msg(verb, data):
@@ -109,6 +109,7 @@ class Pane:
         self.seq = 0
         self.frames = 0
         self.defer_review_ack = False
+        self.defer_mode_ack = False
 
     def cleanup(self):
         if self.child.poll() is None:
@@ -187,7 +188,8 @@ class Pane:
                     assert a[0] is None or a[0] in self.nodes
                 else:
                     raise AssertionError(op)
-            if not (self.defer_review_ack and "review" in self.nodes):
+            if not ((self.defer_review_ack and "review" in self.nodes)
+                    or (self.defer_mode_ack and "mode-confirm" in self.nodes)):
                 self.ev({"ev": "ack", "s": self.seq})
 
     def wait(self, predicate, title, timeout=12):
@@ -248,7 +250,36 @@ def main():
                     if mode == "native":
                         p.hello()
                         assert p.nodes["welcome"][0] == "card" and "composer" in p.kids["dock"]
+                        # Confirming unrestricted mode requires a warning the host
+                        # has actually acknowledged. A buffered y is not consent.
+                        p.ev({"ev":"action", "id":"mode", "act":"permissions"})
+                        p.wait(lambda: "picker.rows" in p.nodes, "native permissions picker")
+                        yolo = next(k for k in p.kids["picker.rows"] if p.nodes[k][1].get("label") == "yolo")
+                        p.defer_mode_ack = True
+                        p.tx(msg("e", {"sf":SF,"ev":"action","id":yolo,"act":"choose"}) + b"y")
+                        p.wait(lambda: "mode-confirm" in p.nodes or p.nodes.get("mode", (None, {}))[1].get("text") == "Unrestricted", "permission warning")
+                        assert "mode-confirm" in p.nodes, "buffered y enabled unrestricted mode"
+                        p.tx(b"y")
+                        deadline = time.monotonic() + .25
+                        while time.monotonic() < deadline:
+                            if select.select([p.master], [], [], .03)[0]:
+                                chunk = os.read(p.master, 65536)
+                                p.buf += chunk; p.out += chunk; p.parse()
+                        assert "mode-confirm" in p.nodes, "unacknowledged warning confirmed"
+                        p.defer_mode_ack = False
+                        p.ev({"ev":"ack","s":p.seq}); p.tx(b"y")
+                        p.wait(lambda: "mode-confirm" not in p.nodes and p.nodes.get("mode", (None, {}))[1].get("text") == "Unrestricted", "explicit acknowledged confirmation")
+                        p.tx(b"/permissions normal\r")
+                        p.wait(lambda: p.nodes.get("mode", (None, {}))[1].get("text") == "Asks first", "restore normal permissions")
                         assert p.nodes["composer"][1]["composerPart"] == "composer"
+                        p.tx(b"/mod")
+                        p.wait(lambda: "completions" in p.nodes, "floating completion")
+                        candidate = next(k for k in p.kids["completions"] if p.nodes[k][1].get("label") == "/model")
+                        assert "layer" in p.nodes and "completions" in p.kids["complete"]
+                        p.ev({"ev":"action", "id":candidate, "act":"complete"})
+                        p.wait(lambda: p.nodes["editor"][1].get("text") == "/model " and candidate not in p.nodes, "click completes without sending")
+                        p.tx(b"\x15")
+                        p.wait(lambda: p.nodes["editor"][1].get("text") == "", "clear completed draft")
                         # A stylesheet warning is cosmetic, not a lost document.
                         p.ev({"ev":"error", "sheet":"totality", "msg":"unsupported cosmetic declaration"})
                         # A viewport change / reduced motion never destroys the editor.
