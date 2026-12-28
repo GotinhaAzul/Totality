@@ -216,6 +216,9 @@ pub struct Transcript {
     dirty: bool,
     /// Only the live turn changed.
     tail_dirty: bool,
+    /// Native views must distinguish two transcripts with the same revision.
+    #[cfg(unix)]
+    generation: u64,
     /// Counts every change, so a view that keeps its own copy of the blocks
     /// can tell whether it is stale without reading them.
     revision: u64,
@@ -255,6 +258,12 @@ impl Transcript {
             tool_rows: Vec::new(),
             dirty: true,
             tail_dirty: true,
+            #[cfg(unix)]
+            generation: {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
             revision: 0,
             scroll: 0,
             follow: true,
@@ -670,8 +679,8 @@ impl Transcript {
 
     /// Read by the native Tern view, which exists only on Unix.
     #[cfg(unix)]
-    pub(super) fn revision(&self) -> u64 {
-        self.revision
+    pub(super) fn revision(&self) -> (u64, u64) {
+        (self.generation, self.revision)
     }
 
     pub fn is_dirty(&self) -> bool {

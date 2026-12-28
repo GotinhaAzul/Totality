@@ -1124,6 +1124,9 @@ pub(super) fn candidate_id(candidate: &crate::ui::complete::Candidate) -> String
 }
 /// Rows of completions around the highlighted one.
 const COMPLETIONS: usize = 8;
+fn floating_completions(c: &wire::Caps) -> bool {
+    has(c, "overlay") && has(c, "list") && has(c, "item")
+}
 /// Completions float over the composer, so opening them moves nothing. Every
 /// row takes a click; Tab, the arrows and Enter work as in the classic view.
 fn completions(app: &App, c: &wire::Caps) -> Option<Value> {
@@ -1132,7 +1135,7 @@ fn completions(app: &App, c: &wire::Caps) -> Option<Value> {
         .input
         .completion_index
         .min(co.candidates.len().checked_sub(1)?);
-    if !(has(c, "overlay") && has(c, "list") && has(c, "item")) {
+    if !floating_completions(c) {
         return None;
     }
     let start = selected
@@ -1370,7 +1373,7 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     let mut composer = vec![];
     if editable {
         composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else if conversational{"Reply, or type / for commands"}else{"Describe a change, or type / for commands"},"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
-        if !has(c, "overlay")
+        if !floating_completions(c)
             && let Some(co) = app.current_completion()
         {
             let selected = app

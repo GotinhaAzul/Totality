@@ -277,6 +277,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
     let mut signals = crate::platform::signal::Signals::new();
     let mut dirty = true;
     let mut shown = None;
+    let mut mode_shown = None;
     loop {
         if app.quit {
             break;
@@ -294,6 +295,10 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                 .map(|_| app.overlay.ask_generation);
             if shown.map(|(g, _)| g) != next {
                 shown = next.map(|g| (g, wire.sequence()));
+            }
+            let pending_mode = app.overlay.pending_mode_confirm;
+            if mode_shown.map(|(mode, _)| mode) != pending_mode {
+                mode_shown = pending_mode.map(|mode| (mode, wire.sequence()));
             }
             dirty = false;
         }
@@ -331,9 +336,18 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                         Input::Key(e)=>{
                             if app.overlay.pending_ask.is_some() && visible != Some(app.overlay.ask_generation)
                                 && !matches!(&e, Event::Key(k) if k.code == KeyCode::Esc || ctrl_char(k,'c')) {continue}
+                            // A buffered y (including one following a picker click)
+                            // cannot confirm a guard removal before its warning is visible.
+                            if let Some(mode) = app.overlay.pending_mode_confirm
+                                && !mode_shown.is_some_and(|(m, frame)| m == mode && wire.visible(frame))
+                                && matches!(&e, Event::Key(k) if matches!(k.code, KeyCode::Char('y' | 'Y'))) {continue}
                             app.handle_event(e).await;dirty=true;
                         }
                         _=>{}
+                    }
+                    // A reopened warning for the same mode must earn its own ack.
+                    if mode_shown.is_some_and(|(mode,_)| Some(mode) != app.overlay.pending_mode_confirm) {
+                        mode_shown = None;
                     }
                     if app.quit || view::extended(app){break}
                 }

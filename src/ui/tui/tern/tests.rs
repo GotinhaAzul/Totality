@@ -663,3 +663,48 @@ async fn completions_float_and_a_click_takes_the_named_row_or_nothing() {
     host(&mut app, &click(&row), None).await;
     assert_eq!(app.input.text(), "plain words");
 }
+
+#[tokio::test]
+async fn replacing_a_transcript_does_not_reuse_another_sessions_blocks() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let (c, mut cache) = (rich(), view::Cache::default());
+    app.transcript = Transcript::new(false);
+    app.transcript
+        .set_session(vec![render::Block::user("old private session")]);
+    let first = view::document(&app, &c, &mut cache);
+    assert!(
+        first
+            .main
+            .iter()
+            .any(|n| n.to_string().contains("old private session"))
+    );
+    app.transcript = Transcript::new(false);
+    app.transcript
+        .set_session(vec![render::Block::user("new session")]);
+    let next = view::document(&app, &c, &mut cache);
+    assert!(
+        next.main
+            .iter()
+            .any(|n| n.to_string().contains("new session"))
+    );
+    assert!(
+        !next
+            .main
+            .iter()
+            .any(|n| n.to_string().contains("old private session"))
+    );
+}
+
+#[tokio::test]
+async fn completions_keep_plain_fallback_when_host_has_only_some_overlay_kinds() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let mut c = caps();
+    c.kinds.insert("overlay".into());
+    app.input.set_text("/mod");
+    let doc = view::document(&app, &c, &mut view::Cache::default());
+    assert!(doc.layer.is_empty());
+    assert!(
+        find(&doc.dock, "completions").is_some(),
+        "a partial-capability host still needs completion hints"
+    );
+}
