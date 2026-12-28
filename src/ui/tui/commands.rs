@@ -157,7 +157,7 @@ impl App {
             }
             return;
         }
-        let Some(core) = self.core().cloned() else {
+        let Some(core) = self.core() else {
             return;
         };
         let current = if core.logged_in() {
@@ -165,56 +165,80 @@ impl App {
         } else {
             String::new()
         };
-        let endpoint = core.config.model.endpoint.clone();
-        // A warm list (probed at startup or by the last picker) opens the
-        // picker at once; a refresh lands in the open picker.
-        if !self.completion.completion_sources.models.is_empty() {
-            let picker = PickerModal::new(
-                "model",
-                "Models",
-                model_items(&self.completion.completion_sources.models),
-                current,
-            )
-            .with_subtitle(endpoint);
-            self.open_picker(picker, "the endpoint reports no models");
-            self.spawn_models_refresh();
+        // Even a cold picker accepts filtering and Esc while the request runs.
+        let picker = PickerModal::new(
+            "model",
+            "Models",
+            model_items(&self.completion.completion_sources.models),
+            current,
+        )
+        .with_subtitle(core.config.model.endpoint.clone());
+        let mut modal = ModalData::Picker(picker);
+        modal.ensure_visible(15);
+        self.overlay.modal = Some(modal);
+        self.spawn_models_refresh();
+    }
+
+    pub(super) fn finish_models_refresh(
+        &mut self,
+        result: std::result::Result<Vec<String>, String>,
+    ) {
+        let error = match result {
+            Ok(models) => {
+                if models == self.completion.completion_sources.models && !models.is_empty() {
+                    return;
+                }
+                self.install_models(models);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let Some(modal) = &mut self.overlay.modal else {
+            return;
+        };
+        let ModalData::Picker(view) = modal else {
+            return;
+        };
+        if view.command != "model" {
             return;
         }
-        match probe_endpoint_models(&core.config.model).await {
-            Ok(models) if !models.is_empty() => {
-                self.completion.completion_sources.models = models.clone();
-                self.completion.completion_cache.replace(None);
-                let picker = PickerModal::new("model", "Models", model_items(&models), current)
-                    .with_subtitle(endpoint);
-                self.open_picker(picker, "the endpoint reports no models");
-            }
-            result => {
-                let mut lines = vec![
-                    format!("endpoint: {endpoint}"),
-                    format!(
-                        "model: {}",
-                        if current.is_empty() {
-                            "(not set)"
-                        } else {
-                            current.as_str()
-                        }
-                    ),
-                ];
-                match result {
-                    Ok(_) => {
-                        lines.push("available models: (the endpoint reports none)".into());
-                        lines.push("load a model, then run /model again".into());
-                    }
-                    Err(error) => {
-                        lines.push(format!("cannot list models: {error}"));
-                        lines.push(
-                            "start the server, or run /login <endpoint> [model] [api-key]".into(),
-                        );
-                    }
+        let models = &self.completion.completion_sources.models;
+        if !models.is_empty() {
+            // Failed refreshes leave usable cached rows and selection intact.
+            if error.is_none() {
+                let items = model_items(models);
+                if view.items.is_empty() && view.filter.is_empty() {
+                    view.selected = items
+                        .iter()
+                        .position(|item| item.label == view.current)
+                        .unwrap_or(0);
+                    view.items = items;
+                } else {
+                    view.replace_items(items);
                 }
-                self.transcript.push_note("models", lines.join("\n"), false);
+                modal.ensure_visible(15);
             }
+            return;
         }
+
+        let current = if view.current.is_empty() {
+            "(not set)"
+        } else {
+            &view.current
+        };
+        let mut lines = vec![
+            format!("endpoint: {}", view.subtitle),
+            format!("model: {current}"),
+        ];
+        if let Some(error) = error {
+            lines.push(format!("cannot list models: {error}"));
+            lines.push("start the server, or run /login <endpoint> [model] [api-key]".into());
+        } else {
+            lines.push("available models: (the endpoint reports none)".into());
+            lines.push("load a model, then run /model again".into());
+        }
+        self.overlay.modal = None;
+        self.transcript.push_note("models", lines.join("\n"), false);
     }
 
     /// Switch the active model for this session; the saved config is
@@ -282,10 +306,7 @@ impl App {
         }
 
         let models = match probe_endpoint_models(&candidate.model).await {
-            Ok(models) => {
-                self.completion.completion_sources.models = models.clone();
-                models
-            }
+            Ok(models) => models,
             Err(error) => {
                 self.transcript.push_note(
                     "login",
@@ -350,6 +371,9 @@ impl App {
             self.set_notice(format!("login failed: {error}"), Role::Error);
             return;
         }
+        // Only publish the candidate listing after the connection commits.
+        self.install_models(models);
+        self.completion.completion_sources.endpoint = self.config.model.endpoint.clone();
         let model = self.config.model.model.clone();
         let key_state = if self.config.model.api_key.is_empty() {
             "not set"
@@ -2275,6 +2299,7 @@ impl App {
         self.turn.floor_seq = 0;
         self.transcript = Transcript::new(self.config.ui.show_reasoning);
         self.update_from_core();
+        self.warm_models();
         self.refresh_session_blocks();
         let warnings = self
             .runtime

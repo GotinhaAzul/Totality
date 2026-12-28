@@ -300,6 +300,29 @@ async fn models_json(
     metadata_json(provider, &url, None, timeout).await
 }
 
+/// Seed completion without another round trip. A wake or forced tool call
+/// invalidates the cycle, so only a current listing can reach the picker.
+pub(crate) fn cached_models(provider: &dyn Provider) -> Option<Vec<String>> {
+    let key = (
+        provider.endpoint().to_owned(),
+        provider.api_key().to_owned(),
+        format!("{}/models", endpoint_urls(provider.endpoint()).api),
+        String::new(),
+    );
+    METADATA_CYCLE
+        .try_with(|cycle| {
+            cycle
+                .borrow()
+                .replies
+                .get(&key)?
+                .as_ref()
+                .ok()
+                .map(model_ids)
+        })
+        .ok()
+        .flatten()
+}
+
 fn model_ids(value: &serde_json::Value) -> Vec<String> {
     value["data"]
         .as_array()
@@ -933,24 +956,21 @@ pub fn store_tool_probe(
 
 /// Probe what the endpoint supports, with a short timeout per probe.
 pub async fn detect(provider: &dyn Provider) -> Capabilities {
-    let mut caps = Capabilities::default();
-    let mut joined = Vec::new();
-    if let Ok(models) = list_models(provider).await {
-        caps.models = true;
-        joined.push(models.join(", "));
+    let (models, props, tokens, ollama) = tokio::join!(
+        list_models(provider),
+        llama_props(provider),
+        token_count(provider, "hello"),
+        ollama_show(provider, provider.model()),
+    );
+    Capabilities {
+        models: models.is_ok(),
+        props: props.is_ok(),
+        native_tools: props.is_ok_and(|p| p.chat_template.is_some()),
+        tokenize: tokens.is_some(),
+        ollama_show: ollama.is_ok(),
+        usage: true,
+        ..Default::default()
     }
-    if let Ok(props) = llama_props(provider).await {
-        caps.props = true;
-        caps.native_tools = props.chat_template.is_some();
-    }
-    if token_count(provider, "hello").await.is_some() {
-        caps.tokenize = true;
-    }
-    if ollama_show(provider, provider.model()).await.is_ok() {
-        caps.ollama_show = true;
-    }
-    caps.usage = true;
-    caps
 }
 
 /// Per-slot `n_ctx` from llama.cpp `GET /slots`: the real per-request limit
@@ -1082,7 +1102,14 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
     let mut truth = TruthBuilder::default();
 
     // `/v1/models` is the only probe every OpenAI-compatible server has.
-    let listing = models_json(provider, Duration::from_secs(10)).await.ok();
+    // All three reads are independent. Apply their answers in the original
+    // priority order, not arrival order. /slots still needs the model count.
+    let (listing, props, ollama) = tokio::join!(
+        models_json(provider, Duration::from_secs(10)),
+        llama_props(provider),
+        ollama_show(provider, &model),
+    );
+    let listing = listing.ok();
     let listed = listing.as_ref().map(model_ids).unwrap_or_default();
     if let Some(value) = listing.as_ref() {
         let (trained, allocated) = truth_from_models(value, &model);
@@ -1093,7 +1120,7 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
     // llama.cpp: `n_ctx` is per slot when the server runs parallel slots.
     // `/slots` is the direct per-request value; prefer it over `/props`.
     let mut llama_props_ctx: Option<(u32, Option<u32>)> = None;
-    if let Ok(props) = llama_props(provider).await
+    if let Ok(props) = props
         && props_match(&props, &model, &listed)
         && let Some(n) = props.n_ctx.filter(|n| *n > 0)
     {
@@ -1150,7 +1177,7 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
             source: "ollama /api/ps context_length",
         }));
     }
-    if let Ok(info) = ollama_show(provider, &model).await {
+    if let Ok(info) = ollama {
         truth.allocated(info.num_ctx.map(|value| Part {
             value,
             source: "ollama /api/show num_ctx",
@@ -1167,14 +1194,29 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
         }
     }
 
-    // SGLang reports the server-wide context on `/server_info`.
-    if truth.allocated.is_none()
-        && let Ok(value) = get_json_with_timeout(
-            provider,
-            &format!("{}/server_info", urls.root),
-            Duration::from_secs(3),
-        )
-        .await
+    // The remaining engines are fallbacks. Only fan out when allocation
+    // is still unknown; a missing trained maximum alone needs LM Studio.
+    if truth.allocated.is_some() && truth.trained.is_some() {
+        return Some(truth.finish());
+    }
+    use futures_util::stream::{FuturesOrdered, StreamExt};
+    let missing = truth.allocated.is_none();
+    let mut fallbacks: FuturesOrdered<_> = [
+        (missing, &urls.root, "server_info"),
+        (true, &urls.root, "api/v1/models"),
+        (missing, &urls.api, "model"),
+    ]
+    .into_iter()
+    .filter(|(needed, _, _)| *needed)
+    .map(|(_, base, path)| async move {
+        get_json_with_timeout(provider, &format!("{base}/{path}"), Duration::from_secs(3)).await
+    })
+    .collect();
+
+    // Consume in priority order. Don't wait for Tabby if another server
+    // already reported the allocation.
+    if missing
+        && let Some(Ok(value)) = fallbacks.next().await
         && let Some(n) =
             positive(&value["max_context_length"]).or_else(|| positive(&value["context_length"]))
     {
@@ -1186,12 +1228,7 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
 
     // LM Studio separates the loaded window from the model maximum.
     if (truth.allocated.is_none() || truth.trained.is_none())
-        && let Ok(value) = get_json_with_timeout(
-            provider,
-            &format!("{}/api/v1/models", urls.root),
-            Duration::from_secs(3),
-        )
-        .await
+        && let Some(Ok(value)) = fallbacks.next().await
         && let Some(entry) = lmstudio_entry(&value, &model)
     {
         truth.allocated(positive(&entry["loaded_context_length"]).map(|value| Part {
@@ -1206,12 +1243,7 @@ async fn probe_context_truth_inner(provider: &dyn Provider) -> Option<WindowTrut
 
     // TabbyAPI exposes the configured sequence length on `/v1/model`.
     if truth.allocated.is_none()
-        && let Ok(value) = get_json_with_timeout(
-            provider,
-            &format!("{}/model", urls.api),
-            Duration::from_secs(3),
-        )
-        .await
+        && let Some(Ok(value)) = fallbacks.next().await
         && let Some(n) = positive(&value["parameters"]["max_seq_len"])
             .or_else(|| positive(&value["max_seq_len"]))
     {
@@ -1455,6 +1487,50 @@ mod tests {
             ..Default::default()
         };
         crate::provider::OpenAiCompatProvider::new(&config, "qwen3").unwrap()
+    }
+
+    #[tokio::test]
+    async fn independent_metadata_overlaps_without_using_ambiguous_slots() {
+        use axum::routing::{get, post};
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let models = barrier.clone();
+        let props = barrier.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move {
+                    models.wait().await;
+                    axum::Json(
+                        json!({"data": [{"id":"qwen3","max_model_len":8192},{"id":"other"}]}),
+                    )
+                }),
+            )
+            .route(
+                "/props",
+                get(move || async move {
+                    props.wait().await;
+                    axum::Json(json!({}))
+                }),
+            )
+            .route(
+                "/api/show",
+                post(move || async move {
+                    barrier.wait().await;
+                    axum::Json(json!({"model_info":{"qwen.context_length":32768}}))
+                }),
+            )
+            .route(
+                "/slots",
+                get(|| async { axum::Json(json!([{"n_ctx":512}])) }),
+            );
+        let provider = provider_for(serve(app).await);
+        let truth = tokio::time::timeout(Duration::from_secs(2), probe_context_truth(&provider))
+            .await
+            .expect("independent reads blocked each other")
+            .unwrap();
+        assert_eq!(truth.effective, 8192);
+        assert_eq!(truth.trained, Some(32768));
+        assert_eq!(truth.per_slot, None);
     }
 
     #[tokio::test]

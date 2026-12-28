@@ -222,11 +222,11 @@ impl DoctorManifest {
         let mut detection = Detection::default();
         detect_engine(provider, &model, &urls, &mut detection).await;
         fill_engine_fields(&mut detection, &model);
-        probe_tokenizer(provider, &mut detection).await;
-
-        let context = probe::probe_context_truth(provider)
-            .await
-            .unwrap_or_default();
+        let ((), context) = tokio::join!(
+            probe_tokenizer(provider, &mut detection),
+            probe::probe_context_truth(provider),
+        );
+        let context = context.unwrap_or_default();
         let (warnings, fixes) = collect_notices(&detection, configured_window, &context);
         let structured_output = Engine::parse(&detection.engine)
             .unwrap_or(Engine::Generic)

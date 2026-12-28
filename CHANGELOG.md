@@ -7,6 +7,11 @@ release may change defaults when the change is called out below.
 
 ## [Unreleased]
 
+### Changed
+
+- Startup and model switches overlap independent server probes. `/model`
+  accepts filtering and Esc while the endpoint is still listing models.
+
 ### Added
 
 - `tests/manual/compare_behavior.py` runs the same benchmark tasks on two
