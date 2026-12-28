@@ -530,14 +530,18 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     let mut notice = None;
     if refresh {
         let configured = configured_window(core);
-        let truth = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            crate::provider::probe::probe_context_truth(core.model.provider.as_ref()),
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|truth| truth.is_known());
+        let provider = core.model.provider.as_ref();
+        let (truth, sampled) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                crate::provider::probe::probe_context_truth(provider),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::provider::probe::token_count(provider, &core.system_prompt),
+            ),
+        );
+        let truth = truth.ok().flatten().filter(|truth| truth.is_known());
         if let Some(truth) = truth {
             let window = configured
                 .map(|configured| configured.min(truth.effective))
@@ -551,14 +555,7 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
                 }
             }
         }
-        let sampled = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            crate::provider::probe::token_count(core.model.provider.as_ref(), &core.system_prompt),
-        )
-        .await
-        .ok()
-        .flatten();
-        if let Some(tokens) = sampled {
+        if let Ok(Some(tokens)) = sampled {
             tokenize = true;
             if tokens > 0 {
                 budget.calibrate(
