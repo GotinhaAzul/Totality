@@ -1217,6 +1217,59 @@ async fn cold_model_picker_reports_failures_only_while_open() {
 }
 
 #[tokio::test]
+async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshes_them() {
+    let (_dir, mut app) = test_app().await;
+    let paths = app.core().unwrap().paths.clone();
+    let before = std::fs::read(paths.config_file()).ok();
+    std::fs::create_dir_all(paths.skills_dir()).unwrap();
+    std::fs::write(
+        paths.skills_dir().join("login-refresh-fixture.md"),
+        "---\nname: login-refresh-fixture\ndescription: added after startup\n---\nBody\n",
+    )
+    .unwrap();
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture")
+    );
+
+    // Submit exactly as the shared Classic/Tern keyboard handler does.
+    app.input.set_text("/login");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.transcript_text().contains("status: logged in"));
+    assert!(app.input.is_empty());
+    assert!(app.jobs.switching.is_none());
+    assert_eq!(std::fs::read(paths.config_file()).ok(), before);
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture"),
+        "read-only login unexpectedly rediscovered filesystem completions"
+    );
+
+    app.handle_key(key(KeyCode::Char('x'))).await;
+    assert_eq!(app.input.text(), "x");
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .await;
+    assert!(app.input.is_empty() && !app.quit);
+    app.input.set_text("/theme light");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.theme.name, "light");
+    assert!(
+        app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture"),
+        "mutating command did not refresh the newly available skill"
+    );
+}
+
+#[tokio::test]
 async fn same_endpoint_login_supersedes_old_model_probe() {
     let (_dir, mut app) = test_app().await;
     let endpoint = app.config.model.endpoint.clone();

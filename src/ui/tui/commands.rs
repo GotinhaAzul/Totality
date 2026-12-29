@@ -39,7 +39,15 @@ impl App {
             "help" => self.command_help(rest),
             "quit" => self.quit = true,
             "model" => self.command_model(rest).await,
-            "login" => self.command_login(rest).await,
+            "login" => {
+                self.command_login(rest).await;
+                if rest.is_empty() {
+                    // Showing connection status does not change any
+                    // completion source. Never scan unrelated skills/themes/
+                    // workflows just to display this read-only command.
+                    return;
+                }
+            }
             "profile" => self.command_profile(rest).await,
             "theme" => self.command_theme(rest),
             "settings" => self.command_settings(rest).await,
