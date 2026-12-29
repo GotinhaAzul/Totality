@@ -27,6 +27,8 @@ use totality::session::{
 use totality::tools::{BgRegistry, ReadTracker, SessionHandle, ToolRegistry};
 
 mod common;
+#[path = "common/realtime_callback.rs"]
+mod realtime_callback;
 
 #[path = "cases/omni_admission.rs"]
 mod omni_admission;

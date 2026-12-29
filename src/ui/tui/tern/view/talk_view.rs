@@ -483,28 +483,55 @@ mod tests {
 
     #[test]
     fn one_meter_follows_the_speaking_source_except_actual_duplex() {
+        // Use the same measured PCM-to-level path as the two device lanes.
+        use crate::media::audio::AudioLevel;
+        use crate::ui::talk::LiveMeter;
+        let mut input = LiveMeter::default();
+        input.observe(AudioLevel::from_pcm(&[8_192; 320]).rms);
+        let mut output = LiveMeter::default();
+        output.observe(AudioLevel::from_pcm(&[4_096; 480]).rms);
+        let microphone = input.level();
+        let playback = output.level();
         for (mic, speaker, mic_on, playing, expected) in [
             (0.0, 0.0, false, false, vec!["talk-meter-user"]),
             (0.0, 0.0, true, true, vec!["talk-meter-user"]),
             (0.0, 0.0, false, true, vec!["talk-meter-model"]),
-            (0.4, 0.0, true, true, vec!["talk-meter-user"]),
-            (0.0, 0.4, true, true, vec!["talk-meter-model"]),
+            (microphone, 0.0, true, true, vec!["talk-meter-user"]),
+            (0.0, playback, true, true, vec!["talk-meter-model"]),
             (
-                0.4,
-                0.3,
+                microphone,
+                playback,
                 true,
                 true,
                 vec!["talk-meter-user", "talk-meter-model"],
             ),
         ] {
             let nodes = meter_nodes(mic, speaker, mic_on, playing, 21, false);
-            let grids: Vec<_> = nodes
-                .iter()
-                .filter(|node| node["k"] == "col")
-                .map(|node| node["id"].as_str().unwrap())
-                .collect();
-            assert_eq!(grids, expected);
+            let grids: Vec<_> = nodes.iter().filter(|node| node["k"] == "col").collect();
+            assert_eq!(
+                grids
+                    .iter()
+                    .map(|node| node["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
             assert_eq!(nodes.len(), expected.len() * 2);
+            for grid in grids {
+                let has_energy = if grid["id"] == "talk-meter-user" {
+                    mic > 0.0
+                } else {
+                    speaker > 0.0
+                };
+                let rows = grid["c"].as_array().unwrap();
+                assert_eq!(rows.len(), 7);
+                let center = rows[3]["p"]["spans"].as_array().unwrap();
+                assert!(
+                    center
+                        .iter()
+                        .all(|span| span["s"] == if has_energy { "strong" } else { "dim" })
+                );
+                assert_eq!(rows[3]["p"]["text"], "▪".repeat(21));
+            }
         }
     }
 

@@ -444,7 +444,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                 if !app.turn.turn_active{rx=None}dirty=true;
             }
             Some(e)=bg.recv()=>{app.handle_bg(e).await;dirty=true;}
-            _=clock.tick()=>{if app.on_tick(){dirty=true;}}
+            _=clock.tick()=>{if app.tick_timers(false){dirty=true;}}
             _=signals.recv()=>app.quit=true
         }
         if app.turn.agent_rx.is_none() {

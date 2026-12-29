@@ -1,7 +1,10 @@
 //! Wire fixtures correspond to the pinned OpenBMB worker and the C++
 //! ws_handler::fc_translate_event. Real loopback HTTP and WebSockets; no
 //! weights, physical devices or claims about inference quality.
-use super::{tests::config, *};
+use super::{
+    tests::{config, fixture_callback},
+    *,
+};
 use base64::Engine as _;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +55,7 @@ fn worker_cfg(port: std::net::SocketAddr, video: bool) -> RealtimeConfig {
 }
 async fn socket(listener: &TcpListener, video: bool) -> WebSocketStream<TcpStream> {
     let (stream, _) = listener.accept().await.unwrap();
-    accept_hdr_async(stream, |req: &Request, mut res: Response| {
+    let callback = fixture_callback(|req: &Request, mut res: Response| {
         assert_eq!(req.uri().path(), "/prefix/v1/realtime");
         assert_eq!(
             req.uri().query(),
@@ -71,10 +74,9 @@ async fn socket(listener: &TcpListener, video: bool) -> WebSocketStream<TcpStrea
             header::SEC_WEBSOCKET_PROTOCOL,
             header::HeaderValue::from_static("map.realtime"),
         );
-        Ok(res)
-    })
-    .await
-    .unwrap()
+        res
+    });
+    accept_hdr_async(stream, callback).await.unwrap()
 }
 async fn next(ws: &mut WebSocketStream<TcpStream>) -> Value {
     let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -127,7 +129,13 @@ async fn mini_cpp_av_worker_round_trip_commits_a_cross_unit_call_then_consumes_i
                 let audio = b64.decode(media["audio_base64"].as_str().unwrap()).unwrap();
                 assert_eq!(audio.len(), 16_000 * 4);
                 let sample = if i == 0 { 0.5_f32 } else { 0.0_f32 };
-                assert!(audio.chunks_exact(4).all(|b| b == sample.to_le_bytes()));
+                assert!(
+                    audio
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|&b| b == sample.to_le_bytes())
+                );
                 let acks = if i == 2 {
                     json!([{"type":"tool_result","tool_call_id":"tc_01"}])
                 } else {

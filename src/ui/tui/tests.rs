@@ -1069,7 +1069,7 @@ async fn list_commands_open_pickers_and_pick_without_typing() {
     // Idle ticks do not ask for frames; a running switch animates.
     app.notice = None;
     app.transcript.prepare(80, &app.theme, false);
-    assert!(!app.on_tick());
+    assert!(!app.tick_timers(false));
 }
 
 #[tokio::test]

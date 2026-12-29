@@ -1891,10 +1891,6 @@ impl App {
 
     /// Advance timers. Returns whether anything visible changed, so an idle
     /// TUI does not redraw ten times a second.
-    fn on_tick(&mut self) -> bool {
-        self.tick_timers(false)
-    }
-
     fn tick_timers(&mut self, pause_spinner: bool) -> bool {
         let animating = !pause_spinner && (self.turn.turn_active || self.jobs.switching.is_some());
         if animating {

@@ -238,8 +238,11 @@ fn decode_wav(bytes: &[u8], max_seconds: u32) -> Result<WaveAudio, FileMediaErro
                 .map(|bytes| PcmFrame {
                     sample_rate: CAPTURE_RATE,
                     samples: bytes
-                        .chunks_exact(2)
-                        .map(|word| i16::from_le_bytes([word[0], word[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(i16::from_le_bytes)
                         .collect(),
                 })
                 .collect(),
@@ -255,8 +258,10 @@ fn decode_wav(bytes: &[u8], max_seconds: u32) -> Result<WaveAudio, FileMediaErro
     let mut last = 0.0;
     for source in data.chunks_exact(align) {
         let sum: i32 = source
-            .chunks_exact(2)
-            .map(|word| i32::from(i16::from_le_bytes([word[0], word[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&word| i32::from(i16::from_le_bytes(word)))
             .sum();
         last = sum as f32 / (f32::from(channels) * 32_768.0);
         resampler.push(last, |value| pcm.push(quantize(value)));
@@ -710,8 +715,11 @@ pub async fn load_video_units(
         .zip(pcm_bytes.chunks(samples_per_unit * 2))
         .map(|(image_png, audio)| {
             let mut pcm: Vec<i16> = audio
-                .chunks_exact(2)
-                .map(|word| i16::from_le_bytes([word[0], word[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes)
                 .collect();
             pcm.resize(samples_per_unit, 0);
             VideoUnit { pcm, image_png }

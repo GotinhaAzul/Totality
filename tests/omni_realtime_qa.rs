@@ -28,6 +28,9 @@ use totality::provider::{
     realtime::{ClientEvent, RealtimeConfig, RealtimeProtocol, RealtimeSession, ServerEvent},
 };
 
+#[path = "common/realtime_callback.rs"]
+mod realtime_callback;
+
 const WAIT: Duration = Duration::from_secs(5);
 const MODEL: &str = "qa-omni/model";
 const CALL: &str = "call_001";
@@ -179,40 +182,43 @@ where
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
-        let mut ws = accept_hdr_async(tcp, move |req: &Request, mut response: Response| {
-            assert_eq!(req.uri().path(), "/v1/realtime");
-            assert_eq!(
-                req.headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|x| x.to_str().ok()),
-                Some("Bearer qa-only-auth-token")
-            );
-            let pairs: std::collections::HashMap<_, _> =
-                url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
-                    .into_owned()
-                    .collect();
-            assert_eq!(pairs.get("model").map(String::as_str), Some(MODEL));
-            assert!(
-                !req.uri()
-                    .query()
-                    .unwrap_or("")
-                    .contains("qa-only-auth-token")
-            );
-            if mini {
-                assert_eq!(pairs.get("mode").map(String::as_str), Some("audio"));
+        let mut ws = accept_hdr_async(
+            tcp,
+            realtime_callback::fixture_callback(move |req: &Request, mut response: Response| {
+                assert_eq!(req.uri().path(), "/v1/realtime");
                 assert_eq!(
                     req.headers()
-                        .get(header::SEC_WEBSOCKET_PROTOCOL)
-                        .and_then(|v| v.to_str().ok()),
-                    Some("map.realtime")
+                        .get(header::AUTHORIZATION)
+                        .and_then(|x| x.to_str().ok()),
+                    Some("Bearer qa-only-auth-token")
                 );
-                response.headers_mut().insert(
-                    header::SEC_WEBSOCKET_PROTOCOL,
-                    header::HeaderValue::from_static("map.realtime"),
+                let pairs: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+                        .into_owned()
+                        .collect();
+                assert_eq!(pairs.get("model").map(String::as_str), Some(MODEL));
+                assert!(
+                    !req.uri()
+                        .query()
+                        .unwrap_or("")
+                        .contains("qa-only-auth-token")
                 );
-            }
-            Ok(response)
-        })
+                if mini {
+                    assert_eq!(pairs.get("mode").map(String::as_str), Some("audio"));
+                    assert_eq!(
+                        req.headers()
+                            .get(header::SEC_WEBSOCKET_PROTOCOL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("map.realtime")
+                    );
+                    response.headers_mut().insert(
+                        header::SEC_WEBSOCKET_PROTOCOL,
+                        header::HeaderValue::from_static("map.realtime"),
+                    );
+                }
+                response
+            }),
+        )
         .await
         .expect("loopback WebSocket accept failed");
         if mini {

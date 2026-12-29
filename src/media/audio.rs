@@ -133,8 +133,11 @@ impl PcmFrame {
         Self::new(
             sample_rate,
             bytes
-                .chunks_exact(2)
-                .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes)
                 .collect(),
         )
     }

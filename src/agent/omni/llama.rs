@@ -211,7 +211,10 @@ impl OmniTurnProvider {
                 .take()
                 .ok_or_else(|| failure("Realtime prior response did not finish."))?;
             let events = continuation(&request.messages, pending)?;
-            let session = state.session.as_mut().expect("checked session");
+            let session = state
+                .session
+                .as_mut()
+                .ok_or_else(|| failure("Realtime session ended; start another turn."))?;
             for event in events {
                 send(session, event, cancel, self.idle_timeout).await?;
             }
@@ -221,7 +224,10 @@ impl OmniTurnProvider {
                 "Realtime response budget changed; start a new turn to increase its cap.",
             ));
         }
-        let session = state.session.as_mut().expect("initialized session");
+        let session = state
+            .session
+            .as_mut()
+            .ok_or_else(|| failure("Realtime session ended; start another turn."))?;
         send(
             session,
             ClientEvent::RespondWith {

@@ -127,14 +127,14 @@ fn native_edits_outside_collapsed_pastes_keep_the_full_payload() {
 #[tokio::test]
 async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
     let (_dir, mut app) = super::super::tests::test_app().await;
-    app.on_tick();
+    app.tick_timers(false);
     app.notice = None;
     app.transcript.mark_dirty();
     let _ = document(&app, &caps());
     assert!(app.transcript.is_dirty()); // The future classic handoff still needs this.
     for _ in 0..3 {
         assert!(
-            !app.on_tick(),
+            !app.tick_timers(false),
             "an unchanged native document should stay idle"
         );
     }
@@ -143,7 +143,7 @@ async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
         Role::Muted,
         Instant::now() - Duration::from_secs(9),
     ));
-    assert!(app.on_tick());
+    assert!(app.tick_timers(false));
     assert!(app.notice.is_none());
 }
 
@@ -750,10 +750,31 @@ async fn talk_is_native_and_returns_to_same_transcript_draft_and_session() {
     app.theme.no_color = true;
     let (small, _) = document(&app, &c);
     assert_eq!(find(&small, "talk-body").unwrap()["k"], "col");
-    for source in ["talk-meter-user", "talk-meter-model"] {
-        let meter = find(&small, source).unwrap();
-        assert_eq!(meter["p"]["mark"], "mono");
-        assert!(meter["p"]["aria"].as_str().unwrap().contains("level 0%"));
+    // No PCM is playing. The compact UI intentionally projects one neutral
+    // rail, even on a small host with no styles. A second empty meter would
+    // contradict the one-visualizer contract and shift the caption/draft.
+    assert!(find(&small, "talk-meter-model").is_none());
+    let meter = find(&small, "talk-meter-user").expect("one idle meter");
+    assert_eq!(meter["p"]["mark"], "mono");
+    assert_eq!(meter["p"]["aria"], "Audio level 0%");
+    let rows = meter["c"].as_array().expect("fixed pixel grid");
+    assert_eq!(rows.len(), 7);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["p"]["mark"], "mono");
+        let pixels = row["p"]["text"].as_str().expect("grid row");
+        assert_eq!(pixels.chars().count(), 21);
+        assert!(
+            pixels
+                .chars()
+                .all(|pixel| pixel == if i == 3 { '▪' } else { '⠀' })
+        );
+        assert!(
+            row["p"]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|span| span["s"] != "strong")
+        );
     }
     assert_eq!(
         find(&small, "talk-caption-model.label").unwrap()["p"]["text"],

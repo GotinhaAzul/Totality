@@ -430,10 +430,10 @@ impl Codec {
                 matches!(self.state, State::Mini(_)).then(|| json!({"type":"session.close"}))
             );
         }
-        if let ClientEvent::ToolResult { call_id, output } = &event {
-            if output.len() > MAX_TEXT || !self.awaiting_results.contains(call_id) {
-                return Err(invalid("tool result is oversized, unknown or already sent"));
-            }
+        if let ClientEvent::ToolResult { call_id, output } = &event
+            && (output.len() > MAX_TEXT || !self.awaiting_results.contains(call_id))
+        {
+            return Err(invalid("tool result is oversized, unknown or already sent"));
         }
         let value = match (&mut self.state, event) {
             (State::Llama(s), ClientEvent::Audio { pcm }) => {
@@ -723,8 +723,11 @@ fn decode_llama(
                     return Err(invalid("response audio exceeds total bound"));
                 }
                 let pcm = bytes
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
                     .collect();
                 pending.push_back(ServerEvent::AudioDelta {
                     pcm,
@@ -1009,8 +1012,8 @@ fn decode_mini(
                     return Err(invalid("MiniCPM unit audio exceeds total bound"));
                 }
                 let mut pcm = Vec::with_capacity(bytes.len() / 4);
-                for chunk in bytes.chunks_exact(4) {
-                    let f = f32::from_le_bytes(chunk.try_into().unwrap());
+                for &chunk in bytes.as_chunks::<4>().0 {
+                    let f = f32::from_le_bytes(chunk);
                     if !f.is_finite() {
                         return Err(invalid("nonfinite MiniCPM audio sample"));
                     }

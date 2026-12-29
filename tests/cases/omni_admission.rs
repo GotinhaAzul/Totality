@@ -83,13 +83,16 @@ async fn native_session_ending_while_human_decides_closes_prompt_and_records_no_
         .set_asker(Arc::new(PendingDecision(asked.clone())));
     let endpoint = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let mut ws = accept_hdr_async(tcp, |_: &Request, mut response: Response| {
-            response.headers_mut().insert(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                "map.realtime".parse().unwrap(),
-            );
-            Ok(response)
-        })
+        let mut ws = accept_hdr_async(
+            tcp,
+            crate::realtime_callback::fixture_callback(|_: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    "map.realtime".parse().unwrap(),
+                );
+                response
+            }),
+        )
         .await
         .unwrap();
         let init: Value =

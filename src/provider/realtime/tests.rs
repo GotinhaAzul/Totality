@@ -1,5 +1,33 @@
 use super::*;
 use serde_json::json;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
+
+/// Loopback fixtures inspect the request and return headers, not rejection
+/// responses. Keep their closures infallible; tungstenite's Callback trait
+/// fixes the large ErrorResponse type at this one adapter boundary.
+pub(super) struct FixtureCallback<F>(F);
+
+pub(super) fn fixture_callback<F>(callback: F) -> FixtureCallback<F>
+where
+    F: FnOnce(&Request, Response) -> Response,
+{
+    FixtureCallback(callback)
+}
+
+impl<F> Callback for FixtureCallback<F>
+where
+    F: FnOnce(&Request, Response) -> Response,
+{
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite Callback mandates ErrorResponse; this fixture adapter returns Ok only"
+    )]
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        Ok((self.0)(request, response))
+    }
+}
 
 pub(super) fn config(protocol: RealtimeProtocol) -> RealtimeConfig {
     RealtimeConfig {
@@ -274,7 +302,6 @@ async fn mini_actor_keeps_receiving_media_while_harness_waits_for_tool() {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     async fn send(ws: &mut WebSocketStream<TcpStream>, value: Value) {
         ws.send(Message::Text(value.to_string().into()))
@@ -311,13 +338,13 @@ async fn mini_actor_keeps_receiving_media_while_harness_waits_for_tool() {
         let (media_seen, media_confirmed)=tokio::sync::oneshot::channel();
         let peer=tokio::spawn(async move {
             let (socket,_)=listener.accept().await.unwrap();
-            let mut ws=accept_hdr_async(socket,|req:&Request,mut res:Response| {
+            let mut ws=accept_hdr_async(socket,fixture_callback(|req:&Request,mut res:Response| {
                 assert_eq!(req.uri().path(),"/v1/realtime");
                 assert_eq!(req.uri().query(),Some("model=test-model&mode=audio"));
                 assert_eq!(req.headers()[header::SEC_WEBSOCKET_PROTOCOL],"map.realtime");
                 res.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL,header::HeaderValue::from_static("map.realtime"));
-                Ok(res)
-            }).await.unwrap();
+                res
+            })).await.unwrap();
             let init=next(&mut ws).await;
             assert_eq!(init["type"],"session.init");
             assert_eq!(init["payload"]["fc_duplex"],true);
@@ -411,7 +438,6 @@ async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==").unwrap();
 
     for prerecorded in [false, true] {
@@ -422,9 +448,9 @@ async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
             let expected_png=base64::engine::general_purpose::STANDARD.encode(&png);
             let peer=tokio::spawn(async move {
                 let (socket,_)=listener.accept().await.unwrap();
-                let mut ws=accept_hdr_async(socket,|_:&Request,mut res:Response| {
-                    res.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL,header::HeaderValue::from_static("map.realtime"));Ok(res)
-                }).await.unwrap();
+                let mut ws=accept_hdr_async(socket,fixture_callback(|_:&Request,mut res:Response| {
+                    res.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL,header::HeaderValue::from_static("map.realtime"));res
+                })).await.unwrap();
                 let _init=ws.next().await.unwrap().unwrap();
                 let session=json!({"type":"session.created","session_id":"s","mode":"omni","model":"test-model","session_config":{"fc_duplex":true,"input_mode":"omni","generate_audio":false}});
                 ws.send(Message::Text(session.to_string().into())).await.unwrap();

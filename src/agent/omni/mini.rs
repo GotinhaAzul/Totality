@@ -146,7 +146,10 @@ impl OmniTurnProvider {
                     "MiniCPM FC cannot inject a typed continuation into live audio. Continue in a new turn.",
                 ));
             }
-            let live = state.live.as_ref().expect("live actor");
+            let live = state
+                .live
+                .as_ref()
+                .ok_or_else(|| failure("MiniCPM live session ended; start another turn."))?;
             for event in events {
                 if let ClientEvent::ToolResult { call_id, output } = event {
                     live.tool_result(call_id, output)
@@ -159,7 +162,10 @@ impl OmniTurnProvider {
         let mut calls = Vec::new();
         let mut got_content = false;
         let mut text_bytes = 0usize;
-        let actor = state.live.as_mut().expect("live actor");
+        let actor = state
+            .live
+            .as_mut()
+            .ok_or_else(|| failure("MiniCPM live session ended; start another turn."))?;
         loop {
             let event = tokio::select! {
                 _ = cancel.cancelled() => return Err(cancelled()),

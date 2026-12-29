@@ -209,13 +209,13 @@ impl RealtimeSession {
             .as_str()
             .into_client_request()
             .map_err(|_| RealtimeError::Configuration("invalid WebSocket handshake URL"))?;
-        if let Some(key) = &config.api_key {
-            if !key.is_empty() {
-                let mut auth = header::HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| RealtimeError::Configuration("invalid API key header"))?;
-                auth.set_sensitive(true);
-                request.headers_mut().insert(header::AUTHORIZATION, auth);
-            }
+        if let Some(key) = &config.api_key
+            && !key.is_empty()
+        {
+            let mut auth = header::HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| RealtimeError::Configuration("invalid API key header"))?;
+            auth.set_sensitive(true);
+            request.headers_mut().insert(header::AUTHORIZATION, auth);
         }
         if config.protocol.is_mini_fc() {
             request.headers_mut().insert(
@@ -357,11 +357,11 @@ impl RealtimeSession {
         // Encoding updates wire state. Any write failure invalidates that
         // state; don't let callers retry possibly delivered frames.
         let encoded = self.codec.encode(event)?;
-        if let Some(value) = encoded {
-            if let Err(err) = self.write_json_inner(&value, !close).await {
-                self.invalidate();
-                return Err(err);
-            }
+        if let Some(value) = encoded
+            && let Err(err) = self.write_json_inner(&value, !close).await
+        {
+            self.invalidate();
+            return Err(err);
         }
         if close {
             self.closed = true;
