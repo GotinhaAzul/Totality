@@ -18,18 +18,18 @@ use crate::ui::theme::{Role, Theme};
 use crate::ui::widgets::clip_end;
 
 const METER_STEPS: u8 = 24;
+pub(crate) const METER_MAX_WIDTH: usize = 43;
 const METER_STALE: Duration = Duration::from_millis(120);
 const CAPTION_CHARS: usize = 4096;
 const RECENT_TOOLS: usize = 12;
 
 /// Instantaneous spectral + dynamic snapshot from a live PCM stream.
-/// Strictly zeroed at silence; `phase` advances only when real PCM energy arrives.
+/// Strictly zeroed at silence. Equal settled PCM yields the same shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct MeterSnapshot {
     pub level: f32,
     pub peak: f32,
     pub bands: [f32; 4],
-    pub phase: f32,
 }
 
 impl MeterSnapshot {
@@ -47,7 +47,6 @@ impl MeterSnapshot {
             level,
             peak: level,
             bands: [level, level * 0.9, level * 0.78, level * 0.62],
-            phase: 0.0,
         }
     }
 }
@@ -60,7 +59,6 @@ pub(crate) struct LiveMeter {
     smoothed: f32,
     peak: f32,
     bands: [f32; 4],
-    phase: f32,
     step: u8,
     band_steps: [u8; 4],
     observed: Option<Instant>,
@@ -96,10 +94,9 @@ impl LiveMeter {
     fn observe_level_at(&mut self, level: AudioLevel, now: Instant) -> bool {
         let before_step = self.step;
         let before_bands = self.band_steps;
-        let before_phase = (self.phase * 4.0) as u32;
+        let before_peak = (self.peak * f32::from(METER_STEPS)).round() as u8;
         if !level.rms.is_finite() || level.rms <= 0.0 {
-            self.clear();
-            return before_step != 0;
+            return self.clear();
         }
         // Root compresses the dynamic range to make normal speech readable;
         // the source is still normalized PCM energy, not synthesized motion.
@@ -127,7 +124,6 @@ impl LiveMeter {
             self.smoothed = target;
             self.peak = peak_target;
             self.bands = band_targets;
-            self.phase = 0.0;
         } else {
             let gain = if target > self.smoothed { 0.72 } else { 0.45 };
             self.smoothed += (target - self.smoothed) * gain;
@@ -141,8 +137,6 @@ impl LiveMeter {
                 };
                 self.bands[i] += (band_targets[i] - self.bands[i]) * g;
             }
-            // Advance harmonic phase strictly in proportion to live energy.
-            self.phase = (self.phase + 0.28 + target * 0.75) % std::f32::consts::TAU;
         }
         self.observed = Some(now);
         self.step = (self.smoothed * f32::from(METER_STEPS)).round() as u8;
@@ -151,7 +145,7 @@ impl LiveMeter {
             .map(|b| (b * f32::from(METER_STEPS)).round() as u8);
         self.step != before_step
             || self.band_steps != before_bands
-            || (self.phase * 4.0) as u32 != before_phase
+            || (self.peak * f32::from(METER_STEPS)).round() as u8 != before_peak
     }
 
     pub fn clear(&mut self) -> bool {
@@ -187,7 +181,6 @@ impl LiveMeter {
             level,
             peak: self.peak.clamp(level, 1.0),
             bands: self.bands,
-            phase: self.phase,
         }
     }
 }
@@ -437,7 +430,6 @@ pub(crate) struct Presentation<'a> {
     pub active_tools: usize,
     pub audio_error: Option<&'a str>,
     pub spinner: &'static str,
-    pub spinner_step: usize,
     pub animating: bool,
     pub streaming: bool,
     pub recording_elapsed: Option<Duration>,
@@ -516,70 +508,117 @@ fn meter_row_color(theme: &Theme, user: bool, distance_ratio: f32) -> Color {
     )
 }
 
-/// Fixed odd width keeps the center column unambiguous at every level.
-/// Only terminal resize may change the width, not speech.
+/// Only a viewport resize changes the rail's odd, centered width.
+/// The active portion grows and shrinks *inside* this fixed rail.
 pub(crate) fn meter_width(available: usize) -> usize {
-    let width = available.min(21);
+    let width = available.min(METER_MAX_WIDTH);
     if width == 0 { 0 } else { (width - 1) | 1 }
 }
 
-/// Dynamic spectral column radius driven by real 4-band PCM energy, transient
-/// peak punch, and energy-coupled harmonic wave articulation.
-/// Horizontally and vertically symmetric around the center rail; strictly zero
-/// when silent or non-finite.
+/// Shared instantaneous geometry for native Tern squares and Classic
+/// Braille subpixels. Frequency bands influence both the horizontal extent
+/// and the outline within that extent. No clock, waveform history, or
+/// generated phase is involved. The short PCM envelope already smooths it.
+#[derive(Clone, Copy)]
+pub(crate) struct MeterShape {
+    level: f32,
+    peak: f32,
+    bands: [f32; 4],
+    width: usize,
+    center: f32,
+    reach: f32,
+    centroid: f32,
+}
+
+impl MeterShape {
+    pub(crate) fn new(snapshot: MeterSnapshot, width: usize) -> Self {
+        let clean = |value: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let level = clean(snapshot.level);
+        let bands = if level > 0.0 {
+            snapshot.bands.map(clean)
+        } else {
+            [0.0; 4]
+        };
+        let peak = if level > 0.0 {
+            clean(snapshot.peak).max(level)
+        } else {
+            0.0
+        };
+        let center = width.saturating_sub(1) as f32 / 2.0;
+        // High-frequency presence/air broadens the shoulders; all four
+        // bands contribute, alongside the measured RMS and crest. The
+        // bounded mapping has a little room for soft speech at the center.
+        let spread = bands[0] * 0.14 + bands[1] * 0.20 + bands[2] * 0.28 + bands[3] * 0.38;
+        let drive = (level * 0.52 + spread * 0.38 + peak * 0.10).clamp(0.0, 1.0);
+        let reach = if level > 0.0 {
+            ((0.10 + drive * 0.90) * center).max(if width & 1 == 0 { 0.5 } else { 0.0 })
+        } else {
+            0.0
+        };
+        let sum = bands.iter().sum::<f32>();
+        let centroid = if sum > 0.0 {
+            (bands[1] + 2.0 * bands[2] + 3.0 * bands[3]) / (3.0 * sum)
+        } else {
+            0.0
+        };
+        Self {
+            level,
+            peak,
+            bands,
+            width,
+            center,
+            reach,
+            centroid,
+        }
+    }
+
+    pub(crate) fn active(&self, column: usize) -> bool {
+        self.level > 0.0 && column < self.width && (column as f32 - self.center).abs() <= self.reach
+    }
+
+    pub(crate) fn radius(&self, column: usize, maximum: usize) -> usize {
+        if maximum == 0 || !self.active(column) {
+            return 0;
+        }
+        let d = if self.reach > 0.0 {
+            ((column as f32 - self.center).abs() / self.reach).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Smooth band interpolation spans the *current* active footprint.
+        // Bass contributes the center, presence and air lift the outer wings.
+        let position = d * 3.0;
+        let lo = (position.floor() as usize).min(3);
+        let hi = (lo + 1).min(3);
+        let frac = position - lo as f32;
+        let band = self.bands[lo] * (1.0 - frac) + self.bands[hi] * frac;
+        let blended = band * 0.68 + self.level * 0.32;
+        let cosine = 0.5 * (1.0 + (d * std::f32::consts::PI).cos());
+        let envelope = 0.22 + 0.78 * cosine.powf(0.75);
+        // A subtle stationary shoulder texture follows the real spectral
+        // centroid, not time. Constant PCM cannot pulse by itself.
+        let shoulder = 0.5 + 0.5 * (d * std::f32::consts::TAU * (1.0 + self.centroid)).cos();
+        let profile = 1.0 - (0.10 + 0.08 * self.centroid) * d * shoulder;
+        let crest = (self.peak - self.level).max(0.0) * (1.0 - d).powi(2) * 0.45;
+        let amplitude = ((blended * profile + crest) * envelope).clamp(0.0, 1.0);
+        (amplitude * maximum as f32).round() as usize
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn meter_snapshot_radius(
     snapshot: MeterSnapshot,
     column: usize,
     width: usize,
     radius: usize,
 ) -> usize {
-    if width == 0
-        || column >= width
-        || !snapshot.level.is_finite()
-        || snapshot.level <= 0.0
-        || radius == 0
-    {
-        return 0;
-    }
-    let level = snapshot.level.clamp(0.0, 1.0);
-    let half = (width - 1) as f32 / 2.0;
-    let d = if half == 0.0 {
-        0.0
-    } else {
-        ((column as f32 - half).abs() / half).clamp(0.0, 1.0)
-    };
-    // Smoothly map distance from center across the 4 real PCM frequency bands:
-    // center = low warmth, inner shoulders = vowel body, outer = presence, wings = air.
-    let band_pos = d * 3.0;
-    let lo_idx = (band_pos.floor() as usize).min(3);
-    let hi_idx = (lo_idx + 1).min(3);
-    let frac = band_pos - lo_idx as f32;
-    let band_energy = snapshot.bands[lo_idx] * (1.0 - frac) + snapshot.bands[hi_idx] * frac;
-    let band_energy = if band_energy.is_finite() {
-        band_energy.clamp(0.0, 1.0)
-    } else {
-        level
-    };
-    let blended = band_energy * 0.68 + level * 0.32;
-    // Subtle symmetric harmonic ripple whose phase only advances with real PCM energy.
-    let phase = if snapshot.phase.is_finite() {
-        snapshot.phase
-    } else {
-        0.0
-    };
-    let harmonic =
-        0.80 + 0.20 * (d * 5.2 - phase).cos() * (0.55 + 0.45 * (d * 2.6 + phase * 0.65).sin());
-    // Raised-cosine envelope keeps outer wings graceful while giving treble bands room to dance.
-    let cosine = 0.5 * (1.0 + (d * std::f32::consts::PI).cos());
-    let envelope = 0.22 + 0.78 * cosine.powf(0.75);
-    let peak = if snapshot.peak.is_finite() {
-        snapshot.peak.clamp(level, 1.0)
-    } else {
-        level
-    };
-    let crest = (peak - level).max(0.0) * (1.0 - d) * (1.0 - d) * 0.45;
-    let amplitude = ((blended * harmonic + crest) * envelope).clamp(0.0, 1.0);
-    (amplitude * radius as f32).round() as usize
+    MeterShape::new(snapshot, width).radius(column, radius)
 }
 
 /// Scalar-level convenience wrapper used when only RMS is supplied.
@@ -589,7 +628,7 @@ pub(crate) fn meter_column_radius(level: f32, column: usize, width: usize, radiu
 }
 
 /// Each terminal cell represents two horizontal by four vertical Braille pixels
-/// (up to 42 horizontal subpixels across 21 cells). Every added dot above the
+/// (up to 86 horizontal subpixels across 43 cells). Every added dot above the
 /// central rail has a matching dot below it.
 fn meter_raster_snapshot(snapshot: MeterSnapshot, width: usize, rows: usize) -> Vec<String> {
     const LEFT: [u32; 4] = [0x01, 0x02, 0x04, 0x40];
@@ -599,8 +638,9 @@ fn meter_raster_snapshot(snapshot: MeterSnapshot, width: usize, rows: usize) -> 
     }
     let half = rows * 2;
     let sub_width = width * 2;
+    let shape = MeterShape::new(snapshot, sub_width);
     let radii: Vec<_> = (0..sub_width)
-        .map(|sx| meter_snapshot_radius(snapshot, sx, sub_width, half - 1))
+        .map(|sx| shape.radius(sx, half - 1))
         .collect();
     (0..rows)
         .map(|row| {
@@ -702,17 +742,12 @@ fn render_lane(
     area: Rect,
     source: Option<bool>,
     snapshot: MeterSnapshot,
-    pulse_step: Option<usize>,
     theme: &Theme,
 ) -> (u16, u16) {
     if area.width == 0 || area.height == 0 {
         return (0, 0);
     }
-    let max_rows = if area.height >= 7 && snapshot.level > 0.0 {
-        5
-    } else {
-        3
-    };
+    let max_rows = if area.height >= 7 { 5 } else { 3 };
     let rows = area.height.min(max_rows);
     let y = (area.height - rows) / 2;
     let label = match source {
@@ -723,6 +758,7 @@ fn render_lane(
     let prefix = usize::from(area.width >= 9) * 7;
     let width = meter_width((area.width as usize).saturating_sub(prefix));
     let center_row = (rows as usize - 1) / 2;
+    let shape = MeterShape::new(snapshot, width * 2);
     let lines = meter_raster_snapshot(snapshot, width, rows as usize)
         .into_iter()
         .enumerate()
@@ -745,26 +781,29 @@ fn render_lane(
                 } else {
                     i.abs_diff(center_row) as f32 / center_row as f32
                 };
-                let style = Style::default().fg(meter_row_color(theme, user, dist));
-                spans.push(Span::styled(pixels, style));
-            } else if i == center_row
-                && let Some(step) = pulse_step
-                && width >= 5
-            {
-                // Subtle symmetric eclipse shimmer along the neutral rail while
-                // connecting or thinking — never shown at rest.
-                let half = width / 2;
-                let offset = step % (half + 1);
-                let left = half - offset;
-                let right = half + offset;
-                let chars: Vec<char> = pixels.chars().collect();
-                for (x, ch) in chars.into_iter().enumerate() {
-                    let style = if x == left || x == right {
-                        theme.style(Role::Accent)
+                let source_style = Style::default().fg(meter_row_color(theme, user, dist));
+                let neutral = theme.style(Role::Muted);
+                // A terminal applies one foreground to each Braille cell.
+                // Group the symmetric active subpixels into cell-level spans;
+                // no distant rail cell becomes colored just because it exists.
+                let mut run = String::new();
+                let mut previous = None;
+                for (x, ch) in pixels.chars().enumerate() {
+                    let style = if shape.active(x * 2) || shape.active(x * 2 + 1) {
+                        source_style
                     } else {
-                        theme.style(Role::Muted)
+                        neutral
                     };
-                    spans.push(Span::styled(ch.to_string(), style));
+                    if let Some(old) = previous
+                        && old != style
+                    {
+                        spans.push(Span::styled(std::mem::take(&mut run), old));
+                    }
+                    previous = Some(style);
+                    run.push(ch);
+                }
+                if let Some(style) = previous {
+                    spans.push(Span::styled(run, style));
                 }
             } else {
                 spans.push(Span::styled(pixels, theme.style(Role::Muted)));
@@ -782,8 +821,7 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     let mut lanes = p.meter_lanes();
     let Some((user, snapshot)) = lanes.next() else {
-        let pulse = p.animating.then_some(p.spinner_step);
-        let (y, rows) = render_lane(frame, area, None, MeterSnapshot::default(), pulse, theme);
+        let (y, rows) = render_lane(frame, area, None, MeterSnapshot::default(), theme);
         let status_row = if y + rows < area.height {
             Some(y + rows)
         } else if y > 0 {
@@ -804,13 +842,12 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     if let Some((other, other_snapshot)) = lanes.next() {
         if area.height >= 2 {
             let first = area.height / 2;
-            render_lane(frame, at(area, 0, first), Some(user), snapshot, None, theme);
+            render_lane(frame, at(area, 0, first), Some(user), snapshot, theme);
             render_lane(
                 frame,
                 at(area, first, area.height - first),
                 Some(other),
                 other_snapshot,
-                None,
                 theme,
             );
         } else {
@@ -824,13 +861,12 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                     Rect::new(area.x + x, area.y, width, 1),
                     Some(speaker),
                     energy,
-                    None,
                     theme,
                 );
             }
         }
     } else {
-        render_lane(frame, area, Some(user), snapshot, None, theme);
+        render_lane(frame, area, Some(user), snapshot, theme);
     }
 }
 
@@ -1457,7 +1493,6 @@ mod tests {
             active_tools: 0,
             audio_error: None,
             spinner: "●",
-            spinner_step: 0,
             animating: false,
             streaming: false,
             recording_elapsed: None,
@@ -1504,7 +1539,7 @@ mod tests {
     #[test]
     fn live_meter_is_centered_with_source_colors_and_neutral_silence() {
         let theme = Theme::bundled("default");
-        assert_eq!(meter_width(80), 21);
+        assert_eq!(meter_width(80), 43);
         assert_eq!(meter_width(18), 17);
         assert_eq!(meter_width(0), 0);
         for w in [1, 7, 21] {
@@ -1568,7 +1603,6 @@ mod tests {
             active_tools: 0,
             audio_error: None,
             spinner: "●",
-            spinner_step: 0,
             animating: false,
             streaming: false,
             recording_elapsed: None,
@@ -1641,18 +1675,106 @@ mod tests {
     }
 
     #[test]
+    fn wider_fixed_rail_expands_in_both_axes_from_measured_pcm() {
+        let pcm = |gain: f32| {
+            (0..320)
+                .map(|i| {
+                    let t = i as f32 * std::f32::consts::TAU / 16_000.0;
+                    ((0.75 * (280.0 * t).sin() + 0.25 * (1600.0 * t).sin()) * gain) as i16
+                })
+                .collect::<Vec<_>>()
+        };
+        let snapshot = |gain| {
+            let mut meter = LiveMeter::default();
+            meter.observe_level(AudioLevel::from_pcm(&pcm(gain)));
+            meter.snapshot()
+        };
+        let high = snapshot(24_000.0);
+        let low = snapshot(2_400.0);
+        let zero = snapshot(0.0);
+        let width = meter_width(100);
+        assert_eq!(width, METER_MAX_WIDTH);
+        let extent = |snapshot| {
+            let shape = MeterShape::new(snapshot, width);
+            (0..width).filter(|&x| shape.active(x)).count()
+        };
+        assert!(extent(high) > extent(low) && extent(low) > 0 && extent(zero) == 0);
+        for requested in 0..=92 {
+            let w = meter_width(requested);
+            assert!(w <= requested && w <= METER_MAX_WIDTH);
+            if w > 0 {
+                assert_eq!(w & 1, 1);
+            }
+            for current in [zero, low, high] {
+                let shape = MeterShape::new(current, w * 2);
+                for x in 0..w * 2 {
+                    assert_eq!(shape.active(x), shape.active(w * 2 - 1 - x));
+                    assert_eq!(shape.radius(x, 9), shape.radius(w * 2 - 1 - x, 9));
+                    assert!(shape.radius(x, 9) <= 9);
+                    if !shape.active(x) {
+                        assert_eq!(shape.radius(x, 9), 0);
+                    }
+                }
+            }
+        }
+        // Actual classic cells share the same fixed center and grow vertically
+        // and horizontally. Both source colors leave the outer rail neutral.
+        let theme = Theme::bundled("default");
+        for user in [true, false] {
+            let mut term = Terminal::new(TestBackend::new(80, 9)).unwrap();
+            let mut stats = Vec::new();
+            for current in [high, low, zero] {
+                term.draw(|f| {
+                    render_lane(f, f.area(), Some(user), current, &theme);
+                })
+                .unwrap();
+                let buf = term.backend().buffer();
+                let rail_y = 4;
+                let rail = (0..80)
+                    .filter(|&x| {
+                        buf[(x, rail_y)]
+                            .symbol()
+                            .chars()
+                            .next()
+                            .is_some_and(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(rail.len(), METER_MAX_WIDTH);
+                let colored = rail
+                    .iter()
+                    .filter(|&&x| buf[(x, rail_y)].fg == meter_color(&theme, user))
+                    .count();
+                let dots = buf
+                    .content()
+                    .iter()
+                    .filter_map(|cell| {
+                        cell.symbol()
+                            .chars()
+                            .next()
+                            .filter(|ch| ('\u{2801}'..='\u{28ff}').contains(ch))
+                    })
+                    .map(|ch| (ch as u32 - 0x2800).count_ones())
+                    .sum::<u32>();
+                stats.push((rail, colored, dots));
+            }
+            assert_eq!(stats[0].0, stats[1].0);
+            assert_eq!(stats[1].0, stats[2].0);
+            assert!(stats[0].1 > stats[1].1 && stats[1].1 > stats[2].1 && stats[2].1 == 0);
+            assert!(stats[0].2 > stats[1].2 && stats[1].2 > stats[2].2);
+        }
+    }
+
+    #[test]
     fn dynamic_spectrum_responds_to_frequency_bands_and_stays_symmetric() {
         let low_heavy = MeterSnapshot {
             level: 0.65,
             peak: 0.8,
             bands: [0.95, 0.4, 0.15, 0.05],
-            phase: 0.9,
         };
         let high_heavy = MeterSnapshot {
             level: 0.65,
             peak: 0.8,
             bands: [0.08, 0.2, 0.55, 0.95],
-            phase: 0.9,
         };
         let width = 31;
         let low_profile: Vec<_> = (0..width)
@@ -1669,11 +1791,15 @@ mod tests {
         }
         // Distinct frequency spectra produce visibly different column shapes.
         assert_ne!(low_profile, high_profile);
-        // Bass concentrates near center; treble lifts outer shimmer columns.
+        // Bass concentrates near center; treble broadens the real footprint.
         assert!(low_profile[width / 2] > high_profile[width / 2]);
-        assert!(high_profile[3] > low_profile[3]);
+        let count = |snapshot| {
+            let shape = MeterShape::new(snapshot, width);
+            (0..width).filter(|&x| shape.active(x)).count()
+        };
+        assert!(count(high_heavy) > count(low_heavy));
 
-        // Phase advances only when real PCM energy is observed, and resets on silence.
+        // Repeated identical PCM settles rather than advancing a clock phase.
         let mut meter = LiveMeter::default();
         let t0 = Instant::now();
         meter.observe_level_at(
@@ -1694,7 +1820,7 @@ mod tests {
             t0 + Duration::from_millis(25),
         );
         let s2 = meter.snapshot();
-        assert!(s2.phase > s1.phase);
+        assert_eq!(s2, s1);
         meter.observe_level_at(AudioLevel::default(), t0 + Duration::from_millis(50));
         assert_eq!(meter.snapshot(), MeterSnapshot::default());
     }
@@ -1731,7 +1857,6 @@ mod tests {
             unavailable: None,
             audio_error: None,
             spinner: "⠋",
-            spinner_step: 0,
             animating: true,
             streaming: true,
             recording_elapsed: Some(Duration::from_secs(4)),

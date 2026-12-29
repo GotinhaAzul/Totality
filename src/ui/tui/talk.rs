@@ -1188,7 +1188,6 @@ impl App {
             active_tools: self.turn.running_tools.len(),
             audio_error: self.talk_media.error.as_deref(),
             spinner: SPINNER[self.spinner % SPINNER.len()],
-            spinner_step: self.spinner,
             animating,
             streaming,
             recording_elapsed,

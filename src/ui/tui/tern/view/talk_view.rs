@@ -1,8 +1,7 @@
 //! Native conversation projection onto TSP, not a second media or agent path.
 use super::*;
 use crate::ui::talk::{
-    MeterSnapshot, Presentation, format_recording_timer, format_tool_ms, meter_snapshot_radius,
-    meter_width,
+    MeterShape, MeterSnapshot, Presentation, format_recording_timer, format_tool_ms, meter_width,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,8 +103,8 @@ impl MicControl {
 }
 
 /// One fixed set of columns, centered on a neutral rail. Real 4-band PCM
-/// energy, peak transients and energy-coupled wave motion shape their
-/// *vertical* radii; columns stay fixed, symmetric and silent at rest.
+/// energy and peak transients shape the *horizontal* active footprint and
+/// its vertical radii. Columns stay fixed and symmetric; silence is neutral.
 /// Compact style runs preserve all blank slots even in hosts that omit empty
 /// text spans.
 fn meter_snapshot(
@@ -131,22 +130,22 @@ fn meter_snapshot(
     };
     let mark = if no_color { "mono" } else { "color" };
     let row_role = format!("{role}-row");
+    let shape = MeterShape::new(clean, width);
     let radii: Vec<_> = (0..width)
-        .map(|column| meter_snapshot_radius(clean, column, width, RADIUS))
+        .map(|column| (shape.active(column), shape.radius(column, RADIUS)))
         .collect();
     let rows = (0..=RADIUS * 2)
         .map(|row| {
             let distance = row.abs_diff(RADIUS);
             let mut runs: Vec<(String, &str)> = Vec::new();
-            for &radius in &radii {
-                let (pixel, style) =
-                    if (distance == 0 && level > 0.0) || (radius > 0 && distance <= radius) {
-                        (PIXEL, "strong")
-                    } else if distance == 0 {
-                        (PIXEL, "dim")
-                    } else {
-                        (BLANK, "dim")
-                    };
+            for &(active, radius) in &radii {
+                let (pixel, style) = if active && distance <= radius {
+                    (PIXEL, "strong")
+                } else if distance == 0 {
+                    (PIXEL, "dim")
+                } else {
+                    (BLANK, "dim")
+                };
                 if let Some((text, previous)) = runs.last_mut()
                     && *previous == style
                 {
@@ -325,7 +324,7 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     } else {
         usize::from(caps.cols)
     })
-    .saturating_sub(12);
+    .saturating_sub(16);
     let width = meter_width(available);
     let mut mic_snapshot = MeterSnapshot::default();
     let mut model_snapshot = MeterSnapshot::default();
@@ -617,11 +616,10 @@ mod tests {
                 let rows = grid["c"].as_array().unwrap();
                 assert_eq!(rows.len(), 7);
                 let center = rows[3]["p"]["spans"].as_array().unwrap();
-                assert!(
-                    center
-                        .iter()
-                        .all(|span| span["s"] == if has_energy { "strong" } else { "dim" })
-                );
+                assert_eq!(center.iter().any(|span| span["s"] == "strong"), has_energy);
+                if !has_energy {
+                    assert!(center.iter().all(|span| span["s"] == "dim"));
+                }
                 assert_eq!(rows[3]["p"]["text"], "▪".repeat(21));
             }
         }
@@ -672,8 +670,11 @@ mod tests {
     fn meter_grows_vertically_on_fixed_symmetric_columns_and_clears_on_silence() {
         for available in [7, 15, 32, 80] {
             let width = meter_width(available);
-            assert!(width <= available && width <= 21 && width % 2 == 1);
+            assert!(
+                width <= available && width <= crate::ui::talk::METER_MAX_WIDTH && width & 1 == 1
+            );
             let mut previous = 0;
+            let mut previous_width = 0;
             for level in [0.0, 0.1, 0.3, 0.6, 1.0] {
                 let m = meter(
                     "bar",
@@ -690,6 +691,15 @@ mod tests {
                 let active = rows.iter().flatten().filter(|(_, strong)| *strong).count();
                 assert!(active >= previous);
                 previous = active;
+                let active_width = rows[3].iter().filter(|(_, strong)| *strong).count();
+                assert!(active_width >= previous_width);
+                previous_width = active_width;
+                if width >= 21 && level == 0.3 {
+                    assert!(active_width < width);
+                }
+                if width >= 21 && level == 1.0 {
+                    assert!(active_width > width / 2);
+                }
                 for (y, row) in rows.iter().enumerate() {
                     for (x, cell) in row.iter().enumerate() {
                         assert_eq!(*cell, row[width - 1 - x], "horizontal symmetry");
@@ -698,11 +708,9 @@ mod tests {
                             assert_eq!(*cell, (if y == 3 { '▪' } else { '⠀' }, false));
                         }
                         if y == 3 {
-                            assert_eq!(
-                                *cell,
-                                ('▪', level > 0.0),
-                                "fixed, source-colored rail while speaking"
-                            );
+                            assert_eq!(cell.0, '▪', "fixed rail across all levels");
+                            let shape = MeterShape::new(MeterSnapshot::from_level(level), width);
+                            assert_eq!(cell.1, shape.active(x), "only current footprint colored");
                         }
                     }
                 }
