@@ -6,7 +6,7 @@ use super::dsp::{CaptureFramer, PlaybackQueue, Resampler, quantize};
 use super::*;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -574,6 +574,7 @@ where
 struct OutputMeter {
     clock: Instant,
     level: AtomicU64,
+    bands: AtomicU32,
     updated_ms: AtomicU64,
     /// Monotonic estimated playback end for the last submitted real ring
     /// buffer contents. This is not a guarantee from the hardware.
@@ -585,6 +586,7 @@ impl Default for OutputMeter {
         Self {
             clock: Instant::now(),
             level: AtomicU64::new(0),
+            bands: AtomicU32::new(0),
             updated_ms: AtomicU64::new(0),
             until_ms: AtomicU64::new(0),
         }
@@ -601,6 +603,19 @@ impl OutputMeter {
             u64::from(level.rms.to_bits()) | (u64::from(level.peak.to_bits()) << 32),
             Ordering::Release,
         );
+        let pack = |v: f32| -> u32 {
+            let clamped = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            u32::from((clamped * 255.0).round() as u8)
+        };
+        let packed = pack(level.bands[0])
+            | (pack(level.bands[1]) << 8)
+            | (pack(level.bands[2]) << 16)
+            | (pack(level.bands[3]) << 24);
+        self.bands.store(packed, Ordering::Release);
         self.updated_ms.store(self.now_ms(), Ordering::Release);
     }
 
@@ -613,9 +628,12 @@ impl OutputMeter {
             return AudioLevel::default();
         }
         let bits = self.level.load(Ordering::Acquire);
+        let packed = self.bands.load(Ordering::Acquire);
+        let unpack = |shift: u32| ((packed >> shift) & 0xff) as f32 / 255.0;
         AudioLevel {
             rms: f32::from_bits(bits as u32),
             peak: f32::from_bits((bits >> 32) as u32),
+            bands: [unpack(0), unpack(8), unpack(16), unpack(24)],
         }
     }
 

@@ -22,6 +22,9 @@ const MAX_RATE: u32 = 192_000;
 pub struct AudioLevel {
     pub rms: f32,
     pub peak: f32,
+    /// Real-time 4-band spectral RMS (low, low-mid, high-mid, high) derived
+    /// directly from the same PCM samples via a zero-allocation 1-pole bank.
+    pub bands: [f32; 4],
 }
 
 impl AudioLevel {
@@ -39,6 +42,10 @@ struct Meter {
     squares: f64,
     peak: u32,
     count: usize,
+    lp1: f64,
+    lp2: f64,
+    lp3: f64,
+    band_squares: [f64; 4],
 }
 
 impl Meter {
@@ -47,6 +54,18 @@ impl Meter {
         self.peak = self.peak.max(magnitude);
         let normalized = f64::from(sample) / 32_768.0;
         self.squares += normalized * normalized;
+        self.lp1 += 0.08 * (normalized - self.lp1);
+        self.lp2 += 0.24 * (normalized - self.lp2);
+        self.lp3 += 0.52 * (normalized - self.lp3);
+        let bands = [
+            self.lp1,
+            self.lp2 - self.lp1,
+            self.lp3 - self.lp2,
+            normalized - self.lp3,
+        ];
+        for (acc, value) in self.band_squares.iter_mut().zip(bands) {
+            *acc += value * value;
+        }
         self.count += 1;
     }
 
@@ -54,9 +73,14 @@ impl Meter {
         if self.count == 0 {
             return AudioLevel::default();
         }
+        let inv = 1.0 / self.count as f64;
+        let bands = self
+            .band_squares
+            .map(|sq| (sq * inv).sqrt().clamp(0.0, 1.0) as f32);
         AudioLevel {
-            rms: (self.squares / self.count as f64).sqrt() as f32,
+            rms: (self.squares * inv).sqrt() as f32,
             peak: self.peak as f32 / 32_768.0,
+            bands,
         }
     }
 }
@@ -675,5 +699,40 @@ mod tests {
         fn require_send<T: Send>() {}
         require_send::<Capture>();
         require_send::<Playback>();
+    }
+
+    #[test]
+    fn meter_extracts_distinct_four_band_spectral_energy_and_zero_on_silence() {
+        let mut silence = Meter::default();
+        for _ in 0..320 {
+            silence.push(0);
+        }
+        assert_eq!(silence.level(), AudioLevel::default());
+
+        let mut low = Meter::default();
+        for i in 0..320 {
+            let phase = (i as f32) * std::f32::consts::TAU * 200.0 / 16_000.0;
+            low.push((phase.sin() * 24_000.0) as i16);
+        }
+        let low_level = low.level();
+        assert!(low_level.rms > 0.3);
+        assert!(
+            low_level.bands[0] > low_level.bands[3] * 2.0,
+            "low tone should concentrate energy in bass band: {:?}",
+            low_level.bands
+        );
+
+        let mut high = Meter::default();
+        for i in 0..320 {
+            let sign = if i % 2 == 0 { 24_000 } else { -24_000 };
+            high.push(sign);
+        }
+        let high_level = high.level();
+        assert!(high_level.rms > 0.5);
+        assert!(
+            high_level.bands[3] > high_level.bands[0] * 4.0,
+            "high tone should concentrate energy in treble band: {:?}",
+            high_level.bands
+        );
     }
 }

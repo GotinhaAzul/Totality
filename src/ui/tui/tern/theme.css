@@ -172,30 +172,47 @@
 }
 
 /* Native Talk. Text and standard containers also work without a stylesheet.
-   Fixed source identity, readable foregrounds, no transition or artificial
-   meter motion. Fixed pixel columns grow vertically from the central rail
-   using only the latest PCM-derived level. */
+   Fixed source identity, readable foregrounds, framed visualizer stage,
+   dynamic multi-band vertical columns driven by real PCM energy. */
 .sf[data-role="tot.talk"] {
   width: calc(100% - 32px); max-width: 960px; min-width: 0;
-  margin: 12px auto; box-sizing: border-box; padding: 16px;
+  margin: 12px auto; box-sizing: border-box; padding: 18px 20px;
   border: 1px solid var(--l3); border-radius: 16px;
+  background-color: var(--sf-card-bg, var(--page));
+  box-shadow: 0 1px 2px light-dark(#0000000d,#00000040), 0 8px 28px light-dark(#0000000a,#00000033);
+  animation: tot-rise 160ms var(--out) 1 both;
 }
 .sf[data-role="tot.talk-body"] { width: 100%; min-width: 0; align-items: start; }
 .sf[data-role="tot.talk-conversation"] { flex: 2; min-width: 0; max-width: 100%; }
 .sf[data-role="tot.talk-harness"] {
-  flex: 1; min-width: 0; max-width: 100%; padding: 8px 12px;
+  flex: 1; min-width: 0; max-width: 100%; padding: 8px 14px;
   border-left: 1px solid var(--l3); box-sizing: border-box;
 }
 .sf[data-role="tot.talk"][data-mark="compact"] .sf[data-role="tot.talk-harness"] {
   width: 100%; padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--l3);
 }
 .sf[data-role="tot.talk-controls"] { flex-wrap: wrap; align-items: center; }
-.sf[data-role="tot.talk-title"] { font-size: 14px; font-weight: 650; }
+.sf[data-role="tot.talk-title"] { font-size: 14px; font-weight: 650; letter-spacing: .01em; }
+.sf[data-role="tot.talk-state"] { font-size: 13px; font-weight: 550; font-variant-numeric: tabular-nums; }
 .sf[data-role="tot.talk-label"], .sf[data-role="tot.talk-destination"],
 .sf[data-role="tot.talk-speaker"] { font-size: 12px; }
+.sf[data-role="tot.talk-stage"] {
+  width: 100%; padding: 14px 12px; box-sizing: border-box; align-items: center;
+  border-radius: 12px; background: var(--fill-2); border: 1px solid var(--l3);
+}
 .sf[data-role="tot.talk-caption"], .sf[data-role="tot.talk-receipt"],
 .sf[data-role="tot.talk-plan-item"] { min-width: 0; overflow-wrap: anywhere; }
-.sf[data-role="tot.talk-caption-text"] { max-height: 12em; overflow: auto; white-space: pre-wrap; }
+.sf[data-role="tot.talk-caption"] {
+  padding: 6px 10px; border-left: 2px solid var(--l3); border-radius: 0 8px 8px 0;
+}
+.sf[data-role="tot.talk-caption"][data-mark="user"] {
+  border-left-color: light-dark(#2563eb,#60a5fa);
+}
+.sf[data-role="tot.talk-caption"][data-mark="model"] {
+  border-left-color: light-dark(#b45309,#fb923c);
+}
+.sf[data-role="tot.talk-caption-text"] { max-height: 12em; overflow: auto; white-space: pre-wrap; line-height: 1.45; }
+.sf[data-role="tot.talk-receipt"] { font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .sf[data-role="tot.talk-meter-user"], .sf[data-role="tot.talk-meter-model"] {
   width: 100%; gap: 0 !important; align-items: center; min-width: 0;
 }
@@ -206,7 +223,9 @@
    remains neutral even when Tern removes empty spans during silence. */
 .sf[data-role="tot.talk-meter-user-row"][data-mark="color"] > .sf-t-strong {
   color: light-dark(#2563eb,#60a5fa) !important;
+  text-shadow: 0 0 8px light-dark(#2563eb40,#60a5fa66);
 }
 .sf[data-role="tot.talk-meter-model-row"][data-mark="color"] > .sf-t-strong {
   color: light-dark(#b45309,#fb923c) !important;
+  text-shadow: 0 0 8px light-dark(#b4530940,#fb923c66);
 }

@@ -49,6 +49,7 @@ pub(super) struct TalkMedia {
     pub(super) output: Option<mpsc::Receiver<OmniOutput>>,
     mic_generation: u64,
     mic_hotkey_at: Option<Instant>,
+    recording_started: Option<Instant>,
     mic_connecting: bool,
     mic_opening: bool,
     mic_finishing: bool,
@@ -72,6 +73,7 @@ pub(super) struct TalkMedia {
 impl TalkMedia {
     fn stop_input(&mut self) {
         self.mic_generation = self.mic_generation.wrapping_add(1);
+        self.recording_started = None;
         self.mic_connecting = false;
         self.mic_opening = false;
         self.mic_finishing = false;
@@ -646,6 +648,7 @@ impl App {
         match result {
             Ok(capture) => {
                 self.talk_media.capture = Some(capture);
+                self.talk_media.recording_started = Some(Instant::now());
                 self.set_notice("microphone ON · Alt+M sends recording", Role::Success);
             }
             Err(error) => self.fail_capture(format!("microphone: {error}")),
@@ -761,7 +764,7 @@ impl App {
                 return true;
             }
             let level = frame.level();
-            changed |= self.talk.mic.observe(level.rms);
+            changed |= self.talk.mic.observe_level(level);
             let sent = self
                 .talk_media
                 .input
@@ -1028,7 +1031,7 @@ impl App {
             changed |= if idle {
                 self.talk.speaker.clear()
             } else {
-                self.talk.speaker.observe(level.rms)
+                self.talk.speaker.observe_level(level)
             };
             if idle && self.talk_media.pending.is_empty() && !self.talk_media.output_open {
                 // Release hardware after the buffered final audio callback.
@@ -1126,6 +1129,30 @@ impl App {
         } else {
             ("Ready · microphone off", Role::Muted)
         };
+        let animating = self.turn.turn_active
+            || self.talk_media.mic_connecting
+            || self.talk_media.mic_opening
+            || self.talk_media.mic_finishing
+            || self.talk_media.file_loading
+            || self.talk_media.file_waiting.is_some()
+            || self.talk_media.file_sending
+            || self.talk_media.playback_opening.is_some();
+        let streaming = self.turn.turn_active
+            && (self.talk.caption().0 == "Live"
+                || matches!(self.turn.stream_phase, StreamPhase::Writing));
+        let max_audio_seconds = self
+            .core()
+            .map_or(0, |core| core.config.omni.max_audio_seconds);
+        let recording_elapsed = if mic_on {
+            self.talk_media.recording_started.map(|s| s.elapsed())
+        } else {
+            None
+        };
+        let turn_elapsed = if self.turn.turn_active {
+            self.turn.turn_started.map(|s| s.elapsed())
+        } else {
+            None
+        };
         crate::ui::talk::Presentation {
             view: &self.talk,
             plan,
@@ -1160,6 +1187,13 @@ impl App {
             attention,
             active_tools: self.turn.running_tools.len(),
             audio_error: self.talk_media.error.as_deref(),
+            spinner: SPINNER[self.spinner % SPINNER.len()],
+            spinner_step: self.spinner,
+            animating,
+            streaming,
+            recording_elapsed,
+            max_audio_seconds,
+            turn_elapsed,
         }
     }
 }

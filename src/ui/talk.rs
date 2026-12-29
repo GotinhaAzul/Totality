@@ -10,6 +10,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::config::ColorMode;
+use crate::media::audio::AudioLevel;
 use crate::tools::todo::PlanStatus;
 use crate::ui::render::{Block, BlockKind, ToolStatus};
 use crate::ui::theme::{Role, Theme};
@@ -20,46 +22,140 @@ const METER_STALE: Duration = Duration::from_millis(120);
 const CAPTION_CHARS: usize = 4096;
 const RECENT_TOOLS: usize = 12;
 
-/// Only the current level and the timestamp of its last sample are retained.
-/// A short exponential attack/release smooths real PCM energy; zero or stale
-/// samples reset immediately. No PCM, scrolling history or invented motion.
+/// Instantaneous spectral + dynamic snapshot from a live PCM stream.
+/// Strictly zeroed at silence; `phase` advances only when real PCM energy arrives.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MeterSnapshot {
+    pub level: f32,
+    pub peak: f32,
+    pub bands: [f32; 4],
+    pub phase: f32,
+}
+
+impl MeterSnapshot {
+    #[cfg(test)]
+    pub(crate) fn from_level(level: f32) -> Self {
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if level <= 0.0 {
+            return Self::default();
+        }
+        Self {
+            level,
+            peak: level,
+            bands: [level, level * 0.9, level * 0.78, level * 0.62],
+            phase: 0.0,
+        }
+    }
+}
+
+/// Only the current smoothed energy, spectral bands, peak transient and last
+/// sample timestamp are retained. Zero or stale samples clear immediately.
+/// No PCM history or idle motion.
 #[derive(Default)]
 pub(crate) struct LiveMeter {
     smoothed: f32,
+    peak: f32,
+    bands: [f32; 4],
+    phase: f32,
     step: u8,
+    band_steps: [u8; 4],
     observed: Option<Instant>,
 }
 
 impl LiveMeter {
+    #[cfg(test)]
     pub fn observe(&mut self, rms: f32) -> bool {
         self.observe_at(rms, Instant::now())
     }
 
+    pub fn observe_level(&mut self, level: AudioLevel) -> bool {
+        self.observe_level_at(level, Instant::now())
+    }
+
+    #[cfg(test)]
     fn observe_at(&mut self, rms: f32, now: Instant) -> bool {
-        let before = self.step;
-        if !rms.is_finite() || rms <= 0.0 {
+        let clean = if rms.is_finite() && rms > 0.0 {
+            rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.observe_level_at(
+            AudioLevel {
+                rms: clean,
+                peak: clean,
+                bands: [clean, clean * 0.85, clean * 0.7, clean * 0.55],
+            },
+            now,
+        )
+    }
+
+    fn observe_level_at(&mut self, level: AudioLevel, now: Instant) -> bool {
+        let before_step = self.step;
+        let before_bands = self.band_steps;
+        let before_phase = (self.phase * 4.0) as u32;
+        if !level.rms.is_finite() || level.rms <= 0.0 {
             self.clear();
-            return before != 0;
+            return before_step != 0;
         }
         // Root compresses the dynamic range to make normal speech readable;
-        // the source is still normalized RMS, not a synthesized animation.
-        let target = rms.clamp(0.0, 1.0).sqrt();
-        if self
+        // the source is still normalized PCM energy, not synthesized motion.
+        let target = level.rms.clamp(0.0, 1.0).sqrt();
+        let peak_target = if level.peak.is_finite() {
+            level.peak.clamp(0.0, 1.0).sqrt()
+        } else {
+            target
+        };
+        const BAND_GAIN: [f32; 4] = [1.05, 1.45, 1.75, 1.9];
+        const BAND_ATTACK: [f32; 4] = [0.64, 0.72, 0.80, 0.86];
+        const BAND_RELEASE: [f32; 4] = [0.34, 0.42, 0.48, 0.54];
+        let band_targets = std::array::from_fn(|i| {
+            let raw = level.bands[i];
+            if raw.is_finite() && raw > 0.0 {
+                (raw.clamp(0.0, 1.0).sqrt() * BAND_GAIN[i]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let stale = self
             .observed
-            .is_none_or(|when| now.saturating_duration_since(when) >= METER_STALE)
-        {
+            .is_none_or(|when| now.saturating_duration_since(when) >= METER_STALE);
+        if stale {
             self.smoothed = target;
+            self.peak = peak_target;
+            self.bands = band_targets;
+            self.phase = 0.0;
         } else {
             let gain = if target > self.smoothed { 0.72 } else { 0.45 };
             self.smoothed += (target - self.smoothed) * gain;
+            let peak_gain = if peak_target > self.peak { 0.85 } else { 0.22 };
+            self.peak += (peak_target - self.peak) * peak_gain;
+            for i in 0..4 {
+                let g = if band_targets[i] > self.bands[i] {
+                    BAND_ATTACK[i]
+                } else {
+                    BAND_RELEASE[i]
+                };
+                self.bands[i] += (band_targets[i] - self.bands[i]) * g;
+            }
+            // Advance harmonic phase strictly in proportion to live energy.
+            self.phase = (self.phase + 0.28 + target * 0.75) % std::f32::consts::TAU;
         }
         self.observed = Some(now);
         self.step = (self.smoothed * f32::from(METER_STEPS)).round() as u8;
-        self.step != before
+        self.band_steps = self
+            .bands
+            .map(|b| (b * f32::from(METER_STEPS)).round() as u8);
+        self.step != before_step
+            || self.band_steps != before_bands
+            || (self.phase * 4.0) as u32 != before_phase
     }
 
     pub fn clear(&mut self) -> bool {
-        let changed = self.step != 0;
+        let changed = self.step != 0 || self.band_steps.iter().any(|&s| s != 0);
         *self = Self::default();
         changed
     }
@@ -81,6 +177,19 @@ impl LiveMeter {
     pub fn level(&self) -> f32 {
         f32::from(self.step) / f32::from(METER_STEPS)
     }
+
+    pub(crate) fn snapshot(&self) -> MeterSnapshot {
+        let level = self.level();
+        if level <= 0.0 {
+            return MeterSnapshot::default();
+        }
+        MeterSnapshot {
+            level,
+            peak: self.peak.clamp(level, 1.0),
+            bands: self.bands,
+            phase: self.phase,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +198,8 @@ struct ToolRow {
     name: String,
     detail: String,
     status: ToolStatus,
+    started_at: Option<Instant>,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -162,7 +273,9 @@ impl TalkView {
         &self.user_caption
     }
 
-    pub(crate) fn recent_tools(&self) -> impl Iterator<Item = (&str, &str, ToolStatus)> {
+    pub(crate) fn recent_tools(
+        &self,
+    ) -> impl Iterator<Item = (&str, &str, ToolStatus, Option<u64>)> {
         self.tools
             .iter()
             .filter(|tool| tool.status == ToolStatus::Running)
@@ -172,7 +285,20 @@ impl TalkView {
                     .rev()
                     .filter(|tool| tool.status != ToolStatus::Running),
             )
-            .map(|tool| (tool.name.as_str(), tool.detail.as_str(), tool.status))
+            .map(|tool| {
+                let elapsed = match tool.status {
+                    ToolStatus::Running => tool
+                        .started_at
+                        .map(|s| s.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+                    _ => tool.duration_ms,
+                };
+                (
+                    tool.name.as_str(),
+                    tool.detail.as_str(),
+                    tool.status,
+                    elapsed,
+                )
+            })
     }
 
     pub fn user_caption(&mut self, text: &str) {
@@ -190,6 +316,8 @@ impl TalkView {
             row.status = ToolStatus::Running;
             row.name = clip_label(name, 80);
             row.detail = clip_label(detail, 160);
+            row.started_at = Some(Instant::now());
+            row.duration_ms = None;
             return;
         }
         self.tool_row(ToolRow {
@@ -197,6 +325,8 @@ impl TalkView {
             name: clip_label(name, 80),
             detail: clip_label(detail, 160),
             status: ToolStatus::Running,
+            started_at: Some(Instant::now()),
+            duration_ms: None,
         });
     }
 
@@ -208,6 +338,11 @@ impl TalkView {
         };
         if let Some(row) = self.tools.iter_mut().find(|row| row.id == id) {
             row.status = status;
+            if row.duration_ms.is_none() {
+                row.duration_ms = row
+                    .started_at
+                    .map(|s| s.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+            }
             return;
         }
         self.tool_row(ToolRow {
@@ -215,6 +350,8 @@ impl TalkView {
             name: clip_label(name, 80),
             detail: String::new(),
             status,
+            started_at: None,
+            duration_ms: None,
         });
     }
 
@@ -264,12 +401,15 @@ impl TalkView {
                     name,
                     summary,
                     status,
+                    duration_ms,
                     ..
                 } => self.tool_row(ToolRow {
                     id: call_id.clone().unwrap_or_default(),
                     name: clip_label(name, 80),
                     detail: clip_label(summary, 160),
                     status: *status,
+                    started_at: None,
+                    duration_ms: *duration_ms,
                 }),
                 _ => {}
             }
@@ -296,32 +436,39 @@ pub(crate) struct Presentation<'a> {
     pub attention: Option<&'a str>,
     pub active_tools: usize,
     pub audio_error: Option<&'a str>,
+    pub spinner: &'static str,
+    pub spinner_step: usize,
+    pub animating: bool,
+    pub streaming: bool,
+    pub recording_elapsed: Option<Duration>,
+    pub max_audio_seconds: u32,
+    pub turn_elapsed: Option<Duration>,
 }
 
 impl Presentation<'_> {
     /// Both sides can be live in a duplex session. Device flags also mask
     /// any residual value immediately when the mic/speaker is closed.
-    pub(crate) fn meter_lanes(&self) -> impl Iterator<Item = (bool, f32)> {
+    pub(crate) fn meter_lanes(&self) -> impl Iterator<Item = (bool, MeterSnapshot)> {
         [
             (
                 true,
                 if self.mic_on {
-                    self.view.mic.level()
+                    self.view.mic.snapshot()
                 } else {
-                    0.0
+                    MeterSnapshot::default()
                 },
             ),
             (
                 false,
                 if self.playback_active {
-                    self.view.speaker.level()
+                    self.view.speaker.snapshot()
                 } else {
-                    0.0
+                    MeterSnapshot::default()
                 },
             ),
         ]
         .into_iter()
-        .filter(|(_, level)| *level > 0.0)
+        .filter(|(_, snapshot)| snapshot.level > 0.0)
     }
 
     pub(crate) fn meter_idle_text(&self) -> &'static str {
@@ -347,6 +494,28 @@ pub(crate) fn meter_color(theme: &Theme, user: bool) -> Color {
     crate::ui::theme::convert(rgb, theme.color_mode)
 }
 
+/// Slightly softened tint for outer vertical meter rows in TrueColor mode,
+/// giving the active waveform depth while keeping the center rail pure.
+fn meter_row_color(theme: &Theme, user: bool, distance_ratio: f32) -> Color {
+    if theme.no_color {
+        return Color::Reset;
+    }
+    if theme.color_mode != ColorMode::Truecolor || distance_ratio <= 0.15 {
+        return meter_color(theme, user);
+    }
+    let (r, g, b) = if user {
+        (96.0_f32, 165.0, 250.0)
+    } else {
+        (251.0_f32, 146.0, 60.0)
+    };
+    let scale = (1.0 - distance_ratio * 0.28).clamp(0.68, 1.0);
+    Color::Rgb(
+        (r * scale).round() as u8,
+        (g * scale).round() as u8,
+        (b * scale).round() as u8,
+    )
+}
+
 /// Fixed odd width keeps the center column unambiguous at every level.
 /// Only terminal resize may change the width, not speech.
 pub(crate) fn meter_width(available: usize) -> usize {
@@ -354,46 +523,103 @@ pub(crate) fn meter_width(available: usize) -> usize {
     if width == 0 { 0 } else { (width - 1) | 1 }
 }
 
-/// A stationary, symmetric spatial taper of the current measured level.
-/// Columns do not encode time or frequency. The center has full weight;
-/// outer columns taper to a permanent thin rail. No generated audio motion.
-pub(crate) fn meter_column_radius(level: f32, column: usize, width: usize, radius: usize) -> usize {
-    if width == 0 || column >= width || !level.is_finite() || level <= 0.0 {
+/// Dynamic spectral column radius driven by real 4-band PCM energy, transient
+/// peak punch, and energy-coupled harmonic wave articulation.
+/// Horizontally and vertically symmetric around the center rail; strictly zero
+/// when silent or non-finite.
+pub(crate) fn meter_snapshot_radius(
+    snapshot: MeterSnapshot,
+    column: usize,
+    width: usize,
+    radius: usize,
+) -> usize {
+    if width == 0
+        || column >= width
+        || !snapshot.level.is_finite()
+        || snapshot.level <= 0.0
+        || radius == 0
+    {
         return 0;
     }
+    let level = snapshot.level.clamp(0.0, 1.0);
     let half = (width - 1) as f32 / 2.0;
-    let taper = if half == 0.0 {
-        1.0
+    let d = if half == 0.0 {
+        0.0
     } else {
-        (1.0 - ((column as f32 - half).abs() / half)).max(0.0)
+        ((column as f32 - half).abs() / half).clamp(0.0, 1.0)
     };
-    (level.clamp(0.0, 1.0) * taper * taper * radius as f32).round() as usize
+    // Smoothly map distance from center across the 4 real PCM frequency bands:
+    // center = low warmth, inner shoulders = vowel body, outer = presence, wings = air.
+    let band_pos = d * 3.0;
+    let lo_idx = (band_pos.floor() as usize).min(3);
+    let hi_idx = (lo_idx + 1).min(3);
+    let frac = band_pos - lo_idx as f32;
+    let band_energy = snapshot.bands[lo_idx] * (1.0 - frac) + snapshot.bands[hi_idx] * frac;
+    let band_energy = if band_energy.is_finite() {
+        band_energy.clamp(0.0, 1.0)
+    } else {
+        level
+    };
+    let blended = band_energy * 0.68 + level * 0.32;
+    // Subtle symmetric harmonic ripple whose phase only advances with real PCM energy.
+    let phase = if snapshot.phase.is_finite() {
+        snapshot.phase
+    } else {
+        0.0
+    };
+    let harmonic =
+        0.80 + 0.20 * (d * 5.2 - phase).cos() * (0.55 + 0.45 * (d * 2.6 + phase * 0.65).sin());
+    // Raised-cosine envelope keeps outer wings graceful while giving treble bands room to dance.
+    let cosine = 0.5 * (1.0 + (d * std::f32::consts::PI).cos());
+    let envelope = 0.22 + 0.78 * cosine.powf(0.75);
+    let peak = if snapshot.peak.is_finite() {
+        snapshot.peak.clamp(level, 1.0)
+    } else {
+        level
+    };
+    let crest = (peak - level).max(0.0) * (1.0 - d) * (1.0 - d) * 0.45;
+    let amplitude = ((blended * harmonic + crest) * envelope).clamp(0.0, 1.0);
+    (amplitude * radius as f32).round() as usize
 }
 
-/// Each terminal cell represents two horizontal by four vertical pixels.
-/// Half-cell symmetry uses a two-pixel stationary rail; every added dot
-/// above it has a matching dot below it. This is resolution, not history.
-fn meter_raster(level: f32, width: usize, rows: usize) -> Vec<String> {
-    const PAIR: [u32; 4] = [0x09, 0x12, 0x24, 0xc0];
-    if rows == 0 {
+/// Scalar-level convenience wrapper used when only RMS is supplied.
+#[cfg(test)]
+pub(crate) fn meter_column_radius(level: f32, column: usize, width: usize, radius: usize) -> usize {
+    meter_snapshot_radius(MeterSnapshot::from_level(level), column, width, radius)
+}
+
+/// Each terminal cell represents two horizontal by four vertical Braille pixels
+/// (up to 42 horizontal subpixels across 21 cells). Every added dot above the
+/// central rail has a matching dot below it.
+fn meter_raster_snapshot(snapshot: MeterSnapshot, width: usize, rows: usize) -> Vec<String> {
+    const LEFT: [u32; 4] = [0x01, 0x02, 0x04, 0x40];
+    const RIGHT: [u32; 4] = [0x08, 0x10, 0x20, 0x80];
+    if rows == 0 || width == 0 {
         return Vec::new();
     }
     let half = rows * 2;
-    let radii: Vec<_> = (0..width)
-        .map(|x| meter_column_radius(level, x, width, half - 1))
+    let sub_width = width * 2;
+    let radii: Vec<_> = (0..sub_width)
+        .map(|sx| meter_snapshot_radius(snapshot, sx, sub_width, half - 1))
         .collect();
     (0..rows)
         .map(|row| {
-            radii
-                .iter()
-                .map(|radius| {
-                    let lo = half - 1 - radius;
-                    let hi = half + radius;
-                    let mut dots = 0;
-                    for (sub, pair) in PAIR.iter().enumerate() {
+            (0..width)
+                .map(|col| {
+                    let r_left = radii[col * 2];
+                    let r_right = radii[col * 2 + 1];
+                    let lo_l = half - 1 - r_left;
+                    let hi_l = half + r_left;
+                    let lo_r = half - 1 - r_right;
+                    let hi_r = half + r_right;
+                    let mut dots = 0u32;
+                    for sub in 0..4 {
                         let y = row * 4 + sub;
-                        if (lo..=hi).contains(&y) {
-                            dots |= pair;
+                        if (lo_l..=hi_l).contains(&y) {
+                            dots |= LEFT[sub];
+                        }
+                        if (lo_r..=hi_r).contains(&y) {
+                            dots |= RIGHT[sub];
                         }
                     }
                     char::from_u32(0x2800 + dots).unwrap_or(' ')
@@ -401,6 +627,33 @@ fn meter_raster(level: f32, width: usize, rows: usize) -> Vec<String> {
                 .collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+fn meter_raster(level: f32, width: usize, rows: usize) -> Vec<String> {
+    meter_raster_snapshot(MeterSnapshot::from_level(level), width, rows)
+}
+
+pub(crate) fn format_recording_timer(elapsed: Duration, max_seconds: u32) -> String {
+    let secs = elapsed.as_secs();
+    let cur = format!("{}:{:02}", secs / 60, secs % 60);
+    if max_seconds > 0 {
+        let cap = format!("{}:{:02}", max_seconds / 60, max_seconds % 60);
+        format!("{cur} / {cap}")
+    } else {
+        cur
+    }
+}
+
+pub(crate) fn format_tool_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let s = ms / 1_000;
+        format!("{}m{:02}s", s / 60, s % 60)
+    }
 }
 
 fn at(area: Rect, offset: u16, height: u16) -> Rect {
@@ -435,17 +688,32 @@ fn line(frame: &mut Frame, area: Rect, text: &str, role: Role, theme: &Theme) {
     }
 }
 
+fn divider(frame: &mut Frame, area: Rect, theme: &Theme) {
+    if area.width > 0 && area.height > 0 {
+        frame.render_widget(
+            Paragraph::new("─".repeat(area.width as usize)).style(theme.style(Role::Border)),
+            at(area, 0, 1),
+        );
+    }
+}
+
 fn render_lane(
     frame: &mut Frame,
     area: Rect,
     source: Option<bool>,
-    level: f32,
+    snapshot: MeterSnapshot,
+    pulse_step: Option<usize>,
     theme: &Theme,
 ) -> (u16, u16) {
     if area.width == 0 || area.height == 0 {
         return (0, 0);
     }
-    let rows = area.height.min(3);
+    let max_rows = if area.height >= 7 && snapshot.level > 0.0 {
+        5
+    } else {
+        3
+    };
+    let rows = area.height.min(max_rows);
     let y = (area.height - rows) / 2;
     let label = match source {
         Some(true) => "You",
@@ -454,24 +722,54 @@ fn render_lane(
     };
     let prefix = usize::from(area.width >= 9) * 7;
     let width = meter_width((area.width as usize).saturating_sub(prefix));
-    let style = match source {
-        Some(user) if level > 0.0 => Style::default().fg(meter_color(theme, user)),
-        _ => theme.style(Role::Muted),
-    };
-    let lines = meter_raster(level, width, rows as usize)
+    let center_row = (rows as usize - 1) / 2;
+    let lines = meter_raster_snapshot(snapshot, width, rows as usize)
         .into_iter()
         .enumerate()
         .map(|(i, pixels)| {
-            let text = if prefix > 0 && i == (rows as usize - 1) / 2 {
+            let text = if prefix > 0 && i == center_row {
                 format!("{label:>5}  ")
             } else {
                 " ".repeat(prefix)
             };
-            Line::from(vec![
-                Span::styled(text, theme.style(Role::Muted)),
-                Span::styled(pixels, style),
-            ])
-            .centered()
+            let label_style = match source {
+                Some(user) if snapshot.level > 0.0 => Style::default().fg(meter_color(theme, user)),
+                _ => theme.style(Role::Muted),
+            };
+            let mut spans = vec![Span::styled(text, label_style)];
+            if let Some(user) = source
+                && snapshot.level > 0.0
+            {
+                let dist = if center_row == 0 {
+                    0.0
+                } else {
+                    i.abs_diff(center_row) as f32 / center_row as f32
+                };
+                let style = Style::default().fg(meter_row_color(theme, user, dist));
+                spans.push(Span::styled(pixels, style));
+            } else if i == center_row
+                && let Some(step) = pulse_step
+                && width >= 5
+            {
+                // Subtle symmetric eclipse shimmer along the neutral rail while
+                // connecting or thinking — never shown at rest.
+                let half = width / 2;
+                let offset = step % (half + 1);
+                let left = half - offset;
+                let right = half + offset;
+                let chars: Vec<char> = pixels.chars().collect();
+                for (x, ch) in chars.into_iter().enumerate() {
+                    let style = if x == left || x == right {
+                        theme.style(Role::Accent)
+                    } else {
+                        theme.style(Role::Muted)
+                    };
+                    spans.push(Span::styled(ch.to_string(), style));
+                }
+            } else {
+                spans.push(Span::styled(pixels, theme.style(Role::Muted)));
+            }
+            Line::from(spans).centered()
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines), at(area, y, rows));
@@ -483,8 +781,9 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         return;
     }
     let mut lanes = p.meter_lanes();
-    let Some((user, level)) = lanes.next() else {
-        let (y, rows) = render_lane(frame, area, None, 0.0, theme);
+    let Some((user, snapshot)) = lanes.next() else {
+        let pulse = p.animating.then_some(p.spinner_step);
+        let (y, rows) = render_lane(frame, area, None, MeterSnapshot::default(), pulse, theme);
         let status_row = if y + rows < area.height {
             Some(y + rows)
         } else if y > 0 {
@@ -502,34 +801,36 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         }
         return;
     };
-    if let Some((other, other_level)) = lanes.next() {
+    if let Some((other, other_snapshot)) = lanes.next() {
         if area.height >= 2 {
             let first = area.height / 2;
-            render_lane(frame, at(area, 0, first), Some(user), level, theme);
+            render_lane(frame, at(area, 0, first), Some(user), snapshot, None, theme);
             render_lane(
                 frame,
                 at(area, first, area.height - first),
                 Some(other),
-                other_level,
+                other_snapshot,
+                None,
                 theme,
             );
         } else {
             let half = area.width / 2;
             for (x, width, speaker, energy) in [
-                (0, half, user, level),
-                (half, area.width - half, other, other_level),
+                (0, half, user, snapshot),
+                (half, area.width - half, other, other_snapshot),
             ] {
                 render_lane(
                     frame,
                     Rect::new(area.x + x, area.y, width, 1),
                     Some(speaker),
                     energy,
+                    None,
                     theme,
                 );
             }
         }
     } else {
-        render_lane(frame, area, Some(user), level, theme);
+        render_lane(frame, area, Some(user), snapshot, None, theme);
     }
 }
 
@@ -543,10 +844,19 @@ fn tail(text: &str, count: usize) -> &str {
     &text[bytes..]
 }
 
-fn caption_block(frame: &mut Frame, area: Rect, label: &str, text: &str, theme: &Theme) {
+fn caption_block(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    text: &str,
+    user: bool,
+    streaming: bool,
+    theme: &Theme,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let accent = Style::default().fg(meter_color(theme, user));
     if area.height == 1 {
         // Even the smallest visible live caption must show its newest
         // text, not a permanently empty speaker label or a stale prefix.
@@ -561,25 +871,181 @@ fn caption_block(frame: &mut Frame, area: Rect, label: &str, text: &str, theme: 
         }
         return;
     }
-    line(frame, area, label, Role::Muted, theme);
+    let header_spans = if streaming {
+        vec![
+            Span::styled("▎ ", accent),
+            Span::styled(label.to_owned(), accent),
+            Span::styled(" ●", theme.style(Role::Sun)),
+        ]
+    } else {
+        vec![
+            Span::styled("▎ ", accent),
+            Span::styled(label.to_owned(), theme.style(Role::Muted)),
+        ]
+    };
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), at(area, 0, 1));
     let target = at(area, 1, area.height.saturating_sub(1));
     if target.height == 0 {
         return;
     }
+    let gutter = target.width >= 20;
+    let body_width = if gutter {
+        (target.width as usize).saturating_sub(2)
+    } else {
+        target.width as usize
+    };
+    if body_width == 0 {
+        return;
+    }
     let sanitized = crate::sanitize::display(text);
-    let rows: Vec<String> = tail(
-        sanitized.as_ref(),
-        target.width as usize * target.height as usize * 2,
-    )
-    .split('\n')
-    .flat_map(|line| crate::ui::markdown::wrap_plain(line, target.width as usize))
-    .collect();
+    let mut rows: Vec<String> = tail(sanitized.as_ref(), body_width * target.height as usize * 2)
+        .split('\n')
+        .flat_map(|line| crate::ui::markdown::wrap_plain(line, body_width))
+        .collect();
+    if streaming
+        && let Some(last) = rows.last_mut()
+        && last.chars().count() < body_width
+    {
+        last.push('▍');
+    }
     let start = rows.len().saturating_sub(target.height as usize);
     let lines: Vec<Line> = rows[start..]
         .iter()
-        .map(|s| Line::styled(s.clone(), theme.style(Role::Fg)))
+        .map(|s| {
+            if gutter {
+                Line::from(vec![
+                    Span::styled("▎ ", theme.style(Role::Border)),
+                    Span::styled(s.clone(), theme.style(Role::Fg)),
+                ])
+            } else {
+                Line::styled(s.clone(), theme.style(Role::Fg))
+            }
+        })
         .collect();
     frame.render_widget(Paragraph::new(lines), target);
+}
+
+fn render_header(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    let protocol = p.protocol.unwrap_or("not configured");
+    let title = format!("CONVERSATION · {protocol}");
+    let width = area.width as usize;
+    let badge = if let Some(elapsed) = p.recording_elapsed {
+        let timer = format_recording_timer(elapsed, p.max_audio_seconds);
+        let near_limit = p.max_audio_seconds > 0
+            && elapsed.as_secs().saturating_add(5) >= u64::from(p.max_audio_seconds);
+        Some((
+            format!("● REC {timer}"),
+            if near_limit {
+                theme.bold(Role::Warning)
+            } else {
+                Style::default().fg(meter_color(theme, true))
+            },
+        ))
+    } else if let Some(elapsed) = p.turn_elapsed
+        && elapsed >= Duration::from_millis(200)
+    {
+        Some((
+            format!("{:.1}s", elapsed.as_secs_f64()),
+            theme.style(Role::Muted),
+        ))
+    } else {
+        None
+    };
+    if let Some((badge_text, badge_style)) = badge {
+        let needed = title.chars().count() + badge_text.chars().count() + 2;
+        if width >= needed {
+            let pad = width - title.chars().count() - badge_text.chars().count();
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(title, theme.bold(Role::Accent)),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(badge_text, badge_style),
+                ])),
+                at(area, 0, 1),
+            );
+            return;
+        }
+    }
+    line(frame, area, &title, Role::Accent, theme);
+}
+
+fn render_state_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    let (glyph, glyph_style) = if p.mic_on {
+        ("● ", Style::default().fg(meter_color(theme, true)))
+    } else if p.playback_active {
+        ("◈ ", Style::default().fg(meter_color(theme, false)))
+    } else if p.animating {
+        (
+            match p.spinner {
+                "" => "◌ ",
+                s => s,
+            },
+            theme.style(p.state_role),
+        )
+    } else {
+        ("○ ", theme.style(Role::Muted))
+    };
+    let sep = if glyph.ends_with(' ') { "" } else { " " };
+    let text = clip_label(
+        p.state,
+        (area.width as usize).saturating_sub(glyph.chars().count() + sep.len()),
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{glyph}{sep}"), glyph_style),
+            Span::styled(text, theme.style(p.state_role)),
+        ])),
+        at(area, 0, 1),
+    );
+}
+
+fn render_controls_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    let (mic_text, mic_style) = if p.mic_on {
+        (
+            "Mic ON · Alt+M send",
+            Style::default().fg(meter_color(theme, true)),
+        )
+    } else if p.mic_opening {
+        ("Mic opening · Alt+M cancel", theme.style(Role::Warning))
+    } else if p.mic_available {
+        ("Mic off · Alt+M record", theme.style(Role::Fg))
+    } else {
+        ("Mic unavailable", theme.style(Role::Muted))
+    };
+    let (speaker_text, speaker_style) = if p.playback_active {
+        (
+            "Speaker playing",
+            Style::default().fg(meter_color(theme, false)),
+        )
+    } else if p.playback_buffering {
+        ("Speaker starting", theme.style(Role::Sun))
+    } else if !p.speaker_available {
+        ("Speaker unavailable/off", theme.style(Role::Muted))
+    } else if p.speaker_on {
+        ("Speaker ready", theme.style(Role::Fg))
+    } else {
+        ("Speaker idle", theme.style(Role::Muted))
+    };
+    let full_len = mic_text.chars().count() + 3 + speaker_text.chars().count();
+    if (area.width as usize) >= full_len {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(mic_text, mic_style),
+                Span::styled(" │ ", theme.style(Role::Border)),
+                Span::styled(speaker_text, speaker_style),
+            ])),
+            at(area, 0, 1),
+        );
+    } else {
+        let controls = format!("{mic_text} | {speaker_text}");
+        line(
+            frame,
+            area,
+            &controls,
+            if p.mic_on { Role::Success } else { Role::Muted },
+            theme,
+        );
+    }
 }
 
 fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
@@ -587,15 +1053,8 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         return;
     }
     let area = inset(area, u16::from(area.width > 12));
-    let protocol = p.protocol.unwrap_or("not configured");
-    line(
-        frame,
-        area,
-        &format!("CONVERSATION · {protocol}"),
-        Role::Accent,
-        theme,
-    );
-    line(frame, at(area, 1, 1), p.state, p.state_role, theme);
+    render_header(frame, at(area, 0, 1), p, theme);
+    render_state_line(frame, at(area, 1, 1), p, theme);
 
     if area.height < 5 {
         if area.height > 2 {
@@ -614,12 +1073,20 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                 render_meter(frame, at(area, 2, 1), p, theme);
                 if area.height > 3 {
                     let (label, text) = p.view.caption();
-                    let (label, text) = if text.is_empty() {
-                        ("You", p.view.user_text())
+                    let (label, text, user) = if text.is_empty() {
+                        ("You", p.view.user_text(), true)
                     } else {
-                        (label, text)
+                        (label, text, false)
                     };
-                    caption_block(frame, at(area, 3, 1), label, text, theme);
+                    caption_block(
+                        frame,
+                        at(area, 3, 1),
+                        label,
+                        text,
+                        user,
+                        p.streaming && !user,
+                        theme,
+                    );
                 }
             }
         }
@@ -641,35 +1108,13 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         line(frame, at(area, cursor, 1), error, Role::Warning, theme);
         cursor += 1;
     }
-    let mic = if p.mic_on {
-        "Mic ON · Alt+M send"
-    } else if p.mic_opening {
-        "Mic opening · Alt+M cancel"
-    } else if p.mic_available {
-        "Mic off · Alt+M record"
-    } else {
-        "Mic unavailable"
-    };
-    let speaker = if p.playback_active {
-        "Speaker playing"
-    } else if p.playback_buffering {
-        "Speaker starting"
-    } else if !p.speaker_available {
-        "Speaker unavailable/off"
-    } else if p.speaker_on {
-        "Speaker ready"
-    } else {
-        "Speaker idle"
-    };
-    let controls = format!("{mic} | {speaker}");
-    line(
-        frame,
-        at(area, cursor, 1),
-        &controls,
-        if p.mic_on { Role::Success } else { Role::Muted },
-        theme,
-    );
+    render_controls_line(frame, at(area, cursor, 1), p, theme);
     cursor += 1;
+
+    if area.height.saturating_sub(cursor) >= 9 {
+        divider(frame, at(area, cursor, 1), theme);
+        cursor += 1;
+    }
 
     let remaining = area.height.saturating_sub(cursor);
     let footer_rows = u16::from(remaining >= 3);
@@ -686,6 +1131,20 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     if caption_rows > 0 {
         if p.view.caption().1.is_empty() && p.view.user_caption.is_empty() {
+            if caption_rows >= 2 && p.protocol.is_some() {
+                let hint = if p.mic_available {
+                    "Press Alt+M to speak, or type a message below"
+                } else {
+                    "Type a message below, or send a file with /talk audio <wav>"
+                };
+                line(
+                    frame,
+                    at(area, cursor + caption_rows.saturating_sub(2), 1),
+                    hint,
+                    Role::Muted,
+                    theme,
+                );
+            }
             cursor += caption_rows;
         } else if !p.view.user_caption.is_empty()
             && !p.view.caption().1.is_empty()
@@ -696,6 +1155,8 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                 at(area, cursor, 2),
                 "You",
                 &p.view.user_caption,
+                true,
+                false,
                 theme,
             );
             cursor += 2;
@@ -704,28 +1165,37 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                 at(area, cursor, caption_rows - 2),
                 p.view.caption().0,
                 p.view.caption().1,
+                false,
+                p.streaming,
                 theme,
             );
             cursor += caption_rows - 2;
         } else {
             let caption = p.view.caption();
-            let (label, text) = if caption.1.is_empty() {
-                ("You", p.view.user_text())
+            let (label, text, user) = if caption.1.is_empty() {
+                ("You", p.view.user_text(), true)
             } else {
-                caption
+                (caption.0, caption.1, false)
             };
-            caption_block(frame, at(area, cursor, caption_rows), label, text, theme);
+            caption_block(
+                frame,
+                at(area, cursor, caption_rows),
+                label,
+                text,
+                user,
+                p.streaming && !user,
+                theme,
+            );
             cursor += caption_rows;
         }
     }
     if footer_rows > 0 {
-        line(
-            frame,
-            at(area, cursor, 1),
-            "Alt+C chat · live screen unavailable",
-            Role::Muted,
-            theme,
-        );
+        let footer = if p.mic_on || p.playback_active || p.animating {
+            "Alt+C chat · Esc stop · live screen unavailable"
+        } else {
+            "Alt+C chat · live screen unavailable"
+        };
+        line(frame, at(area, cursor, 1), footer, Role::Muted, theme);
     }
 }
 
@@ -739,7 +1209,10 @@ fn harness(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
     } else {
         "HARNESS".into()
     };
-    line(frame, area, &title, Role::Moon, theme);
+    frame.render_widget(
+        Paragraph::new(clip_label(&title, area.width as usize)).style(theme.bold(Role::Moon)),
+        at(area, 0, 1),
+    );
     let mut lines = Vec::<Line<'static>>::new();
     let width = area.width as usize;
 
@@ -750,25 +1223,53 @@ fn harness(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
         ));
     }
     // Running calls before finished history. Status is legible without color.
-    for (name, detail, status) in p.view.recent_tools() {
+    for (name, detail, status, timing_ms) in p.view.recent_tools() {
         let (symbol, role) = match status {
-            ToolStatus::Running => ("…", Role::ToolRunning),
+            ToolStatus::Running => (
+                if p.animating && !p.spinner.is_empty() {
+                    p.spinner
+                } else {
+                    "…"
+                },
+                Role::ToolRunning,
+            ),
             ToolStatus::Ok => ("✓", Role::ToolOk),
             ToolStatus::Error => ("×", Role::ToolError),
         };
-        lines.push(Line::from(vec![
+        let timing = timing_ms.map(format_tool_ms);
+        let timing_width = timing.as_ref().map_or(0, |t| t.len() + 1);
+        let body = if detail.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} · {detail}")
+        };
+        let mut spans = vec![
             Span::styled(format!("{symbol} "), theme.bold(role)),
             Span::styled(
-                clip_end(
-                    &if detail.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{name} · {detail}")
-                    },
-                    width.saturating_sub(2),
-                ),
+                clip_end(&body, width.saturating_sub(2 + timing_width)),
                 theme.style(Role::Fg),
             ),
+        ];
+        if let Some(timing) = timing
+            && width > timing_width + 6
+        {
+            spans.push(Span::styled(format!(" {timing}"), theme.style(Role::Muted)));
+        }
+        lines.push(Line::from(spans));
+    }
+    if !p.plan.is_empty() {
+        let done = p
+            .plan
+            .iter()
+            .filter(|(_, s)| *s == PlanStatus::Completed)
+            .count();
+        let total = p.plan.len();
+        let bar_cells = 6usize;
+        let filled = (done * bar_cells + total / 2) / total.max(1);
+        let bar = format!("{}{}", "━".repeat(filled), "─".repeat(bar_cells - filled));
+        lines.push(Line::from(vec![
+            Span::styled(format!("PLAN {done}/{total} "), theme.style(Role::Muted)),
+            Span::styled(bar, theme.style(Role::Accent)),
         ]));
     }
     for (title, status) in p.plan {
@@ -955,6 +1456,13 @@ mod tests {
             attention: Some("Approve command"),
             active_tools: 0,
             audio_error: None,
+            spinner: "●",
+            spinner_step: 0,
+            animating: false,
+            streaming: false,
+            recording_elapsed: None,
+            max_audio_seconds: 30,
+            turn_elapsed: None,
         };
         for (width, height) in [(120, 30), (80, 22), (55, 24), (1, 2), (9, 4)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -982,6 +1490,8 @@ mod tests {
                     f.area(),
                     "Model",
                     "old\nanswer: 42",
+                    false,
+                    false,
                     &Theme::bundled("default"),
                 )
             })
@@ -1057,6 +1567,13 @@ mod tests {
             attention: None,
             active_tools: 0,
             audio_error: None,
+            spinner: "●",
+            spinner_step: 0,
+            animating: false,
+            streaming: false,
+            recording_elapsed: None,
+            max_audio_seconds: 30,
+            turn_elapsed: None,
         };
         assert_eq!(p.meter_lanes().count(), 2);
         let mut terminal = Terminal::new(TestBackend::new(44, 6)).unwrap();
@@ -1121,5 +1638,121 @@ mod tests {
         mono.no_color = true;
         assert_eq!(meter_color(&mono, true), Color::Reset);
         assert_eq!(meter_color(&mono, false), Color::Reset);
+    }
+
+    #[test]
+    fn dynamic_spectrum_responds_to_frequency_bands_and_stays_symmetric() {
+        let low_heavy = MeterSnapshot {
+            level: 0.65,
+            peak: 0.8,
+            bands: [0.95, 0.4, 0.15, 0.05],
+            phase: 0.9,
+        };
+        let high_heavy = MeterSnapshot {
+            level: 0.65,
+            peak: 0.8,
+            bands: [0.08, 0.2, 0.55, 0.95],
+            phase: 0.9,
+        };
+        let width = 31;
+        let low_profile: Vec<_> = (0..width)
+            .map(|c| meter_snapshot_radius(low_heavy, c, width, 12))
+            .collect();
+        let high_profile: Vec<_> = (0..width)
+            .map(|c| meter_snapshot_radius(high_heavy, c, width, 12))
+            .collect();
+
+        // Both profiles remain strictly horizontally symmetric.
+        for c in 0..width {
+            assert_eq!(low_profile[c], low_profile[width - 1 - c]);
+            assert_eq!(high_profile[c], high_profile[width - 1 - c]);
+        }
+        // Distinct frequency spectra produce visibly different column shapes.
+        assert_ne!(low_profile, high_profile);
+        // Bass concentrates near center; treble lifts outer shimmer columns.
+        assert!(low_profile[width / 2] > high_profile[width / 2]);
+        assert!(high_profile[3] > low_profile[3]);
+
+        // Phase advances only when real PCM energy is observed, and resets on silence.
+        let mut meter = LiveMeter::default();
+        let t0 = Instant::now();
+        meter.observe_level_at(
+            AudioLevel {
+                rms: 0.5,
+                peak: 0.8,
+                bands: [0.6, 0.4, 0.3, 0.2],
+            },
+            t0,
+        );
+        let s1 = meter.snapshot();
+        meter.observe_level_at(
+            AudioLevel {
+                rms: 0.5,
+                peak: 0.8,
+                bands: [0.6, 0.4, 0.3, 0.2],
+            },
+            t0 + Duration::from_millis(25),
+        );
+        let s2 = meter.snapshot();
+        assert!(s2.phase > s1.phase);
+        meter.observe_level_at(AudioLevel::default(), t0 + Duration::from_millis(50));
+        assert_eq!(meter.snapshot(), MeterSnapshot::default());
+    }
+
+    #[test]
+    fn recording_timer_tool_timing_and_plan_progress_render_cleanly() {
+        assert_eq!(
+            format_recording_timer(Duration::from_secs(4), 30),
+            "0:04 / 0:30"
+        );
+        assert_eq!(format_tool_ms(85), "85ms");
+        assert_eq!(format_tool_ms(1460), "1.5s");
+
+        let mut view = TalkView::default();
+        view.begin("check status");
+        view.text_delta("All good");
+        view.tool_start("t1", "shell", "git status");
+        view.tool_finish("t1", "shell", false);
+        if let Some(entry) = view.tools.back_mut() {
+            entry.duration_ms = Some(120);
+        }
+        view.mic.observe(0.5);
+        let plan = vec![
+            ("Inspect code".into(), PlanStatus::Completed),
+            ("Ship polish".into(), PlanStatus::InProgress),
+        ];
+        let p = Presentation {
+            view: &view,
+            plan: &plan,
+            state: "Recording",
+            state_role: Role::Warning,
+            protocol: Some("realtime"),
+            destination: None,
+            unavailable: None,
+            audio_error: None,
+            spinner: "⠋",
+            spinner_step: 0,
+            animating: true,
+            streaming: true,
+            recording_elapsed: Some(Duration::from_secs(4)),
+            max_audio_seconds: 30,
+            turn_elapsed: None,
+            mic_available: true,
+            mic_opening: false,
+            mic_on: true,
+            speaker_available: true,
+            speaker_on: true,
+            playback_buffering: false,
+            playback_active: false,
+            active_tools: 0,
+            attention: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        let theme = Theme::bundled("default");
+        terminal.draw(|f| draw(f, f.area(), &p, &theme)).unwrap();
+        let text = crate::ui::buffer_text(&terminal);
+        assert!(text.contains("0:04 / 0:30"), "{text}");
+        assert!(text.contains("120ms"), "{text}");
+        assert!(text.contains("PLAN 1/2"), "{text}");
     }
 }

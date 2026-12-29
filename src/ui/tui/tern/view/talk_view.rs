@@ -1,6 +1,9 @@
 //! Native conversation projection onto TSP, not a second media or agent path.
 use super::*;
-use crate::ui::talk::{Presentation, meter_column_radius, meter_width};
+use crate::ui::talk::{
+    MeterSnapshot, Presentation, format_recording_timer, format_tool_ms, meter_snapshot_radius,
+    meter_width,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MicAction {
@@ -100,23 +103,36 @@ impl MicControl {
     }
 }
 
-/// One fixed set of columns, centered on a neutral rail. The shared acoustic
-/// envelope changes their *vertical* radii from the latest PCM level; columns
-/// never move, accumulate samples or encode time. Compact style runs preserve
-/// all blank slots even in hosts that omit empty text spans.
-fn meter(id: &str, role: &str, label: &str, level: f32, width: usize, no_color: bool) -> Value {
+/// One fixed set of columns, centered on a neutral rail. Real 4-band PCM
+/// energy, peak transients and energy-coupled wave motion shape their
+/// *vertical* radii; columns stay fixed, symmetric and silent at rest.
+/// Compact style runs preserve all blank slots even in hosts that omit empty
+/// text spans.
+fn meter_snapshot(
+    id: &str,
+    role: &str,
+    label: &str,
+    snapshot: MeterSnapshot,
+    width: usize,
+    no_color: bool,
+) -> Value {
     const RADIUS: usize = 3;
     const PIXEL: char = '▪';
     const BLANK: char = '⠀'; // U+2800, a fixed-width blank that is not whitespace.
-    let level = if level.is_finite() {
-        level.clamp(0.0, 1.0)
+    let level = if snapshot.level.is_finite() {
+        snapshot.level.clamp(0.0, 1.0)
     } else {
         0.0
+    };
+    let clean = if level <= 0.0 {
+        MeterSnapshot::default()
+    } else {
+        MeterSnapshot { level, ..snapshot }
     };
     let mark = if no_color { "mono" } else { "color" };
     let row_role = format!("{role}-row");
     let radii: Vec<_> = (0..width)
-        .map(|column| meter_column_radius(level, column, width, RADIUS))
+        .map(|column| meter_snapshot_radius(clean, column, width, RADIUS))
         .collect();
     let rows = (0..=RADIUS * 2)
         .map(|row| {
@@ -159,25 +175,37 @@ fn meter(id: &str, role: &str, label: &str, level: f32, width: usize, no_color: 
     )
 }
 
+#[cfg(test)]
+fn meter(id: &str, role: &str, label: &str, level: f32, width: usize, no_color: bool) -> Value {
+    meter_snapshot(
+        id,
+        role,
+        label,
+        MeterSnapshot::from_level(level),
+        width,
+        no_color,
+    )
+}
+
 /// One level display follows the currently speaking source. Both are
 /// displayed only if both real PCM levels are positive in this frame.
 /// A silent open device keeps one neutral rail, never a second empty grid.
-fn meter_nodes(
-    mic: f32,
-    speaker: f32,
+fn meter_nodes_snapshots(
+    mic: MeterSnapshot,
+    speaker: MeterSnapshot,
     mic_on: bool,
     playing: bool,
     width: usize,
     no_color: bool,
 ) -> Vec<Value> {
-    let (show_mic, show_speaker) = if mic > 0.0 || speaker > 0.0 {
-        (mic > 0.0, speaker > 0.0)
+    let (show_mic, show_speaker) = if mic.level > 0.0 || speaker.level > 0.0 {
+        (mic.level > 0.0, speaker.level > 0.0)
     } else {
         (mic_on || !playing, !mic_on && playing)
     };
     let mut nodes = Vec::with_capacity(4);
     if show_mic {
-        let label = if mic_on || mic > 0.0 {
+        let label = if mic_on || mic.level > 0.0 {
             "You · microphone"
         } else {
             "Audio level"
@@ -188,10 +216,10 @@ fn meter_nodes(
             "tot.talk-label",
             "muted",
         ));
-        nodes.push(meter(
+        nodes.push(meter_snapshot(
             "talk-meter-user",
             "tot.talk-meter-user",
-            if mic_on || mic > 0.0 {
+            if mic_on || mic.level > 0.0 {
                 "Microphone"
             } else {
                 "Audio"
@@ -208,7 +236,7 @@ fn meter_nodes(
             "tot.talk-label",
             "muted",
         ));
-        nodes.push(meter(
+        nodes.push(meter_snapshot(
             "talk-meter-model",
             "tot.talk-meter-model",
             "Speaker",
@@ -220,14 +248,33 @@ fn meter_nodes(
     nodes
 }
 
-fn caption(id: &str, label: &str, text: &str) -> Value {
+#[cfg(test)]
+fn meter_nodes(
+    mic: f32,
+    speaker: f32,
+    mic_on: bool,
+    playing: bool,
+    width: usize,
+    no_color: bool,
+) -> Vec<Value> {
+    meter_nodes_snapshots(
+        MeterSnapshot::from_level(mic),
+        MeterSnapshot::from_level(speaker),
+        mic_on,
+        playing,
+        width,
+        no_color,
+    )
+}
+
+fn caption(id: &str, label: &str, text: &str, source: &str) -> Value {
     // Text only: no Markdown, executable snippets or remote images in the
     // conversation projection. Long captions are already bounded by TalkView.
     let label_id = format!("{id}.label");
     let body_id = format!("{id}.text");
     wrap(
         id,
-        json!({"role":"tot.talk-caption","gap":"xs"}),
+        json!({"role":"tot.talk-caption","mark":source,"gap":"xs"}),
         vec![
             txt(&label_id, label, "tot.talk-label", "muted"),
             txt(&body_id, text, "tot.talk-caption-text", "neutral"),
@@ -280,13 +327,13 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     })
     .saturating_sub(12);
     let width = meter_width(available);
-    let mut mic_level = 0.0;
-    let mut model_level = 0.0;
-    for (user, level) in p.meter_lanes() {
+    let mut mic_snapshot = MeterSnapshot::default();
+    let mut model_snapshot = MeterSnapshot::default();
+    for (user, snapshot) in p.meter_lanes() {
         if user {
-            mic_level = level;
+            mic_snapshot = snapshot;
         } else {
-            model_level = level;
+            model_snapshot = snapshot;
         }
     }
     let speaker = if p.playback_active {
@@ -300,9 +347,22 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     } else {
         "Speaker idle"
     };
+    let state_text = if let Some(elapsed) = p.recording_elapsed {
+        format!(
+            "{} · {}",
+            p.state,
+            format_recording_timer(elapsed, p.max_audio_seconds)
+        )
+    } else if let Some(elapsed) = p.turn_elapsed
+        && elapsed >= std::time::Duration::from_millis(200)
+    {
+        format!("{} · {:.1}s", p.state, elapsed.as_secs_f64())
+    } else {
+        p.state.to_owned()
+    };
     let mut voice = vec![
         txt("talk-destination", &privacy, "tot.talk-destination", tone),
-        txt("talk-state", p.state, "tot.talk-state", state_tone),
+        txt("talk-state", &state_text, "tot.talk-state", state_tone),
         node(
             "talk-controls",
             kind(caps, "row", "col"),
@@ -313,31 +373,46 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             ],
         ),
     ];
-    voice.extend(meter_nodes(
-        mic_level,
-        model_level,
+    let mut stage = meter_nodes_snapshots(
+        mic_snapshot,
+        model_snapshot,
         p.mic_on,
         p.playback_active,
         width,
         app.theme.no_color,
-    ));
-    if mic_level <= 0.0 && model_level <= 0.0 {
-        voice.push(txt(
+    );
+    if mic_snapshot.level <= 0.0 && model_snapshot.level <= 0.0 {
+        stage.push(txt(
             "talk-meter-idle",
             p.meter_idle_text(),
             "tot.talk-label",
             "muted",
         ));
     }
+    voice.push(wrap(
+        "talk-stage",
+        json!({"role":"tot.talk-stage","gap":"xs"}),
+        stage,
+    ));
     if let Some(error) = p.audio_error.or(p.unavailable) {
         voice.push(txt("talk-error", error, "tot.talk-error", "warning"));
     }
     if !p.view.user_text().is_empty() {
-        voice.push(caption("talk-caption-user", "You", p.view.user_text()));
+        voice.push(caption(
+            "talk-caption-user",
+            "You",
+            p.view.user_text(),
+            "user",
+        ));
     }
     let (caption_label, response) = p.view.caption();
     if !response.is_empty() {
-        voice.push(caption("talk-caption-model", caption_label, response));
+        voice.push(caption(
+            "talk-caption-model",
+            caption_label,
+            response,
+            "model",
+        ));
     }
     voice.push(txt(
         "talk-keys",
@@ -346,15 +421,18 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
         "muted",
     ));
     let mut rows = Vec::new();
-    for (i, (name, detail, status)) in p.view.recent_tools().enumerate() {
+    for (i, (name, detail, status, timing_ms)) in p.view.recent_tools().enumerate() {
         let (mark, tone) = match status {
             ToolStatus::Running => ("Running", "muted"),
             ToolStatus::Ok => ("Done", "success"),
             ToolStatus::Error => ("Error", "error"),
         };
+        let suffix = timing_ms
+            .map(|ms| format!(" · {}", format_tool_ms(ms)))
+            .unwrap_or_default();
         rows.push(txt(
             &format!("talk-receipt-{i}"),
-            &format!("{mark} · {name} {detail}"),
+            &format!("{mark} · {name} {detail}{suffix}"),
             "tot.talk-receipt",
             tone,
         ));
@@ -367,25 +445,39 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             "muted",
         ));
     }
-    let mut plans: Vec<Value> = p
-        .plan
-        .iter()
-        .take(12)
-        .enumerate()
-        .map(|(i, (title, status))| {
-            let (mark, tone) = match status {
-                PlanStatus::Pending => ("○", "muted"),
-                PlanStatus::InProgress => ("▸", "neutral"),
-                PlanStatus::Completed => ("✓", "success"),
-            };
-            txt(
-                &format!("talk-plan-{i}"),
-                &format!("{mark} {title}"),
-                "tot.talk-plan-item",
-                tone,
-            )
-        })
-        .collect();
+    let mut plans = Vec::new();
+    if !p.plan.is_empty() {
+        let done = p
+            .plan
+            .iter()
+            .filter(|(_, status)| *status == PlanStatus::Completed)
+            .count();
+        plans.push(txt(
+            "talk-plan-header",
+            &format!("Plan · {done}/{}", p.plan.len()),
+            "tot.talk-label",
+            "muted",
+        ));
+    }
+    plans.extend(
+        p.plan
+            .iter()
+            .take(12)
+            .enumerate()
+            .map(|(i, (title, status))| {
+                let (mark, tone) = match status {
+                    PlanStatus::Pending => ("○", "muted"),
+                    PlanStatus::InProgress => ("▸", "neutral"),
+                    PlanStatus::Completed => ("✓", "success"),
+                };
+                txt(
+                    &format!("talk-plan-{i}"),
+                    &format!("{mark} {title}"),
+                    "tot.talk-plan-item",
+                    tone,
+                )
+            }),
+    );
     if p.plan.len() > 12 {
         plans.push(txt(
             "talk-plan-more",
