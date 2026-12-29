@@ -26,7 +26,16 @@ impl App {
             return;
         }
 
+        // Commands other than view switches operate on the ordinary chat
+        // transcript (notes, pickers, settings). Do not hide the command's
+        // output or leave a microphone running when invoking them.
+        if !matches!(complete::canonical_command(name), "talk" | "chat") {
+            self.leave_talk();
+        }
         match complete::canonical_command(name) {
+            "talk" if rest.is_empty() => self.command_talk(),
+            "talk" => self.command_talk_media(rest),
+            "chat" => self.leave_talk(),
             "help" => self.command_help(rest),
             "quit" => self.quit = true,
             "model" => self.command_model(rest).await,

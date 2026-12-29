@@ -4,6 +4,12 @@
 /quit
   summary: exit Totality
   usage: /quit
+/talk
+  summary: conversation view, or send selected media file
+  usage: /talk [audio <path-to-wav> | video <path-to-video>]
+/chat
+  summary: return to the regular transcript view
+  usage: /chat
 /model
   summary: pick a model from the endpoint or gateway
   usage: /model [name] [model-profile]   (no name: pick from a list)
@@ -98,6 +104,8 @@
 runs during a turn:
   /help: true
   /quit: true
+  /talk: true
+  /chat: true
   /model: false
   /login: false
   /profile: false
@@ -140,3 +148,5 @@ runs during a turn:
   /trust: true
   /copy code: true
   /model x: false
+  /talk audio selected.wav: false
+  /talk video selected.mp4: false

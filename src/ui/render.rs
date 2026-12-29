@@ -295,6 +295,25 @@ impl Transcript {
         visible
     }
 
+    /// Only the current live turn (without undelivered queue entries), or
+    /// the most recent committed turn. A compact alternate view can rebuild
+    /// its own limited caption without scanning/cloning the full transcript.
+    pub(super) fn talk_blocks(&self) -> impl Iterator<Item = &Block> {
+        let start = if self.live_user.is_some() {
+            self.session.len()
+        } else {
+            self.session
+                .iter()
+                .rposition(|block| matches!(block.kind, BlockKind::User(_)))
+                .unwrap_or(self.session.len())
+        };
+        self.session[start..]
+            .iter()
+            .chain(self.live_user.iter())
+            .chain(self.turn.iter())
+            .chain(self.live_assistant.iter())
+    }
+
     pub fn set_session(&mut self, blocks: Vec<Block>) {
         self.session = blocks;
         self.mark_dirty();
@@ -1432,7 +1451,16 @@ fn render_block(
                 inner.saturating_sub(GUTTER).max(1),
                 theme.style(Role::Muted),
             );
-            lines.extend(hang(truncate_body(body, limit, theme), theme));
+            lines.extend(hang(
+                truncate_body(
+                    body,
+                    limit,
+                    inner.saturating_sub(GUTTER).max(1),
+                    false,
+                    theme,
+                ),
+                theme,
+            ));
             lines
         }
         BlockKind::Note {
@@ -1740,7 +1768,7 @@ struct ToolView<'a> {
 
 /// Tools whose successful output stays folded until ctrl+o.
 fn quiet_when_collapsed(name: &str) -> bool {
-    matches!(name, "read" | "recall" | "skill" | "todo")
+    matches!(name, "read" | "recall" | "skill" | "todo" | "repo_map")
 }
 
 pub(crate) fn looks_like_diff(preview: &str) -> bool {
@@ -1753,18 +1781,41 @@ pub(crate) fn looks_like_diff(preview: &str) -> bool {
     })
 }
 
-/// Keep the first `limit` lines and note how many were hidden.
-fn truncate_body(mut body: Vec<Line<'static>>, limit: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// Fold a long body without losing the last line of a successful command
+/// (typically the compiler/test summary). All output remains expandable.
+fn truncate_body(
+    mut body: Vec<Line<'static>>,
+    limit: usize,
+    width: usize,
+    keep_tail: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     if body.len() > limit {
         let hidden = body.len() - limit;
-        body.truncate(limit);
+        // A single short overflow stays an ordinary prefix preview, so
+        // stepping through a folded command never exposes one extra line
+        // just because it happened to be last. Keep the actual tail when
+        // a long command has at least twice the normal preview's length.
+        let end = if keep_tail && limit > 1 && body.len() >= limit.saturating_mul(2) {
+            body.pop()
+        } else {
+            None
+        };
+        body.truncate(limit.saturating_sub(usize::from(end.is_some())));
+        let label = format!(
+            "… +{hidden} line{} · ctrl+o to expand",
+            if hidden == 1 { "" } else { "s" }
+        );
+        let label = if UnicodeWidthStr::width(label.as_str()) > width {
+            format!("… +{hidden} · ctrl+o")
+        } else {
+            label
+        };
         body.push(Line::styled(
-            format!(
-                "… +{hidden} line{} · ctrl+o to expand",
-                if hidden == 1 { "" } else { "s" }
-            ),
+            clip_end(&label, width),
             theme.style(Role::Muted),
         ));
+        body.extend(end);
     }
     body
 }
@@ -1776,7 +1827,10 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
         ToolStatus::Ok => ("✓ ", Role::ToolOk),
         ToolStatus::Error => ("✗ ", Role::ToolError),
     };
-    let title = tool_title(tool.name);
+    let title = tool_title(tool.name).replace('\n', " ");
+    let summary = tool.summary.replace('\n', " ");
+    let preview = tool.preview.trim_matches('\n');
+    let diff = looks_like_diff(preview);
     let mut meta = String::new();
     match tool.status {
         ToolStatus::Running => meta.push_str(" · running…"),
@@ -1786,17 +1840,63 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
             }
         }
     }
-    // Archive ids matter when reading the full output, not at a glance.
-    if expand && let Some(artifact) = tool.artifact {
-        meta.push_str(&format!(" · {}", artifact_note(artifact)));
+    // Show the size of a file change at a glance, as in the Tern tool cards;
+    // diff contents are still shown in the preview and expanded form.
+    if diff && matches!(tool.name, "edit" | "write" | "patch" | "hunk") {
+        let (mut added, mut removed) = (0, 0);
+        for line in preview.lines() {
+            if line.starts_with("+++") || line.starts_with("---") {
+                continue;
+            }
+            if line.starts_with('+') {
+                added += 1;
+            }
+            if line.starts_with('-') {
+                removed += 1;
+            }
+        }
+        if added + removed > 0 {
+            let stat = format!(" · +{added} −{removed}");
+            if inner
+                > UnicodeWidthStr::width(meta.as_str()) + UnicodeWidthStr::width(stat.as_str()) + 16
+            {
+                meta.push_str(&stat);
+            }
+        }
     }
-    let fixed = UnicodeWidthStr::width(title.as_str()) + UnicodeWidthStr::width(meta.as_str()) + 1;
-    // Hati's voice: tool calls are the harness at work.
+    // Archive IDs belong to the expanded view. If the header doesn't have
+    // room, place the ID under it instead of hiding the call's target.
+    let mut archive = None;
+    if expand && let Some(artifact) = tool.artifact {
+        let artifact = format!(" · {}", artifact_note(artifact)).replace('\n', " ");
+        if inner
+            > UnicodeWidthStr::width(meta.as_str()) + UnicodeWidthStr::width(artifact.as_str()) + 16
+        {
+            meta.push_str(&artifact);
+        } else {
+            archive = Some(artifact);
+        }
+    }
+    // Reserve the state/duration at a normal width, but keep both the verb
+    // and target legible if an MCP tool has a very long name.
+    let meta_width = UnicodeWidthStr::width(meta.as_str());
+    if meta_width + 6 > inner {
+        meta.clear();
+    }
+    let room = inner.saturating_sub(UnicodeWidthStr::width(meta.as_str()));
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    let title_budget = if summary.is_empty() || title_width + 4 <= room {
+        room
+    } else {
+        (room / 2).max(1)
+    };
+    let title = clip_end(&title, title_budget);
     let mut head = vec![Span::styled(title, theme.bold(Role::Moon))];
-    if !tool.summary.is_empty() && inner > fixed + 3 {
+    let left = room.saturating_sub(UnicodeWidthStr::width(head[0].content.as_ref()) + 1);
+    if !summary.is_empty() && left > 0 {
         head.push(Span::raw(" "));
         head.push(Span::styled(
-            clip_end(tool.summary, inner - fixed),
+            clip_end(&summary, left),
             theme.style(Role::Fg),
         ));
     }
@@ -1805,6 +1905,18 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
         Span::styled(glyph, theme.bold(role)),
         vec![Line::from(head)],
     );
+    if let Some(archive) = archive {
+        lines.extend(hang(
+            vec![Line::styled(
+                clip_end(
+                    archive.trim_start_matches(" · "),
+                    inner.saturating_sub(GUTTER).max(1),
+                ),
+                theme.style(Role::Muted),
+            )],
+            theme,
+        ));
+    }
     if tool.status == ToolStatus::Running {
         // A live tail of what the command prints, so a slow build does not
         // look hung.
@@ -1827,7 +1939,6 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
         return lines;
     }
 
-    let preview = tool.preview.trim_matches('\n');
     if preview.trim().is_empty() {
         return lines;
     }
@@ -1837,7 +1948,7 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
         return lines;
     }
     let body_width = inner.saturating_sub(GUTTER).max(1);
-    let (body, limit) = if looks_like_diff(preview) {
+    let (body, limit) = if diff {
         (render_diff(preview, body_width, theme), PREVIEW_DIFF)
     } else if tool.status == ToolStatus::Error {
         (
@@ -1853,7 +1964,10 @@ fn tool_lines(tool: ToolView<'_>, width: usize, theme: &Theme, expand: bool) -> 
     let body = if expand {
         body
     } else {
-        truncate_body(body, limit, theme)
+        let keep_tail = !diff
+            && tool.status == ToolStatus::Ok
+            && matches!(tool.name, "bash" | "bg" | "test" | "verify");
+        truncate_body(body, limit, body_width, keep_tail, theme)
     };
     lines.extend(hang(body, theme));
     lines
@@ -2291,6 +2405,23 @@ fn activity_line(activity: &ActivityData, width: usize, theme: &Theme) -> Line<'
     let label_width = 2 + UnicodeWidthStr::width(label.as_str());
     let meta = format!("  ({})", activity.meta);
     let meta_width = UnicodeWidthStr::width(meta.as_str());
+    // The approval footer already carries the keys. Never hide the
+    // actual path/command just to reserve space for a duplicate key hint.
+    // Keep both ends of a long target and an explicit omission marker.
+    if activity.attention && !activity.detail.is_empty() {
+        let detail = crate::sanitize::display(&activity.detail);
+        let room = width.saturating_sub(label_width + 1);
+        if UnicodeWidthStr::width(detail.as_ref()) + meta_width > room && room > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " {}",
+                    crate::ui::widgets::middle_truncate(detail.as_ref(), room)
+                ),
+                theme.style(Role::Fg),
+            ));
+            return Line::from(spans);
+        }
+    }
     let room = width.saturating_sub(label_width + meta_width + 1);
     if !activity.detail.is_empty() && room > 6 {
         spans.push(Span::styled(
@@ -2317,7 +2448,7 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
                 .map(|hit| hit.fragments)
         })
         .unwrap_or_default();
-    draw_with_fragments(frame, scene, theme, &fragments);
+    draw_with_fragments(frame, scene, theme, &fragments, None);
 }
 
 // The live TUI already has the selected fragments from its last search.
@@ -2326,12 +2457,15 @@ pub(super) fn draw_with_fragments(
     scene: &Scene<'_>,
     theme: &Theme,
     fragments: &[String],
+    talk: Option<&crate::ui::talk::Presentation<'_>>,
 ) {
     let area = frame.area();
     frame.render_widget(WidgetBlock::default().style(theme.style(Role::Fg)), area);
     let rects = split_with(area, scene.layout_spec(area.width));
 
-    if rects.transcript.height > 0 {
+    if let Some(talk) = talk {
+        crate::ui::talk::draw(frame, rects.transcript, talk, theme);
+    } else if rects.transcript.height > 0 {
         // Hand the widget only the visible window: the transcript is already
         // wrapped, so cloning (and scrolling through) every line each frame
         // is wasted work, and a `u16` scroll offset overflows on long
@@ -2739,13 +2873,22 @@ fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme)
         crate::ui::settings_view::render(frame, view, area, theme);
         return;
     }
-    let line_count = modal.row_count();
+    // The picker filters ranks once and paints only its visible rows.
+    // All other modal paths intentionally retain their existing render.
+    let picker_rows = match modal {
+        ModalData::Picker(view) => Some(view.filtered()),
+        _ => None,
+    };
+    let picker_count = picker_rows.as_ref().map(Vec::len);
+    let line_count = picker_count
+        .map(|count| count.max(1))
+        .unwrap_or_else(|| modal.row_count());
     let width = area
         .width
         .saturating_sub(4)
         .min(110)
         .max(area.width.min(20));
-    let height = (line_count as u16 + 2)
+    let height = (line_count.saturating_add(2).min(u16::MAX as usize) as u16)
         .min(area.height.saturating_sub(2))
         .max(area.height.min(5));
     if width == 0 || height == 0 {
@@ -2756,18 +2899,50 @@ fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme)
     let rect = Rect::new(x, y, width, height);
     frame.render_widget(Clear, rect);
     let inner_width = width.saturating_sub(2) as usize;
-    let lines = modal.lines(inner_width, theme);
-    // Never scroll past a full window: rows the 15-row key window leaves
-    // below the selection would otherwise show as empty space.
+    let full_lines = picker_rows
+        .is_none()
+        .then(|| modal.lines(inner_width, theme));
+    let rendered_count = full_lines.as_ref().map_or(line_count, Vec::len);
+    // Key navigation uses a nominal page size; a split can show fewer rows.
+    // Re-anchor to the actual viewport so the highlight never disappears.
     let inner_height = height.saturating_sub(2) as usize;
-    let scroll = modal
-        .scroll()
-        .min(lines.len().saturating_sub(inner_height.max(1))) as u16;
+    let max_scroll = rendered_count.saturating_sub(inner_height.max(1));
+    let mut scroll = modal.scroll().min(max_scroll);
+    if let Some(selected) = modal
+        .selected_row_index()
+        .filter(|row| *row < rendered_count)
+    {
+        if selected < scroll {
+            scroll = selected;
+        } else if selected >= scroll + inner_height.max(1) {
+            scroll = selected + 1 - inner_height.max(1);
+        }
+        scroll = scroll.min(max_scroll);
+    }
+    let (lines, scroll) = match (modal, picker_rows, full_lines) {
+        (ModalData::Picker(view), Some(rows), _) => (
+            crate::ui::widgets::picker_lines_window(
+                view,
+                &rows,
+                inner_width,
+                theme,
+                scroll,
+                inner_height,
+            ),
+            0,
+        ),
+        (_, _, Some(lines)) => (lines, scroll as u16),
+        _ => unreachable!("a non-picker modal must have full lines"),
+    };
+    let (title, keys) = modal.popup_chrome_count(picker_count);
+    let title = clip_end(&format!(" {} ", title.replace('\n', " ")), inner_width);
+    let keys = clip_end(&format!(" {} ", keys.replace('\n', " ")), inner_width);
     let block = WidgetBlock::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::AccentDim))
-        .title(Span::styled(modal.title(), theme.bold(Role::Accent)));
+        .title(Span::styled(title, theme.bold(Role::Accent)))
+        .title_bottom(Span::styled(keys, theme.style(Role::Muted)));
     frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), rect);
 }
 
@@ -2779,6 +2954,145 @@ mod tests {
 
     fn joined(lines: &[Line<'static>]) -> String {
         crate::ui::lines_text(lines)
+    }
+
+    /// Reference renderer deliberately paints every old Picker row before
+    /// the Paragraph handles vertical scrolling, as the original UI did.
+    fn render_full_picker_reference(frame: &mut Frame, modal: &ModalData, theme: &Theme) {
+        let area = frame.area();
+        let width = area
+            .width
+            .saturating_sub(4)
+            .min(110)
+            .max(area.width.min(20));
+        let height = (modal.row_count() as u16 + 2)
+            .min(area.height.saturating_sub(2))
+            .max(area.height.min(5));
+        if width == 0 || height == 0 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, rect);
+        let inner_width = width.saturating_sub(2) as usize;
+        let lines = modal.lines(inner_width, theme);
+        let viewport = usize::from(height.saturating_sub(2)).max(1);
+        let max_scroll = lines.len().saturating_sub(viewport);
+        let mut scroll = modal.scroll().min(max_scroll);
+        if let Some(selected) = modal.selected_row_index().filter(|row| *row < lines.len()) {
+            if selected < scroll {
+                scroll = selected;
+            } else if selected >= scroll + viewport {
+                scroll = selected + 1 - viewport;
+            }
+            scroll = scroll.min(max_scroll);
+        }
+        let (title, keys) = modal.popup_chrome();
+        let block = WidgetBlock::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.style(Role::AccentDim))
+            .title(Span::styled(
+                clip_end(&format!(" {} ", title.replace('\n', " ")), inner_width),
+                theme.bold(Role::Accent),
+            ))
+            .title_bottom(Span::styled(
+                clip_end(&format!(" {} ", keys.replace('\n', " ")), inner_width),
+                theme.style(Role::Muted),
+            ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .scroll((scroll as u16, 0)),
+            rect,
+        );
+    }
+
+    #[test]
+    fn picker_viewport_matches_full_paragraph_cells_on_scroll_and_filter() {
+        use crate::ui::widgets::{PickItem, PickerModal};
+        let theme = Theme::bundled("default");
+        let items: Vec<_> = (0..1_001)
+            .map(|n| {
+                let (label, desc) = match n % 4 {
+                    0 => (
+                        format!("MODEL/模型-{n:04}-e\u{301}-variant"),
+                        "local endpoint 日本語".to_owned(),
+                    ),
+                    1 => (
+                        format!("provider/variant-{n:04}-\x1b[31mwide字\x1b[0m"),
+                        String::new(),
+                    ),
+                    2 => (
+                        format!("provider/{n:04}\tlocal\u{2028}wide字"),
+                        "variant\nsecond line".to_owned(),
+                    ),
+                    _ => (
+                        format!("provider/{n:04}-long-model-suffix"),
+                        "variant \u{200d}e\u{301}".to_owned(),
+                    ),
+                };
+                PickItem::run("model", label, desc)
+            })
+            .collect();
+        let current = items[500].label.clone();
+        let mut view = PickerModal::new("model", "Models", items, current)
+            .with_subtitle("Local endpoint")
+            .with_keys("Enter select · Esc cancel");
+        for (filter, selected, scroll) in [
+            ("", 500, 0),
+            ("", 1_000, 995),
+            ("VARIANT", 252, 900),
+            ("VARIANT", 998, 996),
+            ("no results possible", 0, 0),
+        ] {
+            view.filter = filter.into();
+            view.selected = selected;
+            view.scroll = scroll;
+            let modal = ModalData::Picker(view.clone());
+            for (width, height) in [(2, 2), (18, 5), (29, 7), (48, 10), (120, 24)] {
+                let mut old = Terminal::new(TestBackend::new(width, height)).unwrap();
+                old.draw(|frame| render_full_picker_reference(frame, &modal, &theme))
+                    .unwrap();
+                let mut new = Terminal::new(TestBackend::new(width, height)).unwrap();
+                new.draw(|frame| render_modal(frame, &modal, frame.area(), &theme))
+                    .unwrap();
+                assert_eq!(
+                    new.backend().buffer(),
+                    old.backend().buffer(),
+                    "filter={filter:?}, selected={selected}, scroll={scroll}, {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn popup_selection_and_actions_stay_visible_in_short_splits() {
+        use crate::ui::widgets::{PickItem, PickerModal};
+        let theme = Theme::bundled("default");
+        let mut view = PickerModal::new(
+            "model",
+            "Models",
+            (0..30)
+                .map(|n| PickItem::run("model", format!("model-{n:02}"), "local endpoint"))
+                .collect(),
+            "model-01",
+        );
+        view.selected = 13;
+        view.scroll = 0; // Nominal 15-row navigation still has not scrolled.
+        let modal = ModalData::Picker(view);
+        let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+        terminal
+            .draw(|frame| render_modal(frame, &modal, frame.area(), &theme))
+            .unwrap();
+        let rendered = crate::ui::buffer_text(&terminal);
+        assert!(rendered.contains("›  model-13"), "{rendered}");
+        assert!(rendered.contains("Models · 30/30"), "{rendered}");
+        assert!(rendered.contains("Esc close · Enter select"), "{rendered}");
     }
 
     #[test]
@@ -2952,8 +3266,12 @@ mod tests {
             &theme,
             false,
         ));
-        assert!(collapsed.contains("line 3"));
-        assert!(!collapsed.contains("line 4"));
+        assert!(collapsed.contains("line 2"));
+        assert!(!collapsed.contains("line 3"));
+        assert!(
+            collapsed.contains("line 10"),
+            "command summary at the tail must remain visible"
+        );
         assert!(collapsed.contains("+7 lines · ctrl+o"), "{collapsed}");
 
         let opts = RenderOpts {
@@ -2964,6 +3282,86 @@ mod tests {
         let expanded = joined(&render_block(&block, 80, &theme, opts));
         assert!(expanded.contains("line 10"));
         assert!(!expanded.contains("ctrl+o"));
+    }
+
+    #[test]
+    fn short_successful_command_overflow_keeps_its_extra_line_folded() {
+        let theme = Theme::bundled("default");
+        let block = Block::tool(
+            None,
+            "bash",
+            "cargo test --doc",
+            ToolStatus::Ok,
+            None,
+            "test one ok\ntest two ok\ntest three ok\nfolded fourth line",
+            None,
+        );
+        let collapsed = joined(&blocks_to_lines(
+            std::slice::from_ref(&block),
+            80,
+            &theme,
+            false,
+        ));
+        assert!(collapsed.contains("test three ok"), "{collapsed}");
+        assert!(!collapsed.contains("folded fourth line"), "{collapsed}");
+        assert!(collapsed.contains("+1 line · ctrl+o"), "{collapsed}");
+        let expanded = joined(&render_block(
+            &block,
+            80,
+            &theme,
+            RenderOpts {
+                show_reasoning: false,
+                expand_tools: true,
+                live: false,
+            },
+        ));
+        assert!(expanded.contains("folded fourth line"), "{expanded}");
+    }
+
+    #[test]
+    fn long_tool_targets_fit_and_keep_the_duration() {
+        let theme = Theme::bundled("default");
+        let block = Block::tool(
+            None,
+            "mcp_this_is_a_very_long_tool_name",
+            "/path/to/target/文件.rs",
+            ToolStatus::Running,
+            None,
+            "",
+            None,
+        );
+        for width in [16, 28, 40, 80] {
+            let lines = blocks_to_lines(std::slice::from_ref(&block), width, &theme, false);
+            assert!(
+                lines.iter().all(|line| line.width() <= width),
+                "{width}: {}",
+                joined(&lines)
+            );
+            let text = joined(&lines);
+            assert!(text.contains("◐"));
+            if width >= 28 {
+                assert!(text.contains("running…"), "{text}");
+                assert!(text.contains("/path"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn edit_tools_show_change_counts_without_losing_the_diff() {
+        let theme = Theme::bundled("default");
+        let block = Block::tool(
+            None,
+            "edit",
+            "src/file.rs",
+            ToolStatus::Ok,
+            Some(5),
+            "--- a/file\n+++ b/file\n@@ -1 +1,2 @@\n-old\n+new\n+added",
+            None,
+        );
+        let text = joined(&blocks_to_lines(&[block], 80, &theme, false));
+        assert!(text.contains("+2 −1"), "{text}");
+        assert!(text.contains("src/file.rs"), "{text}");
+        assert!(text.contains("+added"), "{text}");
     }
 
     #[test]

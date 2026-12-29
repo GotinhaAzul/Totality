@@ -2709,6 +2709,44 @@ async fn ctrl_c_clears_a_draft_and_quits_only_on_a_second_press() {
 }
 
 #[tokio::test]
+async fn entered_omni_credential_is_saved_to_config_not_ctrl_r_or_prompt_history() {
+    let (dir, mut app) = test_app().await;
+    let history = dir.path().join("tmp-prompt-history.jsonl");
+    app.input.attach_history_file(history.clone());
+    let endpoint = format!("/settings omni.endpoint {}", app.config.model.endpoint);
+    app.input.set_text(&endpoint);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.config.omni.endpoint.is_empty());
+    let marker = "disposable-test-credential";
+    app.input
+        .set_text(&format!("/settings omni.api_key {marker}"));
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.config.omni.api_key, marker);
+    let saved = std::fs::read_to_string(app.core().unwrap().paths.config_file()).unwrap();
+    assert_eq!(
+        saved.parse::<toml::Value>().unwrap()["omni"]["api_key"].as_str(),
+        Some(marker)
+    );
+    assert!(!app.notice.as_ref().unwrap().0.contains(marker));
+    assert!(!format!("{:?}", app.config.omni).contains(marker));
+    app.input.set_text("/settings omni.api_key");
+    app.handle_key(key(KeyCode::Enter)).await;
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .await;
+    let Some(ModalData::Picker(view)) = &app.overlay.modal else {
+        panic!("prompt history picker");
+    };
+    assert!(
+        view.items
+            .iter()
+            .any(|i| i.label == "/settings omni.api_key")
+    );
+    assert!(view.items.iter().any(|i| i.label == endpoint));
+    assert!(view.items.iter().all(|i| !i.label.contains(marker)));
+    assert!(!std::fs::read_to_string(history).unwrap().contains(marker));
+}
+
+#[tokio::test]
 async fn ctrl_r_searches_prompt_history_and_fills_the_pick() {
     let (_dir, mut app) = test_app().await;
     for text in ["fix the parser", "run the tests", "fix the lexer"] {
@@ -2892,6 +2930,8 @@ fn slash_command_table_is_frozen() {
             "/trust",
             "/copy code",
             "/model x",
+            "/talk audio selected.wav",
+            "/talk video selected.mp4",
         ]
         .map(String::from),
     );
@@ -3628,4 +3668,305 @@ async fn a_dash_restores_settings_that_have_their_own_command() {
     app.run_command("/settings model.model -").await;
     assert!(!std::fs::read_to_string(&file).unwrap().contains("pinned"));
     assert_eq!(app.config.model.model, "m");
+}
+
+#[tokio::test]
+async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
+    let (_dir, mut app) = test_app().await;
+    let session_id = session_of(&app).id.clone();
+    let entries = session_of(&app).tree.len();
+    app.input.set_text("/talk");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.talk.enabled);
+    assert!(!app.talk_media.active());
+    assert!(!app.turn.turn_active);
+
+    let mut screen = EmulatedScreen::new(110, 30);
+    screen.frame(&mut app, "talk opened");
+    let shown = screen.parser.screen().contents();
+    assert!(shown.contains("CONVERSATION"), "{shown}");
+    assert!(shown.contains("HARNESS"), "{shown}");
+    assert!(shown.contains("No active audio"), "{shown}");
+    screen.resize(50, 22);
+    app.handle_event(Event::Resize(50, 22)).await;
+    screen.frame(&mut app, "talk narrow");
+
+    // On a text-only/default profile, explicit recording and typed realtime
+    // input fail closed instead of selecting another provider or opening mic.
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
+        .await;
+    assert!(!app.talk_media.active());
+    app.input.set_text("Keep this draft 🐾");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "Keep this draft 🐾");
+    assert!(!app.turn.turn_active);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
+        .await;
+    assert!(!app.talk.enabled);
+    assert_eq!(app.input.text(), "Keep this draft 🐾");
+    assert_eq!(session_of(&app).id, session_id);
+    assert_eq!(session_of(&app).tree.len(), entries);
+    screen.frame(&mut app, "back to chat, same session");
+    assert!(!screen.parser.screen().contents().contains("HARNESS"));
+}
+
+#[tokio::test]
+async fn direct_talk_file_names_approved_remote_before_decoding_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["m"]).await; // ordinary HTTP stays on the loopback stub
+    config.model.model = "m".into();
+    config.omni.protocol = crate::config::OmniProtocol::MiniCpm;
+    config.omni.output_audio = false;
+    config.omni.allow_remote = true;
+    config.omni.endpoint = "https://voice.example.invalid/service".into();
+    config.omni.remote_endpoint = config.omni.endpoint.clone();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    for mode in ["audio", "video"] {
+        app.run_command(&format!("/talk {mode} missing-local-fixture"))
+            .await;
+        let (notice, role, _) = app.notice.as_ref().expect("pre-decode notice");
+        assert_eq!(*role, Role::Warning);
+        assert!(notice.starts_with("To https://voice.example.invalid"));
+        assert!(notice.contains("may retain media"));
+        assert!(!app.turn.turn_active);
+        app.run_command("/chat").await;
+    }
+}
+
+#[tokio::test]
+async fn talk_prompt_advertises_only_this_backends_inputs() {
+    for (protocol, expected) in [
+        (
+            crate::config::OmniProtocol::Disabled,
+            "Alt+C returns to chat",
+        ),
+        (
+            crate::config::OmniProtocol::LlamaCpp,
+            "type a message or /talk audio",
+        ),
+        (
+            crate::config::OmniProtocol::MiniCpm,
+            "/talk audio <wav> or /talk video",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::builtin();
+        config.model.endpoint = model_endpoint(&["m"]).await;
+        config.model.model = "m".into();
+        config.omni.protocol = protocol;
+        config.omni.output_audio = false;
+        let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+        let mut app = App::new(runtime, ui_options()).unwrap();
+        app.command_talk();
+        let mut screen = EmulatedScreen::new(54, 12);
+        screen.frame(&mut app, "portable talk input");
+        let shown = screen.parser.screen().contents();
+        assert!(shown.contains(expected), "{shown}");
+        if protocol == crate::config::OmniProtocol::Disabled {
+            assert!(shown.contains("Setup required"), "{shown}");
+        }
+        if !crate::media::audio::AUDIO_FEATURE_ENABLED {
+            assert!(!shown.contains("Alt+M record"), "{shown}");
+        }
+        assert!(!app.turn.turn_active && !app.talk_media.active());
+    }
+}
+
+#[tokio::test]
+async fn talk_mode_keeps_permission_modal_and_disallows_uncommitted_steering() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.begin_ui_turn("Voice input");
+    app.turn.omni_turn = true;
+    app.handle_agent_event(AgentEvent::ToolStarted {
+        call_id: "tool-1".into(),
+        name: "bash".into(),
+        summary: "cargo test".into(),
+    });
+    app.input.set_text("Next instruction");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "Next instruction");
+    assert!(app.core().unwrap().queued_steering().is_empty());
+    app.input.set_text("");
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    app.show_permission_request(permission::PendingAsk {
+        request: crate::policy::AskRequest {
+            tool: "bash".into(),
+            subject: "cargo test".into(),
+            preview: Some("full-preview-not-a-compact-tool-summary".into()),
+            rule: None,
+            key: String::new(),
+            call_id: "tool-1".into(),
+            suggestion: None,
+            session_rule: None,
+        },
+        provenance: false,
+        reply,
+    });
+    let mut screen = EmulatedScreen::new(95, 25);
+    screen.frame(&mut app, "talk permission visible");
+    let shown = screen.parser.screen().contents();
+    assert!(shown.contains("cargo test"), "{shown}");
+    assert!(
+        shown.contains("full-preview-not-a-compact-tool-summary"),
+        "{shown}"
+    );
+    assert!(shown.contains("1. Yes"), "{shown}");
+    assert!(shown.contains("WAITING FOR YOU"), "{shown}");
+    screen.resize(54, 12);
+    app.handle_event(Event::Resize(54, 12)).await;
+    screen.frame(&mut app, "narrow talk permission target and keys");
+    let narrow = screen.parser.screen().contents();
+    assert!(narrow.contains("cargo test"), "{narrow}");
+    assert!(narrow.contains("Esc deny"), "{narrow}");
+    app.tick_timers(true);
+    assert!(!app.tick_timers(true), "static gate should not repaint");
+    let spinner = app.spinner;
+    app.notice = Some((
+        "expired".into(),
+        Role::Muted,
+        Instant::now() - Duration::from_secs(9),
+    ));
+    assert!(app.tick_timers(true), "notices must still expire");
+    assert_eq!(spinner, app.spinner);
+    screen.resize(95, 25);
+    app.handle_event(Event::Resize(95, 25)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(answer.await.unwrap(), crate::policy::AskAnswer::Deny);
+    assert!(app.talk.enabled);
+    screen.frame(&mut app, "talk view returns after approval");
+    assert!(screen.parser.screen().contents().contains("HARNESS"));
+    // A user can leave the view during an in-flight turn without replacing
+    // its session/task. Cancellation still routes through ordinary controls.
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
+        .await;
+    assert!(!app.talk.enabled);
+    assert!(app.turn.turn_active);
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.turn.turn_cancel.is_cancelled());
+}
+
+/// A paired rendering benchmark for the hidden-transcript optimization.
+/// Uses real project documentation as deltas; the baseline performs the
+/// redundant Markdown/cell preparation that chat normally requires before
+/// painting exactly the same compact talk panel.
+#[tokio::test]
+#[ignore = "manual paired TUI performance measurement"]
+async fn profile_talk_hidden_transcript_cost() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    let markdown: Vec<String> = include_str!("../../../ARCHITECTURE.md")
+        .lines()
+        .take(180)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert!(markdown.len() >= 100);
+    let mut baseline = Vec::new();
+    let mut optimized = Vec::new();
+    let mut canonical_frame = None;
+
+    // Alternate order, reuse the exact runtime and viewport, and compare
+    // resulting cells. Only the preparation step changes.
+    for pair in 0..3 {
+        for hidden_prepare in if pair % 2 == 0 {
+            [true, false]
+        } else {
+            [false, true]
+        } {
+            app.transcript.set_session(Vec::new());
+            app.begin_ui_turn("Read the project architecture");
+            app.turn.turn_started = None; // fixed elapsed display
+            let mut terminal = Terminal::new(TestBackend::new(104, 32)).unwrap();
+            let mut samples = Vec::with_capacity(markdown.len());
+            for delta in &markdown {
+                app.handle_agent_event(AgentEvent::TextDelta(delta.clone()));
+                let start = Instant::now();
+                if hidden_prepare {
+                    app.transcript.set_viewport(24);
+                    app.transcript.prepare(104, &app.theme, false);
+                }
+                app.draw_frame(&mut terminal).unwrap();
+                samples.push(start.elapsed().as_nanos());
+            }
+            let frame = crate::ui::buffer_text(&terminal);
+            if let Some(expected) = &canonical_frame {
+                assert_eq!(
+                    &frame, expected,
+                    "optimization must not change any painted cell"
+                );
+            } else {
+                canonical_frame = Some(frame);
+            }
+            if hidden_prepare {
+                baseline.extend(samples);
+            } else {
+                optimized.extend(samples);
+            }
+        }
+    }
+    baseline.sort_unstable();
+    optimized.sort_unstable();
+    let percentile = |samples: &[u128], p: usize| samples[(samples.len() - 1) * p / 100];
+    println!(
+        "talk paired paint samples={} each: baseline p50={}us p95={}us; optimized p50={}us p95={}us; exact final frame",
+        baseline.len(),
+        percentile(&baseline, 50) / 1_000,
+        percentile(&baseline, 95) / 1_000,
+        percentile(&optimized, 50) / 1_000,
+        percentile(&optimized, 95) / 1_000,
+    );
+}
+
+#[tokio::test]
+async fn normal_queued_followup_keeps_its_text_provider_after_talk_view_switch() {
+    let (_dir, mut app) = test_app().await;
+    // This is the ordinary text provider. A separately selected Omni endpoint
+    // would route data elsewhere if an automatic queue dispatch consulted
+    // the newly opened talk view.
+    let original_provider = app.core().unwrap().model.provider.clone();
+    app.begin_ui_turn("normal text turn");
+    app.queue_follow_up("existing text followup".into());
+    app.command_talk();
+    assert!(app.talk.enabled);
+    app.finish_turn(Some(TurnOutcome {
+        status: TurnStatus::Done,
+        error: None,
+        verification: Default::default(),
+        gate_errors: Default::default(),
+    }));
+    assert!(
+        app.turn.turn_active,
+        "queued text followup must start even when omni is disabled"
+    );
+    assert!(
+        !app.turn.omni_turn,
+        "must not switch the queued prompt to realtime"
+    );
+    assert!(Arc::ptr_eq(
+        &app.core().unwrap().model.provider,
+        &original_provider
+    ));
+    app.cancel_turn();
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn unexpected_native_leftover_is_restored_without_a_text_provider_send() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.begin_ui_turn("native turn");
+    app.turn.omni_turn = true;
+    app.core().unwrap().steer("unsent instruction".into());
+    app.finish_turn(Some(TurnOutcome {
+        status: TurnStatus::Done,
+        error: None,
+        verification: Default::default(),
+        gate_errors: Default::default(),
+    }));
+    assert!(!app.turn.turn_active);
+    assert_eq!(app.input.text(), "unsent instruction");
+    assert!(app.talk.enabled);
 }

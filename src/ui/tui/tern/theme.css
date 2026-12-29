@@ -170,3 +170,40 @@
 @media (prefers-reduced-motion: reduce) {
   .sf[data-role^="tot."], .sf[data-role="tot.complete"] .sf-ov-card { animation: none !important; }
 }
+
+/* Native Talk. Text and standard containers also work without a stylesheet.
+   Fixed source identity, readable foregrounds, no transition or artificial
+   meter motion. The filled interval represents one latest PCM-derived level. */
+.sf[data-role="tot.talk"] {
+  width: calc(100% - 32px); max-width: 960px; min-width: 0;
+  margin: 12px auto; box-sizing: border-box; padding: 16px;
+  border: 1px solid var(--l3); border-radius: 16px;
+}
+.sf[data-role="tot.talk-body"] { width: 100%; min-width: 0; align-items: start; }
+.sf[data-role="tot.talk-conversation"] { flex: 2; min-width: 0; max-width: 100%; }
+.sf[data-role="tot.talk-harness"] {
+  flex: 1; min-width: 0; max-width: 100%; padding: 8px 12px;
+  border-left: 1px solid var(--l3); box-sizing: border-box;
+}
+.sf[data-role="tot.talk"][data-mark="compact"] .sf[data-role="tot.talk-harness"] {
+  width: 100%; padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--l3);
+}
+.sf[data-role="tot.talk-controls"] { flex-wrap: wrap; align-items: center; }
+.sf[data-role="tot.talk-title"] { font-size: 14px; font-weight: 650; }
+.sf[data-role="tot.talk-label"], .sf[data-role="tot.talk-destination"],
+.sf[data-role="tot.talk-speaker"] { font-size: 12px; }
+.sf[data-role="tot.talk-caption"], .sf[data-role="tot.talk-receipt"],
+.sf[data-role="tot.talk-plan-item"] { min-width: 0; overflow-wrap: anywhere; }
+.sf[data-role="tot.talk-caption-text"] { max-height: 12em; overflow: auto; white-space: pre-wrap; }
+.sf[data-role="tot.talk-meter-user"], .sf[data-role="tot.talk-meter-model"] {
+  font: 500 13px/1.5 var(--mono); white-space: pre; user-select: none;
+}
+/* Only the semantic filled span has a source color. Tern omits empty spans
+   (including the fill at 0%), so a positional selector could color the
+   right neutral rail during silence or miscolor full-scale readings. */
+.sf[data-role="tot.talk-meter-user"][data-mark="color"] > .sf-t-strong {
+  color: light-dark(#2563eb,#60a5fa) !important;
+}
+.sf[data-role="tot.talk-meter-model"][data-mark="color"] > .sf-t-strong {
+  color: light-dark(#b45309,#fb923c) !important;
+}

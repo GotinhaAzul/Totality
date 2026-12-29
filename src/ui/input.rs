@@ -14,6 +14,28 @@ use crate::ui::theme::{Role, Theme};
 /// Prompts kept in memory and on disk.
 const HISTORY_LIMIT: usize = 200;
 
+// Do not copy a credential into prompt recall or the persistent JSONL. A
+// failed setting/login attempt is sensitive too: history is updated before
+// the command is parsed. The editor still returns the original submission.
+fn history_eligible(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.starts_with('/') {
+        return true;
+    }
+    let mut words = trimmed.trim_start_matches('/').split_whitespace();
+    match words.next() {
+        Some("settings") => {
+            let key = words.next().and_then(crate::settings::find);
+            !(key.is_some_and(crate::settings::Setting::is_secret) && words.next().is_some())
+        }
+        Some("login") => words.nth(2).is_none(),
+        _ => true,
+    }
+}
+
 /// A paste longer than this many lines (the prompt box's height) or
 /// characters is shown as a one-line chip; the full text is still sent.
 const PASTE_COLLAPSE_LINES: usize = 8;
@@ -377,7 +399,7 @@ impl InputState {
     }
 
     pub fn push_history(&mut self, text: &str) {
-        if text.trim().is_empty() {
+        if !history_eligible(text) {
             return;
         }
         // A stashed draft was never written to the file. Sending it later
@@ -422,7 +444,7 @@ impl InputState {
         if text.trim().is_empty() {
             return;
         }
-        if self.history.last().map(String::as_str) != Some(text) {
+        if history_eligible(text) && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
             if self.history.len() > HISTORY_LIMIT {
                 self.history.remove(0);
@@ -445,7 +467,7 @@ impl InputState {
             let loaded: Vec<String> = raw
                 .lines()
                 .filter_map(|line| serde_json::from_str::<String>(line).ok())
-                .filter(|text| !text.trim().is_empty())
+                .filter(|text| history_eligible(text))
                 .collect();
             let skip = loaded.len().saturating_sub(HISTORY_LIMIT);
             let mut history: Vec<String> = loaded.into_iter().skip(skip).collect();
@@ -862,6 +884,38 @@ mod tests {
         input.replace_before_cursor(5, "src/main.rs ");
         assert_eq!(input.text(), "fix @src/main.rs  please");
         assert_eq!(input.before_cursor(), "fix @src/main.rs ");
+    }
+
+    #[test]
+    fn setting_or_login_credentials_are_submitted_but_never_added_to_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut input = InputState::new();
+        input.attach_history_file(path.clone());
+        for text in [
+            "/settings omni.api_key sample-not-a-real-key",
+            "/settings model.api_key other-fixture",
+            "/settings vision.api_key another-fixture",
+            "/login http://localhost model login-fixture",
+        ] {
+            input.set_text(text);
+            input.stash_in_history_keep_draft(text);
+            assert_eq!(input.submit(true).as_deref(), Some(text));
+            assert!(input.history().is_empty());
+        }
+        input.set_text("/settings omni.api_key");
+        input.submit(true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<String>(saved.trim()).unwrap(),
+            "/settings omni.api_key"
+        );
+        // Historical actions from older versions never populate a new picker.
+        std::fs::write(&path, "\"/settings omni.api_key fixture-only\"\n").unwrap();
+        let mut next = InputState::new();
+        next.attach_history_file(path);
+        assert!(next.history().is_empty());
     }
 
     #[test]

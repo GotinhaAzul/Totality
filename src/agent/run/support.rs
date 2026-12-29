@@ -856,6 +856,7 @@ pub(super) async fn finish_with_summary(
         &mut partial,
         &mut ledger,
         None,
+        None,
     )
     .await;
     // An endpoint that rejects `tool_choice: "none"` (or the larger prompt)
@@ -882,6 +883,7 @@ pub(super) async fn finish_with_summary(
             ToolSpecCost::default(),
             &mut partial,
             &mut ledger,
+            None,
             None,
         )
         .await;

@@ -234,7 +234,7 @@ impl App {
             };
             if let Some(text) = next {
                 // Use the model entry point directly, never slash dispatch.
-                self.start_turn(text);
+                self.start_text_turn(text);
                 self.sync_queue();
             }
             return;

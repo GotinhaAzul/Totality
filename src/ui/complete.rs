@@ -175,6 +175,7 @@ pub fn takes_args(command: &str) -> bool {
             | "plan"
             | "permissions"
             | "export"
+            | "talk"
     )
 }
 
@@ -463,6 +464,14 @@ fn complete_argument(
             .iter()
             .map(|command| Candidate::new(command.name, command.summary))
             .collect(),
+        ("talk", []) => vec![
+            Candidate::new("audio", "send a selected local WAV through realtime"),
+            Candidate::new("video", "send a selected video through MiniCPM FC"),
+            Candidate::new(
+                "inspect",
+                "ask about a selected media file once via native llama.cpp HTTP",
+            ),
+        ],
         ("login", []) => login_endpoints(&sources.endpoint),
         // Models are only known for the configured endpoint.
         ("login", [endpoint])

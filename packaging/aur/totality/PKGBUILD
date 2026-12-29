@@ -10,7 +10,7 @@ pkgdesc='Local-first agent harness for coding and security work'
 arch=('x86_64' 'aarch64')
 url='https://github.com/GotinhaAzul/Totality'
 license=('MIT' 'Apache-2.0')
-depends=('gcc-libs')
+depends=('gcc-libs' 'alsa-lib')
 makedepends=('cargo' 'rust')
 provides=('tot')
 conflicts=('totality-bin')
@@ -27,12 +27,12 @@ prepare() {
 
 build() {
     cd "${srcdir}/${_archive_dir}"
-    cargo build --release --locked --offline
+    cargo build --release --locked --offline --features omni-audio
 }
 
 check() {
     cd "${srcdir}/${_archive_dir}"
-    cargo test --locked --offline
+    cargo test --locked --offline --features omni-audio
 }
 
 package() {

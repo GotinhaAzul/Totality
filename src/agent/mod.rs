@@ -6,6 +6,7 @@ pub(crate) mod calls;
 pub(crate) mod gates;
 pub(crate) mod limits;
 pub(crate) mod mentions;
+pub mod omni;
 pub(crate) mod output;
 pub mod prompt;
 pub(crate) mod repair;

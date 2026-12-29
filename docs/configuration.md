@@ -101,6 +101,27 @@ The pre-0.3 `LH_DATA_DIR` and `LH_CONFIG_DIR` names are still read when the
 directory name: `tot serve` prints its token file's path on the startup line,
 and `TOT_DATA_DIR` pins the root outright.
 
+## Native realtime: `[omni]`
+
+These options are read from **global** config only. Trusting a repository does
+not authorize transmitting microphone, voice reference, or media files.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `protocol` | `"disabled"` | `"llama_cpp"` (turn-based), `"mini_cpm"` (Python FC duplex), `"mini_cpm_cpp"` (C++ worker FC, text output only) |
+| `endpoint` | empty | Realtime gateway; empty uses the selected model endpoint |
+| `api_key` | empty | Realtime gateway key, never displayed; a distinct endpoint does not inherit the chat API key |
+| `output_audio` | true with native audio build, otherwise false | Request native speech plus text |
+| `reference_audio` | empty | User-selected local PCM WAV for MiniCPM speech |
+| `input_device`, `output_device` | empty | Exact OS/CPAL device name, empty selects OS default |
+| `max_audio_seconds` | 30 | Maximum selected or captured media input, 1–120 |
+| `allow_remote` | false | Allow native media to an explicitly approved remote TLS endpoint |
+| `remote_endpoint` | empty | Exact approved TLS endpoint; must match effective realtime endpoint |
+
+See [Native omni conversations](omni.md) for setup, supported protocols and
+current limits. `tot doctor` does not negotiate a realtime conversation or
+open devices; it shows compile-time audio support and the configured protocol.
+
 ## Example
 
 ```toml

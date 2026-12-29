@@ -269,6 +269,7 @@ pub(super) async fn execute_batch(
     core: &std::sync::Arc<Core>,
     tx: &UnboundedSender<AgentEvent>,
     cancel: &CancellationToken,
+    admission: &CancellationToken,
     progress: &mut RunProgress,
     loop_guard: &mut LoopGuard,
     calls: &[ToolCall],
@@ -285,7 +286,7 @@ pub(super) async fn execute_batch(
     let mut batch = Batch::new(
         core,
         tx,
-        cancel,
+        admission,
         progress,
         loop_guard,
         gate_tools,
@@ -645,6 +646,12 @@ impl<'a> Batch<'a> {
             self.reject_missing_tool(active, &mut run);
         } else if let Some(args) = self.repair_arguments(&mut run) {
             self.authorize(ctx, &args, &mut run).await;
+            if self.env.cancel.is_cancelled() && !run.result.is_error {
+                run.result = ToolResult::err(
+                    "cancelled",
+                    "admission ended before dispatch; this call did not run",
+                );
+            }
             if self.prepare_capture(ctx, &mut run) {
                 let observe = observe_searches
                     && shadow_search(&original.name, &args)
@@ -1065,7 +1072,10 @@ impl<'a> Batch<'a> {
                         ),
                     )
                 };
-                let cancel = self.env.cancel;
+                // Dispatch is complete. A user cancellation still stops the
+                // tool, but a later lost model connection must not discard
+                // its effect/result or pretend this call did not run.
+                let cancel = &ctx.cancel;
                 let body_started = observe_search.then(Instant::now);
                 tokio::select! {
                     biased;

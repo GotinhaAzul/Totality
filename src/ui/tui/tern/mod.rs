@@ -41,9 +41,13 @@ impl Handoff {
         for input in self.decoder.ready.drain(..) {
             // Never replay typeahead into a decision the classic UI has not
             // shown yet. The user can answer after the handoff.
-            if !self.guarded
-                && let Input::Key(event) = input
+            if let Input::Key(event) = input
+                && (!self.guarded
+                    || matches!(&event, Event::Key(key)
+                        if key.code == KeyCode::Esc || ctrl_char(key, 'c')))
             {
+                // Escape/interrupt cannot grant a guarded action, so even a
+                // decoder handoff must honor those buffered cancellation keys.
                 tx.send(event)?;
             }
         }
@@ -237,6 +241,9 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "submit", "submit") if !app.input.is_empty() => {
             app.handle_key(press(KeyCode::Enter)).await
         }
+        (Some("action"), "talk-chat", "talk-chat") if app.talk.enabled => {
+            app.leave_talk();
+        }
         (Some("action"), "model", "models") => app.run_command("/model").await,
         (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
         (Some("action"), "history", "history") => app.open_history_search(),
@@ -261,6 +268,19 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         _ => {}
     }
 }
+/// An explicit Alt+T handoff may preserve the current media turn. A failed or
+/// revoked host surface is not that gesture; stop live capture/playback before
+/// restoring chat. An already submitted file retains its explicit send.
+fn stop_talk_for_surface_loss(app: &mut App) {
+    if app.talk.enabled {
+        app.leave_talk();
+        app.set_notice(
+            "Tern surface unavailable · back to chat · microphone off",
+            Role::Warning,
+        );
+    }
+}
+
 pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
     let mut bg = app
         .jobs
@@ -274,6 +294,10 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clock = tokio::time::interval(Duration::from_millis(100));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Keep native media moving even while a permission modal temporarily
+    // projects the full transcript, or the host is withholding frame credit.
+    let mut media_ticker = tokio::time::interval(talk::MEDIA_POLL);
+    media_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut signals = crate::platform::signal::Signals::new();
     let mut dirty = true;
     let mut shown = None;
@@ -282,12 +306,32 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
         if app.quit {
             break;
         }
-        if view::extended(app) || view::oversized_ask(app) || !wire.caps.valid() {
+        let extended = view::extended(app);
+        let oversized = view::oversized_ask(app);
+        let valid = wire.caps.valid();
+        if !valid {
+            stop_talk_for_surface_loss(app);
+        } else if (extended || oversized) && app.talk.enabled {
+            let reason = if oversized {
+                "Full approval preview requires Classic"
+            } else {
+                "This panel requires Classic"
+            };
+            let notice = if app.talk_media.recording() {
+                format!("{reason} · MIC ON · Ctrl+C cancels the turn")
+            } else {
+                format!("{reason} · conversation and draft retained")
+            };
+            app.set_notice(notice, Role::Warning);
+        }
+        if extended || oversized || !valid {
             app.jobs.bg_rx = Some(bg);
             return Ok(Exit::Classic(Handoff::new(app, &mut wire)));
         }
+        cache.refresh_mic(app);
         if dirty && wire.available() {
             wire.render(view::document(app, &wire.caps, &mut cache))?;
+            cache.mark_mic_rendered(wire.sequence());
             let next = app
                 .overlay
                 .pending_ask
@@ -303,6 +347,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
             dirty = false;
         }
         let mut rx = app.turn.agent_rx.take();
+        let mut omni_rx = app.talk_media.output.take();
         let mut classic = false;
         let pending = wire.parser.has_partial() || !wire.parser.ready.is_empty();
         tokio::select! {
@@ -323,8 +368,32 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                         Input::Host(e) if e["ev"]=="error" && e["sf"]==wire::SF && e["sheet"]=="totality" && e["op"].is_null() => {
                             tracing::debug!("Tern skipped an unsupported Totality style declaration");
                         }
-                        Input::Host(e) if e["ev"]=="error" && (e["sf"]==wire::SF || e["sf"].is_null())=>{classic=true;break},
-                        Input::Host(e) if matches!(e["ev"].as_str(),Some("theme"|"resize"|"features"|"motion"))=>{wire.caps.update(&e);dirty=true},
+                        Input::Host(e) if e["ev"]=="error" && (e["sf"]==wire::SF || e["sf"].is_null())=>{
+                            stop_talk_for_surface_loss(app);
+                            classic=true;break
+                        },
+                        Input::Host(e) if matches!(e["ev"].as_str(),Some("theme"|"resize"|"features"|"motion"))=>{
+                            wire.caps.update(&e);
+                            // A pre-resize hit target cannot initiate or commit
+                            // microphone capture from a now-stale frame.
+                            if matches!(e["ev"].as_str(), Some("resize" | "features")) {
+                                cache.revoke_mic();
+                            }
+                            if !wire.caps.valid() {
+                                stop_talk_for_surface_loss(app);
+                                classic=true;break
+                            }
+                            dirty=true
+                        },
+                        Input::Host(e) if e["act"] == "talk-mic" => {
+                            cache.refresh_mic(app);
+                            if cache.take_mic_click(&e, |frame| wire.visible(frame)) {
+                                // The same explicit gesture and gates as the
+                                // keyboard; never dispatch directly to a device.
+                                app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)).await;
+                            }
+                            dirty=true;
+                        }
                         Input::Host(e)=>{host(app,&e,visible).await;dirty=true;}
                         Input::Key(Event::Key(k)) if alt_char(&k,'t')=>{classic=true;break}
                         Input::Key(Event::Key(k)) if ctrl_char(&k,'g') && view::simple(app)=>{
@@ -349,8 +418,25 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                     if mode_shown.is_some_and(|(mode,_)| Some(mode) != app.overlay.pending_mode_confirm) {
                         mode_shown = None;
                     }
+                    // Invalidate the acknowledged button even if a batch of
+                    // typeahead opens and closes an overlay before next paint.
+                    cache.refresh_mic(app);
                     if app.quit || view::extended(app){break}
                 }
+            }
+            _ = media_ticker.tick(), if app.talk_media.needs_poll() => {
+                if app.poll_talk_media() { dirty = true; }
+            }
+            maybe = async {
+                match &mut omni_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if app.talk_media.can_read_output() => {
+                let closed = maybe.is_none();
+                app.handle_omni_output(maybe);
+                if closed { omni_rx = None; }
+                dirty = true;
             }
             ev=async{if let Some(r)=&mut rx{r.recv().await}else{std::future::pending().await}}=>{
                 match ev{Some(e)=>app.handle_agent_event(e),None=>app.finish_turn(None)}
@@ -363,6 +449,11 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
         }
         if app.turn.agent_rx.is_none() {
             app.turn.agent_rx = rx
+        }
+        // A cancel, session switch or replacement turn may have invalidated
+        // the taken receiver. Never resurrect it over a live replacement.
+        if app.talk_media.output.is_none() && app.talk_media.is_output_open() {
+            app.talk_media.output = omni_rx;
         }
         if classic {
             app.jobs.bg_rx = Some(bg);

@@ -142,6 +142,66 @@ use Apply::{Permission, Rebuild, Restart, Ui};
 pub const SETTINGS: &[Setting] = &[
     // Behavior first: the keys people change most.
     s(
+        "omni.protocol",
+        Kind::Choice(&["disabled", "llama_cpp", "mini_cpm", "mini_cpm_cpp"]),
+        Rebuild,
+        "native realtime conversation protocol; disabled by default",
+    ),
+    s(
+        "omni.endpoint",
+        Kind::Text,
+        Rebuild,
+        "optional realtime gateway endpoint; empty uses model.endpoint",
+    ),
+    s(
+        "omni.api_key",
+        Kind::Secret,
+        Rebuild,
+        "realtime gateway API key; never displayed or copied across endpoints",
+    ),
+    s(
+        "omni.reference_audio",
+        Kind::Text,
+        Rebuild,
+        "explicit local MiniCPM speech reference WAV",
+    ),
+    s(
+        "omni.input_device",
+        Kind::Text,
+        Rebuild,
+        "exact input audio device name; empty uses the OS default",
+    ),
+    s(
+        "omni.output_device",
+        Kind::Text,
+        Rebuild,
+        "exact output audio device name; empty uses the OS default",
+    ),
+    s(
+        "omni.output_audio",
+        Kind::Bool,
+        Rebuild,
+        "request native speech alongside text in talk mode",
+    ),
+    s(
+        "omni.allow_remote",
+        Kind::Bool,
+        Rebuild,
+        "allow captured media only to the approved TLS endpoint",
+    ),
+    s(
+        "omni.remote_endpoint",
+        Kind::Text,
+        Rebuild,
+        "exact TLS endpoint permitted for native realtime media",
+    ),
+    s(
+        "omni.max_audio_seconds",
+        Kind::Int { min: 1 },
+        Rebuild,
+        "maximum spoken turn length (1 to 120 seconds)",
+    ),
+    s(
         "review",
         Kind::Choice(&["off", "auto", "multi_file", "always"]),
         Rebuild,
@@ -765,6 +825,20 @@ pub fn with_value(
     let mut next: Config = tree
         .try_into()
         .with_context(|| format!("invalid value for {}", setting.key))?;
+    if setting.key == "omni.endpoint"
+        && next.omni.endpoint.trim() != config.omni.endpoint.trim()
+        && !config.omni.api_key.is_empty()
+    {
+        bail!(
+            "Clear omni.api_key before changing its endpoint; enter a key for the new endpoint separately."
+        );
+    }
+    if setting.key == "omni.api_key"
+        && !next.omni.api_key.is_empty()
+        && next.omni.endpoint.trim().is_empty()
+    {
+        bail!("Set omni.endpoint before saving a realtime API key.");
+    }
     next.validate()?;
     next.profile_name = config.profile_name.clone();
     next.model_profile_override = config.model_profile_override.clone();
@@ -779,6 +853,21 @@ pub fn with_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_key_requires_an_explicit_endpoint_and_does_not_follow_changes() {
+        let conf = Config::builtin();
+        let endpoint = find("omni.endpoint").unwrap();
+        let key = find("omni.api_key").unwrap();
+        let text = |value: &str| Some(toml::Value::String(value.to_owned()));
+        assert!(with_value(&conf, key, text("fixture")).is_err());
+        let conf = with_value(&conf, endpoint, text("http://localhost:8081")).unwrap();
+        let conf = with_value(&conf, key, text("fixture")).unwrap();
+        assert!(with_value(&conf, endpoint, text("http://localhost:8082")).is_err());
+        assert!(with_value(&conf, endpoint, None).is_err());
+        let conf = with_value(&conf, key, None).unwrap();
+        assert!(with_value(&conf, endpoint, text("http://localhost:8082")).is_ok());
+    }
 
     #[test]
     fn every_setting_resolves_against_the_builtin_config() {
@@ -874,6 +963,9 @@ mod tests {
         let key = find("model.api_key").unwrap();
         let shown = display(key, current(&config, key).as_ref());
         assert_eq!(shown, "(set)");
+        config.omni.api_key = "private-realtime-key".into();
+        let key = find("omni.api_key").unwrap();
+        assert_eq!(display(key, current(&config, key).as_ref()), "(set)");
     }
 
     #[test]

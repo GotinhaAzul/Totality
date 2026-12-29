@@ -54,6 +54,8 @@ Linux and macOS:
 curl -fsSLO https://github.com/GotinhaAzul/Totality/releases/latest/download/install.sh
 less install.sh   # read it first
 sh install.sh     # checksum-verified binary into ~/.local/bin, no sudo
+# Optional Linux x86_64 GNU build with native audio (0.8 release path):
+# TOT_INSTALL_OMNI=1 sh install.sh
 ```
 
 Windows (PowerShell 5.1 or 7):
@@ -186,6 +188,7 @@ TOML. See [themes](docs/themes.md).
 | | |
 |---|---|
 | [Usage guide](docs/usage.md) | The TUI, keys, commands, sessions, headless mode, tools |
+| [Native omni conversations](docs/omni.md) | Realtime providers, compact voice/media view, native tool calling and audio builds |
 | [Configuration](docs/configuration.md) | Every key, precedence, permissions, environment variables |
 | [Model setup](docs/model-setup.md) | llama.cpp, Ollama, vLLM, model profiles, `tot doctor` |
 | [Skills and workflows](docs/skills-workflows.md) | Skill format, bundled playbooks, workflow steps |

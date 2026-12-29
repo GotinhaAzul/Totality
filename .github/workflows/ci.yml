@@ -97,6 +97,40 @@ jobs:
       - name: Smoke-test graceful Windows console shutdown
         run: cargo test --locked --test serve_shutdown -- --exact windows_console_ctrl_c_stops_the_server_cleanly
 
+  native-audio:
+    name: native audio feature (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install ALSA development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native-audio
+      - run: cargo clippy --locked --all-targets --features omni-audio -- -D warnings
+      # Deterministic DSP, protocol, and UI tests; do not require a physical
+      # microphone or open one without a user request.
+      - run: "cargo test --locked --features omni-audio --lib media::"
+      - run: "cargo test --locked --features omni-audio --lib provider::realtime::"
+      - run: "cargo test --locked --features omni-audio --lib ui::talk::"
+      - name: Verify the microphone permission in the native CLI
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          cargo build --locked --features omni-audio --bin tot
+          cp target/debug/tot "$RUNNER_TEMP/tot-audio-signing-test"
+          codesign --force --options runtime --sign - --entitlements packaging/macos/audio.entitlements "$RUNNER_TEMP/tot-audio-signing-test"
+          sh packaging/macos/verify-audio-metadata.sh "$RUNNER_TEMP/tot-audio-signing-test"
+
   cross:
     name: build aarch64
     runs-on: ubuntu-latest
@@ -117,7 +151,8 @@ jobs:
   # main builds all shipped targets, beside the tests instead of after them.
   # Dispatch CI manually on a PR branch when a change needs release-profile
   # assurance before merge. Linux keeps the GNU compile checks above, but
-  # the release-profile builds use the same static MUSL targets as release.yml.
+  # release-profile builds preserve static MUSL and include the optional
+  # GNU/native-audio target used by release.yml.
   release-build:
     name: release build (${{ matrix.target }})
     if: github.event_name != 'pull_request'
@@ -128,18 +163,27 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             builder: cross
+            features: ""
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             builder: cross
+            features: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            builder: cargo
+            features: "--features omni-audio"
           - os: macos-15
             target: aarch64-apple-darwin
             builder: cargo
+            features: "--features omni-audio"
           - os: macos-15-intel
             target: x86_64-apple-darwin
             builder: cargo
+            features: "--features omni-audio"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             builder: cargo
+            features: "--features omni-audio"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -154,7 +198,10 @@ jobs:
         if: matrix.builder == 'cross'
         with:
           tool: cross
-      - run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
+      - name: Install GNU/Linux audio build dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
   packaging:
     name: packaging scripts

@@ -350,3 +350,19 @@ Global config: `~/.config/totality/config.toml` (`%APPDATA%\totality\config.toml
 | `TOT_SKIP_TOOL_PROBE` | Skip the one-shot tool-call conformance probe |
 
 `model_profile = "auto"` matches by model-name prefix; the `default` model profile is the fallback. `[model] context_window` is used only when the model profile does not set one. See [configuration.md](configuration.md) for every key and [model-setup.md](model-setup.md) for engine-specific tuning.
+
+## Native conversation view
+
+Use `/talk` to switch to the compact conversation view and `/chat` to return.
+The live audio meter, captions, and harness panel reflect actual events.
+The centered meter uses recent PCM energy (blue for you, orange for model
+output, neutral when silent). It is not a rolling audio history and never
+animates in response to text alone. Source labels remain visible without
+color. Existing
+permission prompts remain in control. `Alt+M` explicitly opens capture after
+the realtime preflight or commits the captured input. Use
+`/talk audio <path>` or `/talk video <path>` for selected local media supported
+by the configured backend. For a static file on llama.cpp, use
+`/talk inspect "clip.mp4" -- What happens in the clip?` (one sanitized upload,
+text output, not live video). See [Native omni conversations](omni.md) for
+configuration and limitations.

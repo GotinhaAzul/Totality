@@ -4,6 +4,7 @@ pub(crate) mod accum;
 pub(crate) mod engine;
 pub(crate) mod openai;
 pub mod probe;
+pub mod realtime;
 pub(crate) mod sampler;
 pub(crate) mod sse;
 pub mod structured;

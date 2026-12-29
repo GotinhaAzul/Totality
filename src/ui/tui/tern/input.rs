@@ -80,9 +80,13 @@ fn csi(body: &[u8], last: u8) -> Option<Input> {
     let first = fields.next().unwrap_or("");
     let mut mod_field = fields.next().unwrap_or("1").split(':');
     let mut m = mods(mod_field.next()?.parse().ok()?);
-    if mod_field.next() == Some("3") {
-        return None;
-    } // explicit kitty key release
+    // Enhanced keyboard repeat must survive the decoder: Alt+M is an
+    // explicit press gesture, not a toggle on a held key's repeat events.
+    let kind = match mod_field.next() {
+        Some("3") => return None, // explicit kitty key release
+        Some("2") => KeyEventKind::Repeat,
+        _ => KeyEventKind::Press,
+    };
     let c = match last {
         b'A' => KeyCode::Up,
         b'B' => KeyCode::Down,
@@ -118,7 +122,7 @@ fn csi(body: &[u8], last: u8) -> Option<Input> {
         }
         _ => return None,
     };
-    Some(key(c, m))
+    Some(Input::Key(Event::Key(KeyEvent::new_with_kind(c, m, kind))))
 }
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {

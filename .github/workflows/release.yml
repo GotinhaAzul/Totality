@@ -1,6 +1,7 @@
 name: Release
 
-# Tag push publishes Linux (static musl), macOS, and Windows x86_64 binaries,
+# Tag push publishes portable Linux (static musl), x86_64 GNU/Linux with
+# native audio, macOS and Windows x86_64 binaries,
 # checksums, completions, the man page, packaging files, and the installers,
 # then proves install.sh works on Linux in a clean container and on both macOS
 # architectures, and install.ps1 works on Windows, without a Rust toolchain.
@@ -74,20 +75,29 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             builder: cross
+            features: ""
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             builder: cross
+            features: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            builder: cargo
+            features: "--features omni-audio"
           # macos-13 retired in December 2025; macos-15-intel is the
           # GitHub-hosted x86_64 runner. macos-15 is Apple silicon.
           - os: macos-15
             target: aarch64-apple-darwin
             builder: cargo
+            features: "--features omni-audio"
           - os: macos-15-intel
             target: x86_64-apple-darwin
             builder: cargo
+            features: "--features omni-audio"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             builder: cargo
+            features: "--features omni-audio"
     env:
       # Optional Developer ID signing and notarization. All five secrets must
       # be set for a signed release; without them the artifact is unsigned.
@@ -107,6 +117,9 @@ jobs:
         if: matrix.builder == 'cross'
         with:
           tool: cross
+      - name: Install GNU/Linux audio build dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: actions/download-artifact@v8
         with:
           name: cli-assets
@@ -117,7 +130,7 @@ jobs:
           name: cli-assets-windows
           path: dist-win
       - name: Build the binary
-        run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
+        run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Import the Developer ID certificate
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
         run: |
@@ -140,9 +153,10 @@ jobs:
         run: |
           set -eu
           codesign --force --options runtime --timestamp \
+            --entitlements packaging/macos/audio.entitlements \
             --sign "$APPLE_SIGNING_IDENTITY" \
             "target/${{ matrix.target }}/release/tot"
-          codesign --verify --strict "target/${{ matrix.target }}/release/tot"
+          sh packaging/macos/verify-audio-metadata.sh "target/${{ matrix.target }}/release/tot"
       - name: Notarize the macOS binary
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
         run: |
@@ -283,9 +297,37 @@ jobs:
           & (Join-Path $dest 'tot.exe') man | Select-Object -First 1
           if ($LASTEXITCODE -ne 0) { throw 'tot.exe man failed' }
 
+  verify-installer-omni:
+    name: native-audio GNU/Linux installer
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Install ALSA runtime and verify the opt-in artifact
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update && sudo apt-get install -y libasound2t64
+          version="${GITHUB_REF_NAME#v}"
+          cp "dist/tot-v${version}-x86_64-unknown-linux-gnu.tar.gz.sha256" dist/SHA256SUMS
+          export TOT_VERSION="$version"
+          export TOT_INSTALL_OMNI=1
+          export TOT_INSTALL_SOURCE_DIR="$PWD/dist"
+          export TOT_INSTALL_DIR="$RUNNER_TEMP/tot-omni/bin"
+          export XDG_DATA_HOME="$RUNNER_TEMP/tot-omni/share"
+          sh install.sh
+          "$TOT_INSTALL_DIR/tot" --version
+          "$TOT_INSTALL_DIR/tot" doctor --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["native_audio"] is True'
+          test -s "$XDG_DATA_HOME/man/man1/tot.1"
+
   publish:
     name: publish release
-    needs: [build, verify-installer-macos, verify-installer-windows]
+    needs: [build, verify-installer-macos, verify-installer-windows, verify-installer-omni]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -307,6 +349,7 @@ jobs:
           for target in \
             x86_64-unknown-linux-musl \
             aarch64-unknown-linux-musl \
+            x86_64-unknown-linux-gnu \
             x86_64-apple-darwin \
             aarch64-apple-darwin
           do

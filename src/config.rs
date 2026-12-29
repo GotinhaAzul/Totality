@@ -14,6 +14,84 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
 
+/// A realtime provider is selected explicitly; a chat model or engine label
+/// alone is not evidence that the served endpoint supports microphone input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniProtocol {
+    #[default]
+    Disabled,
+    LlamaCpp,
+    /// minicpmo-utils Python FC dialect.
+    MiniCpm,
+    /// OpenBMB C++ worker, native AV in and text out.
+    MiniCpmCpp,
+}
+
+impl OmniProtocol {
+    pub fn is_mini_fc(self) -> bool {
+        matches!(self, Self::MiniCpm | Self::MiniCpmCpp)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OmniConfig {
+    pub protocol: OmniProtocol,
+    /// Optional separate realtime gateway for the selected model. Empty uses
+    /// model.endpoint; never forwards a chat API key to a different gateway.
+    pub endpoint: String,
+    pub api_key: String,
+    /// User-selected local reference WAV, required for MiniCPM FC speech.
+    /// No microphone recording is reused as a voice reference.
+    pub reference_audio: String,
+    /// Exact CPAL device name; empty selects the OS default.
+    pub input_device: String,
+    pub output_device: String,
+    /// Native audio output, not a separate text-to-speech service.
+    pub output_audio: bool,
+    /// Explicit authorization to send captured media to a non-loopback TLS
+    /// endpoint. Never inferred from the ordinary chat endpoint selection.
+    pub allow_remote: bool,
+    /// Exact remote endpoint authorized by the user in global settings.
+    pub remote_endpoint: String,
+    /// Bound each spoken turn independently of the model's text budget.
+    pub max_audio_seconds: u32,
+}
+
+impl std::fmt::Debug for OmniConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Even explicit debugging of Config must not print a gateway key or
+        // paths to private reference recordings.
+        f.debug_struct("OmniConfig")
+            .field("protocol", &self.protocol)
+            .field("dedicated_endpoint", &!self.endpoint.trim().is_empty())
+            .field("api_key_set", &!self.api_key.is_empty())
+            .field("reference_audio_set", &!self.reference_audio.is_empty())
+            .field("output_audio", &self.output_audio)
+            .field("allow_remote", &self.allow_remote)
+            .field("max_audio_seconds", &self.max_audio_seconds)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for OmniConfig {
+    fn default() -> Self {
+        Self {
+            protocol: OmniProtocol::Disabled,
+            endpoint: String::new(),
+            api_key: String::new(),
+            reference_audio: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            output_audio: cfg!(feature = "omni-audio"),
+            allow_remote: false,
+            remote_endpoint: String::new(),
+            max_audio_seconds: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -48,6 +126,8 @@ pub struct Config {
     pub mcp: BTreeMap<String, McpServerConfig>,
     /// Image attachments and the optional describing model (`[vision]`).
     pub vision: VisionConfig,
+    /// Opt-in native realtime conversation transport (`[omni]`).
+    pub omni: OmniConfig,
     /// Permission mode and ordered allow/ask/deny rules (`[permissions]`).
     /// Read from the global config and a trusted project config only; rules
     /// from both are kept, global first.
@@ -416,6 +496,10 @@ impl Config {
         {
             let mut raw = read_toml(project)?;
             migrate_budgets(&mut raw, project);
+            // Workspace trust is not microphone/media authorization.
+            if let Some(table) = raw.as_table_mut() {
+                table.remove("omni");
+            }
             rules.extend(take_permission_rules(&mut raw));
             deep_merge(&mut value, raw);
         }
@@ -496,6 +580,9 @@ impl Config {
         }
         if self.model.max_output_tokens == 0 {
             bail!("model.max_output_tokens must be greater than 0");
+        }
+        if !(1..=120).contains(&self.omni.max_audio_seconds) {
+            bail!("omni.max_audio_seconds must be between 1 and 120");
         }
         for (name, server) in &self.mcp {
             server
@@ -1971,6 +2058,34 @@ pub fn deep_merge(base: &mut toml::Value, overlay: toml::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_config_cannot_authorize_native_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &global,
+            "[omni]\nprotocol = \"llama_cpp\"\nallow_remote = false\n",
+        )
+        .unwrap();
+        std::fs::write(&project, "[omni]\nprotocol = \"mini_cpm\"\nallow_remote = true\nremote_endpoint = \"https://example.org/v1\"\nreference_audio = \"private.wav\"\n").unwrap();
+        let loaded = Config::load(&global, Some(&project)).unwrap();
+        assert_eq!(loaded.omni.protocol, OmniProtocol::LlamaCpp);
+        assert!(!loaded.omni.allow_remote);
+        assert!(loaded.omni.remote_endpoint.is_empty() && loaded.omni.reference_audio.is_empty());
+    }
+
+    #[test]
+    fn realtime_audio_bound_is_validated() {
+        let mut config = Config::builtin();
+        config.omni.max_audio_seconds = 0;
+        assert!(config.validate().is_err());
+        config.omni.max_audio_seconds = 121;
+        assert!(config.validate().is_err());
+        config.omni.max_audio_seconds = 30;
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn defaults_are_sane() {
