@@ -723,18 +723,8 @@ impl<'a> TurnState<'a> {
                     }
                 }
                 let message = self.progress.checkpoint_message(reason);
-                if let Some(omni) = &self.omni {
-                    omni.release().await;
-                }
-                finish_with_summary(
-                    self.core.as_ref(),
-                    self.tx,
-                    self.cancel,
-                    &self.budget,
-                    self.tool_specs_cost,
-                    "the tool-call checkpoint found no progress",
-                )
-                .await;
+                self.finish_model_summary("the tool-call checkpoint found no progress")
+                    .await;
                 report_error(self.core.as_ref(), self.tx, reason.code(), &message, true);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
