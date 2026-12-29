@@ -832,7 +832,7 @@ pub(crate) async fn load_static_file(
     // video: first AV tracks, 2 fps, max 512 px, no subtitles, metadata, or
     // chapters; no external path or command ever enters the encoder.
     cmd.args(["-t",&secs.to_string(),"-map","0:v:0","-map","0:a:0?","-sn","-dn",
-        "-map_metadata","-1","-map_chapters","-1","-vf",
+        "-map_metadata","-1","-map_metadata:s","-1","-map_chapters","-1","-vf",
         "fps=fps=2:start_time=0:round=up:eof_action=pass,scale=w='min(512,iw)':h='min(512,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
         "-threads","2","-c:v","libvpx-vp9","-deadline","realtime","-cpu-used","7",
         "-pix_fmt","yuv420p","-b:v","350k","-c:a","libopus","-ar","16000","-ac","1",
