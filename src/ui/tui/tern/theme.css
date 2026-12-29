@@ -173,7 +173,8 @@
 
 /* Native Talk. Text and standard containers also work without a stylesheet.
    Fixed source identity, readable foregrounds, no transition or artificial
-   meter motion. The filled interval represents one latest PCM-derived level. */
+   meter motion. Fixed pixel columns grow vertically from the central rail
+   using only the latest PCM-derived level. */
 .sf[data-role="tot.talk"] {
   width: calc(100% - 32px); max-width: 960px; min-width: 0;
   margin: 12px auto; box-sizing: border-box; padding: 16px;
@@ -196,14 +197,16 @@
 .sf[data-role="tot.talk-plan-item"] { min-width: 0; overflow-wrap: anywhere; }
 .sf[data-role="tot.talk-caption-text"] { max-height: 12em; overflow: auto; white-space: pre-wrap; }
 .sf[data-role="tot.talk-meter-user"], .sf[data-role="tot.talk-meter-model"] {
-  font: 500 13px/1.5 var(--mono); white-space: pre; user-select: none;
+  width: 100%; gap: 0 !important; align-items: center; min-width: 0;
 }
-/* Only the semantic filled span has a source color. Tern omits empty spans
-   (including the fill at 0%), so a positional selector could color the
-   right neutral rail during silence or miscolor full-scale readings. */
-.sf[data-role="tot.talk-meter-user"][data-mark="color"] > .sf-t-strong {
+.sf[data-role="tot.talk-meter-user-row"], .sf[data-role="tot.talk-meter-model-row"] {
+  font: 500 13px/10px var(--mono); height: 10px; white-space: pre; user-select: none;
+}
+/* Only the semantic live pixels have a source color. The central rail
+   remains neutral even when Tern removes empty spans during silence. */
+.sf[data-role="tot.talk-meter-user-row"][data-mark="color"] > .sf-t-strong {
   color: light-dark(#2563eb,#60a5fa) !important;
 }
-.sf[data-role="tot.talk-meter-model"][data-mark="color"] > .sf-t-strong {
+.sf[data-role="tot.talk-meter-model-row"][data-mark="color"] > .sf-t-strong {
   color: light-dark(#b45309,#fb923c) !important;
 }

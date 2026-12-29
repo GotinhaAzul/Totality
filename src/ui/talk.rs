@@ -347,21 +347,60 @@ pub(crate) fn meter_color(theme: &Theme, user: bool) -> Color {
     crate::ui::theme::convert(rgb, theme.color_mode)
 }
 
-/// A filled interval centered on a static rail. Width encodes the one
-/// displayed level (not timestamps or sample positions).
-pub(crate) fn meter_parts(level: f32, width: usize) -> (usize, usize, usize) {
-    let lit = if level.is_finite() {
-        ((level.clamp(0.0, 1.0) * width as f32).round() as usize).min(width)
+/// Fixed odd width keeps the center column unambiguous at every level.
+/// Only terminal resize may change the width, not speech.
+pub(crate) fn meter_width(available: usize) -> usize {
+    let width = available.min(21);
+    if width == 0 { 0 } else { (width - 1) | 1 }
+}
+
+/// A stationary, symmetric spatial taper of the current measured level.
+/// Columns do not encode time or frequency. The center has full weight;
+/// outer columns taper to a permanent thin rail. No generated audio motion.
+pub(crate) fn meter_column_radius(level: f32, column: usize, width: usize, radius: usize) -> usize {
+    if width == 0 || column >= width || !level.is_finite() || level <= 0.0 {
+        return 0;
+    }
+    let half = (width - 1) as f32 / 2.0;
+    let taper = if half == 0.0 {
+        1.0
     } else {
-        0
+        (1.0 - ((column as f32 - half).abs() / half)).max(0.0)
     };
-    let lit = if level.is_finite() && level > 0.0 && width > 0 {
-        lit.max(1)
-    } else {
-        lit
-    };
-    let left = (width - lit) / 2;
-    (left, lit, width - left - lit)
+    (level.clamp(0.0, 1.0) * taper * taper * radius as f32).round() as usize
+}
+
+/// Each terminal cell represents two horizontal by four vertical pixels.
+/// Half-cell symmetry uses a two-pixel stationary rail; every added dot
+/// above it has a matching dot below it. This is resolution, not history.
+fn meter_raster(level: f32, width: usize, rows: usize) -> Vec<String> {
+    const PAIR: [u32; 4] = [0x09, 0x12, 0x24, 0xc0];
+    if rows == 0 {
+        return Vec::new();
+    }
+    let half = rows * 2;
+    let radii: Vec<_> = (0..width)
+        .map(|x| meter_column_radius(level, x, width, half - 1))
+        .collect();
+    (0..rows)
+        .map(|row| {
+            radii
+                .iter()
+                .map(|radius| {
+                    let lo = half - 1 - radius;
+                    let hi = half + radius;
+                    let mut dots = 0;
+                    for (sub, pair) in PAIR.iter().enumerate() {
+                        let y = row * 4 + sub;
+                        if (lo..=hi).contains(&y) {
+                            dots |= pair;
+                        }
+                    }
+                    char::from_u32(0x2800 + dots).unwrap_or(' ')
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn at(area: Rect, offset: u16, height: u16) -> Rect {
@@ -396,18 +435,47 @@ fn line(frame: &mut Frame, area: Rect, text: &str, role: Role, theme: &Theme) {
     }
 }
 
-fn meter_line(user: bool, level: f32, width: usize, theme: &Theme) -> Line<'static> {
-    let label = if user { "You" } else { "Model" };
-    let rail_width = width.saturating_sub(label.len() + 2).min(32);
-    let (left, lit, right) = meter_parts(level, rail_width);
-    let color = Style::default().fg(meter_color(theme, user));
-    Line::from(vec![
-        Span::styled(format!("{label}  "), color),
-        Span::styled("─".repeat(left), theme.style(Role::Muted)),
-        Span::styled("━".repeat(lit), color),
-        Span::styled("─".repeat(right), theme.style(Role::Muted)),
-    ])
-    .centered()
+fn render_lane(
+    frame: &mut Frame,
+    area: Rect,
+    source: Option<bool>,
+    level: f32,
+    theme: &Theme,
+) -> (u16, u16) {
+    if area.width == 0 || area.height == 0 {
+        return (0, 0);
+    }
+    let rows = area.height.min(3);
+    let y = (area.height - rows) / 2;
+    let label = match source {
+        Some(true) => "You",
+        Some(false) => "Model",
+        None => "Idle",
+    };
+    let prefix = usize::from(area.width >= 9) * 7;
+    let width = meter_width((area.width as usize).saturating_sub(prefix));
+    let style = match source {
+        Some(user) if level > 0.0 => Style::default().fg(meter_color(theme, user)),
+        _ => theme.style(Role::Muted),
+    };
+    let lines = meter_raster(level, width, rows as usize)
+        .into_iter()
+        .enumerate()
+        .map(|(i, pixels)| {
+            let text = if prefix > 0 && i == (rows as usize - 1) / 2 {
+                format!("{label:>5}  ")
+            } else {
+                " ".repeat(prefix)
+            };
+            Line::from(vec![
+                Span::styled(text, theme.style(Role::Muted)),
+                Span::styled(pixels, style),
+            ])
+            .centered()
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), at(area, y, rows));
+    (y, rows)
 }
 
 fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
@@ -416,45 +484,52 @@ fn render_meter(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     let mut lanes = p.meter_lanes();
     let Some((user, level)) = lanes.next() else {
-        frame.render_widget(
-            Paragraph::new(p.meter_idle_text())
-                .centered()
-                .style(theme.style(Role::Muted)),
-            at(area, area.height / 2, 1),
-        );
+        let (y, rows) = render_lane(frame, area, None, 0.0, theme);
+        let status_row = if y + rows < area.height {
+            Some(y + rows)
+        } else if y > 0 {
+            Some(y - 1)
+        } else {
+            None
+        };
+        if let Some(row) = status_row {
+            frame.render_widget(
+                Paragraph::new(p.meter_idle_text())
+                    .centered()
+                    .style(theme.style(Role::Muted)),
+                at(area, row, 1),
+            );
+        }
         return;
     };
     if let Some((other, other_level)) = lanes.next() {
         if area.height >= 2 {
-            let y = (area.height - 2) / 2;
-            frame.render_widget(
-                Paragraph::new(vec![
-                    meter_line(user, level, area.width as usize, theme),
-                    meter_line(other, other_level, area.width as usize, theme),
-                ]),
-                at(area, y, 2),
+            let first = area.height / 2;
+            render_lane(frame, at(area, 0, first), Some(user), level, theme);
+            render_lane(
+                frame,
+                at(area, first, area.height - first),
+                Some(other),
+                other_level,
+                theme,
             );
         } else {
-            // Compact duplex presentation retains both source labels, not
-            // just the loudest speaker, even in a one-row viewport.
             let half = area.width / 2;
             for (x, width, speaker, energy) in [
                 (0, half, user, level),
                 (half, area.width - half, other, other_level),
             ] {
-                if width > 0 {
-                    frame.render_widget(
-                        Paragraph::new(meter_line(speaker, energy, width as usize, theme)),
-                        Rect::new(area.x + x, area.y, width, 1),
-                    );
-                }
+                render_lane(
+                    frame,
+                    Rect::new(area.x + x, area.y, width, 1),
+                    Some(speaker),
+                    energy,
+                    theme,
+                );
             }
         }
     } else {
-        frame.render_widget(
-            Paragraph::new(meter_line(user, level, area.width as usize, theme)),
-            at(area, area.height / 2, 1),
-        );
+        render_lane(frame, area, Some(user), level, theme);
     }
 }
 
@@ -535,20 +610,17 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                     Role::Warning,
                     theme,
                 );
-            } else if p.mic_on || p.playback_active {
+            } else {
                 render_meter(frame, at(area, 2, 1), p, theme);
                 if area.height > 3 {
                     let (label, text) = p.view.caption();
+                    let (label, text) = if text.is_empty() {
+                        ("You", p.view.user_text())
+                    } else {
+                        (label, text)
+                    };
                     caption_block(frame, at(area, 3, 1), label, text, theme);
                 }
-            } else {
-                let (label, text) = p.view.caption();
-                let (label, text) = if text.is_empty() {
-                    ("You", p.view.user_text())
-                } else {
-                    (label, text)
-                };
-                caption_block(frame, at(area, 2, 1), label, text, theme);
             }
         }
         return;
@@ -600,9 +672,8 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     cursor += 1;
 
     let remaining = area.height.saturating_sub(cursor);
-    let footer_rows =
-        u16::from(remaining >= 2 && !(remaining == 2 && (p.mic_on || p.playback_active)));
-    let reserved_meter_row = u16::from((p.mic_on || p.playback_active) && remaining > 0);
+    let footer_rows = u16::from(remaining >= 3);
+    let reserved_meter_row = u16::from(remaining > 0);
     let caption_rows = if remaining >= 5 {
         (remaining / 2).clamp(3, 7)
     } else {
@@ -923,10 +994,46 @@ mod tests {
     #[test]
     fn live_meter_is_centered_with_source_colors_and_neutral_silence() {
         let theme = Theme::bundled("default");
-        assert_eq!(meter_parts(0.5, 20), (5, 10, 5));
-        assert_eq!(meter_parts(0.0, 20), (10, 0, 10));
-        assert_eq!(meter_parts(f32::INFINITY, 20), (10, 0, 10));
-        assert_eq!(meter_parts(1.0, 20), (0, 20, 0));
+        assert_eq!(meter_width(80), 21);
+        assert_eq!(meter_width(18), 17);
+        assert_eq!(meter_width(0), 0);
+        for w in [1, 7, 21] {
+            for radius in [1, 3, 5] {
+                for i in 0..w {
+                    let height = |level| meter_column_radius(level, i, w, radius);
+                    assert_eq!(height(0.0), 0);
+                    assert_eq!(height(f32::INFINITY), 0);
+                    assert!(height(0.2) <= height(0.8));
+                    assert_eq!(height(0.8), meter_column_radius(0.8, w - 1 - i, w, radius));
+                }
+            }
+        }
+        let high = meter_raster(0.8, 21, 3);
+        let low = meter_raster(0.2, 21, 3);
+        let zero = meter_raster(0.0, 21, 3);
+        for grid in [&high, &low, &zero] {
+            assert_eq!(grid.len(), 3);
+            assert!(grid.iter().all(|row| row.chars().count() == 21));
+            let decoded = |x: usize, y: usize| {
+                let bits = grid[y / 4].chars().nth(x).unwrap() as u32 - 0x2800;
+                bits & [0x09, 0x12, 0x24, 0xc0][y % 4] != 0
+            };
+            for x in 0..21 {
+                for y in 0..12 {
+                    assert_eq!(decoded(x, y), decoded(20 - x, y));
+                    assert_eq!(decoded(x, y), decoded(x, 11 - y));
+                }
+            }
+            assert!((0..21).all(|x| decoded(x, 5) && decoded(x, 6)));
+        }
+        let dot_count = |grid: &[String]| {
+            grid.iter()
+                .flat_map(|r| r.chars())
+                .map(|c| (c as u32 - 0x2800).count_ones())
+                .sum::<u32>()
+        };
+        assert!(dot_count(&high) > dot_count(&low) && dot_count(&low) > dot_count(&zero));
+        assert_eq!(dot_count(&zero), 21 * 4);
         let mut view = TalkView::default();
         view.mic
             .observe(crate::media::audio::AudioLevel::from_pcm(&[16_384; 320]).rms);
@@ -958,14 +1065,21 @@ mod tests {
             .unwrap();
         let text = crate::ui::buffer_text(&terminal);
         assert!(
-            text.contains("You") && text.contains("Model") && text.contains('━'),
+            text.contains("You")
+                && text.contains("Model")
+                && text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
             "{text}"
         );
         let buffer = terminal.backend().buffer();
         let colors: Vec<_> = buffer
             .content()
             .iter()
-            .filter(|c| c.symbol() == "━")
+            .filter(|c| {
+                c.symbol()
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            })
             .map(|c| c.fg)
             .collect();
         assert!(
@@ -995,9 +1109,13 @@ mod tests {
             .draw(|f| render_meter(f, f.area(), &p, &theme))
             .unwrap();
         let text = crate::ui::buffer_text(&terminal);
+        assert!(text.contains("No active audio"), "{text}");
+        let buffer = terminal.backend().buffer();
         assert!(
-            text.contains("No active audio") && !text.contains('━'),
-            "{text}"
+            buffer
+                .content()
+                .iter()
+                .all(|c| c.fg != Color::Rgb(96, 165, 250) && c.fg != Color::Rgb(251, 146, 60))
         );
         let mut mono = theme.clone();
         mono.no_color = true;

@@ -1,6 +1,6 @@
 //! Native conversation projection onto TSP, not a second media or agent path.
 use super::*;
-use crate::ui::talk::{Presentation, meter_parts};
+use crate::ui::talk::{Presentation, meter_column_radius, meter_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MicAction {
@@ -100,31 +100,124 @@ impl MicControl {
     }
 }
 
-/// A centered level, never a rolling trace or motion inferred from activity.
-/// Stable node ids and quantization to visible cells keep repeated equal
-/// levels out of the wire diff.
+/// One fixed set of columns, centered on a neutral rail. The shared acoustic
+/// envelope changes their *vertical* radii from the latest PCM level; columns
+/// never move, accumulate samples or encode time. Compact style runs preserve
+/// all blank slots even in hosts that omit empty text spans.
 fn meter(id: &str, role: &str, label: &str, level: f32, width: usize, no_color: bool) -> Value {
-    let (left, filled, right) = meter_parts(level, width);
-    let left = "─".repeat(left);
-    let center = "━".repeat(filled);
-    let right = "─".repeat(right);
-    let percentage = format!(" · {:3}%", (level.clamp(0.0, 1.0) * 100.0).round() as u32);
-    let mut value = spans(
+    const RADIUS: usize = 3;
+    const PIXEL: char = '▪';
+    const BLANK: char = '⠀'; // U+2800, a fixed-width blank that is not whitespace.
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mark = if no_color { "mono" } else { "color" };
+    let row_role = format!("{role}-row");
+    let radii: Vec<_> = (0..width)
+        .map(|column| meter_column_radius(level, column, width, RADIUS))
+        .collect();
+    let rows = (0..=RADIUS * 2)
+        .map(|row| {
+            let distance = row.abs_diff(RADIUS);
+            let mut runs: Vec<(String, &str)> = Vec::new();
+            for &radius in &radii {
+                let (pixel, style) =
+                    if (distance == 0 && level > 0.0) || (radius > 0 && distance <= radius) {
+                        (PIXEL, "strong")
+                    } else if distance == 0 {
+                        (PIXEL, "dim")
+                    } else {
+                        (BLANK, "dim")
+                    };
+                if let Some((text, previous)) = runs.last_mut()
+                    && *previous == style
+                {
+                    text.push(pixel);
+                } else {
+                    runs.push((pixel.to_string(), style));
+                }
+            }
+            let parts: Vec<_> = runs
+                .iter()
+                .map(|(text, style)| (text.as_str(), *style))
+                .collect();
+            let mut value = spans(&format!("{id}.row{row}"), &row_role, &parts);
+            value["p"]["mark"] = json!(mark);
+            value
+        })
+        .collect();
+    wrap(
         id,
-        role,
-        &[
-            (&left, "dim"),
-            (&center, "strong"),
-            (&right, "dim"),
-            (&percentage, "muted"),
-        ],
-    );
-    value["p"]["mark"] = json!(if no_color { "mono" } else { "color" });
-    value["p"]["aria"] = json!(format!(
-        "{label} level {}%",
-        (level.clamp(0.0, 1.0) * 100.0).round() as u32
-    ));
-    value
+        json!({
+            "role":role,
+            "mark":mark,
+            "aria":format!("{label} level {}%", (level*100.0).round() as u32),
+        }),
+        rows,
+    )
+}
+
+/// One level display follows the currently speaking source. Both are
+/// displayed only if both real PCM levels are positive in this frame.
+/// A silent open device keeps one neutral rail, never a second empty grid.
+fn meter_nodes(
+    mic: f32,
+    speaker: f32,
+    mic_on: bool,
+    playing: bool,
+    width: usize,
+    no_color: bool,
+) -> Vec<Value> {
+    let (show_mic, show_speaker) = if mic > 0.0 || speaker > 0.0 {
+        (mic > 0.0, speaker > 0.0)
+    } else {
+        (mic_on || !playing, !mic_on && playing)
+    };
+    let mut nodes = Vec::with_capacity(4);
+    if show_mic {
+        let label = if mic_on || mic > 0.0 {
+            "You · microphone"
+        } else {
+            "Audio level"
+        };
+        nodes.push(txt(
+            "talk-meter-user-label",
+            label,
+            "tot.talk-label",
+            "muted",
+        ));
+        nodes.push(meter(
+            "talk-meter-user",
+            "tot.talk-meter-user",
+            if mic_on || mic > 0.0 {
+                "Microphone"
+            } else {
+                "Audio"
+            },
+            mic,
+            width,
+            no_color,
+        ));
+    }
+    if show_speaker {
+        nodes.push(txt(
+            "talk-meter-model-label",
+            "Model · speaker",
+            "tot.talk-label",
+            "muted",
+        ));
+        nodes.push(meter(
+            "talk-meter-model",
+            "tot.talk-meter-model",
+            "Speaker",
+            speaker,
+            width,
+            no_color,
+        ));
+    }
+    nodes
 }
 
 fn caption(id: &str, label: &str, text: &str) -> Value {
@@ -178,15 +271,15 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             "muted",
         )
     };
-    // On a narrow/minimal host, allow a small centered bar without creating
-    // horizontal scrolling. On a wide host the harness gets its own column.
-    let width = (if wide {
+    // Resize chooses a fixed odd number of columns for each viewport, not
+    // for each level. On a narrow host keep enough padding for the meter.
+    let available = (if wide {
         usize::from(caps.cols) * 2 / 3
     } else {
         usize::from(caps.cols)
     })
-    .saturating_sub(12)
-    .clamp(6, 32);
+    .saturating_sub(12);
+    let width = meter_width(available);
     let mut mic_level = 0.0;
     let mut model_level = 0.0;
     for (user, level) in p.meter_lanes() {
@@ -219,35 +312,15 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
                 txt("talk-speaker", speaker, "tot.talk-speaker", "muted"),
             ],
         ),
-        txt(
-            "talk-meter-user-label",
-            "You · microphone",
-            "tot.talk-label",
-            "muted",
-        ),
-        meter(
-            "talk-meter-user",
-            "tot.talk-meter-user",
-            "Microphone",
-            mic_level,
-            width,
-            app.theme.no_color,
-        ),
-        txt(
-            "talk-meter-model-label",
-            "Model · speaker",
-            "tot.talk-label",
-            "muted",
-        ),
-        meter(
-            "talk-meter-model",
-            "tot.talk-meter-model",
-            "Speaker",
-            model_level,
-            width,
-            app.theme.no_color,
-        ),
     ];
+    voice.extend(meter_nodes(
+        mic_level,
+        model_level,
+        p.mic_on,
+        p.playback_active,
+        width,
+        app.theme.no_color,
+    ));
     if mic_level <= 0.0 && model_level <= 0.0 {
         voice.push(txt(
             "talk-meter-idle",
@@ -409,21 +482,80 @@ mod tests {
     }
 
     #[test]
+    fn one_meter_follows_the_speaking_source_except_actual_duplex() {
+        for (mic, speaker, mic_on, playing, expected) in [
+            (0.0, 0.0, false, false, vec!["talk-meter-user"]),
+            (0.0, 0.0, true, true, vec!["talk-meter-user"]),
+            (0.0, 0.0, false, true, vec!["talk-meter-model"]),
+            (0.4, 0.0, true, true, vec!["talk-meter-user"]),
+            (0.0, 0.4, true, true, vec!["talk-meter-model"]),
+            (
+                0.4,
+                0.3,
+                true,
+                true,
+                vec!["talk-meter-user", "talk-meter-model"],
+            ),
+        ] {
+            let nodes = meter_nodes(mic, speaker, mic_on, playing, 21, false);
+            let grids: Vec<_> = nodes
+                .iter()
+                .filter(|node| node["k"] == "col")
+                .map(|node| node["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(grids, expected);
+            assert_eq!(nodes.len(), expected.len() * 2);
+        }
+    }
+
+    #[test]
     fn meter_styles_address_only_the_semantic_filled_span() {
         let css = include_str!("../theme.css");
         for role in ["tot.talk-meter-user", "tot.talk-meter-model"] {
             assert!(css.contains(&format!(
-                "[data-role=\"{role}\"][data-mark=\"color\"] > .sf-t-strong"
+                "[data-role=\"{role}-row\"][data-mark=\"color\"] > .sf-t-strong"
             )));
-            assert!(!css.contains(&format!("[data-role=\"{role}\"][data-mark=\"color\"] {{")));
+            for node_role in [role.to_owned(), format!("{role}-row")] {
+                assert!(!css.contains(&format!(
+                    "[data-role=\"{node_role}\"][data-mark=\"color\"] {{"
+                )));
+            }
         }
         assert!(!css.contains("[data-mark=\"color\"] > :nth-child"));
     }
 
+    fn meter_pixels(m: &Value, width: usize) -> Vec<Vec<(char, bool)>> {
+        let rows = m["c"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                assert_eq!(row["id"], format!("bar.row{i}"));
+                assert_eq!(row["k"], "text");
+                assert_eq!(row["p"]["role"], "tot.talk-meter-user-row");
+                let pixels: Vec<_> = row["p"]["spans"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|p| {
+                        let strong = p["s"] == "strong";
+                        p["t"].as_str().unwrap().chars().map(move |ch| (ch, strong))
+                    })
+                    .collect();
+                assert_eq!(pixels.len(), width);
+                assert_eq!(row["p"]["text"].as_str().unwrap().chars().count(), width);
+                pixels
+            })
+            .collect()
+    }
+
     #[test]
-    fn meter_is_centered_bounded_and_contains_no_history() {
-        for width in [6, 15, 32] {
-            for level in [0.0, 0.1, 0.6, 1.0] {
+    fn meter_grows_vertically_on_fixed_symmetric_columns_and_clears_on_silence() {
+        for available in [7, 15, 32, 80] {
+            let width = meter_width(available);
+            assert!(width <= available && width <= 21 && width % 2 == 1);
+            let mut previous = 0;
+            for level in [0.0, 0.1, 0.3, 0.6, 1.0] {
                 let m = meter(
                     "bar",
                     "tot.talk-meter-user",
@@ -432,19 +564,70 @@ mod tests {
                     width,
                     false,
                 );
-                let parts = m["p"]["spans"].as_array().unwrap();
-                let counts: Vec<_> = parts[..3]
-                    .iter()
-                    .map(|p| p["t"].as_str().unwrap().chars().count())
-                    .collect();
-                assert_eq!(counts.iter().sum::<usize>(), width);
-                assert!(counts[0].abs_diff(counts[2]) <= 1);
-                assert_eq!(counts[1] == 0, level == 0.0);
-                if level == 1.0 {
-                    assert_eq!(counts[1], width);
-                }
+                assert_eq!(m["k"], "col");
                 assert_eq!(m["p"]["role"], "tot.talk-meter-user");
+                assert_eq!(m["p"]["mark"], "color");
+                let rows = meter_pixels(&m, width);
+                let active = rows.iter().flatten().filter(|(_, strong)| *strong).count();
+                assert!(active >= previous);
+                previous = active;
+                for (y, row) in rows.iter().enumerate() {
+                    for (x, cell) in row.iter().enumerate() {
+                        assert_eq!(*cell, row[width - 1 - x], "horizontal symmetry");
+                        assert_eq!(*cell, rows[6 - y][x], "vertical symmetry");
+                        if level == 0.0 {
+                            assert_eq!(*cell, (if y == 3 { '▪' } else { '⠀' }, false));
+                        }
+                        if y == 3 {
+                            assert_eq!(
+                                *cell,
+                                ('▪', level > 0.0),
+                                "fixed, source-colored rail while speaking"
+                            );
+                        }
+                    }
+                }
+                if level == 1.0 {
+                    assert!(rows[0][width / 2].1 && rows[6][width / 2].1);
+                } else if level == 0.0 {
+                    assert_eq!(active, 0);
+                }
             }
+            // A new silent frame has no memory of the preceding full peak,
+            // including invalid/non-finite PCM levels.
+            let silent = meter("bar", "tot.talk-meter-user", "Microphone", 0.0, width, true);
+            let invalid = meter(
+                "bar",
+                "tot.talk-meter-user",
+                "Microphone",
+                f32::NAN,
+                width,
+                true,
+            );
+            assert_eq!(silent, invalid);
+            assert_eq!(silent["p"]["mark"], "mono");
+            assert_eq!(silent["p"]["aria"], "Microphone level 0%");
+            assert!(
+                silent["c"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["p"]["mark"] == "mono")
+            );
+            assert_eq!(
+                meter_pixels(&silent, width),
+                meter_pixels(
+                    &meter(
+                        "bar",
+                        "tot.talk-meter-user",
+                        "Microphone",
+                        0.0,
+                        width,
+                        false
+                    ),
+                    width
+                )
+            );
         }
     }
 }
