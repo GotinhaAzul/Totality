@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::{
     AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
-    hook_context_notices, hook_env, hook_notices, hook_warnings,
+    hook_context_notices, hook_env, hook_notices, hook_warnings, resolve_user_mentions,
 };
 use crate::agent::calls::CallLedger;
 use crate::agent::gates::{self, LoopGuard};
@@ -915,8 +915,8 @@ impl<'a> TurnState<'a> {
     }
 
     /// Messages the user sent while the batch ran steer the next request.
-    /// They are real user messages: resolve `@path` attachments and run the
-    /// `user_prompt` hook just like the turn's opening message.
+    /// They use the opening message's attachment boundary (native filenames
+    /// stay literal) and the same `user_prompt` hook.
     pub(super) async fn apply_steering(&mut self) -> Step {
         let core = self.core;
         let tx = self.tx;
@@ -949,13 +949,8 @@ impl<'a> TurnState<'a> {
                 report_error(core.as_ref(), tx, "hook_block", &message, false);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
             }
-            let mentions = crate::agent::mentions::resolve_with(
-                &core.tool_context(),
-                text,
-                attachment_budget,
-                core.config.prompt.attach_named_files,
-            )
-            .await;
+            let mentions =
+                resolve_user_mentions(core, text, attachment_budget, self.omni.is_some()).await;
             if self.cancel.is_cancelled() {
                 return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }

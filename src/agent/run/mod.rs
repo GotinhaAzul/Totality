@@ -273,22 +273,11 @@ async fn run_turn_inner(
         return TurnOutcome::budget(&code, message);
     }
 
-    // `@path` mentions attach file snapshots, within a quarter of the
+    // Keep attachment snapshots in ordinary chat within a quarter of the
     // usable prompt so one message cannot crowd out the conversation.
     let attachment_budget = turn.budget.chars_for(turn.budget.usable_prompt() / 4);
-    let mentions = if omni.as_ref().is_some_and(|p| p.is_static_file()) {
-        // Selecting one media file does not authorize resolving additional
-        // @mentions, named files or a remote vision describer from the question.
-        crate::agent::mentions::Resolved::default()
-    } else {
-        crate::agent::mentions::resolve_with(
-            &core.tool_context(),
-            &user_text,
-            attachment_budget,
-            core.config.prompt.attach_named_files,
-        )
-        .await
-    };
+    let mentions =
+        resolve_user_mentions(&core, &user_text, attachment_budget, omni.is_some()).await;
     if !mentions.attachments.is_empty() {
         let _ = tx.send(AgentEvent::Notice(format!(
             "attached {}",
@@ -674,6 +663,28 @@ macro_rules! step {
             Step::Done(outcome) => return outcome,
         }
     };
+}
+
+/// Opening prompts and queued steering must use the same attachment boundary.
+async fn resolve_user_mentions(
+    core: &Core,
+    text: &str,
+    char_budget: usize,
+    native: bool,
+) -> crate::agent::mentions::Resolved {
+    if native {
+        // Native turns do not use chat's attachment contract. Keep file names
+        // as text: neither a typed prompt nor selected media authorizes
+        // automatic file snapshots or a separate vision describer here.
+        return crate::agent::mentions::Resolved::default();
+    }
+    crate::agent::mentions::resolve_with(
+        &core.tool_context(),
+        text,
+        char_budget,
+        core.config.prompt.attach_named_files,
+    )
+    .await
 }
 
 /// The names of attached files as the transcript notice shows them.

@@ -107,7 +107,11 @@ the durable session, but a new FC connection has a fresh model conversation
 context. Previous messages and tool results are **not** elevated to system
 instructions. State the current task aloud. The LFM3 path can restore prior
 text records as labeled user-level history, not the original audio bytes.
-Neither backend silently retransmits failed or interrupted media.
+Neither backend silently retransmits failed or interrupted media. MiniCPM FC
+cannot inject a typed continuation: if a harness correction or settlement
+reminder needs text, the native turn stops with its local receipts and checks
+intact. Continue explicitly in a new turn (or in ordinary chat); media is not
+reopened or replayed.
 
 ## Controls and media files
 

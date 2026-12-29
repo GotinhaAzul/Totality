@@ -42,9 +42,10 @@ device picker yet. Device choice does not start capture.
   output already submitted to the OS or device cannot be recalled; the software
   queue is discarded immediately on interruption. A headset is recommended for simultaneous capture/playback:
   acoustic echo cancellation is not implemented.
-- The waveform is a bounded history of measured PCM levels, not a decorative
-  model animation. If no device is available, the UI reports the failure and
-  does not pretend to record or speak.
+- The visualizer is a live, fixed-width signal driven by current measured PCM
+  levels, not scrolling audio history or a decorative model animation. It is
+  blue for microphone input and orange for model playback. If no device is
+  available, the UI reports the failure and does not pretend to record or speak.
 
 Device input is downmixed/resampled to mono signed PCM16, 16 kHz, in 20 ms
 chunks. The microphone queue holds at most 400 ms of unconsumed samples;

@@ -713,15 +713,22 @@ fn opening_payload(messages: &[ChatMessage]) -> Result<String, ProviderError> {
     ))
 }
 
-/// Validate the latest recorded assistant and every corresponding result before
-/// emitting a single network event. This is the only place that translates
-/// harness-owned durable IDs back into provider-owned IDs.
-fn continuation(
-    messages: &[ChatMessage],
-    pending: PendingReply,
-) -> Result<Vec<ClientEvent>, ProviderError> {
+struct ValidatedContinuation<'a> {
+    internal: &'a [crate::session::ToolCall],
+    results: std::collections::HashMap<&'a str, &'a String>,
+    user_messages: Vec<&'a String>,
+    receipts_in_call_order: bool,
+}
+
+/// Validate the latest committed assistant and each corresponding receipt
+/// before either a socket continuation or a stateless HTTP follow-up.
+fn validate_continuation<'a>(
+    messages: &'a [ChatMessage],
+    pending: &'a PendingReply,
+) -> Result<ValidatedContinuation<'a>, ProviderError> {
     let assistant = pending
         .assistant
+        .as_ref()
         .ok_or_else(|| failure("Previous realtime response was not committed to the harness."))?;
     let (position, record) = messages
         .iter()
@@ -755,16 +762,20 @@ fn continuation(
     let mut results = std::collections::HashMap::new();
     let mut user_messages = Vec::new();
     let mut saw_user = false;
+    let mut receipts_in_call_order = true;
     for msg in &messages[position + 1..] {
         match msg {
             ChatMessage::Tool { call_id, content } if !saw_user => {
+                receipts_in_call_order &= internal
+                    .get(results.len())
+                    .is_some_and(|call| call.id == *call_id);
                 if results.insert(call_id.as_str(), content).is_some() {
                     return Err(failure("Duplicate realtime tool result."));
                 }
             }
             ChatMessage::User { content, images } if images.is_empty() => {
                 saw_user = true;
-                user_messages.push(content.clone());
+                user_messages.push(content);
             }
             _ => return Err(failure("Unsupported realtime continuation message.")),
         }
@@ -776,6 +787,46 @@ fn continuation(
     {
         return Err(failure("Missing or unrelated realtime tool result."));
     }
+    if results.is_empty() && user_messages.is_empty() {
+        return Err(failure(
+            "Realtime continuation has no new input or tool result.",
+        ));
+    }
+    Ok(ValidatedContinuation {
+        internal,
+        results,
+        user_messages,
+        receipts_in_call_order,
+    })
+}
+
+/// The stateless HTTP request serializes the existing transcript, so ordered
+/// receipts followed by text are valid. Refuse out-of-order receipts rather
+/// than serializing them differently from the committed call order.
+fn validate_static_continuation(
+    messages: &[ChatMessage],
+    pending: &PendingReply,
+) -> Result<(), ProviderError> {
+    if !validate_continuation(messages, pending)?.receipts_in_call_order {
+        return Err(failure(
+            "Static HTTP tool receipts are not in committed call order.",
+        ));
+    }
+    Ok(())
+}
+
+/// The stateful socket has no supported mixed receipt/text continuation.
+/// Keep its existing restriction and map verified durable IDs to wire IDs.
+fn continuation(
+    messages: &[ChatMessage],
+    pending: PendingReply,
+) -> Result<Vec<ClientEvent>, ProviderError> {
+    let ValidatedContinuation {
+        internal,
+        results,
+        user_messages,
+        ..
+    } = validate_continuation(messages, &pending)?;
     if !internal.is_empty() && !user_messages.is_empty() {
         return Err(failure(
             "This realtime protocol cannot interleave a new user message with tool results. Continue in a new turn; no ambiguous result was sent.",
@@ -788,12 +839,7 @@ fn continuation(
             output: results[call.id.as_str()].clone(),
         });
     }
-    events.extend(user_messages.into_iter().map(ClientEvent::Text));
-    if events.is_empty() {
-        return Err(failure(
-            "Realtime continuation has no new input or tool result.",
-        ));
-    }
+    events.extend(user_messages.into_iter().cloned().map(ClientEvent::Text));
     Ok(events)
 }
 
@@ -919,6 +965,66 @@ mod tests {
         let events = continuation(&messages, pending).unwrap();
         assert!(
             matches!(&events[..], [ClientEvent::ToolResult{call_id, output}] if call_id=="wire-123" && output=="actual result")
+        );
+    }
+
+    #[test]
+    fn static_continuation_requires_ordered_receipts_before_text() {
+        let (mut p, mut m) = pending();
+        let mut durable_second =
+            p.assistant.as_ref().unwrap().tool_calls.as_ref().unwrap()[0].clone();
+        durable_second.id = "call_0008".into();
+        p.assistant
+            .as_mut()
+            .unwrap()
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(durable_second.clone());
+        let mut wire_second = p.calls[0].clone();
+        wire_second.id = "wire-456".into();
+        p.calls.push(wire_second);
+        let ChatMessage::Assistant { tool_calls, .. } = &mut m[1] else {
+            panic!("fixture assistant")
+        };
+        tool_calls.push(ToolCall {
+            id: durable_second.id.clone(),
+            name: durable_second.name,
+            arguments: durable_second.arguments,
+        });
+        m.push(ChatMessage::Tool {
+            call_id: "call_0008".into(),
+            content: "second result".into(),
+        });
+        m.push(ChatMessage::user("switch approach"));
+        assert!(validate_static_continuation(&m, &p).is_ok());
+        m.swap(2, 3);
+        assert!(
+            validate_static_continuation(&m, &p).is_err(),
+            "out-of-order receipts"
+        );
+        m.swap(2, 3);
+        m.swap(3, 4);
+        assert!(
+            validate_static_continuation(&m, &p).is_err(),
+            "receipt after text"
+        );
+        m.swap(3, 4);
+        let mut duplicate = m.clone();
+        duplicate[3] = duplicate[2].clone();
+        assert!(validate_static_continuation(&duplicate, &p).is_err());
+        let mut foreign = m.clone();
+        foreign[3] = ChatMessage::Tool {
+            call_id: "foreign".into(),
+            content: "fake".into(),
+        };
+        assert!(validate_static_continuation(&foreign, &p).is_err());
+        let mut missing = m.clone();
+        missing.remove(3);
+        assert!(validate_static_continuation(&missing, &p).is_err());
+        assert!(
+            continuation(&m, p).is_err(),
+            "the WebSocket must still reject mixed receipt/text"
         );
     }
 

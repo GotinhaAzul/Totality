@@ -406,7 +406,7 @@ impl OmniTurnProvider {
                 .pending
                 .take()
                 .ok_or_else(|| failure("Static file request cannot be retried."))?;
-            let _ = continuation(&req.messages, pending)?;
+            validate_static_continuation(&req.messages, &pending)?;
             None
         };
         req.engine = Engine::LlamaCpp;
