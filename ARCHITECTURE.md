@@ -2618,3 +2618,35 @@ These do not block implementation; defaults are specified.
   and live `bg` log files are not guaranteed. The endpoint sees raw tool
   output by design. `--no-redact` is explicit
   and recorded; it is not a default.
+
+## Native realtime conversation transport
+
+`agent::omni` starts a turn-scoped provider override; it does not create
+another Core, permission policy, tool registry or session. The existing
+run-turn driver owns initialization, prompt/verification/provenance hooks,
+model/tool budgets, assistant entries, CallLedger, tool dispatcher, review,
+authorization, settling, and fsync. Native wire call IDs are reconciled with
+the durable harness IDs only after a real committed response or FC unit;
+missing, ambiguous, cancelled or duplicate calls never trigger a tool batch.
+
+The turn-based llama.cpp bridge maps native microphone/file audio and output
+events to the ordinary reply accumulator. It keeps its WebSocket across
+verified tool-result continuations, never replays audio after an error, and
+releases the socket before an auxiliary HTTP summary. A fresh session restores
+prior text messages as labeled user data (never a system message), keeping
+raw media out of the ledger.
+
+MiniCPM FC uses a separate bounded live actor. It handles real one-second
+native audio/AV units, speech/caption output and tool-result acknowledgments
+while the ordinary harness is waiting for a tool or approval. Only a real
+committed call batch ends an intermediate model stream, not a model's
+spoken boundary. Capture commit and bounded protocol drain close the session.
+The FC initialization cannot replay arbitrary historical roles, so a new
+connection starts a fresh model context while retaining the Totality ledger.
+No tool data is promoted to system instructions to fake continuity.
+
+The compact TUI view consumes ordinary AgentEvents and a separate bounded
+media channel; audio capture starts only after explicit user action and
+successful backend preflight. The device feature is optional for portable
+builds, and media is sent only to loopback or the exact globally approved
+TLS endpoint. See [native omni](docs/omni.md).

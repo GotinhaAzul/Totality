@@ -12,6 +12,8 @@ use render::{BlockKind, ToolStatus};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+mod talk_view;
+
 pub(super) const EDITOR: &str = "editor";
 pub(super) const STARTERS: &str = "starters";
 const LIMIT: usize = 16000;
@@ -1207,6 +1209,33 @@ pub(super) struct Cache {
     stamp: Option<u64>,
     main: Vec<Arc<Value>>,
     blocks: HashMap<usize, (u64, Arc<Value>)>,
+    mic: talk_view::MicControl,
+    mic_core: Option<usize>,
+}
+impl Cache {
+    pub(super) fn refresh_mic(&mut self, app: &App) {
+        // A core is rebuilt for model/recipient changes. Even if the ready
+        // state is identical afterwards, a grant displayed for the previous
+        // core cannot authorize this one's capture.
+        let core = app.core().map(|core| Arc::as_ptr(core) as usize);
+        if self.mic_core != core {
+            self.revoke_mic();
+            self.mic_core = core;
+        }
+        self.mic.refresh(talk_view::mic_action(app));
+    }
+
+    pub(super) fn revoke_mic(&mut self) {
+        self.mic.refresh(None);
+    }
+
+    pub(super) fn mark_mic_rendered(&mut self, frame: u64) {
+        self.mic.rendered(frame);
+    }
+
+    pub(super) fn take_mic_click(&mut self, event: &Value, visible: impl Fn(u64) -> bool) -> bool {
+        self.mic.consume(event, visible)
+    }
 }
 fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>, bool) {
     let all = app.transcript.surface_blocks();
@@ -1297,16 +1326,44 @@ fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>,
             blocks.insert(i, (key, node));
         }
     }
-    *cache = Cache {
-        stamp: Some(stamp),
-        main: main.clone(),
-        blocks,
-    };
+    cache.stamp = Some(stamp);
+    cache.main = main.clone();
+    cache.blocks = blocks;
     (main, conversational)
 }
 pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
-    let (main, conversational) = transcript(app, c, cache);
+    cache.refresh_mic(app);
+    // For a pending approval or mode confirmation, restore the ordinary
+    // transcript and its exact review card on the same native surface.
+    let in_talk = app.talk_compact() && simple(app);
+    let (main, conversational) = if in_talk {
+        (
+            vec![Arc::new(talk_view::document(app, c, &cache.mic))],
+            true,
+        )
+    } else {
+        transcript(app, c, cache)
+    };
     let mut dock = vec![];
+    // A duplex backend may request a tool while recording. The normal full
+    // review replaces the compact panel, not the actual device indicator.
+    // Match Classic's persistent MIC ON badge and keep the exact destination.
+    if !in_talk && app.talk_media.recording() {
+        let destination = app
+            .core()
+            .and_then(|core| crate::agent::omni::remote_recipient(core));
+        let warning = if let Some(origin) = destination {
+            format!("MIC ON · audio to {origin} (server may retain it) · Ctrl+C cancels the turn")
+        } else {
+            "MIC ON · local audio input · Ctrl+C cancels the turn".to_owned()
+        };
+        dock.push(txt(
+            "talk-review-mic",
+            &warning,
+            "tot.talk-destination",
+            "warning",
+        ));
+    }
     if let Some(p) = permission(app, c) {
         dock.push(p);
     }
@@ -1372,7 +1429,22 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     }
     let mut composer = vec![];
     if editable {
-        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":if active{"Steer this turn…"}else if conversational{"Reply, or type / for commands"}else{"Describe a change, or type / for commands"},"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
+        let protocol_ok = in_talk
+            && app
+                .core()
+                .is_some_and(|core| crate::agent::omni::availability(core).is_ok());
+        let placeholder = if active && app.turn.omni_turn {
+            "Realtime active · draft kept until ready"
+        } else if active {
+            "Steer this turn…"
+        } else if in_talk {
+            app.talk_input_hint(protocol_ok)
+        } else if conversational {
+            "Reply, or type / for commands"
+        } else {
+            "Describe a change, or type / for commands"
+        };
+        composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":placeholder,"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
         if !floating_completions(c)
             && let Some(co) = app.current_completion()
         {
@@ -1432,20 +1504,36 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
             .map(|core| mode_chip(core.permissions.mode()))
             .into_iter()
             .collect();
-        navigation.extend([
-            nav("sessions", "Sessions", "sessions", "history"),
-            nav("history", "History", "history", "prompt"),
-        ]);
+        if in_talk {
+            // A compact conversation keeps the draft and permissions;
+            // model/session/history changes remain available from chat.
+            navigation.push(nav("talk-chat", "Chat · Alt+C", "talk-chat", "prompt"));
+        } else {
+            navigation.extend([
+                nav("sessions", "Sessions", "sessions", "history"),
+                nav("history", "History", "history", "prompt"),
+            ]);
+        }
         if retry_prompt(app).is_some() {
             navigation.push(nav("retry", "Edit and retry", "retry", "redo"));
         }
         // Reserve the action's hitbox even with an empty draft. The first
         // character must not reflow the toolbar under the user's pointer.
-        let mut send = btn("submit", if active { "Steer" } else { "Send" }, "submit");
+        let mut send = btn(
+            "submit",
+            if active && app.turn.omni_turn {
+                "Draft"
+            } else if active {
+                "Steer"
+            } else {
+                "Send"
+            },
+            "submit",
+        );
         send["p"]["role"] = json!("tot.submit");
         send["p"]["variant"] = json!("primary");
         send["p"]["icon"] = json!("send");
-        send["p"]["disabled"] = json!(app.input.is_empty());
+        send["p"]["disabled"] = json!(app.input.is_empty() || (active && app.turn.omni_turn));
         let mut bar = vec![
             model,
             node(

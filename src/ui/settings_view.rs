@@ -72,6 +72,7 @@ pub fn placement(setting: &Setting) -> (&'static str, &'static str, String) {
             };
             ("Model", sub, words)
         }
+        "omni" => ("Model", "Realtime / Omni", words),
         "budgets" => ("Budgets", "Limits", words),
         "prompt" => ("Prompt", "Prompt", words),
         "skills" => ("Prompt", "Skills", format!("Skills {}", lower(&words))),

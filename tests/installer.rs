@@ -108,6 +108,7 @@ fn run_installer_with(
         .env("HOME", &home)
         .env("XDG_DATA_HOME", root.path().join("xdg"))
         .env_remove("TOT_TARGET")
+        .env_remove("TOT_INSTALL_OMNI")
         .env_remove("LH_TARGET")
         .env_remove("TOT_NO_EXTRAS")
         .env_remove("LH_NO_EXTRAS")
@@ -287,4 +288,82 @@ fn installer_reads_the_version_of_a_local_directory_without_the_network() {
     assert!(output.status.success(), "{stderr}");
     assert!(prefix.join("tot").is_file());
     assert!(!bin.join("curl.called").exists(), "the installer used curl");
+}
+
+#[test]
+fn installer_can_select_native_audio_gnu_artifact_explicitly() {
+    let root = TempDir::new().unwrap();
+    let dist = root.path().join("dist");
+    make_dist_for(&dist, VERSION, true, "x86_64-unknown-linux-gnu");
+    let prefix = root.path().join("bin");
+    let fake = fake_uname(&root, "Linux", "x86_64");
+    // Fixture tarballs contain a shell script. Simulate the successful
+    // runtime dependency probe of a native dynamic ELF independently.
+    fs::write(fake.join("ldd"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(fake.join("ldd"), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = run_installer_with(&root, &dist, &prefix, |command| {
+        let path = format!(
+            "{}:{}",
+            fake.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        command.env("PATH", path).env("TOT_INSTALL_OMNI", "1");
+    });
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(prefix.join("tot").is_file());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("native-audio build"));
+}
+
+#[test]
+fn installer_refuses_omni_musl_conflict() {
+    let root = TempDir::new().unwrap();
+    let dist = root.path().join("dist");
+    make_dist_for(&dist, VERSION, true, "x86_64-unknown-linux-musl");
+    let prefix = root.path().join("bin");
+    let output = run_installer_with(&root, &dist, &prefix, |command| {
+        command
+            .env("TOT_TARGET", "x86_64-unknown-linux-musl")
+            .env("TOT_INSTALL_OMNI", "1");
+    });
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicts with TOT_INSTALL_OMNI=1"));
+    assert!(!prefix.join("tot").exists());
+}
+
+#[test]
+fn gnu_loader_probe_must_succeed_before_overwriting_an_installed_binary() {
+    let root = TempDir::new().unwrap();
+    let dist = root.path().join("dist");
+    make_dist_for(&dist, VERSION, true, "x86_64-unknown-linux-gnu");
+    let prefix = root.path().join("bin");
+    fs::create_dir_all(&prefix).unwrap();
+    fs::write(prefix.join("tot"), b"old portable binary").unwrap();
+    let fake = fake_uname(&root, "Linux", "x86_64");
+    for ldd in [
+        "echo 'not a dynamic executable'; exit 1",
+        "echo 'libasound.so.2 => not found'; exit 0",
+    ] {
+        fs::write(fake.join("ldd"), format!("#!/bin/sh\n{ldd}\n")).unwrap();
+        fs::set_permissions(fake.join("ldd"), fs::Permissions::from_mode(0o755)).unwrap();
+        let output = run_installer_with(&root, &dist, &prefix, |command| {
+            let path = format!(
+                "{}:{}",
+                fake.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            command.env("PATH", path).env("TOT_INSTALL_OMNI", "1");
+        });
+        assert!(
+            !output.status.success(),
+            "accepted failed GNU preflight: {ldd}"
+        );
+        assert_eq!(
+            fs::read(prefix.join("tot")).unwrap(),
+            b"old portable binary"
+        );
+    }
 }

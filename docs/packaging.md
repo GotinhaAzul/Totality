@@ -1,7 +1,9 @@
 # Packaging and releases
 
 Totality ships prebuilt binaries named `tot` for Linux x86_64/aarch64 (static
-musl), macOS Apple silicon/Intel, and Windows x86_64. This guide covers the
+musl), macOS Apple silicon/Intel, and Windows x86_64. The 0.8 release path
+also builds an opt-in GNU/Linux x86_64 native-audio binary, and enables
+device audio in the native macOS and Windows builds. This guide covers the
 release artifacts, the installers, the package recipes in `packaging/`, and
 what CI verifies before and after a tag.
 
@@ -14,6 +16,7 @@ Pushing a tag `vX.Y.Z` whose version matches `Cargo.toml` runs
 |---|---|
 | `tot-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | static x86_64 Linux binary |
 | `tot-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` | static aarch64 Linux binary |
+| `tot-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | glibc Linux binary with native microphone/speaker support (ALSA runtime required) |
 | `tot-vX.Y.Z-x86_64-apple-darwin.tar.gz` | Intel macOS binary |
 | `tot-vX.Y.Z-aarch64-apple-darwin.tar.gz` | Apple silicon macOS binary |
 | `tot-vX.Y.Z-x86_64-pc-windows-msvc.zip` | Windows x86_64 binary, PowerShell completion, man page |
@@ -85,6 +88,7 @@ sh install.sh
 | `TOT_INSTALL_SOURCE_DIR` | Read artifacts from a local directory instead of downloading; set `TOT_VERSION` too, or put the version in a `VERSION` file there |
 | `TOT_REPO` | `owner/name` to install from; defaults to `GotinhaAzul/Totality` |
 | `TOT_TARGET` | Force a target triple instead of detecting one |
+| `TOT_INSTALL_OMNI` | Set to `1` to opt into the GNU Linux x86_64 native-audio artifact; conflicts with explicit MUSL target |
 | `TOT_NO_EXTRAS` | Set to `1` to skip completions and the man page |
 | `XDG_DATA_HOME` | Completion and man-page root; defaults to `~/.local/share` |
 
@@ -326,3 +330,23 @@ terminal (`-it`); use `--print` for one-shot headless runs.
 | Homebrew tap install | Manual, not exercised |
 | Notarized macOS artifact | Requires Apple Developer secrets; steps are skipped otherwise |
 | `nix build` | Not exercised; no Nix in CI |
+
+## Native-audio packages
+
+The default Linux binary and `totality-bin` AUR package remain static MUSL.
+They do not link a microphone/playback driver. The native GNU Linux x86_64
+artifact is built on Ubuntu 24.04 and needs a compatible glibc and ALSA
+runtime. Opt in using `TOT_INSTALL_OMNI=1 sh install.sh` after reading it.
+On Arch/Omarchy install the distribution's ALSA runtime (`alsa-lib`) if
+missing; the installer never installs packages. The AUR source recipe
+builds `--features omni-audio` with ALSA, and aarch64 GNU users may build from
+source with that feature. The portable Docker image remains headless.
+
+The native macOS and Windows release build paths also enable
+`omni-audio`. Device access still depends on the OS and explicit user
+interaction. Native-audio CI compiles and lints the feature on Linux,
+macOS and Windows and tests media/protocol/UI paths without physical
+devices. Before publication the GNU installer path verifies the artifact's
+checksum and `doctor --json` compile-time `native_audio` flag separately
+from the original portable installer checks. These workflow checks do not
+prove microphone hardware access or real model speech quality.

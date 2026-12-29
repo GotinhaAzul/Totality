@@ -14,8 +14,7 @@ use crate::provider::{
 use crate::session::{AssistantData, CustomData, EntryKind, ToolCall};
 
 use super::support::{
-    append_assistant, append_custom, append_error, append_user, exact_prompt_tokens,
-    finish_with_summary, report_error,
+    append_assistant, append_custom, append_error, append_user, exact_prompt_tokens, report_error,
 };
 use super::truncation::{
     SignalKind, TruncationVerdict, UsageCheck, detect_truncation, judge_truncation,
@@ -49,6 +48,9 @@ impl super::turn::TurnState<'_> {
                 &mut partial,
                 &mut self.call_ledger,
                 Some(&mut self.progress),
+                self.omni
+                    .clone()
+                    .map(|provider| provider as std::sync::Arc<dyn crate::provider::Provider>),
             )
             .await;
             let err = match result {
@@ -208,15 +210,8 @@ impl super::turn::TurnState<'_> {
                     .to_string();
                 append_error(&core.session, &code, &message, false);
                 let _ = tx.send(AgentEvent::Guard { code, message });
-                finish_with_summary(
-                    core.as_ref(),
-                    tx,
-                    self.cancel,
-                    &self.budget,
-                    self.tool_specs_cost,
-                    "repeated tool calls were cut off by the output limit",
-                )
-                .await;
+                self.finish_model_summary("repeated tool calls were cut off by the output limit")
+                    .await;
                 return Step::Done(TurnOutcome::ok(TurnStatus::Stalled));
             }
             Err(err) => {
@@ -280,7 +275,7 @@ impl super::turn::TurnState<'_> {
         let signal =
             match detect_truncation(&mut self.budget, assistant, assembled.estimated_tokens) {
                 Some(signal) => {
-                    let exact = if signal.kind == SignalKind::Engine {
+                    let exact = if signal.kind == SignalKind::Engine || self.omni.is_some() {
                         None
                     } else {
                         exact_prompt_tokens(core.as_ref(), assembled).await
@@ -421,6 +416,35 @@ impl super::turn::TurnState<'_> {
         // compact or retry on its own allowance instead of a per-turn budget.
         self.compacted_since_model_call = false;
         self.progress.recovered_context();
+        if let Some(omni) = &self.omni {
+            // A native socket is stateful. The ordinary HTTP recovery sends
+            // a rebuilt request, possibly repairing tool calls out of plain
+            // prose or replaying a prompt. Neither is safe for a live
+            // microphone turn. Never dispatch a text-repaired call.
+            let bad_stop = matches!(
+                assistant.stop_reason.as_deref(),
+                Some(REPETITION_STOP | "length" | "max_tokens")
+            );
+            let empty = assistant
+                .content
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
+                && assistant
+                    .tool_calls
+                    .as_deref()
+                    .is_none_or(|calls| calls.is_empty());
+            if bad_stop || empty {
+                assistant.tool_calls = None;
+                if let Err(error) = append_assistant(&core.session, assistant.clone()) {
+                    return Step::Done(TurnOutcome::error("session_write", error.to_string()));
+                }
+                omni.release().await;
+                let message = "Realtime response was incomplete or empty; stopped without replaying media or running partial tools. Start a new turn.";
+                report_error(core.as_ref(), tx, "omni_incomplete", message, true);
+                return Step::Done(TurnOutcome::budget("omni_incomplete", message));
+            }
+            return Step::Next(());
+        }
         let recovery = recover_output(
             core.as_ref(),
             assistant,
@@ -915,6 +939,7 @@ pub(super) async fn stream_assistant(
     partial: &mut Option<AssistantData>,
     ledger: &mut CallLedger,
     progress: Option<&mut RunProgress>,
+    provider_override: Option<std::sync::Arc<dyn crate::provider::Provider>>,
 ) -> Result<AssistantData, ProviderError> {
     if cancel.is_cancelled() {
         return Err(ProviderError::new(
@@ -924,7 +949,7 @@ pub(super) async fn stream_assistant(
     }
     let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
     let child = cancel.child_token();
-    let provider = core.model.provider.clone();
+    let provider = provider_override.unwrap_or_else(|| core.model.provider.clone());
     let task = tokio::spawn(async move {
         provider.chat_stream(request, etx, child).await;
     });

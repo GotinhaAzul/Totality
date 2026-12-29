@@ -100,6 +100,18 @@ pub async fn run_turn(
     tx: UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
 ) -> TurnOutcome {
+    run_turn_with_omni(core, user_text, tx, cancel, None).await
+}
+
+/// Share the exact turn lifecycle and gates with native realtime transport.
+/// The override is scoped to this turn and never changes Core's chat provider.
+pub(super) async fn run_turn_with_omni(
+    core: std::sync::Arc<Core>,
+    user_text: String,
+    tx: UnboundedSender<AgentEvent>,
+    cancel: CancellationToken,
+    omni: Option<std::sync::Arc<super::omni::OmniTurnProvider>>,
+) -> TurnOutcome {
     if let Ok(mut counts) = core.gate_errors.lock() {
         counts.clear();
     }
@@ -108,7 +120,11 @@ pub async fn run_turn(
         .lock()
         .ok()
         .and_then(|session| session.active_leaf_id());
-    let mut outcome = run_turn_inner(core.clone(), user_text, tx.clone(), cancel).await;
+    let mut outcome =
+        run_turn_inner(core.clone(), user_text, tx.clone(), cancel, omni.clone()).await;
+    if let Some(omni) = omni {
+        omni.release().await;
+    }
     // Settings suggestions: read the finished turn, tell the user once.
     if let Ok(mut session) = core.session.lock() {
         // Use the same branch boundary as the turn, not the last user-role
@@ -190,6 +206,7 @@ async fn run_turn_inner(
     user_text: String,
     tx: UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
+    omni: Option<std::sync::Arc<super::omni::OmniTurnProvider>>,
 ) -> TurnOutcome {
     // A background `model.start_command` may still be bringing the endpoint
     // up. Wait for it instead of racing the first request; cancellation wins.
@@ -208,7 +225,11 @@ async fn run_turn_inner(
     let _ = tx.send(AgentEvent::TurnStarted {
         model: core.model.provider.model().to_string(),
         profile: core.config.profile_name().to_string(),
-        tool_mode: core.tool_mode_label().unwrap_or_default(),
+        tool_mode: if omni.is_some() {
+            "native realtime".into()
+        } else {
+            core.tool_mode_label().unwrap_or_default()
+        },
     });
 
     // Lifecycle hook: session_start runs once per session and may add context
@@ -228,7 +249,7 @@ async fn run_turn_inner(
     // probe runs before the server exists, so the build-time values can be
     // fallbacks; this refresh is what keeps the first turn from budgeting
     // against the wrong window.
-    let turn = prepare_turn_context(&core, startup_pending).await;
+    let turn = prepare_turn_context(&core, startup_pending, omni.is_some()).await;
 
     if let Some(message) = static_prompt_warning(&turn.static_prompt, &turn.budget) {
         let _ = tx.send(AgentEvent::Notice(message));
@@ -252,16 +273,11 @@ async fn run_turn_inner(
         return TurnOutcome::budget(&code, message);
     }
 
-    // `@path` mentions attach file snapshots, within a quarter of the
+    // Keep attachment snapshots in ordinary chat within a quarter of the
     // usable prompt so one message cannot crowd out the conversation.
     let attachment_budget = turn.budget.chars_for(turn.budget.usable_prompt() / 4);
-    let mentions = crate::agent::mentions::resolve_with(
-        &core.tool_context(),
-        &user_text,
-        attachment_budget,
-        core.config.prompt.attach_named_files,
-    )
-    .await;
+    let mentions =
+        resolve_user_mentions(&core, &user_text, attachment_budget, omni.is_some()).await;
     if !mentions.attachments.is_empty() {
         let _ = tx.send(AgentEvent::Notice(format!(
             "attached {}",
@@ -364,6 +380,24 @@ async fn run_turn_inner(
     }
 
     let turn_start = core.session.lock().expect("session lock").active_leaf_id();
+    if let Some(omni) = &omni
+        && let Some(anchor) = &turn_start
+        && let Err(error) =
+            core.session
+                .lock()
+                .expect("session lock")
+                .append(crate::session::EntryKind::Custom(
+                    omni.input_metadata(anchor),
+                ))
+    {
+        let message = format!("cannot record omni input: {error}");
+        let _ = tx.send(AgentEvent::Error {
+            code: "session_write".into(),
+            message: message.clone(),
+            recoverable: false,
+        });
+        return TurnOutcome::error("session_write", message);
+    }
 
     // Do not carry a green result across out-of-band edits, changed checks
     // or older sessions without a workspace fingerprint. Never rerun commands
@@ -438,7 +472,7 @@ async fn run_turn_inner(
         return TurnOutcome::ok(TurnStatus::Blocked);
     }
 
-    run_loop(&core, &tx, &cancel, turn_start, turn).await
+    run_loop(&core, &tx, &cancel, turn_start, turn, omni).await
 }
 
 /// A hook environment bound to this core's config, session, and artifacts.
@@ -499,7 +533,7 @@ fn configured_window(core: &Core) -> Option<u32> {
 /// Resolve the budget and static prompt for this turn. When endpoint bring-up
 /// was deferred or the window is still a guess, probe now, after the server is
 /// up, and re-measure the static prompt with the calibrated tokenizer ratio.
-async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext {
+async fn prepare_turn_context(core: &Core, startup_pending: bool, omni: bool) -> TurnContext {
     let mut budget = core.model.budget.clone();
     let (effective, source) = core.effective_window();
     if effective > 0 && effective != budget.context_window {
@@ -528,7 +562,7 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
     }
     let mut tokenize = core.model.tokenize;
     let mut notice = None;
-    if refresh {
+    if refresh && (!omni || crate::agent::omni::same_chat_endpoint(core)) {
         let configured = configured_window(core);
         let provider = core.model.provider.as_ref();
         let (truth, sampled) = tokio::join!(
@@ -581,6 +615,25 @@ async fn prepare_turn_context(core: &Core, startup_pending: bool) -> TurnContext
             Some(core.repo_brief.as_str()),
         );
     }
+    if omni {
+        // The normal HTTP probe may disable tool definitions or measure a
+        // different wire template. Realtime sends the permission-filtered
+        // native specs, and does not use HTTP's exact renderer/tokenizer
+        // estimate as if it included streaming audio or FC slots.
+        let specs = crate::agent::omni::native_tool_specs(core);
+        tool_specs_cost = if specs.is_empty() {
+            ToolSpecCost::default()
+        } else {
+            ToolSpecCost::from_json(&crate::provider::tools_json(&specs), &budget)
+        };
+        static_prompt = crate::app::measure_static_prompt(
+            &budget,
+            &core.system_prompt,
+            tool_specs_cost,
+            Some(core.repo_brief.as_str()),
+        );
+        tokenize = false;
+    }
     TurnContext {
         budget,
         static_prompt,
@@ -612,6 +665,28 @@ macro_rules! step {
     };
 }
 
+/// Opening prompts and queued steering must use the same attachment boundary.
+async fn resolve_user_mentions(
+    core: &Core,
+    text: &str,
+    char_budget: usize,
+    native: bool,
+) -> crate::agent::mentions::Resolved {
+    if native {
+        // Native turns do not use chat's attachment contract. Keep file names
+        // as text: neither a typed prompt nor selected media authorizes
+        // automatic file snapshots or a separate vision describer here.
+        return crate::agent::mentions::Resolved::default();
+    }
+    crate::agent::mentions::resolve_with(
+        &core.tool_context(),
+        text,
+        char_budget,
+        core.config.prompt.attach_named_files,
+    )
+    .await
+}
+
 /// The names of attached files as the transcript notice shows them.
 pub(super) fn attachment_names(attachments: &[crate::session::Attachment]) -> Vec<String> {
     attachments
@@ -639,8 +714,9 @@ async fn run_loop(
     cancel: &CancellationToken,
     turn_start: Option<String>,
     turn: TurnContext,
+    omni: Option<std::sync::Arc<super::omni::OmniTurnProvider>>,
 ) -> TurnOutcome {
-    let mut state = match TurnState::begin(core, tx, cancel, turn_start, turn) {
+    let mut state = match TurnState::begin(core, tx, cancel, turn_start, turn, omni) {
         Ok(state) => state,
         Err(outcome) => return outcome,
     };
@@ -657,6 +733,37 @@ async fn run_loop(
         state.watch_cache(&assistant);
         step!(state.recover_and_retry(&mut assistant).await);
 
+        if let Some(omni) = &state.omni {
+            // Keep only server-supplied transcripts as labeled external
+            // metadata, subject to the ordinary session redaction. They are
+            // not user authorization or promoted to replay instructions.
+            let transcripts = omni.take_transcripts().await;
+            if let Some(anchor) = &state.turn_start {
+                for text in transcripts {
+                    let entry = crate::session::CustomData::new("omni-input-transcript")
+                        .with("anchor", anchor.as_str())
+                        .with("text", text)
+                        .with("source", "realtime_backend");
+                    let written = {
+                        core.session.lock().expect("session lock").append_tagged(
+                            crate::session::EntryKind::Custom(entry),
+                            Some(crate::provenance::EXTERNAL.into()),
+                        )
+                    };
+                    if let Err(error) = written {
+                        let message = format!("cannot record realtime transcript: {error}");
+                        report_error(core, tx, "session_write", &message, false);
+                        return TurnOutcome::error("session_write", message);
+                    }
+                }
+            }
+        }
+        if let Some(omni) = &state.omni
+            && let Err(error) = omni.accept_assistant(&assistant).await
+        {
+            report_error(core, tx, "omni_call_identity", &error.message, false);
+            return TurnOutcome::error("omni_call_identity", error.message);
+        }
         let has_calls = step!(state.record_assistant(&assistant));
         if !has_calls {
             // A settle either continues with one message or ends the turn.
@@ -1152,7 +1259,7 @@ mod tests {
         assert!(!core.model.tokenize);
         assert_eq!(core.model.budget.chars_per_token, DEFAULT_CHARS_PER_TOKEN);
 
-        let turn = prepare_turn_context(&core, true).await;
+        let turn = prepare_turn_context(&core, true, false).await;
         assert_eq!(turn.budget.context_window, 4096);
         assert!(turn.tokenize);
         assert_eq!(

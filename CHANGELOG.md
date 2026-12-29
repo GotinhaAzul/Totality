@@ -5,7 +5,34 @@ All notable changes to Totality are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
-## [Unreleased]
+## [Unreleased] (0.8.0 candidate)
+
+### Added: native omni sessions
+
+- `/talk` is a compact voice and media view of the existing harness; `/chat`
+  returns to the same session. Explicit microphone/device control, native audio
+  playback, local WAV input, and native MiniCPM audio/video units share the
+  existing tool permission, review, provenance and session ledger.
+- Turn-based llama.cpp realtime and the separate MiniCPM FC live actor use
+  native model media rather than an external mandatory ASR/TTS pipeline.
+  Capabilities differ by protocol; no webcam/screen capture or unsupported
+  media is silently simulated.
+  The Python FC and single-model C++ GGUF workers use separate, explicitly
+  selected protocols. The C++ worker accepts audio/video input with text
+  output; the app checks the model alias and capabilities before opening it.
+- `/talk inspect <file> -- <question>` sends one selected local audio/video
+  file to a capable llama.cpp HTTP backend for a text reply. It never
+  resends that file for tool follow-ups. Totality does not store the raw
+  media in the session; an approved remote server can have its own policy.
+- Native-audio-enabled Linux GNU x86_64, macOS and Windows build paths;
+  portable Linux MUSL remains available. `tot doctor` reports compiled audio
+  support separately from configured (not yet negotiated) realtime protocol.
+
+### UI polish
+
+- Responsive chrome prioritizes critical permission/approval information;
+  pickers distinguish highlighted and active rows even without colors, and
+  long tool output preserves useful final lines without opening other tools.
 
 ### Changed
 

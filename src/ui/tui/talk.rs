@@ -1,0 +1,1235 @@
+//! Native realtime turn controller for the conversation view. The core owns
+//! model protocol, session and authorization; this frontend owns device
+//! consent, bounded queues, playback, and the same App/turn lifecycle.
+
+use super::*;
+use crate::agent::omni::{OmniAudioInput, OmniInput, OmniOutput, availability, spawn_omni_turn};
+use crate::media::audio::{AUDIO_FEATURE_ENABLED, AudioError, Capture, PcmFrame, Playback};
+use crate::media::realtime_files::{load_video_units, load_wav_pcm16};
+
+const INPUT_CAPACITY: usize = 32;
+const OUTPUT_CAPACITY: usize = 16;
+const MAX_CAPTURE_PER_POLL: usize = 12;
+const MAX_BUFFER_SECONDS: usize = 4;
+pub(super) const MEDIA_POLL: Duration = Duration::from_millis(20);
+
+pub(super) struct PreparedFile {
+    frames: Vec<OmniAudioInput>,
+    display_name: String,
+    video: bool,
+}
+
+fn selected_file_path(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw);
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return dirs::home_dir().map(|home| home.join(rest));
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    })
+}
+
+// Result channels are already scoped to this App. A generation makes a late
+// device-open completion inert after a cancellation, model change or exit.
+#[derive(Default)]
+pub(super) struct TalkMedia {
+    capture: Option<Capture>,
+    input: Option<mpsc::Sender<OmniAudioInput>>,
+    pub(super) output: Option<mpsc::Receiver<OmniOutput>>,
+    mic_generation: u64,
+    mic_hotkey_at: Option<Instant>,
+    recording_started: Option<Instant>,
+    mic_connecting: bool,
+    mic_opening: bool,
+    mic_finishing: bool,
+    file_loading: bool,
+    file_cancel: Option<tokio_util::sync::CancellationToken>,
+    file_waiting: Option<PreparedFile>,
+    file_sending: bool,
+    playback: Option<Playback>,
+    playback_generation: u64,
+    playback_cancel: Option<tokio_util::sync::CancellationToken>,
+    playback_opening: Option<u32>,
+    pending: VecDeque<PcmFrame>,
+    pending_samples: usize,
+    playback_muted: bool,
+    playback_active: bool,
+    playback_speaking: bool,
+    output_open: bool,
+    error: Option<String>,
+}
+
+impl TalkMedia {
+    fn stop_input(&mut self) {
+        self.mic_generation = self.mic_generation.wrapping_add(1);
+        self.recording_started = None;
+        self.mic_connecting = false;
+        self.mic_opening = false;
+        self.mic_finishing = false;
+        self.file_loading = false;
+        if let Some(cancel) = self.file_cancel.take() {
+            cancel.cancel();
+        }
+        self.file_waiting = None;
+        self.file_sending = false;
+        self.capture.take();
+        self.input = None;
+    }
+
+    fn mute_output(&mut self) {
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        if let Some(cancel) = self.playback_cancel.take() {
+            cancel.cancel();
+        }
+        self.playback_opening = None;
+        self.playback.take();
+        self.pending.clear();
+        self.pending_samples = 0;
+        self.playback_muted = true;
+        self.playback_active = false;
+        self.playback_speaking = false;
+    }
+
+    fn reset_output(&mut self) {
+        self.mute_output();
+        self.output.take();
+        self.output_open = false;
+        self.playback_muted = false;
+    }
+
+    fn reset(&mut self) {
+        self.stop_input();
+        self.reset_output();
+        self.error = None;
+    }
+
+    pub(super) fn recording(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub(super) fn is_output_open(&self) -> bool {
+        self.output_open
+    }
+
+    /// Backpressure through the bounded core output channel, not a silent
+    /// dropout. Allow up to two seconds pending; the next bounded packet can
+    /// fill the remaining two seconds of the hard cap.
+    pub(super) fn can_read_output(&self) -> bool {
+        if self.playback_muted {
+            return true;
+        }
+        let rate = self
+            .pending
+            .front()
+            .map(|frame| frame.sample_rate)
+            .or(self.playback_opening)
+            .unwrap_or(24_000);
+        self.pending_samples < rate as usize * (MAX_BUFFER_SECONDS / 2) && self.pending.len() < 64
+    }
+
+    pub(super) fn needs_poll(&self) -> bool {
+        self.capture.is_some() || self.playback.is_some()
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.capture.is_some()
+            || self.mic_connecting
+            || self.mic_opening
+            || self.mic_finishing
+            || self.file_loading
+            || self.file_waiting.is_some()
+            || self.file_sending
+            || self.playback.is_some()
+            || self.playback_opening.is_some()
+    }
+}
+
+impl App {
+    pub(super) fn talk_compact(&self) -> bool {
+        self.talk.enabled
+            && self.overlay.pending_ask.is_none()
+            && self.overlay.hunk_edit.is_none()
+            && self.overlay.pending_mode_confirm.is_none()
+            && self.overlay.modal.is_none()
+    }
+
+    pub(super) fn command_talk(&mut self) {
+        if self.talk.enabled {
+            self.leave_talk();
+        } else {
+            self.cancel_transcript_search();
+            if !self.turn.omni_turn {
+                self.talk.restore_from(self.transcript.talk_blocks());
+            }
+            self.talk.enabled = true;
+            if let Some(origin) = self
+                .core()
+                .and_then(|core| crate::agent::omni::remote_recipient(core))
+            {
+                self.set_notice(
+                    format!("mic off · selected media goes to {origin} and may be retained there"),
+                    Role::Warning,
+                );
+            } else {
+                self.set_notice("conversation view · Alt+C returns to chat", Role::Muted);
+            }
+        }
+        self.repaint = true;
+    }
+
+    fn media_start_notice(&mut self, origin: Option<String>, status: &str) {
+        if let Some(origin) = origin {
+            // Leading position keeps the actual destination visible even in
+            // narrow layouts. This is disclosure, not a second approval.
+            self.set_notice(
+                format!("To {origin} · {status} · server may retain media"),
+                Role::Warning,
+            );
+        } else {
+            self.set_notice(status, Role::Muted);
+        }
+    }
+
+    pub(super) fn command_talk_media(&mut self, args: &str) {
+        let Some((mode, path)) = args.split_once(char::is_whitespace) else {
+            self.set_notice(
+                "usage: /talk audio <wav> · /talk video <file> · /talk inspect <file> -- <question>",
+                Role::Warning,
+            );
+            return;
+        };
+        if !matches!(mode, "audio" | "video" | "inspect") {
+            self.set_notice(
+                "usage: /talk audio <wav> · /talk video <file> · /talk inspect <file> -- <question>",
+                Role::Warning,
+            );
+            return;
+        }
+        if self.turn.turn_active || self.jobs.switching.is_some() || self.talk_media.file_loading {
+            self.set_notice(
+                "finish or cancel the current turn/file first",
+                Role::Warning,
+            );
+            return;
+        }
+        let Some(core) = self.core() else {
+            return;
+        };
+        if let Err(error) = availability(core) {
+            self.set_notice(error, Role::Warning);
+            return;
+        }
+        if !core.logged_in() {
+            self.set_notice("no model selected; run /login", Role::Warning);
+            return;
+        }
+        if core
+            .config
+            .hooks
+            .hooks_for(crate::config::HookEvent::UserPrompt)
+            .next()
+            .is_some()
+        {
+            self.set_notice(
+                "media input cannot be inspected by configured user_prompt hooks; use text",
+                Role::Warning,
+            );
+            return;
+        }
+        if mode == "inspect" {
+            if core.config.omni.protocol != crate::config::OmniProtocol::LlamaCpp {
+                self.set_notice(
+                    "static file inspection requires the llama_cpp provider",
+                    Role::Warning,
+                );
+                return;
+            }
+            let (raw, question) = path.split_once(" -- ").unwrap_or((
+                path,
+                "Describe the selected media accurately and concisely.",
+            ));
+            if raw.contains("://") || question.trim().is_empty() || question.len() > 8192 {
+                self.set_notice(
+                    "select one local WAV/MP4/WebM and a short question",
+                    Role::Warning,
+                );
+                return;
+            }
+            let Some(path) = selected_file_path(raw, &self.cwd_path()) else {
+                self.set_notice("invalid local file", Role::Warning);
+                return;
+            };
+            let recipient = crate::agent::omni::remote_recipient(core);
+            self.talk.restore_from(self.transcript.talk_blocks());
+            self.talk.enabled = true;
+            self.repaint = true;
+            if let Some(origin) = recipient {
+                self.set_notice(
+                    format!(
+                        "preparing one file for {origin}; this server may retain it · Esc cancel"
+                    ),
+                    Role::Warning,
+                );
+            }
+            self.start_omni_turn(
+                OmniInput::InspectFile {
+                    path,
+                    question: question.to_owned(),
+                },
+                format!("[File inspection] {question}"),
+            );
+            return;
+        }
+        let video = mode == "video";
+        if video && !core.config.omni.protocol.is_mini_fc() {
+            self.set_notice(
+                "selected video needs the MiniCPM FC realtime provider; use @image in chat for text/vision",
+                Role::Warning,
+            );
+            return;
+        }
+        let recipient = crate::agent::omni::remote_recipient(core);
+        let max_seconds = core.config.omni.max_audio_seconds;
+        let Some(path) = selected_file_path(path, &self.cwd_path()) else {
+            self.set_notice("invalid local media path", Role::Warning);
+            return;
+        };
+        self.talk.restore_from(self.transcript.talk_blocks());
+        self.talk.enabled = true;
+        self.repaint = true;
+        self.talk_media.reset();
+        self.talk_media.file_loading = true;
+        let generation = self.talk_media.mic_generation;
+        let bg = self.jobs.bg_tx.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.talk_media.file_cancel = Some(cancel.clone());
+        self.media_start_notice(
+            recipient,
+            "loading selected media file · microphone off · Esc cancel",
+        );
+        tokio::spawn(async move {
+            let display_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let result = if video {
+                load_video_units(&path, max_seconds, &cancel)
+                    .await
+                    .map(|units| PreparedFile {
+                        frames: units
+                            .into_iter()
+                            .map(|unit| OmniAudioInput::Unit {
+                                pcm: unit.pcm,
+                                image_png: Some(unit.image_png),
+                            })
+                            .collect(),
+                        display_name,
+                        video,
+                    })
+                    .map_err(|err| format!("video file: {err}"))
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err("media file preparation cancelled".into());
+                    }
+                    let audio = load_wav_pcm16(&path, max_seconds)
+                        .map_err(|err| format!("audio file: {err}"))?;
+                    if cancel.is_cancelled() {
+                        return Err("media file preparation cancelled".into());
+                    }
+                    Ok(PreparedFile {
+                        frames: audio
+                            .frames
+                            .into_iter()
+                            .map(|frame| OmniAudioInput::Frame(frame.samples))
+                            .collect(),
+                        display_name,
+                        video,
+                    })
+                })
+                .await
+                .map_err(|err| format!("media file worker: {err}"))
+                .and_then(|result| result)
+            };
+            let _ = bg.send(BgEvent::OmniFileLoaded { generation, result });
+        });
+    }
+
+    pub(super) fn talk_file_loaded(
+        &mut self,
+        generation: u64,
+        result: Result<PreparedFile, String>,
+    ) {
+        if generation != self.talk_media.mic_generation
+            || !self.talk_media.file_loading
+            || !self.talk.enabled
+            || self.turn.turn_active
+            || self.jobs.switching.is_some()
+        {
+            return;
+        }
+        self.talk_media.file_loading = false;
+        self.talk_media.file_cancel.take();
+        match result {
+            Ok(prepared) => {
+                let (tx, rx) = mpsc::channel(INPUT_CAPACITY);
+                let kind = if prepared.video { "video" } else { "audio" };
+                let name = format!(
+                    "Selected {kind} file: {}",
+                    clip_end(&prepared.display_name, 120)
+                );
+                let input = if prepared.video {
+                    OmniInput::Video {
+                        input: rx,
+                        units: prepared.frames.len(),
+                    }
+                } else {
+                    let samples = prepared
+                        .frames
+                        .iter()
+                        .map(|frame| match frame {
+                            OmniAudioInput::Frame(pcm) => pcm.len(),
+                            _ => 0,
+                        })
+                        .sum();
+                    OmniInput::AudioFile { input: rx, samples }
+                };
+                if self.start_omni_turn(input, name) {
+                    self.talk_media.input = Some(tx);
+                    self.talk_media.file_waiting = Some(prepared);
+                }
+            }
+            Err(error) => self.talk_error(error),
+        }
+    }
+
+    fn ready_for_file(&mut self, prepared: PreparedFile) {
+        let Some(tx) = self.talk_media.input.take() else {
+            self.fail_capture("media input closed before file transfer".into());
+            return;
+        };
+        self.talk_media.file_sending = true;
+        let generation = self.talk_media.mic_generation;
+        let bg = self.jobs.bg_tx.clone();
+        let cancel = self.turn.turn_cancel.clone();
+        let max_seconds = self.core().map_or(120, |c| c.config.omni.max_audio_seconds);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                _ = cancel.cancelled() => Err("media file transfer cancelled".into()),
+                sent = tokio::time::timeout(Duration::from_secs(u64::from(max_seconds) + 20), async move {
+                    for frame in prepared.frames {
+                        tx.send(frame).await.map_err(|_| "media input closed during file transfer".to_string())?;
+                    }
+                    tx.send(if prepared.video { OmniAudioInput::CommitFile } else { OmniAudioInput::Commit })
+                        .await.map_err(|_| "media input closed before commit".to_string())
+                }) => sent.unwrap_or_else(|_| Err("media transfer stalled".into())),
+            };
+            let _ = bg.send(BgEvent::OmniCommitSent { generation, result });
+        });
+    }
+
+    pub(super) fn leave_talk(&mut self) {
+        if !self.talk.enabled {
+            return;
+        }
+        // Leaving the view cannot keep recording. Only Alt+M explicitly
+        // commits a push-to-talk recording; don't send an unfinished voice
+        // request just because the user wanted to look at the transcript.
+        if self.talk_media.capture.is_some()
+            || self.talk_media.mic_connecting
+            || self.talk_media.mic_opening
+        {
+            self.cancel_turn();
+            self.set_notice("voice recording stopped; turn cancelled", Role::Warning);
+        } else if self.talk_media.file_loading {
+            self.talk_media.stop_input();
+            self.set_notice("selected media preparation cancelled", Role::Muted);
+        } else if !self.talk_media.mic_finishing
+            && !self.talk_media.file_sending
+            && self.talk_media.file_waiting.is_none()
+        {
+            self.talk_media.stop_input();
+        }
+        // An already started selected-file turn is an explicit send. It can
+        // keep connecting/sending in the ordinary chat view without starting
+        // a microphone or speaker there.
+        self.talk_media.mute_output();
+        self.talk.enabled = false;
+        self.repaint = true;
+    }
+
+    pub(super) fn talk_hotkey(&mut self, key: &KeyEvent) -> bool {
+        if !self.talk.enabled {
+            return false;
+        }
+        if alt_char(key, 'c') {
+            self.leave_talk();
+            return true;
+        }
+        if alt_char(key, 'm') {
+            // A held key can emit repeats; never alternate mic on/off from
+            // autorepeat (including a terminal that supports key release).
+            if key.kind == KeyEventKind::Press {
+                let now = Instant::now();
+                let fresh = self
+                    .talk_media
+                    .mic_hotkey_at
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(300));
+                self.talk_media.mic_hotkey_at = Some(now);
+                if fresh {
+                    self.toggle_microphone();
+                }
+            }
+            return true;
+        }
+        if alt_char(key, 'v') {
+            self.set_notice(
+                "screen capture is not supported by this realtime frontend; use @image in chat",
+                Role::Warning,
+            );
+            return true;
+        }
+        if key.code == KeyCode::Esc
+            && !self.turn.turn_active
+            && (self.talk_media.active() || self.talk_media.output_open)
+        {
+            self.cancel_talk_media();
+            return true;
+        }
+        // Search/details need an actual transcript, not invisible key actions.
+        if alt_char(key, '/') {
+            self.leave_talk();
+            return false;
+        }
+        false
+    }
+
+    fn toggle_microphone(&mut self) {
+        if self.talk_media.mic_connecting || self.talk_media.mic_opening {
+            self.cancel_turn();
+            self.set_notice("mic start cancelled", Role::Muted);
+            return;
+        }
+        if self.talk_media.capture.is_some() {
+            self.commit_capture();
+            return;
+        }
+        if self.talk_media.mic_finishing || self.talk_media.file_loading {
+            self.set_notice(
+                "media preparation or commit is still in progress",
+                Role::Muted,
+            );
+            return;
+        }
+        if self.turn.turn_active || self.jobs.switching.is_some() {
+            self.set_notice(
+                "finish or interrupt the current turn before recording",
+                Role::Warning,
+            );
+            return;
+        }
+        let Some(core) = self.core() else {
+            return;
+        };
+        if let Err(error) = availability(core) {
+            self.set_notice(error, Role::Warning);
+            return;
+        }
+        if !core.logged_in() {
+            self.set_notice("no model selected; run /login", Role::Warning);
+            return;
+        }
+        if core
+            .config
+            .hooks
+            .hooks_for(crate::config::HookEvent::UserPrompt)
+            .next()
+            .is_some()
+        {
+            self.set_notice(
+                "voice input cannot be inspected by configured user_prompt hooks; use text",
+                Role::Warning,
+            );
+            return;
+        }
+        if !AUDIO_FEATURE_ENABLED {
+            self.set_notice(
+                "microphone unavailable: build with --features omni-audio",
+                Role::Warning,
+            );
+            return;
+        }
+        let recipient = crate::agent::omni::remote_recipient(core);
+        // Prepare the authenticated native stream and context first. The
+        // microphone remains physically closed until ReadyForAudio, so setup
+        // latency cannot overrun a small capture/transport buffer.
+        self.talk_media.reset();
+        let (tx, rx) = mpsc::channel(INPUT_CAPACITY);
+        if self.start_omni_turn(
+            OmniInput::Audio(rx),
+            crate::agent::omni::VOICE_INPUT_LABEL.into(),
+        ) {
+            self.talk_media.mic_connecting = true;
+            self.talk_media.input = Some(tx);
+            self.media_start_notice(
+                recipient,
+                "connecting · microphone still off · Alt+M cancel",
+            );
+        }
+    }
+
+    fn ready_for_audio(&mut self) {
+        if self.turn.omni_turn
+            && self.turn.turn_active
+            && !self.turn.cancelling
+            && let Some(prepared) = self.talk_media.file_waiting.take()
+        {
+            self.ready_for_file(prepared);
+            return;
+        }
+        if !self.talk_media.mic_connecting
+            || !self.talk.enabled
+            || !self.turn.omni_turn
+            || !self.turn.turn_active
+            || self.turn.cancelling
+            || self.talk_media.input.is_none()
+        {
+            return;
+        }
+        self.talk_media.mic_connecting = false;
+        self.talk_media.mic_opening = true;
+        let generation = self.talk_media.mic_generation;
+        let bg = self.jobs.bg_tx.clone();
+        let cancel = self.turn.turn_cancel.clone();
+        let device = self
+            .core()
+            .map(|core| core.config.omni.input_device.clone())
+            .filter(|name| !name.is_empty());
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                Capture::start_cancellable(device.as_deref(), cancel)
+            })
+            .await
+            .map_err(|err| format!("audio device worker: {err}"))
+            .and_then(|result| result.map_err(|err| err.to_string()));
+            let _ = bg.send(BgEvent::OmniCaptureOpened { generation, result });
+        });
+    }
+
+    pub(super) fn capture_opened(&mut self, generation: u64, result: Result<Capture, String>) {
+        if generation != self.talk_media.mic_generation
+            || !self.talk_media.mic_opening
+            || !self.talk.enabled
+            || !self.turn.turn_active
+            || !self.turn.omni_turn
+            || self.turn.cancelling
+            || self.talk_media.input.is_none()
+        {
+            // Dropping the late result closes a device that the user no longer
+            // wants. Never attach it to a different model/session's turn.
+            if generation == self.talk_media.mic_generation {
+                self.talk_media.stop_input();
+            }
+            return;
+        }
+        self.talk_media.mic_opening = false;
+        match result {
+            Ok(capture) => {
+                self.talk_media.capture = Some(capture);
+                self.talk_media.recording_started = Some(Instant::now());
+                self.set_notice("microphone ON · Alt+M sends recording", Role::Success);
+            }
+            Err(error) => self.fail_capture(format!("microphone: {error}")),
+        }
+    }
+
+    pub(super) fn start_talk_text(&mut self, text: String) -> bool {
+        if !self.talk.enabled {
+            return false;
+        }
+        if self.talk_media.file_loading {
+            self.input.set_text(&text);
+            self.set_notice(
+                "selected media is loading; draft kept · Esc cancels loading",
+                Role::Muted,
+            );
+            return true;
+        }
+        // Realtime audio protocol doesn't advertise the normal text/image
+        // attachments contract. The dedicated chat route remains explicit.
+        if !crate::agent::mentions::parse(&text).is_empty() {
+            self.input.set_text(&text);
+            self.set_notice(
+                "realtime attachment unsupported; Alt+C returns to chat with the draft",
+                Role::Warning,
+            );
+            return true;
+        }
+        if self
+            .core()
+            .is_some_and(|core| core.config.omni.protocol.is_mini_fc())
+        {
+            self.input.set_text(&text);
+            self.set_notice(
+                "MiniCPM FC uses native audio/video; Alt+C returns to chat with your text draft",
+                Role::Warning,
+            );
+            return true;
+        }
+        self.talk_media.stop_input();
+        if !self.start_omni_turn(OmniInput::Text(text.clone()), text.clone()) {
+            // Keep the unsent prompt and do not silently send it through the
+            // regular text provider if realtime authentication/capability fails.
+            self.input.set_text(&text);
+        }
+        true
+    }
+
+    fn start_omni_turn(&mut self, input: OmniInput, display_text: String) -> bool {
+        if self.turn.turn_active || self.jobs.switching.is_some() {
+            self.set_notice("a turn is already running", Role::Warning);
+            return false;
+        }
+        let Some(core) = self.core().cloned() else {
+            return false;
+        };
+        if let Err(error) = availability(&core) {
+            self.set_notice(error, Role::Warning);
+            return false;
+        }
+        if !core.logged_in() {
+            self.set_notice("no model selected; run /login", Role::Warning);
+            return false;
+        }
+        self.talk_media.reset_output();
+        self.talk_media.error = None;
+        self.begin_ui_turn(&display_text);
+        self.turn.omni_turn = true;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.reviewer.attach(&tx);
+        let (output_tx, output_rx) = mpsc::channel(OUTPUT_CAPACITY);
+        self.talk_media.output_open = true;
+        self.talk_media.output = Some(output_rx);
+        self.turn.agent_rx = Some(rx);
+        let token = core.cancel.child_token();
+        self.turn.turn_cancel = token.clone();
+        self.turn.agent_task = Some(spawn_omni_turn(core, input, tx, output_tx, token));
+        true
+    }
+
+    fn talk_error(&mut self, error: String) {
+        // Keep a bounded persistent message in the compact UI; the ordinary
+        // notice still surfaces it in chat and existing diagnostics.
+        let error = clip_end(&error, 300);
+        self.talk_media.error = Some(error.clone());
+        self.set_notice(error, Role::Error);
+    }
+
+    fn fail_capture(&mut self, error: String) {
+        // Sending an incomplete or overrun recording would misrepresent the
+        // user's speech. Cancel the whole unsent/incomplete turn explicitly.
+        self.talk_media.stop_input();
+        self.talk_error(error);
+        self.cancel_turn();
+    }
+
+    fn pump_capture(&mut self, max: usize) -> bool {
+        let mut changed = false;
+        for _ in 0..max {
+            let Some(capture) = self.talk_media.capture.as_mut() else {
+                break;
+            };
+            let frame = match capture.try_recv() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    self.fail_capture(format!("microphone: {error}"));
+                    return true;
+                }
+            };
+            if frame.sample_rate != 16_000 {
+                self.fail_capture("microphone did not deliver 16 kHz PCM".into());
+                return true;
+            }
+            let level = frame.level();
+            changed |= self.talk.mic.observe_level(level);
+            let sent = self
+                .talk_media
+                .input
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(OmniAudioInput::Frame(frame.samples)).is_ok());
+            if !sent {
+                self.fail_capture(
+                    "audio input queue is full or closed; voice turn cancelled".into(),
+                );
+                break;
+            }
+        }
+        changed
+    }
+
+    /// Stop the producer before draining its final callback samples. Device
+    /// shutdown can block briefly, so the result returns through BgEvent.
+    fn commit_capture(&mut self) {
+        let Some(capture) = self.talk_media.capture.take() else {
+            return;
+        };
+        self.talk_media.mic_finishing = true;
+        let generation = self.talk_media.mic_generation;
+        let bg = self.jobs.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || capture.finish())
+                .await
+                .map_err(|err| format!("audio device worker: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+            let _ = bg.send(BgEvent::OmniCaptureFinished { generation, result });
+        });
+    }
+
+    pub(super) fn capture_finished(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<PcmFrame>, String>,
+    ) {
+        if generation != self.talk_media.mic_generation || !self.talk_media.mic_finishing {
+            return;
+        }
+        let frames = match result {
+            Ok(frames) => frames,
+            Err(error) => {
+                self.fail_capture(format!("microphone: {error}"));
+                return;
+            }
+        };
+        let Some(tx) = self.talk_media.input.take() else {
+            self.fail_capture("audio input closed before commit".into());
+            return;
+        };
+        for frame in &frames {
+            if frame.sample_rate != 16_000 {
+                self.fail_capture("microphone final frame format mismatch".into());
+                return;
+            }
+        }
+        let cancel = self.turn.turn_cancel.clone();
+        let bg = self.jobs.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                _ = cancel.cancelled() => Err("voice commit cancelled".into()),
+                finish = tokio::time::timeout(Duration::from_secs(5), async move {
+                    for frame in frames {
+                        tx.send(OmniAudioInput::Frame(frame.samples)).await.map_err(|_| "audio input closed before commit".to_string())?;
+                    }
+                    tx.send(OmniAudioInput::Commit).await.map_err(|_| "audio input closed before commit".to_string())
+                }) => finish.unwrap_or_else(|_| Err("audio commit stalled".into())),
+            };
+            let _ = bg.send(BgEvent::OmniCommitSent { generation, result });
+        });
+    }
+
+    pub(super) fn capture_committed(&mut self, generation: u64, result: Result<(), String>) {
+        if generation != self.talk_media.mic_generation
+            || !(self.talk_media.mic_finishing || self.talk_media.file_sending)
+        {
+            return;
+        }
+        self.talk_media.mic_finishing = false;
+        let file = std::mem::take(&mut self.talk_media.file_sending);
+        match result {
+            Ok(()) => self.set_notice(
+                if file {
+                    "selected media file sent"
+                } else {
+                    "microphone off · voice input sent"
+                },
+                Role::Muted,
+            ),
+            Err(error) => self.fail_capture(error),
+        }
+    }
+
+    fn enqueue_audio(&mut self, frame: PcmFrame) {
+        if !self.talk.enabled || self.talk_media.playback_muted || !AUDIO_FEATURE_ENABLED {
+            return;
+        }
+        let rate = frame.sample_rate;
+        let invalid = frame.validate().is_err()
+            || self
+                .talk_media
+                .pending_samples
+                .saturating_add(frame.samples.len())
+                > (rate as usize).saturating_mul(MAX_BUFFER_SECONDS)
+            || self.talk_media.playback_opening.is_some_and(|r| r != rate)
+            || self
+                .talk_media
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.sample_rate() != rate)
+            || self.talk_media.pending.len() >= 128;
+        if invalid {
+            self.talk_media.mute_output();
+            self.talk_error("speaker buffer or format error; text reply continues".into());
+            return;
+        }
+        self.talk_media.pending_samples += frame.samples.len();
+        // Split large, valid server packets into ~100 ms chunks so one
+        // callback-sized enqueue can always fit once the queue has space.
+        // The resampler maintains its phase over these exact PCM boundaries.
+        frame.into_playback_chunks(|chunk| self.talk_media.pending.push_back(chunk));
+        if self.talk_media.playback.is_some() {
+            self.pump_playback();
+        } else if self.talk_media.playback_opening.is_none() {
+            self.talk_media.playback_opening = Some(rate);
+            let generation = self.talk_media.playback_generation;
+            let bg = self.jobs.bg_tx.clone();
+            let cancel = self.turn.turn_cancel.child_token();
+            self.talk_media.playback_cancel = Some(cancel.clone());
+            let device = self
+                .core()
+                .map(|core| core.config.omni.output_device.clone())
+                .filter(|name| !name.is_empty());
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    Playback::start_cancellable(device.as_deref(), rate, cancel)
+                })
+                .await
+                .map_err(|err| format!("audio device worker: {err}"))
+                .and_then(|result| result.map_err(|err| err.to_string()));
+                let _ = bg.send(BgEvent::OmniPlaybackOpened { generation, result });
+            });
+        }
+    }
+
+    /// Device software queues intentionally hold only a tiny audio window.
+    /// Preserve overflow in the bounded frontend backlog and retry when the
+    /// actual callback drains it; never treat normal fast synthesis as error.
+    fn pump_playback(&mut self) -> bool {
+        let mut changed = false;
+        for _ in 0..8 {
+            let Some(frame) = self.talk_media.pending.front() else {
+                break;
+            };
+            let Some(playback) = self.talk_media.playback.as_mut() else {
+                break;
+            };
+            match playback.can_enqueue(frame) {
+                Ok(true) => {}
+                Ok(false) | Err(AudioError::BufferFull) => break,
+                Err(error) => {
+                    self.talk_media.mute_output();
+                    self.talk_error(format!("speaker: {error}; text reply continues"));
+                    return true;
+                }
+            }
+            match playback.enqueue(frame.clone()) {
+                Ok(()) => {
+                    self.talk_media.pending_samples -= frame.samples.len();
+                    self.talk_media.pending.pop_front();
+                    changed = true;
+                }
+                Err(AudioError::BufferFull) => break,
+                Err(error) => {
+                    self.talk_media.mute_output();
+                    self.talk_error(format!("speaker: {error}; text reply continues"));
+                    return true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn playback_opened(&mut self, generation: u64, result: Result<Playback, String>) {
+        if generation != self.talk_media.playback_generation
+            || self.talk_media.playback_muted
+            || !self.talk.enabled
+            || self.talk_media.playback_opening.is_none()
+        {
+            return;
+        }
+        self.talk_media.playback_opening = None;
+        match result {
+            Ok(playback) => {
+                self.talk_media.playback = Some(playback);
+                self.pump_playback();
+            }
+            Err(error) => {
+                self.talk_media.mute_output();
+                self.talk_error(format!("speaker: {error}; text reply continues"));
+            }
+        }
+    }
+
+    pub(super) fn handle_omni_output(&mut self, event: Option<OmniOutput>) {
+        match event {
+            Some(OmniOutput::ReadyForAudio) => self.ready_for_audio(),
+            Some(OmniOutput::Audio { pcm, sample_rate }) => {
+                if self
+                    .core()
+                    .is_none_or(|core| !core.config.omni.output_audio)
+                {
+                    return;
+                }
+                if self.talk.enabled && !AUDIO_FEATURE_ENABLED && !self.talk_media.playback_muted {
+                    self.talk_media.playback_muted = true;
+                    self.talk_error(
+                        "audio output unavailable: build with --features omni-audio; text reply continues".into(),
+                    );
+                }
+                self.enqueue_audio(PcmFrame {
+                    sample_rate,
+                    samples: pcm,
+                });
+            }
+            Some(OmniOutput::LiveCaption(text)) => {
+                self.talk.live_delta(&text);
+            }
+            Some(OmniOutput::InputTranscript(text)) => {
+                // Only the actual backend transcript becomes a caption. The
+                // canonical session is still managed by the core.
+                self.talk.user_caption(&text);
+            }
+            None => self.talk_media.output_open = false,
+        }
+    }
+
+    pub(super) fn poll_talk_media(&mut self) -> bool {
+        let mut changed = self.pump_capture(MAX_CAPTURE_PER_POLL);
+        changed |= if self.talk_media.capture.is_some() {
+            self.talk.mic.expire()
+        } else {
+            self.talk.mic.clear()
+        };
+        changed |= self.pump_playback();
+        if self.talk_media.playback.is_none() {
+            changed |= self.talk.speaker.clear();
+        }
+        if let Some(playback) = self.talk_media.playback.as_mut() {
+            if let Err(error) = playback.check() {
+                self.talk_media.mute_output();
+                self.talk_error(format!("speaker: {error}; text reply continues"));
+                return true;
+            }
+            let idle = playback.is_idle();
+            let was_active = self.talk_media.playback_active;
+            self.talk_media.playback_active = !idle;
+            let level = playback.level();
+            let was_speaking = self.talk_media.playback_speaking;
+            self.talk_media.playback_speaking = !idle && level.peak > 0.0001;
+            changed |= was_speaking != self.talk_media.playback_speaking;
+            changed |= if idle {
+                self.talk.speaker.clear()
+            } else {
+                self.talk.speaker.observe_level(level)
+            };
+            if idle && self.talk_media.pending.is_empty() && !self.talk_media.output_open {
+                // Release hardware after the buffered final audio callback.
+                self.talk_media.playback.take();
+                changed = true;
+            }
+            changed |= was_active != self.talk_media.playback_active;
+        }
+        changed
+    }
+
+    pub(super) fn cancel_talk_media(&mut self) {
+        self.talk.mic.clear();
+        self.talk.speaker.clear();
+        self.talk_media.stop_input();
+        self.talk_media.mute_output();
+    }
+
+    pub(super) fn finish_talk_media(&mut self, completed: bool) {
+        self.talk.mic.clear();
+        if !completed {
+            self.talk.speaker.clear();
+        }
+        self.talk_media.stop_input();
+        if !completed {
+            self.talk_media.mute_output();
+        }
+    }
+
+    pub(super) fn reset_talk_media(&mut self) {
+        self.talk.mic.clear();
+        self.talk.speaker.clear();
+        self.talk_media.reset();
+    }
+
+    /// Only advertise inputs accepted by this protocol. A portable build
+    /// can still submit selected media files without opening a device.
+    pub(super) fn talk_input_hint(&self, available: bool) -> &'static str {
+        if !available {
+            "Alt+C returns to chat"
+        } else if self.talk_media.file_loading {
+            "loading media · Esc cancel"
+        } else if self.core().is_some_and(|core| {
+            matches!(
+                core.config.omni.protocol,
+                crate::config::OmniProtocol::LlamaCpp
+            )
+        }) {
+            "type a message or /talk audio <wav>"
+        } else {
+            "/talk audio <wav> or /talk video <file>"
+        }
+    }
+
+    pub(super) fn talk_presentation<'a>(
+        &'a self,
+        plan: &'a [(String, PlanStatus)],
+        attention: Option<&'a str>,
+        protocol: Result<&'static str, &'a str>,
+        destination: Option<&'a str>,
+    ) -> crate::ui::talk::Presentation<'a> {
+        let mic_on = self.talk_media.capture.is_some();
+        let (state, state_role) = if mic_on && self.talk_media.playback_speaking {
+            ("Listening + speaking", Role::Success)
+        } else if mic_on {
+            ("Listening · mic live", Role::Success)
+        } else if self.talk_media.playback_speaking {
+            ("Speaking · audio output", Role::Sun)
+        } else if self.talk_media.playback_active {
+            ("Playing audio", Role::Sun)
+        } else if self.turn.cancelling {
+            ("Interrupting", Role::Warning)
+        } else if self.talk_media.file_loading {
+            ("Loading selected media file · microphone off", Role::Muted)
+        } else if self.talk_media.file_waiting.is_some() {
+            ("Connecting for selected file · microphone off", Role::Muted)
+        } else if self.talk_media.file_sending {
+            ("Sending selected media · microphone off", Role::Muted)
+        } else if self.talk_media.mic_finishing {
+            ("Finishing voice input", Role::Muted)
+        } else if self.talk_media.mic_connecting {
+            ("Connecting · microphone off", Role::Muted)
+        } else if self.talk_media.mic_opening {
+            ("Opening microphone", Role::Muted)
+        } else if self.turn.turn_active && !self.turn.running_tools.is_empty() {
+            ("Working · tools", Role::Moon)
+        } else if self.turn.turn_active {
+            match self.turn.stream_phase {
+                StreamPhase::Thinking => ("Thinking", Role::Reasoning),
+                StreamPhase::Writing => ("Writing · text", Role::Assistant),
+                _ => ("Waiting for response", Role::Muted),
+            }
+        } else if protocol.is_err() {
+            ("Setup required · microphone off", Role::Warning)
+        } else {
+            ("Ready · microphone off", Role::Muted)
+        };
+        let animating = self.turn.turn_active
+            || self.talk_media.mic_connecting
+            || self.talk_media.mic_opening
+            || self.talk_media.mic_finishing
+            || self.talk_media.file_loading
+            || self.talk_media.file_waiting.is_some()
+            || self.talk_media.file_sending
+            || self.talk_media.playback_opening.is_some();
+        let streaming = self.turn.turn_active
+            && (self.talk.caption().0 == "Live"
+                || matches!(self.turn.stream_phase, StreamPhase::Writing));
+        let max_audio_seconds = self
+            .core()
+            .map_or(0, |core| core.config.omni.max_audio_seconds);
+        let recording_elapsed = if mic_on {
+            self.talk_media.recording_started.map(|s| s.elapsed())
+        } else {
+            None
+        };
+        let turn_elapsed = if self.turn.turn_active {
+            self.turn.turn_started.map(|s| s.elapsed())
+        } else {
+            None
+        };
+        crate::ui::talk::Presentation {
+            view: &self.talk,
+            plan,
+            state,
+            state_role,
+            protocol: protocol.as_ref().ok().copied(),
+            destination,
+            unavailable: protocol.as_ref().err().copied(),
+            mic_available: AUDIO_FEATURE_ENABLED
+                && !self.turn.turn_active
+                && self.jobs.switching.is_none()
+                && !self.talk_media.file_loading
+                && protocol.is_ok()
+                && self.core().is_some_and(|core| {
+                    core.logged_in()
+                        && core
+                            .config
+                            .hooks
+                            .hooks_for(crate::config::HookEvent::UserPrompt)
+                            .next()
+                            .is_none()
+                }),
+            mic_opening: self.talk_media.mic_connecting || self.talk_media.mic_opening,
+            mic_on,
+            speaker_available: AUDIO_FEATURE_ENABLED
+                && self
+                    .core()
+                    .is_some_and(|core| core.config.omni.output_audio),
+            speaker_on: self.talk_media.playback.is_some(),
+            playback_buffering: self.talk_media.playback_opening.is_some(),
+            playback_active: self.talk_media.playback_active,
+            attention,
+            active_tools: self.turn.running_tools.len(),
+            audio_error: self.talk_media.error.as_deref(),
+            spinner: SPINNER[self.spinner % SPINNER.len()],
+            animating,
+            streaming,
+            recording_elapsed,
+            max_audio_seconds,
+            turn_elapsed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicitly_selected_paths_preserve_spaces_without_a_shell() {
+        let cwd = Path::new("work");
+        for raw in ["a b.wav", r#""a b.wav""#, "'a b.wav'"] {
+            assert_eq!(selected_file_path(raw, cwd), Some(cwd.join("a b.wav")));
+        }
+        assert_eq!(selected_file_path("   ", cwd), None);
+        assert_eq!(selected_file_path("bad\0path", cwd), None);
+        assert_eq!(
+            selected_file_path("a; b.wav", cwd),
+            Some(cwd.join("a; b.wav"))
+        );
+    }
+
+    #[test]
+    fn frontend_output_queue_backpressure_is_bounded_and_mute_drains() {
+        let mut state = TalkMedia::default();
+        state.pending.push_back(PcmFrame {
+            sample_rate: 24_000,
+            samples: vec![0; 1],
+        });
+        state.pending_samples = 48_000;
+        assert!(!state.can_read_output());
+        state.pending_samples = 47_999;
+        assert!(state.can_read_output());
+        state.pending_samples = 48_000;
+        state.mute_output();
+        assert!(state.can_read_output());
+        assert!(state.pending.is_empty());
+        assert_eq!(state.pending_samples, 0);
+    }
+}

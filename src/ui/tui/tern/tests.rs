@@ -127,14 +127,14 @@ fn native_edits_outside_collapsed_pastes_keep_the_full_payload() {
 #[tokio::test]
 async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
     let (_dir, mut app) = super::super::tests::test_app().await;
-    app.on_tick();
+    app.tick_timers(false);
     app.notice = None;
     app.transcript.mark_dirty();
     let _ = document(&app, &caps());
     assert!(app.transcript.is_dirty()); // The future classic handoff still needs this.
     for _ in 0..3 {
         assert!(
-            !app.on_tick(),
+            !app.tick_timers(false),
             "an unchanged native document should stay idle"
         );
     }
@@ -143,7 +143,7 @@ async fn native_idle_ticks_ignore_unprepared_cell_layout_but_expire_notices() {
         Role::Muted,
         Instant::now() - Duration::from_secs(9),
     ));
-    assert!(app.on_tick());
+    assert!(app.tick_timers(false));
     assert!(app.notice.is_none());
 }
 
@@ -707,4 +707,195 @@ async fn completions_keep_plain_fallback_when_host_has_only_some_overlay_kinds()
         find(&doc.dock, "completions").is_some(),
         "a partial-capability host still needs completion hints"
     );
+}
+
+#[tokio::test]
+async fn talk_is_native_and_returns_to_same_transcript_draft_and_session() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.set_session(vec![
+        render::Block::user("Original prompt"),
+        render::Block::assistant("Original reply", None),
+    ]);
+    app.input.set_text("keep 🐾");
+    app.command_talk();
+    assert!(!view::extended(&app));
+    assert!(!app.talk_media.active());
+    assert!(!app.turn.turn_active);
+
+    let mut c = rich();
+    let (wide, focus) = document(&app, &c);
+    assert_eq!(find(&wide, "talk-body").unwrap()["k"], "row");
+    assert_eq!(
+        find(&wide, "talk-meter-idle").unwrap()["p"]["text"],
+        "No active audio"
+    );
+    assert!(find(&wide, "msg0").is_none());
+    assert_eq!(
+        find(&wide, "talk-caption-user.text").unwrap()["p"]["text"],
+        "Original prompt"
+    );
+    assert_eq!(
+        find(&wide, "talk-caption-model.text").unwrap()["p"]["text"],
+        "Original reply"
+    );
+    assert_eq!(focus.as_deref(), Some(view::EDITOR));
+
+    app.talk.live_delta("Live caption");
+    app.talk.tool_start("id", "write", "example.txt");
+    app.plan = vec![("Check file".into(), PlanStatus::InProgress)];
+    c.update(&json!({"ev":"resize","cols":38}));
+    c.update(&json!({"ev":"motion","reduce":true}));
+    c.kinds.remove("row");
+    c.features.remove("styles");
+    app.theme.no_color = true;
+    let (small, _) = document(&app, &c);
+    assert_eq!(find(&small, "talk-body").unwrap()["k"], "col");
+    // No PCM is playing. The compact UI intentionally projects one neutral
+    // rail, even on a small host with no styles. A second empty meter would
+    // contradict the one-visualizer contract and shift the caption/draft.
+    assert!(find(&small, "talk-meter-model").is_none());
+    let meter = find(&small, "talk-meter-user").expect("one idle meter");
+    assert_eq!(meter["p"]["mark"], "mono");
+    assert_eq!(meter["p"]["aria"], "Audio level 0%");
+    let rows = meter["c"].as_array().expect("fixed pixel grid");
+    assert_eq!(rows.len(), 7);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["p"]["mark"], "mono");
+        let pixels = row["p"]["text"].as_str().expect("grid row");
+        assert_eq!(pixels.chars().count(), 21);
+        assert!(
+            pixels
+                .chars()
+                .all(|pixel| pixel == if i == 3 { '▪' } else { '⠀' })
+        );
+        assert!(
+            row["p"]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|span| span["s"] != "strong")
+        );
+    }
+    assert_eq!(
+        find(&small, "talk-caption-model.label").unwrap()["p"]["text"],
+        "Live"
+    );
+    assert!(
+        find(&small, "talk-receipt-0").unwrap()["p"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Running")
+    );
+    assert!(find(&small, "talk-plan-0").is_some());
+    assert_eq!(find(&small, view::EDITOR).unwrap()["p"]["text"], "keep 🐾");
+
+    // Explicit return does not make another provider call or clear the draft.
+    host(
+        &mut app,
+        &json!({"sf":"totality","ev":"action","id":"talk-chat","act":"talk-chat"}),
+        None,
+    )
+    .await;
+    let (chat, _) = document(&app, &c);
+    assert!(!app.talk.enabled && !view::extended(&app));
+    assert!(find(&chat, "msg0").is_some());
+    assert!(find(&chat, "talk").is_none());
+    assert_eq!(app.input.text(), "keep 🐾");
+}
+
+#[tokio::test]
+async fn talk_approval_projects_the_full_native_review_and_restores_compact_view() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.command_talk();
+    app.talk.tool_start("tool-id", "write", "summary only");
+    let (ask, answer) = pending("exact-file-name.txt", false);
+    app.show_permission_request(ask);
+    assert!(app.talk.enabled);
+    assert!(!view::extended(&app));
+    let c = rich();
+    let (review, focus) = document(&app, &c);
+    assert!(find(&review, "talk").is_none());
+    assert!(find(&review, "review").is_some());
+    assert!(
+        find(&review, "review")
+            .unwrap()
+            .to_string()
+            .contains("plain preview")
+    );
+    assert!(focus.is_none());
+    let generation = app.overlay.ask_generation;
+    let choice = view::opt_id(generation, permission::Choice::Deny);
+    host(
+        &mut app,
+        &json!({"sf":"totality","ev":"action","id":choice,"act":"answer"}),
+        Some(generation),
+    )
+    .await;
+    assert!(matches!(answer.await.unwrap(), AskAnswer::Deny));
+    assert!(app.talk.enabled);
+    let (restored, _) = document(&app, &c);
+    assert!(find(&restored, "talk").is_some());
+    assert!(find(&restored, "review").is_none());
+}
+
+#[test]
+fn enhanced_keyboard_repeats_are_not_fresh_microphone_presses() {
+    // A held Alt+M may repeat after the debounce window. The common talk
+    // handler can reject it only if the native decoder retains its kind.
+    let mut decoder = input::Decoder::default();
+    decoder
+        .feed(b"\x1b[109;3:1u\x1b[109;3:2u\x1b[109;3:3u")
+        .unwrap();
+    for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+        assert!(
+            matches!(decoder.ready.pop_front(), Some(Input::Key(Event::Key(k))) if alt_char(&k,'m') && k.kind == kind)
+        );
+    }
+    assert!(decoder.ready.is_empty());
+    // Plain ANSI and enhanced hosts that do not report event type still
+    // use the legacy Press representation; ordinary repeated text is kept.
+    decoder
+        .feed(b"\x1bm\x1b[109;3ua\x1b[97;1:2u\x1b[97;1:3u")
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(decoder.ready.pop_front(), Some(Input::Key(Event::Key(k))) if alt_char(&k,'m') && k.kind == KeyEventKind::Press)
+        );
+    }
+    for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+        assert!(
+            matches!(decoder.ready.pop_front(), Some(Input::Key(Event::Key(k))) if k.code == KeyCode::Char('a') && k.kind == kind)
+        );
+    }
+    assert!(decoder.ready.is_empty());
+}
+
+#[tokio::test]
+async fn lost_native_surface_returns_to_chat_and_preserves_draft() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.command_talk();
+    app.input.set_text("keep my unsent draft");
+    stop_talk_for_surface_loss(&mut app);
+    assert!(!app.talk.enabled && !app.talk_media.active());
+    assert_eq!(app.input.text(), "keep my unsent draft");
+    assert!(app.notice.as_ref().is_some_and(
+        |(text, role, _)| text.contains("surface unavailable") && *role == Role::Warning
+    ));
+}
+
+#[test]
+fn guarded_native_handoff_preserves_cancellation_but_never_approval() {
+    let mut handoff = Handoff {
+        started: Instant::now(),
+        decoder: input::Decoder::default(),
+        guarded: true,
+    };
+    // A queued approval key, a native action, and a paste are not replayed.
+    // Ctrl+C and Esc are safe cancellations, even when no review was shown.
+    handoff.decoder.feed(b"y\x1b[109;3u\x03\x1b[27u").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(!handoff.forward(&tx).unwrap());
+    assert!(matches!(rx.try_recv().unwrap(), Event::Key(k) if ctrl_char(&k, 'c')));
+    assert!(matches!(rx.try_recv().unwrap(), Event::Key(k) if k.code == KeyCode::Esc));
+    assert!(rx.try_recv().is_err());
 }

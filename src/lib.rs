@@ -43,6 +43,9 @@ pub mod workflows;
 
 pub use agent::{Core, run_turn};
 pub use config::Config;
+/// Native PCM/device and explicit local-file helpers for embedding clients.
+/// These do not call a model; use the realtime provider/harness separately.
+pub use media::{audio as omni_audio, realtime_files as omni_media};
 pub use paths::Paths;
 pub use provider::{OpenAiCompatProvider, Provider};
 pub use session::Session;

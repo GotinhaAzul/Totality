@@ -239,6 +239,11 @@ impl Batch<'_> {
                 })
                 .await
         };
+        let decision = if self.env.cancel.is_cancelled() {
+            crate::tools::hunk::HunkDecision::reject_all(total_hunks)
+        } else {
+            decision
+        };
         let committed = set.commit(&decision);
 
         let mut files = set.files();

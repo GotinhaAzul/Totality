@@ -135,7 +135,7 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.overlay.modal.is_some() || self.transcript_search.is_some() {
+        if self.overlay.modal.is_some() || self.transcript_search.is_some() || self.talk_compact() {
             return;
         }
         match mouse.kind {
@@ -186,11 +186,21 @@ impl App {
         if self.handle_queue_edit_key(key) {
             return;
         }
+        if self.talk_hotkey(&key) {
+            return;
+        }
         if self.handle_transcript_search(&key) {
             return;
         }
         if alt_char(&key, 'q') && self.turn.turn_active && self.overlay.pending_ask.is_none() {
-            self.open_queue();
+            if self.turn.omni_turn {
+                self.set_notice(
+                    "follow-up queue is not available in a realtime turn",
+                    Role::Muted,
+                );
+            } else {
+                self.open_queue();
+            }
             return;
         }
         if self.turn.turn_active && alt_char(&key, 'j') {
@@ -226,6 +236,9 @@ impl App {
             } else {
                 self.cancel_turn();
             }
+        } else if self.talk.enabled && self.talk_media.active() {
+            self.cancel_talk_media();
+            self.set_notice("audio stopped", Role::Muted);
         } else if !self.input.is_empty() {
             // The shell reflex: clear the line, not the program. The
             // draft stays one Up away.
@@ -350,6 +363,17 @@ impl App {
 
     /// Esc and scrolling: Esc cancels a turn, a pending job, or a half-typed command.
     fn handle_scroll_key(&mut self, key: &KeyEvent) -> bool {
+        if self.talk_compact()
+            && match key.code {
+                KeyCode::PageUp | KeyCode::PageDown => true,
+                KeyCode::Up | KeyCode::Down => shift(key),
+                KeyCode::Home | KeyCode::End => ctrl(key) || self.input.is_empty(),
+                _ => false,
+            }
+        {
+            self.set_notice("Alt+C opens the full scrollback", Role::Muted);
+            return true;
+        }
         match key.code {
             KeyCode::Esc => {
                 if self.turn.turn_active {
@@ -509,6 +533,13 @@ impl App {
         // still run) so nothing typed ahead is lost.
         let text = self.input.text();
         let command = text.trim_start().starts_with('/');
+        if self.turn.omni_turn && !command {
+            self.set_notice(
+                "realtime turn is active; draft kept until it finishes",
+                Role::Muted,
+            );
+            return;
+        }
         let waiting = self.jobs.switching.is_some() && !command;
         // `/permissions why`, `/help`, and the like run mid-turn; anything
         // else waits so a prompt is never sent into a running turn.

@@ -282,7 +282,7 @@ pub(in crate::ui::tui) fn connect() -> Result<(Option<Wire>, Vec<Event>)> {
                         wire.send("o", &open)?;
                         {
                             let mut out = std::io::stdout().lock();
-                            out.write_all(b"\x1b[?2004h\x1b[>1u")?;
+                            out.write_all(b"\x1b[?2004h\x1b[>3u")?;
                             out.flush()?;
                         }
                         if wire.caps.features.contains("styles") {

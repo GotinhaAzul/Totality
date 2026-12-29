@@ -48,7 +48,8 @@ impl TurnState<'_> {
         assembled: &crate::context::AssembledContext,
         trigger: Option<CompactionTrigger>,
     ) -> Option<String> {
-        if !self.core.config.budgets.compaction_notes
+        if !self.allow_chat_aux()
+            || !self.core.config.budgets.compaction_notes
             || self.note_failures >= NOTE_FAILURES
             || self.cancel.is_cancelled()
         {
@@ -160,6 +161,7 @@ impl TurnState<'_> {
             ToolSpecCost::default(),
             &mut partial,
             &mut ledger,
+            None,
             None,
         );
         let result = tokio::select! {

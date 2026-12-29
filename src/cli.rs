@@ -1336,6 +1336,15 @@ async fn run_doctor_inner(config: &Config, paths: &Paths, json: bool, fix: bool)
         .unwrap_or(0);
     let samplers = crate::provider::SamplerSettings::resolve(&config.model, &profile);
     let mut manifest = crate::doctor::DoctorManifest::probe(&provider, configured).await;
+    manifest.realtime_protocol = Some(
+        match config.omni.protocol {
+            crate::config::OmniProtocol::Disabled => "disabled",
+            crate::config::OmniProtocol::LlamaCpp => "llama_cpp",
+            crate::config::OmniProtocol::MiniCpm => "mini_cpm",
+            crate::config::OmniProtocol::MiniCpmCpp => "mini_cpm_cpp",
+        }
+        .into(),
+    );
     // The effective output reservation: a thinking model needs room for
     // reasoning before its first token reaches the tool call.
     let window = if manifest.context.effective > 0 {

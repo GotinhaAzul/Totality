@@ -1,6 +1,6 @@
 [package]
 name = "totality"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -12,6 +12,10 @@ categories = ["command-line-utilities", "development-tools"]
 [[bin]]
 name = "tot"
 path = "src/main.rs"
+
+[features]
+default = []
+omni-audio = ["dep:cpal"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -35,6 +39,11 @@ sha2 = "0.10"
 dirs = "6"
 futures-util = "0.3"
 tokio-util = "0.7"
+# Realtime model sessions; TLS roots are verified for remote WSS endpoints.
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+base64 = "0.22"
+# Native microphone/speaker support is opt-in at build time.
+cpal = { version = "0.16", optional = true }
 regex = "1"
 ipnet = "2"
 ignore = "0.4"

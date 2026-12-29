@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::{
     AgentEvent, AgentState, Core, Step, TurnContext, TurnOutcome, TurnStatus, attachment_names,
-    hook_context_notices, hook_env, hook_notices, hook_warnings,
+    hook_context_notices, hook_env, hook_notices, hook_warnings, resolve_user_mentions,
 };
 use crate::agent::calls::CallLedger;
 use crate::agent::gates::{self, LoopGuard};
@@ -66,6 +66,8 @@ impl Drop for PendingSteers<'_> {
 /// the progress ledgers, and the flags each phase reads and writes.
 pub(super) struct TurnState<'a> {
     pub(super) core: &'a std::sync::Arc<Core>,
+    /// Native realtime transport for this turn only.
+    pub(super) omni: Option<std::sync::Arc<crate::agent::omni::OmniTurnProvider>>,
     pub(super) tx: &'a UnboundedSender<AgentEvent>,
     pub(super) cancel: &'a CancellationToken,
     pub(super) turn_start: Option<String>,
@@ -107,6 +109,7 @@ impl<'a> TurnState<'a> {
         cancel: &'a CancellationToken,
         turn_start: Option<String>,
         turn: TurnContext,
+        omni: Option<std::sync::Arc<crate::agent::omni::OmniTurnProvider>>,
     ) -> Result<Self, TurnOutcome> {
         let TurnContext {
             mut budget,
@@ -124,7 +127,9 @@ impl<'a> TurnState<'a> {
             budget = budget.resized_to(detected, core.model.budget.max_output_tokens);
         }
         // Probe the served window once per turn while it is still a guess.
-        let window_probe_pending = !core.window.window_source.is_reliable() && detected == 0;
+        let window_probe_pending = (omni.is_none() || crate::agent::omni::same_chat_endpoint(core))
+            && !core.window.window_source.is_reliable()
+            && detected == 0;
         let known_window = core
             .window
             .server_window
@@ -141,6 +146,7 @@ impl<'a> TurnState<'a> {
         record_prompt_prefix(core);
         Ok(Self {
             core,
+            omni,
             tx,
             cancel,
             turn_start,
@@ -218,20 +224,41 @@ impl<'a> TurnState<'a> {
             }
             BudgetCheck::Exhausted(reason) => {
                 let message = self.progress.checkpoint_message(reason);
-                finish_with_summary(
-                    core.as_ref(),
-                    tx,
-                    self.cancel,
-                    &self.budget,
-                    self.tool_specs_cost,
-                    "the budget checkpoint found no progress",
-                )
-                .await;
+                self.finish_model_summary("the budget checkpoint found no progress")
+                    .await;
                 report_error(core, tx, reason.code(), &message, true);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
         }
         self.stall_step().await
+    }
+
+    /// A user who selected a separate realtime gateway did not select the
+    /// chat backend for automatic summaries, findings notes or tokenization
+    /// of this conversation. Explicit later chat turns keep normal behavior.
+    pub(super) fn allow_chat_aux(&self) -> bool {
+        self.omni.is_none() || crate::agent::omni::same_chat_endpoint(self.core)
+    }
+
+    pub(super) async fn finish_model_summary(&self, reason: &str) {
+        if let Some(omni) = &self.omni {
+            omni.release().await;
+        }
+        if self.allow_chat_aux() {
+            finish_with_summary(
+                self.core.as_ref(),
+                self.tx,
+                self.cancel,
+                &self.budget,
+                self.tool_specs_cost,
+                reason,
+            )
+            .await;
+        } else {
+            let _ = self.tx.send(AgentEvent::Notice(
+                "No model summary was requested: this conversation uses a different endpoint from chat. Tool receipts remain in the session.".into(),
+            ));
+        }
     }
 
     /// Pivot or end the turn when the run stopped making progress. The same
@@ -251,15 +278,8 @@ impl<'a> TurnState<'a> {
             }
         } else if self.progress.stalled() {
             let message = self.progress.stall_message();
-            finish_with_summary(
-                core.as_ref(),
-                tx,
-                self.cancel,
-                &self.budget,
-                self.tool_specs_cost,
-                "the run stopped making progress",
-            )
-            .await;
+            self.finish_model_summary("the run stopped making progress")
+                .await;
             append_error(&core.session, StopReason::Stalled.code(), &message, true);
             let _ = tx.send(AgentEvent::Guard {
                 code: "stalled".into(),
@@ -324,6 +344,14 @@ impl<'a> TurnState<'a> {
         findings: Option<&FindingSummary>,
         trigger: Option<CompactionTrigger>,
     ) -> Step {
+        if let Some(omni) = &self.omni
+            && omni.connected().await
+        {
+            let message = "Realtime context needs compaction; ending the native turn without replaying microphone audio. Continue in a new turn or compact in chat mode.";
+            omni.release().await;
+            report_error(self.core.as_ref(), self.tx, "omni_context", message, true);
+            return Step::Done(TurnOutcome::budget("omni_context", message));
+        }
         let _ = self.tx.send(AgentEvent::State(AgentState::Compact));
         // A failed or looping exchange should not be replayed verbatim.
         let reason = match trigger {
@@ -577,7 +605,11 @@ impl<'a> TurnState<'a> {
         } else if let Some(reason) = &core.services.vision.blocked {
             ChatMessage::strip_images(&mut messages, reason);
         }
-        let extra_body = if thinking_off {
+        let extra_body = if self.omni.is_some() {
+            // Realtime negotiation defines its own provider-side sampling
+            // and response controls. No HTTP-only overrides on the socket.
+            None
+        } else if thinking_off {
             match core.model.model_profile.request_extra_body_thinking_off() {
                 Some(body) => Some(body),
                 None => match core
@@ -603,7 +635,18 @@ impl<'a> TurnState<'a> {
                 }
             }
         };
-        let (tools, tool_choice) = request_tools(core);
+        let (tools, tool_choice) = if self.omni.is_some() {
+            (
+                crate::agent::omni::native_tool_specs(core),
+                core.model
+                    .model_profile
+                    .tool_choice
+                    .clone()
+                    .or(Some("auto".into())),
+            )
+        } else {
+            request_tools(core)
+        };
         Step::Next(ChatRequest {
             model: core.model.provider.model().to_string(),
             messages,
@@ -680,15 +723,8 @@ impl<'a> TurnState<'a> {
                     }
                 }
                 let message = self.progress.checkpoint_message(reason);
-                finish_with_summary(
-                    self.core.as_ref(),
-                    self.tx,
-                    self.cancel,
-                    &self.budget,
-                    self.tool_specs_cost,
-                    "the tool-call checkpoint found no progress",
-                )
-                .await;
+                self.finish_model_summary("the tool-call checkpoint found no progress")
+                    .await;
                 report_error(self.core.as_ref(), self.tx, reason.code(), &message, true);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Budget));
             }
@@ -709,11 +745,49 @@ impl<'a> TurnState<'a> {
     }
 
     pub(super) async fn execute_tools(&mut self, calls: &[ToolCall]) -> Step<BatchOutcome> {
+        if let Some(omni) = &self.omni
+            && let Err(error) = omni.dispatch_ready().await
+        {
+            // The calls were recorded but never dispatched; give them real
+            // denial receipts rather than leaving an ambiguous missing
+            // result or executing after the live connection failed.
+            for call in calls {
+                if let Err(write) = append_tool_result(
+                    &self.core.session,
+                    call,
+                    &ToolResult::err(
+                        "omni_disconnected",
+                        "live session ended before dispatch; this call did not run",
+                    ),
+                    None,
+                    Some(crate::provenance::tool_tag(&call.name)),
+                ) {
+                    return self.tool_write_error(write);
+                }
+            }
+            report_error(
+                self.core.as_ref(),
+                self.tx,
+                "omni_disconnected",
+                &error.message,
+                true,
+            );
+            return Step::Done(TurnOutcome::error("omni_disconnected", error.message));
+        }
         let _ = self.tx.send(AgentEvent::State(AgentState::ToolBatch));
+        // Approval and hunk review must stop even if the FC peer disappears
+        // while the user is deciding. Already dispatched work uses the
+        // ordinary turn token so its effect and durable receipt stay paired.
+        let admission = if let Some(omni) = &self.omni {
+            omni.admission_token(self.cancel).await
+        } else {
+            self.cancel.clone()
+        };
         let batch = execute_batch(
             self.core,
             self.tx,
             self.cancel,
+            &admission,
             &mut self.progress,
             &mut self.loop_guard,
             calls,
@@ -727,6 +801,22 @@ impl<'a> TurnState<'a> {
         )
         .await;
         let _ = self.tx.send(AgentEvent::State(AgentState::PostTool));
+        // Every recorded call now has a durable receipt. Surface a failed
+        // transport as such rather than labelling it a human cancellation.
+        if batch.is_ok()
+            && !self.cancel.is_cancelled()
+            && let Some(omni) = &self.omni
+            && let Err(error) = omni.dispatch_ready().await
+        {
+            report_error(
+                self.core.as_ref(),
+                self.tx,
+                "omni_disconnected",
+                &error.message,
+                true,
+            );
+            return Step::Done(TurnOutcome::error("omni_disconnected", error.message));
+        }
         match batch {
             Ok(batch) => Step::Next(batch),
             Err(error) => self.tool_write_error(error),
@@ -825,8 +915,8 @@ impl<'a> TurnState<'a> {
     }
 
     /// Messages the user sent while the batch ran steer the next request.
-    /// They are real user messages: resolve `@path` attachments and run the
-    /// `user_prompt` hook just like the turn's opening message.
+    /// They use the opening message's attachment boundary (native filenames
+    /// stay literal) and the same `user_prompt` hook.
     pub(super) async fn apply_steering(&mut self) -> Step {
         let core = self.core;
         let tx = self.tx;
@@ -859,13 +949,8 @@ impl<'a> TurnState<'a> {
                 report_error(core.as_ref(), tx, "hook_block", &message, false);
                 return Step::Done(TurnOutcome::ok(TurnStatus::Blocked));
             }
-            let mentions = crate::agent::mentions::resolve_with(
-                &core.tool_context(),
-                text,
-                attachment_budget,
-                core.config.prompt.attach_named_files,
-            )
-            .await;
+            let mentions =
+                resolve_user_mentions(core, text, attachment_budget, self.omni.is_some()).await;
             if self.cancel.is_cancelled() {
                 return Step::Done(TurnOutcome::ok(TurnStatus::Cancelled));
             }

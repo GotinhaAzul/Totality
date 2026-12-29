@@ -920,7 +920,7 @@ fn mistral_call_id(id: &str) -> String {
     out
 }
 
-fn build_body(req: &ChatRequest, include_usage: bool) -> Result<Value, ProviderError> {
+pub(crate) fn build_body(req: &ChatRequest, include_usage: bool) -> Result<Value, ProviderError> {
     let wire_ids = WireIds::for_model(&req.model);
     let normalized = merge_leading_system(&req.messages);
     debug_assert!(

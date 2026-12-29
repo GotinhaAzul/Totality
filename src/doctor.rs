@@ -102,6 +102,13 @@ pub struct DoctorManifest {
     /// OS, shell, and sandbox backend this binary resolves at runtime.
     #[serde(default)]
     pub platform: PlatformStatus,
+    /// Compile-time microphone/speaker support; no device was opened.
+    #[serde(default)]
+    pub native_audio: bool,
+    /// Explicitly configured protocol, not a claim that a live server
+    /// negotiated it. Doctor never opens a microphone or a WS session.
+    #[serde(default)]
+    pub realtime_protocol: Option<String>,
     pub context: WindowTruth,
     /// `native`, `repair`, `none`, or `unknown`.
     pub tool_dialect: String,
@@ -239,6 +246,8 @@ impl DoctorManifest {
             build: detection.build,
             model,
             platform: PlatformStatus::current(),
+            native_audio: crate::media::audio::AUDIO_FEATURE_ENABLED,
+            realtime_protocol: None,
             context,
             tool_dialect: detection.tool_dialect,
             tool_parser: detection.tool_parser,
@@ -306,6 +315,19 @@ impl DoctorManifest {
             "platform: {} {} · shell: {} · sandbox: {}\n",
             self.platform.os, self.platform.arch, self.platform.shell, self.platform.sandbox
         ));
+        out.push_str(&format!(
+            "native audio: {} (devices not opened)\n",
+            if self.native_audio {
+                "compiled"
+            } else {
+                "not compiled; enable omni-audio feature"
+            }
+        ));
+        if let Some(protocol) = &self.realtime_protocol {
+            out.push_str(&format!(
+                "realtime: {protocol} (configured; not negotiated)\n"
+            ));
+        }
         out.push_str(&format!(
             "context: trained {} · allocated {} · per slot {} · effective {}\n",
             number(self.context.trained),
@@ -975,6 +997,8 @@ mod tests {
             build: Some("b6040".into()),
             model: "qwen3".into(),
             platform: PlatformStatus::current(),
+            native_audio: false,
+            realtime_protocol: None,
             context: sample_context(),
             tool_dialect: "native".into(),
             tool_parser: None,

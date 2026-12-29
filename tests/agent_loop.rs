@@ -27,6 +27,11 @@ use totality::session::{
 use totality::tools::{BgRegistry, ReadTracker, SessionHandle, ToolRegistry};
 
 mod common;
+#[path = "common/realtime_callback.rs"]
+mod realtime_callback;
+
+#[path = "cases/omni_admission.rs"]
+mod omni_admission;
 
 // Runtime skips: a Windows host without Git for Windows (or `sh`) still runs
 // the rest of the suite instead of failing these tests for a missing tool.

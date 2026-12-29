@@ -8,6 +8,7 @@ pub(crate) mod input;
 pub(crate) mod markdown;
 pub mod render;
 pub(crate) mod settings_view;
+pub(crate) mod talk;
 pub(crate) mod theme;
 pub mod tree;
 pub(crate) mod tui;

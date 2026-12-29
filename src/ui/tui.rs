@@ -59,6 +59,7 @@ mod queue;
 mod review;
 mod settings;
 mod support;
+mod talk;
 mod terminal;
 #[cfg(unix)]
 mod tern;
@@ -87,6 +88,12 @@ fn git_event(event: &AgentEvent, app: &App) -> bool {
 pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new("help", "list commands and key bindings", "/help [command]"),
     SlashCommand::new("quit", "exit Totality", ""),
+    SlashCommand::new(
+        "talk",
+        "conversation view, or send selected media file",
+        "/talk [audio <path-to-wav> | video <path-to-video>]",
+    ),
+    SlashCommand::new("chat", "return to the regular transcript view", ""),
     SlashCommand::new(
         "model",
         "pick a model from the endpoint or gateway",
@@ -208,7 +215,8 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
         None => (body, ""),
     };
     match complete::canonical_command(name) {
-        "help" | "quit" | "debug" | "copy" => true,
+        "help" | "quit" | "debug" | "copy" | "chat" => true,
+        "talk" => rest.is_empty(),
         // Recording a complaint only appends to a log; the turn keeps going.
         "bonk" => !matches!(rest, "distill" | "apply"),
         "permissions" => matches!(rest, "why" | "rules") || rest.starts_with("forget"),
@@ -227,6 +235,9 @@ Tab complete commands, arguments, and paths · Shift+Tab previous choice
 @path in a prompt attaches that file for the model · a large paste shows as
 [Pasted text #1 +N lines] and is sent in full; Alt+E expands it for editing
 Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · Alt+P toggle the plan
+/talk conversation view · /talk audio|video <path> sends a selected media file
+Alt+M record/send (mic never starts automatically)
+Alt+C chat · Alt+V screen status · Esc stop the realtime turn
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
 Ctrl+U clear to line start · Ctrl+W/Ctrl+K kill word/to end · Ctrl+_ or Ctrl+Z undo · Alt+Z redo
 Ctrl+L redraw the screen (if it ever looks garbled)
@@ -293,6 +304,26 @@ enum BgEvent {
     Init(crate::init::Proposal),
     /// A `/bonk distill` draft finished.
     BonkDistill(std::result::Result<crate::bonk::distill::Proposal, String>),
+    OmniFileLoaded {
+        generation: u64,
+        result: std::result::Result<talk::PreparedFile, String>,
+    },
+    OmniCaptureOpened {
+        generation: u64,
+        result: std::result::Result<crate::media::audio::Capture, String>,
+    },
+    OmniCaptureFinished {
+        generation: u64,
+        result: std::result::Result<Vec<crate::media::audio::PcmFrame>, String>,
+    },
+    OmniCommitSent {
+        generation: u64,
+        result: std::result::Result<(), String>,
+    },
+    OmniPlaybackOpened {
+        generation: u64,
+        result: std::result::Result<crate::media::audio::Playback, String>,
+    },
 }
 
 /// A config switch running in the background.
@@ -434,6 +465,8 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
 
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut media_ticker = tokio::time::interval(talk::MEDIA_POLL);
+    media_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut signals = crate::platform::signal::Signals::new();
 
@@ -453,6 +486,7 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
             needs_draw.then(|| tokio::time::Instant::from_std(last_draw + FRAME_INTERVAL));
 
         let mut agent_rx = app.turn.agent_rx.take();
+        let mut omni_rx = app.talk_media.output.take();
         tokio::select! {
             // Keys first: typing must never wait behind a burst of tokens.
             biased;
@@ -472,6 +506,24 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 }
                 needs_draw = true;
                 urgent = true;
+            }
+            _ = media_ticker.tick(), if app.talk_media.needs_poll() => {
+                if app.poll_talk_media() {
+                    needs_draw = true;
+                }
+            }
+            maybe = async {
+                match &mut omni_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if app.talk_media.can_read_output() => {
+                let closed = maybe.is_none();
+                app.handle_omni_output(maybe);
+                if closed {
+                    omni_rx = None;
+                }
+                needs_draw = true;
             }
             maybe = async {
                 match &mut agent_rx {
@@ -511,7 +563,10 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
                 urgent = true;
             }
             _ = ticker.tick() => {
-                if app.on_tick() || app.transcript.is_dirty() {
+                // The classic approval row is static. Real model/media/input
+                // events, expiring notices and telemetry still request frames.
+                let pause_spinner = app.overlay.pending_ask.is_some() && !app.debug;
+                if app.tick_timers(pause_spinner) || (!app.talk_compact() && app.transcript.is_dirty()) {
                     needs_draw = true;
                 }
             }
@@ -534,6 +589,9 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
 
         if app.turn.agent_rx.is_none() {
             app.turn.agent_rx = agent_rx;
+        }
+        if app.talk_media.output.is_none() && app.talk_media.is_output_open() {
+            app.talk_media.output = omni_rx;
         }
     }
 
@@ -559,6 +617,8 @@ struct TurnState {
     agent_task: Option<JoinHandle<TurnOutcome>>,
     turn_cancel: tokio_util::sync::CancellationToken,
     turn_active: bool,
+    /// The active turn uses a realtime protocol, not the text steering queue.
+    omni_turn: bool,
     turn_state: Option<AgentState>,
     cancelling: bool,
     turn_started: Option<Instant>,
@@ -643,6 +703,8 @@ struct App {
     no_color: bool,
     header: HeaderData,
     transcript: Transcript,
+    talk: crate::ui::talk::TalkView,
+    talk_media: talk::TalkMedia,
     transcript_search: Option<transcript_search::Search>,
     input: InputState,
     queue: queue::QueueState,
@@ -735,6 +797,8 @@ impl App {
             no_color: false,
             header,
             transcript: Transcript::new(false),
+            talk: crate::ui::talk::TalkView::default(),
+            talk_media: talk::TalkMedia::default(),
             transcript_search: None,
             input: InputState::new(),
             queue: queue::QueueState::default(),
@@ -743,6 +807,7 @@ impl App {
                 agent_task: None,
                 turn_cancel: tokio_util::sync::CancellationToken::new(),
                 turn_active: false,
+                omni_turn: false,
                 turn_state: None,
                 cancelling: false,
                 turn_started: None,
@@ -982,6 +1047,21 @@ impl App {
             }
             BgEvent::Init(proposal) => self.show_init_proposal(proposal),
             BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
+            BgEvent::OmniFileLoaded { generation, result } => {
+                self.talk_file_loaded(generation, result);
+            }
+            BgEvent::OmniCaptureOpened { generation, result } => {
+                self.capture_opened(generation, result);
+            }
+            BgEvent::OmniCaptureFinished { generation, result } => {
+                self.capture_finished(generation, result);
+            }
+            BgEvent::OmniCommitSent { generation, result } => {
+                self.capture_committed(generation, result);
+            }
+            BgEvent::OmniPlaybackOpened { generation, result } => {
+                self.playback_opened(generation, result);
+            }
             BgEvent::Rebuilt { switch, result } => {
                 self.jobs.switching = None;
                 let result = result.and_then(|prepared| {
@@ -1203,6 +1283,9 @@ impl App {
             self.plan = plan_snapshot(&session);
             render::blocks_from_session_after(&session, self.turn.floor_seq)
         };
+        if self.talk.enabled {
+            self.talk.restore(&blocks);
+        }
         self.transcript.set_session(blocks);
         self.telemetry.used_tokens = estimate_used(&runtime.core);
         self.header.used = self.telemetry.used_tokens;
@@ -1373,6 +1456,17 @@ impl App {
         };
         let activity = self.activity();
         let plan = self.visible_plan();
+        // Approval requests contain exact commands, diffs and provenance
+        // evidence in the standard transcript. Temporarily show that full
+        // context (not a compact tool summary) while retaining the talk-mode
+        // state, device lifecycle and same session.
+        let talk_view = self.talk_compact();
+        let protocol = talk_view.then(|| {
+            self.core()
+                .ok_or_else(|| "no model selected".to_string())
+                .and_then(|core| crate::agent::omni::availability(core))
+        });
+        let talk_hint = self.talk_input_hint(protocol.as_ref().is_some_and(Result::is_ok));
         let busy = self.turn.turn_active;
         let blocked = self.attention().is_some_and(|attention| attention.blocking);
         self.input
@@ -1384,8 +1478,12 @@ impl App {
                 "keys answer the question above · the agent waits for you"
             } else if self.queue.is_editing() {
                 "editing queue · Enter saves · Esc cancels"
+            } else if busy && self.turn.omni_turn {
+                "realtime turn active · draft kept until ready"
             } else if busy {
                 "Enter: steer now · Alt+J: next turn · Alt+Q: queue"
+            } else if talk_view {
+                talk_hint
             } else if self.jobs.switching.is_some() {
                 "type ahead · Enter sends when ready"
             } else {
@@ -1411,19 +1509,25 @@ impl App {
                 input_lines: self.input.visual_rows(text_width),
                 debug_lines: debug_lines.len(),
                 activity: activity.is_some(),
-                plan_rows: render::plan_rows(&plan),
+                plan_rows: if talk_view {
+                    0
+                } else {
+                    render::plan_rows(&plan)
+                },
                 permission_rows: permission_choices.len(),
                 footer: !footer.is_empty(),
             },
         );
-        self.transcript
-            .set_viewport(rects.transcript.height as usize);
-        let show_reasoning = self.config.ui.show_reasoning;
-        let transcript_changed =
-            self.transcript.is_dirty() || self.last_width != self.transcript.width();
-        self.transcript
-            .prepare(self.last_width, &self.theme, show_reasoning);
-        self.refresh_transcript_search(transcript_changed);
+        if !talk_view {
+            self.transcript
+                .set_viewport(rects.transcript.height as usize);
+            let show_reasoning = self.config.ui.show_reasoning;
+            let transcript_changed =
+                self.transcript.is_dirty() || self.last_width != self.transcript.width();
+            self.transcript
+                .prepare(self.last_width, &self.theme, show_reasoning);
+            self.refresh_transcript_search(transcript_changed);
+        }
         if let Some(search) = &self.transcript_search {
             footer.notice = Some(search.footer());
             footer.notice_role = Role::Accent;
@@ -1460,6 +1564,29 @@ impl App {
         let modal = self.overlay.modal.as_ref();
         let transcript = &self.transcript;
         let input = &self.input.textarea;
+        let attention = if talk_view { self.attention() } else { None };
+        let destination = if talk_view {
+            self.core().and_then(|core| {
+                let endpoint =
+                    url::Url::parse(crate::agent::omni::effective_endpoint(core)).ok()?;
+                let local = match endpoint.host()? {
+                    url::Host::Ipv4(ip) => ip.is_loopback(),
+                    url::Host::Ipv6(ip) => ip.is_loopback(),
+                    url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
+                };
+                (!local).then(|| endpoint.origin().ascii_serialization())
+            })
+        } else {
+            None
+        };
+        let talk_presentation = protocol.as_ref().map(|protocol| {
+            self.talk_presentation(
+                &plan,
+                attention.as_ref().map(|attention| attention.what.as_str()),
+                protocol.as_ref().map(|name| *name).map_err(String::as_str),
+                destination.as_deref(),
+            )
+        });
 
         let _completed = terminal
             .draw(|frame| {
@@ -1484,14 +1611,20 @@ impl App {
                     permission_choices: &permission_choices,
                     modal,
                     activity: activity.clone(),
-                    plan: plan.clone(),
+                    plan: if talk_view { Vec::new() } else { plan.clone() },
                     busy,
                 };
                 let fragments = self
                     .transcript_search
                     .as_ref()
                     .map_or(&[][..], |search| search.fragments());
-                render::draw_with_fragments(frame, &scene, &self.theme, fragments);
+                render::draw_with_fragments(
+                    frame,
+                    &scene,
+                    &self.theme,
+                    fragments,
+                    talk_presentation.as_ref(),
+                );
                 if let Some(search) = &self.transcript_search
                     && rects.footer.height > 0
                     && rects.footer.width > 0
@@ -1517,10 +1650,11 @@ impl App {
             return FooterData {
                 hints: attention.keys,
                 hints_role: Role::Warning,
-                status: if attention.blocking {
-                    " WAITING FOR YOU ".into()
-                } else {
-                    " ACTION NEEDED ".into()
+                status: match (attention.blocking, self.talk_media.recording()) {
+                    (true, true) => " WAITING FOR YOU · MIC ON ".into(),
+                    (true, false) => " WAITING FOR YOU ".into(),
+                    (false, true) => " ACTION NEEDED · MIC ON ".into(),
+                    (false, false) => " ACTION NEEDED ".into(),
                 },
                 status_role: Role::Warning,
                 status_badge: true,
@@ -1541,8 +1675,12 @@ impl App {
         FooterData {
             hints: if self.queue.is_editing() {
                 "Enter save · Esc cancel edit".into()
+            } else if self.turn.omni_turn {
+                "Esc stop · Alt+C chat".into()
             } else if self.turn.turn_active {
                 "Enter steer · Alt+J next turn · Alt+Q queue".into()
+            } else if self.talk.enabled {
+                "Alt+C chat".into()
             } else {
                 String::new()
             },
@@ -1753,8 +1891,8 @@ impl App {
 
     /// Advance timers. Returns whether anything visible changed, so an idle
     /// TUI does not redraw ten times a second.
-    fn on_tick(&mut self) -> bool {
-        let animating = self.turn.turn_active || self.jobs.switching.is_some();
+    fn tick_timers(&mut self, pause_spinner: bool) -> bool {
+        let animating = !pause_spinner && (self.turn.turn_active || self.jobs.switching.is_some());
         if animating {
             self.spinner = (self.spinner + 1) % SPINNER.len();
         }
@@ -1821,6 +1959,17 @@ impl App {
     }
 
     fn start_turn(&mut self, text: String) {
+        self.start_turn_on(text, true);
+    }
+
+    /// A prompt queued by an ordinary chat turn belongs to that provider.
+    /// A view switch must never silently send it to a separately configured
+    /// realtime endpoint, particularly a remote media endpoint.
+    fn start_text_turn(&mut self, text: String) {
+        self.start_turn_on(text, false);
+    }
+
+    fn start_turn_on(&mut self, text: String, use_talk_view: bool) {
         if self.turn.turn_active {
             self.set_notice(
                 "a turn is running; press Esc to cancel first",
@@ -1848,8 +1997,26 @@ impl App {
             return;
         }
         let core = runtime.core.clone();
-        self.transcript.begin_turn(&text);
+        if use_talk_view && self.start_talk_text(text.clone()) {
+            return;
+        }
+        self.reset_talk_media();
+        self.begin_ui_turn(&text);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.reviewer.attach(&tx);
+        self.turn.agent_rx = Some(rx);
+        let token = core.cancel.child_token();
+        self.turn.turn_cancel = token.clone();
+        self.turn.agent_task = Some(crate::agent::spawn_turn(core, text, tx, token));
+    }
+
+    fn begin_ui_turn(&mut self, text: &str) {
+        self.transcript.begin_turn(text);
+        if self.talk.enabled {
+            self.talk.begin(text);
+        }
         self.turn.turn_active = true;
+        self.turn.omni_turn = false;
         self.turn.turn_done = false;
         self.turn.cancelling = false;
         self.turn.turn_state = Some(AgentState::AssembleContext);
@@ -1861,12 +2028,6 @@ impl App {
         self.telemetry.tok_s = 0.0;
         self.telemetry.token_events.clear();
         self.notice = None;
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.reviewer.attach(&tx);
-        self.turn.agent_rx = Some(rx);
-        let token = core.cancel.child_token();
-        self.turn.turn_cancel = token.clone();
-        self.turn.agent_task = Some(crate::agent::spawn_turn(core, text, tx, token));
     }
 
     fn cancel_turn(&mut self) {
@@ -1874,10 +2035,19 @@ impl App {
             return;
         }
         self.turn.cancelling = true;
+        // Signal the callback/starting device token before waiting for local
+        // stream cleanup; no new audio may be captured while devices close.
         self.turn.turn_cancel.cancel();
+        self.cancel_talk_media();
     }
 
     fn finish_turn(&mut self, outcome: Option<TurnOutcome>) {
+        let successful = !self.turn.cancelling
+            && outcome.as_ref().is_some_and(|outcome| {
+                outcome.status == TurnStatus::Done && outcome.error.is_none()
+            });
+        self.finish_talk_media(successful);
+        let was_omni = std::mem::take(&mut self.turn.omni_turn);
         self.close_queue_for_turn_control();
         // An unanswered question dies with its turn.
         if let Some(pending) = self.overlay.pending_ask.take() {
@@ -1966,7 +2136,7 @@ impl App {
                 self.set_notice("agent task ended unexpectedly", Role::Error);
             }
         }
-        self.finish_queue(leftover, finished_cleanly && !was_cancelling);
+        self.finish_queue(leftover, finished_cleanly && !was_cancelling && !was_omni);
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
@@ -1988,7 +2158,12 @@ impl App {
                 }
                 self.turn.turn_state = Some(state);
             }
-            AgentEvent::Discard { chars } => self.transcript.discard_text(chars),
+            AgentEvent::Discard { chars } => {
+                self.transcript.discard_text(chars);
+                if self.talk.enabled || self.turn.omni_turn {
+                    self.talk.discard_text(chars);
+                }
+            }
             AgentEvent::ToolProgress { call_id, tail } => {
                 self.transcript.tool_progress(&call_id, &tail);
             }
@@ -2005,6 +2180,9 @@ impl App {
                     .saturating_add(tokens as u32);
                 self.turn.stream_phase = StreamPhase::Writing;
                 self.transcript.text_delta(&text);
+                if self.talk.enabled || self.turn.omni_turn {
+                    self.talk.text_delta(&text);
+                }
             }
             AgentEvent::ReasoningDelta(text) => {
                 let tokens = (text.chars().count() as u64).div_ceil(4).max(1);
@@ -2021,6 +2199,9 @@ impl App {
             } => {
                 self.turn.turn_state = Some(AgentState::ToolBatch);
                 self.transcript.tool_started(&call_id, &name, &summary);
+                if self.talk.enabled || self.turn.omni_turn {
+                    self.talk.tool_start(&call_id, &name, &summary);
+                }
                 self.turn.running_tools.push(RunningTool {
                     call_id,
                     name,
@@ -2036,6 +2217,9 @@ impl App {
                 preview,
                 artifact,
             } => {
+                if self.talk.enabled || self.turn.omni_turn {
+                    self.talk.tool_finish(&call_id, &name, is_error);
+                }
                 self.transcript.tool_finished(
                     &call_id,
                     &name,
@@ -2157,6 +2341,7 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        self.reset_talk_media();
         if self.turn.turn_active {
             self.turn.turn_cancel.cancel();
             if let Some(core) = self.core() {

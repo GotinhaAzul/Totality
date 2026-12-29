@@ -14,6 +14,8 @@
 #                          downloading; used by the offline installer test
 #   TOT_REPO                owner/name on GitHub (default: GotinhaAzul/Totality)
 #   TOT_TARGET              override the detected target triple
+#   TOT_INSTALL_OMNI=1      choose the native-audio GNU/Linux x86_64 build
+#                          (requires glibc and ALSA runtime; no sudo here)
 #   TOT_NO_EXTRAS=1         skip completions and the man page
 #
 # The pre-0.3 LH_* names of these variables still work.
@@ -45,13 +47,24 @@ if [ -z "$SOURCE_DIR" ]; then
 fi
 
 TOT_TARGET="${TOT_TARGET:-${LH_TARGET:-}}"
+OMNI="${TOT_INSTALL_OMNI:-0}"
+case "$OMNI" in
+    0|1) ;;
+    *) fail "TOT_INSTALL_OMNI must be 0 or 1" ;;
+esac
 os="$(uname -s)"
 if [ -z "${TOT_TARGET:-}" ]; then
     case "$os" in
         Linux)
             case "$(uname -m)" in
-                x86_64 | amd64) TARGET="x86_64-unknown-linux-musl" ;;
-                aarch64 | arm64) TARGET="aarch64-unknown-linux-musl" ;;
+                x86_64 | amd64)
+                    if [ "$OMNI" = 1 ]; then TARGET="x86_64-unknown-linux-gnu"
+                    else TARGET="x86_64-unknown-linux-musl"; fi
+                    ;;
+                aarch64 | arm64)
+                    [ "$OMNI" = 0 ] || fail "native-audio prebuilt Linux binary is x86_64 only; build with cargo install --locked --features omni-audio on aarch64"
+                    TARGET="aarch64-unknown-linux-musl"
+                    ;;
                 *) fail "unsupported architecture $(uname -m) on Linux; release binaries exist for x86_64 and aarch64" ;;
             esac
             ;;
@@ -71,6 +84,15 @@ if [ -z "${TOT_TARGET:-}" ]; then
     esac
 else
     TARGET="$TOT_TARGET"
+fi
+if [ "$OMNI" = 1 ]; then
+    case "$TARGET" in
+        x86_64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;;
+        *) fail "TOT_TARGET=$TARGET conflicts with TOT_INSTALL_OMNI=1" ;;
+    esac
+fi
+if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+    note "installing GNU/Linux native-audio build; requires glibc and ALSA runtime"
 fi
 
 if [ "$VERSION" = "latest" ] && [ -n "$SOURCE_DIR" ]; then
@@ -153,6 +175,22 @@ fi
 
 tar -xzf "${tmp}/${ARTIFACT}" -C "$tmp" || fail "cannot extract ${ARTIFACT}"
 [ -f "${tmp}/${BIN}" ] || fail "${ARTIFACT} does not contain a ${BIN} binary"
+# Native audio is intentionally a dynamic GNU build. Refuse missing runtime
+# dependencies when ldd is available, without attempting package installation.
+if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] && [ "$os" = Linux ] && command -v ldd >/dev/null 2>&1; then
+    # A target override may stage a foreign artifact on an ARM host. Its ldd
+    # cannot validate an x86_64 ELF. Never overwrite a native installation
+    # after a failed probe, even when its diagnostic is not "not found".
+    case "$(uname -m)" in
+      x86_64|amd64)
+        dependencies="$(LC_ALL=C ldd "${tmp}/${BIN}" 2>&1)" || fail "native-audio binary is incompatible with this runtime; use the portable MUSL build"
+        ;;
+      *) dependencies="" ;;
+    esac
+    case "$dependencies" in
+        *"not found"*) fail "native-audio runtime dependency missing; install compatible glibc/ALSA runtime, or use the portable MUSL build" ;;
+    esac
+fi
 
 mkdir -p "$DEST"
 cp "${tmp}/${BIN}" "${DEST}/${BIN}"
