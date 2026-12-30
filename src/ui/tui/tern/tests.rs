@@ -1064,10 +1064,13 @@ async fn settings_unchanged_auto_click_survives_device_discovery() {
     app.repaint = false;
     app.finish_settings_devices(
         DeviceDirection::Input,
-        Ok(vec![AudioDevice {
-            name: "fixture-device".into(),
-            is_default: true,
-        }]),
+        Ok(crate::media::audio_devices::DeviceScan {
+            devices: vec![AudioDevice {
+                name: "fixture-device".into(),
+                is_default: true,
+            }],
+            diagnostics: false,
+        }),
     );
     assert!(
         app.repaint,

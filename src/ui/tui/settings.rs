@@ -2,7 +2,8 @@
 //! changes saved to the global config and applied to the running session.
 
 use super::*;
-use crate::media::audio::{self, AudioDevice, DeviceDirection};
+use crate::media::audio::{AudioDevice, DeviceDirection};
+use crate::media::audio_devices::{self, DeviceScan};
 use crate::settings::{self, Apply, Kind, Setting};
 use crate::ui::settings_view::{
     SettingChoice, SettingText, SettingsClick, SettingsModal, SettingsPanel, SettingsRow, placement,
@@ -183,15 +184,7 @@ impl App {
                 }
                 return;
             }
-            self.overlay.settings_device_scan = Some(direction);
-            let tx = self.jobs.bg_tx.clone();
-            tokio::spawn(async move {
-                let result = tokio::task::spawn_blocking(move || audio::list_devices(direction))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                let _ = tx.send(BgEvent::SettingsDevices { direction, result });
-            });
+            self.start_settings_device_scan(direction);
             return;
         }
         let choices = if setting.kind == Kind::Theme {
@@ -263,28 +256,87 @@ impl App {
         }
     }
 
+    fn start_settings_device_scan(&mut self, direction: DeviceDirection) {
+        self.overlay.settings_device_scan = Some(direction);
+        let tx = self.jobs.bg_tx.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let query_cancel = cancel.clone();
+        let job = tokio::spawn(async move {
+            let result = audio_devices::query(direction, &query_cancel).await;
+            let _ = tx.send(BgEvent::SettingsDevices { direction, result });
+        });
+        self.jobs.settings_device_job = Some((cancel, job));
+    }
+
+    pub(super) fn cancel_settings_device_scan(&self) {
+        if let Some((cancel, _)) = &self.jobs.settings_device_job {
+            cancel.cancel();
+        }
+    }
+
     pub(super) fn finish_settings_devices(
         &mut self,
         direction: DeviceDirection,
-        result: Result<Vec<AudioDevice>, String>,
+        result: Result<DeviceScan, String>,
     ) {
         if self.overlay.settings_device_scan != Some(direction) {
             return;
         }
         self.overlay.settings_device_scan = None;
-        // ALSA and other host backends can emit diagnostics to stderr while
-        // probing device capabilities. A terminal shares that output surface
-        // with the Classic UI; repaint after the worker (and its handles)
-        // finish so those writes cannot leave stale cells behind. This also
-        // repairs the screen if the user already dismissed the popup.
+        let cancelled = self
+            .jobs
+            .settings_device_job
+            .take()
+            .is_some_and(|(cancel, _)| cancel.is_cancelled());
+        // Native probes finish in an isolated self-process. Repaint Classic
+        // completely when the scan finishes, including if the popup was
+        // dismissed, so the new list cannot leave stale terminal cells.
         self.repaint = true;
+        if cancelled {
+            // An Esc followed immediately by another popup can arrive before
+            // the old child is reaped. Start that popup's scan only now,
+            // rather than showing the cancelled result or probing concurrently.
+            let next = match &mut self.overlay.modal {
+                Some(ModalData::Settings(view)) => {
+                    if let Some(SettingsPanel::Choices {
+                        key,
+                        detail,
+                        loading,
+                        ..
+                    }) = &mut view.panel
+                    {
+                        let direction = device_direction(key);
+                        if direction.is_some() {
+                            *detail = "Discovering audio devices…".into();
+                            *loading = true;
+                            view.hitboxes.borrow_mut().clear();
+                        }
+                        direction
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(next) = next {
+                self.start_settings_device_scan(next);
+            }
+            return;
+        }
         let current = self.device_selection(direction).to_owned();
         if let Some(ModalData::Settings(view)) = &mut self.overlay.modal
             && let Some(panel @ SettingsPanel::Choices { .. }) = &mut view.panel
             && panel.key().and_then(device_direction) == Some(direction)
             && matches!(panel, SettingsPanel::Choices { loading: true, .. })
         {
-            let (items, _, detail) = device_choices(&current, result);
+            let (devices, diagnostics) = match result {
+                Ok(scan) => (Ok(scan.devices), scan.diagnostics),
+                Err(error) => (Err(error), false),
+            };
+            let (items, _, mut detail) = device_choices(&current, devices);
+            if diagnostics {
+                detail.push_str(" Audio backend reported nonfatal diagnostics while probing.");
+            }
             panel.replace_choices(items, detail);
             // The native click ID also binds the exact raw action, label,
             // index and popup generation. Keep an unchanged Auto/model
@@ -418,6 +470,9 @@ impl App {
         // Do not lose the editor on failed validation/save. Keep the original
         // notice in settings even when the global footer expires.
         if saved {
+            if device_direction(setting.key).is_some() {
+                self.cancel_settings_device_scan();
+            }
             self.overlay.settings_generation = self.overlay.settings_generation.wrapping_add(1);
             view.generation = self.overlay.settings_generation;
             self.refresh_settings_view(view, setting.key);
@@ -517,6 +572,15 @@ impl App {
                 self.save_settings_panel(view, setting, &raw).await;
             }
             SettingsClick::Back => {
+                if view
+                    .panel
+                    .as_ref()
+                    .and_then(SettingsPanel::key)
+                    .and_then(device_direction)
+                    .is_some()
+                {
+                    self.cancel_settings_device_scan();
+                }
                 self.restore_previewed_theme();
                 let key = view
                     .selected_row()

@@ -290,7 +290,7 @@ enum BgEvent {
     /// Enumerated audio names; no stream is opened.
     SettingsDevices {
         direction: crate::media::audio::DeviceDirection,
-        result: std::result::Result<Vec<crate::media::audio::AudioDevice>, String>,
+        result: std::result::Result<crate::media::audio_devices::DeviceScan, String>,
     },
     /// A project file index built off the event loop.
     Files {
@@ -670,6 +670,8 @@ struct Jobs {
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
     /// A model or profile switch in flight.
     switching: Option<Switch>,
+    /// One cancellable device-capability child, reaped before process exit.
+    settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
     init_job: Option<tokio_util::sync::CancellationToken>,
     /// A `/bonk distill` draft in flight; Esc cancels it.
@@ -843,6 +845,7 @@ impl App {
                 bg_tx,
                 bg_rx: Some(bg_rx),
                 switching: None,
+                settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
                 bonk_proposal: None,
@@ -2370,6 +2373,16 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        if let Some((cancel, mut job)) = self.jobs.settings_device_job.take() {
+            cancel.cancel();
+            if tokio::time::timeout(Duration::from_secs(2), &mut job)
+                .await
+                .is_err()
+            {
+                job.abort();
+                let _ = job.await;
+            }
+        }
         self.reset_talk_media();
         if self.turn.turn_active {
             self.turn.turn_cancel.cancel();

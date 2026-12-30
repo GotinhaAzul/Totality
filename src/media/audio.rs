@@ -195,7 +195,8 @@ impl std::fmt::Display for DeviceDirection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioDevice {
     /// Exact display name; duplicate names are rejected when explicitly selected.
     pub name: String,

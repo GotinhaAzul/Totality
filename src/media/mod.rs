@@ -2,6 +2,7 @@
 //! sending them to a model ([`vision`]).
 
 pub mod audio;
+pub(crate) mod audio_devices;
 pub mod image;
 pub mod realtime_files;
 pub mod vision;
