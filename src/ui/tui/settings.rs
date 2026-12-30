@@ -2,16 +2,17 @@
 //! changes saved to the global config and applied to the running session.
 
 use super::*;
+use crate::media::audio::{self, AudioDevice, DeviceDirection};
 use crate::settings::{self, Apply, Kind, Setting};
+use crate::ui::settings_view::{
+    SettingChoice, SettingText, SettingsClick, SettingsModal, SettingsPanel, SettingsRow, placement,
+};
 
 impl App {
     /// `/settings` lists everything; `/settings where` shows the files and
     /// collections; `/settings <key>` shows or picks a value; `/settings
     /// <key> <value>` sets it (`-` restores the default).
     pub(super) async fn command_settings(&mut self, rest: &str) {
-        // Set by the picker just before it ran this command line, so a change
-        // made from the list returns to the list.
-        let from_picker = std::mem::take(&mut self.overlay.settings_return);
         let rest = rest.trim();
         if rest.is_empty() {
             self.open_settings_list("");
@@ -22,7 +23,14 @@ impl App {
             return;
         }
         if matches!(rest, "where" | "paths" | "files") {
-            self.settings_where();
+            self.open_settings_list("/settings where");
+            if let Some(ModalData::Settings(mut view)) = self.overlay.modal.take() {
+                view.panel = Some(SettingsPanel::Info {
+                    text: self.settings_where_text(),
+                    scroll: 0,
+                });
+                self.overlay.modal = Some(ModalData::Settings(view));
+            }
             return;
         }
         let (key, value) = match rest.find(char::is_whitespace) {
@@ -46,7 +54,11 @@ impl App {
         };
         // Keys with a richer command of their own go through it, except to
         // restore the default, which only `settings_set` does.
-        let rich = if value == "-" { "" } else { setting.key };
+        let rich = if value == "-" || value.is_empty() {
+            ""
+        } else {
+            setting.key
+        };
         match (rich, value) {
             ("ui.theme", value) => return self.command_theme(value),
             ("model.model", value) => return self.command_model(value).await,
@@ -54,20 +66,17 @@ impl App {
             _ => {}
         }
         if value.is_empty() {
-            self.settings_show(setting);
+            self.open_settings_list(setting.key);
+            if let Some(ModalData::Settings(mut view)) = self.overlay.modal.take() {
+                self.open_setting_panel(&mut view, setting);
+                self.overlay.modal = Some(ModalData::Settings(view));
+            }
             return;
         }
-        // Reopen only when the change was saved; a failed save must leave the
-        // warning visible on the normal screen instead of behind the view.
-        let saved = self.settings_set(setting, value).await;
-        if from_picker && saved {
-            self.open_settings_list(setting.key);
-        }
+        self.settings_set(setting, value).await;
     }
 
-    /// The settings screen, preselecting `current` when given.
-    fn open_settings_list(&mut self, current: &str) {
-        use crate::ui::settings_view::{SettingsModal, SettingsRow, placement};
+    fn settings_rows(&self) -> Vec<SettingsRow> {
         let config_path = self
             .core()
             .map(|core| core.paths.config_file().display().to_string())
@@ -75,33 +84,23 @@ impl App {
         let mut rows = Vec::new();
         for setting in settings::SETTINGS {
             let value = settings::current(&self.config, setting);
-            let shown = settings::display(setting, value.as_ref());
-            let action = match setting.kind {
-                Kind::Bool => {
-                    let on = value.as_ref().and_then(toml::Value::as_bool) == Some(true);
-                    PickAction::Run(format!("/settings {} {}", setting.key, !on))
-                }
-                Kind::Choice(_) | Kind::Profile | Kind::Theme => {
-                    PickAction::Run(format!("/settings {}", setting.key))
-                }
-                _ if setting.key == "model.model" => PickAction::Run("/model".into()),
-                Kind::Secret => PickAction::Fill(format!("/settings {} ", setting.key)),
-                _ => {
-                    // Prefill the current value so it can be edited in place.
-                    let prefill = match &value {
-                        Some(toml::Value::String(text)) => text.clone(),
-                        Some(toml::Value::Array(items)) if items.is_empty() => String::new(),
-                        Some(_) => shown.clone(),
-                        None => String::new(),
-                    };
-                    PickAction::Fill(format!("/settings {} {prefill}", setting.key))
-                }
+            let shown = if setting.key == "model.model" && self.header.logged_in {
+                self.header.model.clone()
+            } else if device_direction(setting.key).is_some()
+                && value
+                    .as_ref()
+                    .and_then(toml::Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                "Auto · system default".into()
+            } else {
+                settings::display(setting, value.as_ref())
             };
             let (tab, section, label) = placement(setting);
             rows.push(SettingsRow {
                 tab,
                 section,
-                key: setting.key.to_string(),
+                key: setting.key.to_owned(),
                 label,
                 value: shown,
                 notes: self.setting_notes(setting),
@@ -110,7 +109,6 @@ impl App {
                     setting.about,
                     setting.apply.label()
                 ),
-                action,
             });
         }
         rows.push(SettingsRow {
@@ -118,16 +116,414 @@ impl App {
             section: "Config",
             key: "/settings where".into(),
             label: "Where config lives".into(),
-            value: config_path.clone(),
+            value: config_path,
             notes: Vec::new(),
-            about: "config files, profiles, MCP servers, hooks, rules, and verify steps; Enter lists them".into(),
-            action: PickAction::Run("/settings where".into()),
+            about: "Config files, profiles, MCP servers, hooks, rules, and verify steps".into(),
         });
-        let mut view = SettingsModal::new(rows, config_path);
+        rows
+    }
+
+    /// The settings screen, preselecting `current` when given.
+    fn open_settings_list(&mut self, current: &str) {
+        let config_path = self
+            .core()
+            .map(|core| core.paths.config_file().display().to_string())
+            .unwrap_or_default();
+        self.overlay.settings_generation = self.overlay.settings_generation.wrapping_add(1);
+        let mut view = SettingsModal::new(self.settings_rows(), config_path);
+        view.generation = self.overlay.settings_generation;
         if !current.is_empty() {
             view.select_key(current);
         }
         self.overlay.modal = Some(ModalData::Settings(view));
+    }
+
+    fn selected_setting_text(&self, setting: &'static Setting) -> SettingText {
+        let value = settings::current(&self.config, setting);
+        let raw = if setting.is_secret() {
+            String::new()
+        } else {
+            match value {
+                Some(toml::Value::String(text)) => text,
+                Some(toml::Value::Array(items)) if items.is_empty() => String::new(),
+                Some(value) => settings::display(setting, Some(&value)),
+                None => String::new(),
+            }
+        };
+        SettingText::new(&raw, setting.is_secret())
+    }
+
+    fn open_setting_panel(&mut self, view: &mut SettingsModal, setting: &'static Setting) {
+        view.notice = None;
+        view.hitboxes.borrow_mut().clear();
+        self.overlay.settings_generation = self.overlay.settings_generation.wrapping_add(1);
+        view.generation = self.overlay.settings_generation;
+        let key = setting.key.to_owned();
+        if let Some(direction) = device_direction(setting.key) {
+            // Auto is always selectable; only the host's real names are
+            // supplied by the optional CPAL backend. No stream is opened.
+            let current = self.device_selection(direction).to_owned();
+            let (items, selected, _) = device_choices(&current, Ok(Vec::new()));
+            view.panel = Some(SettingsPanel::Choices {
+                key,
+                items,
+                selected,
+                filter: String::new(),
+                detail: "Discovering audio devices…".into(),
+                loading: true,
+            });
+            if let Some(active) = self.overlay.settings_device_scan {
+                if active != direction {
+                    if let Some(SettingsPanel::Choices {
+                        loading, detail, ..
+                    }) = &mut view.panel
+                    {
+                        *loading = false;
+                        *detail = "Another device scan is running; Esc and reopen to retry.".into();
+                    }
+                }
+                return;
+            }
+            self.overlay.settings_device_scan = Some(direction);
+            let tx = self.jobs.bg_tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || audio::list_devices(direction))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                let _ = tx.send(BgEvent::SettingsDevices { direction, result });
+            });
+            return;
+        }
+        let choices = if setting.kind == Kind::Theme {
+            self.core()
+                .map(|core| available_theme_names(&core.paths))
+                .unwrap_or_default()
+        } else if setting.key == "model.model" {
+            self.completion.completion_sources.models.clone()
+        } else {
+            settings::choices(setting, &self.config)
+        };
+        if !choices.is_empty()
+            || setting.key == "model.model"
+            || setting.kind == Kind::Theme
+            || setting.kind == Kind::Profile
+        {
+            let current = if setting.key == "model.model" {
+                self.header.model.clone()
+            } else if setting.kind == Kind::Theme {
+                self.theme.name.clone()
+            } else if setting.kind == Kind::Profile {
+                self.config.profile_name().to_owned()
+            } else {
+                settings::display(setting, settings::current(&self.config, setting).as_ref())
+            };
+            let mut items: Vec<SettingChoice> = choices
+                .into_iter()
+                .map(|choice| {
+                    let detail = if choice == current { "in use" } else { "" };
+                    let raw = choice.clone();
+                    SettingChoice::value(choice, detail, raw)
+                })
+                .collect();
+            let selected = items
+                .iter()
+                .position(|item| item.label == current)
+                .unwrap_or(0);
+            if setting.key == "model.model" {
+                items.push(SettingChoice::manual());
+            }
+            items.push(SettingChoice::value("Restore default", "", "-"));
+            view.panel = Some(SettingsPanel::Choices {
+                key,
+                items,
+                selected,
+                filter: String::new(),
+                detail: if setting.key == "model.model" {
+                    "Refreshing models from the configured endpoint…".into()
+                } else {
+                    setting.about.into()
+                },
+                loading: setting.key == "model.model",
+            });
+            if setting.key == "model.model" {
+                self.spawn_models_refresh();
+            }
+        } else {
+            view.panel = Some(SettingsPanel::Text {
+                key,
+                text: self.selected_setting_text(setting),
+            });
+        }
+    }
+
+    fn device_selection(&self, direction: DeviceDirection) -> &str {
+        match direction {
+            DeviceDirection::Input => &self.config.omni.input_device,
+            DeviceDirection::Output => &self.config.omni.output_device,
+        }
+    }
+
+    pub(super) fn finish_settings_devices(
+        &mut self,
+        direction: DeviceDirection,
+        result: Result<Vec<AudioDevice>, String>,
+    ) {
+        if self.overlay.settings_device_scan != Some(direction) {
+            return;
+        }
+        self.overlay.settings_device_scan = None;
+        let current = self.device_selection(direction).to_owned();
+        if let Some(ModalData::Settings(view)) = &mut self.overlay.modal
+            && let Some(panel @ SettingsPanel::Choices { .. }) = &mut view.panel
+            && panel.key().and_then(device_direction) == Some(direction)
+            && matches!(panel, SettingsPanel::Choices { loading: true, .. })
+        {
+            let (items, _, detail) = device_choices(&current, result);
+            panel.replace_choices(items, detail);
+            // The native click ID also binds the exact raw action, label,
+            // index and popup generation. Keep an unchanged Auto/model
+            // action clickable when asynchronous discovery finishes.
+            view.hitboxes.borrow_mut().clear();
+        }
+    }
+
+    pub(super) fn finish_settings_models(&mut self, result: &Result<Vec<String>, String>) {
+        let current = self.header.model.clone();
+        if let Some(ModalData::Settings(view)) = &mut self.overlay.modal
+            && let Some(panel @ SettingsPanel::Choices { .. }) = &mut view.panel
+            && panel.key() == Some("model.model")
+        {
+            match result {
+                Ok(models) => {
+                    let mut items: Vec<_> = models
+                        .iter()
+                        .map(|model| {
+                            SettingChoice::value(
+                                model.clone(),
+                                if model == &current { "in use" } else { "" },
+                                model.clone(),
+                            )
+                        })
+                        .collect();
+                    items.push(SettingChoice::manual());
+                    items.push(SettingChoice::value("Restore default", "", "-"));
+                    let detail = if models.is_empty() {
+                        "Endpoint reports no models; enter a model ID manually."
+                    } else {
+                        "Models reported by the configured endpoint · switches this session"
+                    };
+                    panel.replace_choices(items, detail.into());
+                }
+                Err(error) => {
+                    if let SettingsPanel::Choices {
+                        detail, loading, ..
+                    } = panel
+                    {
+                        *detail = format!(
+                            "Model discovery failed: {error}. Cached models or manual entry remain available."
+                        );
+                        *loading = false;
+                    }
+                }
+            }
+            // The native click ID also binds the exact raw action, label,
+            // index and popup generation. Keep an unchanged Auto/model
+            // action clickable when asynchronous discovery finishes.
+            view.hitboxes.borrow_mut().clear();
+        }
+    }
+
+    fn refresh_settings_view(&self, view: &mut SettingsModal, key: &str) {
+        let config_path = view.config_path.clone();
+        let generation = view.generation;
+        let mut refreshed = SettingsModal::new(self.settings_rows(), config_path);
+        refreshed.generation = generation;
+        refreshed.select_key(key);
+        refreshed.notice = self
+            .notice
+            .as_ref()
+            .map(|(text, role, _)| (text.clone(), *role));
+        *view = refreshed;
+    }
+
+    pub(super) fn finish_settings_switch(&mut self) {
+        if !matches!(&self.overlay.modal, Some(ModalData::Settings(_))) {
+            return;
+        }
+        let Some(ModalData::Settings(mut view)) = self.overlay.modal.take() else {
+            return;
+        };
+        let key = view
+            .selected_row()
+            .map(|r| r.key.clone())
+            .unwrap_or_default();
+        self.refresh_settings_view(&mut view, &key);
+        self.overlay.modal = Some(ModalData::Settings(view));
+    }
+
+    async fn save_settings_panel(
+        &mut self,
+        view: &mut SettingsModal,
+        setting: &'static Setting,
+        raw: &str,
+    ) {
+        self.notice = None;
+        if setting.key == "ui.theme" {
+            self.restore_previewed_theme();
+        }
+        if setting.key == "model.model" && raw.trim().is_empty() {
+            view.notice = Some((
+                "Enter a model ID or use Restore default.".into(),
+                Role::Warning,
+            ));
+            return;
+        }
+        let saved = match (setting.key, raw) {
+            ("model.model", raw) if raw != "-" => {
+                self.switch_model(raw).await;
+                self.jobs.switching.is_some()
+                    || self
+                        .notice
+                        .as_ref()
+                        .is_some_and(|(_, role, _)| *role == Role::Muted)
+            }
+            ("default_profile", raw) if raw != "-" => {
+                self.command_profile(raw).await;
+                self.jobs.switching.is_some()
+                    || self
+                        .notice
+                        .as_ref()
+                        .is_some_and(|(_, role, _)| *role == Role::Success)
+            }
+            ("ui.theme", raw) if raw != "-" => {
+                self.command_theme(raw);
+                self.notice
+                    .as_ref()
+                    .is_some_and(|(_, role, _)| *role == Role::Success)
+            }
+            _ => self.settings_set(setting, raw).await,
+        };
+        if self.jobs.switching.is_none()
+            && matches!(setting.apply, Apply::Rebuild | Apply::Permission)
+            && saved
+        {
+            self.refresh_completion_sources(false, false);
+        }
+        // Do not lose the editor on failed validation/save. Keep the original
+        // notice in settings even when the global footer expires.
+        if saved {
+            self.overlay.settings_generation = self.overlay.settings_generation.wrapping_add(1);
+            view.generation = self.overlay.settings_generation;
+            self.refresh_settings_view(view, setting.key);
+        } else {
+            view.notice = self
+                .notice
+                .as_ref()
+                .map(|(text, role, _)| (text.clone(), *role))
+                .or_else(|| Some(("Setting could not be applied".into(), Role::Error)));
+        }
+    }
+
+    pub(super) async fn settings_click(&mut self, view: &mut SettingsModal, click: SettingsClick) {
+        if self.jobs.switching.is_some() && click != SettingsClick::Back {
+            return;
+        }
+        view.hitboxes.borrow_mut().clear();
+        match click {
+            SettingsClick::Tab(tab) if view.panel.is_none() => {
+                view.tab = tab;
+                view.filter.clear();
+                view.selected = 0;
+                view.notice = None;
+            }
+            SettingsClick::Row(key) if view.panel.is_none() => {
+                let Some(index) = view.visible().iter().position(|row| row.key == key) else {
+                    return;
+                };
+                view.selected = index;
+                if key == "/settings where" {
+                    self.overlay.settings_generation =
+                        self.overlay.settings_generation.wrapping_add(1);
+                    view.generation = self.overlay.settings_generation;
+                    view.panel = Some(SettingsPanel::Info {
+                        text: self.settings_where_text(),
+                        scroll: 0,
+                    });
+                } else if let Some(setting) = settings::find(&key) {
+                    if setting.kind == Kind::Bool {
+                        let on = settings::current(&self.config, setting).and_then(|v| v.as_bool())
+                            == Some(true);
+                        self.save_settings_panel(view, setting, if on { "false" } else { "true" })
+                            .await;
+                    } else {
+                        self.open_setting_panel(view, setting);
+                    }
+                }
+            }
+            SettingsClick::Choice(index) => {
+                let Some(panel @ SettingsPanel::Choices { key, .. }) = view.panel.as_ref() else {
+                    return;
+                };
+                let Some(setting) = settings::find(key) else {
+                    return;
+                };
+                let Some(choice) = panel.filtered_choices().get(index).cloned().cloned() else {
+                    return;
+                };
+                if choice.edit {
+                    self.overlay.settings_generation =
+                        self.overlay.settings_generation.wrapping_add(1);
+                    view.generation = self.overlay.settings_generation;
+                    view.panel = Some(SettingsPanel::Text {
+                        key: setting.key.into(),
+                        text: self.selected_setting_text(setting),
+                    });
+                } else if let Some(raw) = choice.raw {
+                    self.save_settings_panel(view, setting, &raw).await;
+                }
+            }
+            SettingsClick::Save | SettingsClick::Reset => {
+                let Some(SettingsPanel::Text { key, text }) = view.panel.as_ref() else {
+                    return;
+                };
+                let Some(setting) = settings::find(key) else {
+                    return;
+                };
+                if click == SettingsClick::Save && text.secret && text.raw().trim().is_empty() {
+                    view.notice = Some((
+                        "Enter a replacement key, or use Restore default to clear it.".into(),
+                        Role::Warning,
+                    ));
+                    return;
+                }
+                let raw = if click == SettingsClick::Reset {
+                    "-".into()
+                } else if matches!(setting.kind, Kind::Text | Kind::Secret) {
+                    let draft = text.raw();
+                    if setting.key == "model.model" {
+                        draft
+                    } else {
+                        format!("\"{draft}\"")
+                    }
+                } else {
+                    text.raw()
+                };
+                self.save_settings_panel(view, setting, &raw).await;
+            }
+            SettingsClick::Back => {
+                self.restore_previewed_theme();
+                let key = view
+                    .selected_row()
+                    .map(|r| r.key.clone())
+                    .unwrap_or_default();
+                self.overlay.settings_generation = self.overlay.settings_generation.wrapping_add(1);
+                view.generation = self.overlay.settings_generation;
+                self.refresh_settings_view(view, &key);
+                view.notice = None;
+            }
+            _ => {}
+        }
     }
 
     /// Why a saved value might not be what this session uses.
@@ -153,55 +549,6 @@ impl App {
         let core = self.core()?;
         (self.config.trust || self.options.trust)
             .then(|| core.paths.project_dir().join("config.toml"))
-    }
-
-    /// `/settings <key>`: a value picker for fixed choices, otherwise the
-    /// value, what it does, and how to change it.
-    fn settings_show(&mut self, setting: &'static Setting) {
-        let value = settings::current(&self.config, setting);
-        let shown = settings::display(setting, value.as_ref());
-        let choices = settings::choices(setting, &self.config);
-        if !choices.is_empty() {
-            let current = shown;
-            let items = choices
-                .into_iter()
-                .map(|choice| PickItem {
-                    action: PickAction::Run(format!("/settings {} {choice}", setting.key)),
-                    description: if choice == current {
-                        "current".into()
-                    } else {
-                        String::new()
-                    },
-                    label: choice,
-                })
-                .collect();
-            let picker = PickerModal::new(
-                "settings-value",
-                format!("{} · {}", setting.key, setting.about),
-                items,
-                current,
-            );
-            self.open_picker(picker, "no choices");
-            return;
-        }
-        let mut text = format!(
-            "{} = {shown}\n{}\ntakes effect: {}",
-            setting.key,
-            setting.about,
-            setting.apply.label()
-        );
-        for note in self.setting_notes(setting) {
-            text.push_str(&format!("\nnote: {note}"));
-        }
-        let unset = matches!(setting.kind, Kind::OptInt { .. } | Kind::OptFloat { .. });
-        text.push_str(&format!(
-            "\nchange: /settings {} <value>   (- restores the default{})",
-            setting.key,
-            if unset { "; auto = unset" } else { "" }
-        ));
-        self.transcript
-            .push_note(format!("settings · {}", setting.key), text, false);
-        self.transcript.scroll_end();
     }
 
     /// Validate, apply to the running session, then save to the global
@@ -395,9 +742,9 @@ impl App {
 
     /// `/settings where`: the files behind the settings and the collections
     /// that are edited there or through their own commands.
-    fn settings_where(&mut self) {
+    fn settings_where_text(&self) -> String {
         let Some(core) = self.core().cloned() else {
-            return;
+            return "No active runtime".into();
         };
         let paths = &core.paths;
         let trusted = self.config.trust || self.options.trust;
@@ -493,8 +840,126 @@ impl App {
             "Precedence: CLI flags > TOT_* environment > trusted project config > global config > defaults.\n/settings writes the global config."
                 .to_string(),
         );
-        self.transcript
-            .push_note("settings · where", lines.join("\n"), false);
-        self.transcript.scroll_end();
+        lines.join("\n")
+    }
+}
+
+fn device_direction(key: &str) -> Option<DeviceDirection> {
+    match key {
+        "omni.input_device" => Some(DeviceDirection::Input),
+        "omni.output_device" => Some(DeviceDirection::Output),
+        _ => None,
+    }
+}
+
+/// A duplicate native name cannot identify one device; never offer it as a
+/// selectable explicit override. Auto still follows the OS default.
+fn device_choices(
+    current: &str,
+    result: Result<Vec<AudioDevice>, String>,
+) -> (Vec<SettingChoice>, usize, String) {
+    let mut items = vec![SettingChoice::value(
+        "Auto · system default",
+        if current.is_empty() { "in use" } else { "" },
+        "\"\"",
+    )];
+    let mut selected = 0;
+    let mut detail = String::new();
+    match result {
+        Ok(devices) => {
+            for device in &devices {
+                if device.name.is_empty()
+                    || devices
+                        .iter()
+                        .filter(|candidate| candidate.name == device.name)
+                        .count()
+                        != 1
+                {
+                    continue;
+                }
+                if device.name == current {
+                    selected = items.len();
+                }
+                let note = match (device.is_default, device.name == current) {
+                    (true, true) => "system default · in use",
+                    (true, false) => "system default",
+                    (false, true) => "in use",
+                    _ => "",
+                };
+                items.push(SettingChoice::value(
+                    device.name.clone(),
+                    note,
+                    format!("\"{}\"", device.name),
+                ));
+            }
+            if items.len() == 1 {
+                detail.push_str("No uniquely named devices are available. ");
+            }
+            if devices.iter().any(|d| {
+                d.name.is_empty() || devices.iter().filter(|c| c.name == d.name).count() > 1
+            }) {
+                detail.push_str("Ambiguous device names are omitted. ");
+            }
+        }
+        Err(error) => {
+            detail.push_str(&format!("Audio device discovery unavailable: {error}. "));
+        }
+    }
+    if !current.is_empty() && selected == 0 {
+        detail.push_str("Saved device is unavailable; choose Auto or another device. ");
+    }
+    detail.push_str("Selecting a device does not start capture or playback.");
+    (items, selected, detail)
+}
+
+#[cfg(test)]
+mod contained_device_tests {
+    use super::*;
+
+    #[test]
+    fn device_choices_are_exact_unique_and_auto_survives_absence() {
+        let devices = vec![
+            AudioDevice {
+                name: "default".into(),
+                is_default: true,
+            },
+            AudioDevice {
+                name: "  USB mic  ".into(),
+                is_default: false,
+            },
+            AudioDevice {
+                name: "duplicate".into(),
+                is_default: false,
+            },
+            AudioDevice {
+                name: "duplicate".into(),
+                is_default: false,
+            },
+        ];
+        let (items, selected, detail) = device_choices("duplicate", Ok(devices));
+        assert_eq!(selected, 0);
+        assert_eq!(items.len(), 3);
+        assert!(detail.contains("Ambiguous") && detail.contains("unavailable"));
+        for item in &items {
+            let value = settings::parse(
+                settings::find("omni.input_device").unwrap(),
+                item.raw.as_ref().unwrap(),
+                &Config::builtin(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                value.as_str().unwrap(),
+                if item.label.starts_with("Auto") {
+                    ""
+                } else {
+                    &item.label
+                }
+            );
+        }
+        let (items, at, detail) = device_choices("missing", Err("feature disabled".into()));
+        assert_eq!(items.len(), 1);
+        assert_eq!(at, 0);
+        assert!(detail.contains("feature disabled") && detail.contains("Saved device"));
     }
 }

@@ -329,17 +329,23 @@ keys with their current values sit on the right under section headings; the
 line below says what the highlighted key does, when a change takes effect,
 and why the saved value may not be the one in use (an environment variable or
 the project config overriding it). Left/Right switch tabs, Tab jumps to the
-next section, and typing searches every tab. Enter toggles a boolean, opens a
-value list for a fixed choice, or puts `/settings <key> <current value>` in
-the prompt to edit. A change picked from the value list reopens the view on
-the same key; a value typed in the prompt does not.
-`ui.theme`, `model.model`, and `default_profile` go through `/theme`, `/model`,
-and `/profile`. Secrets are never shown, only `(set)` or `(empty)`.
+next section, and typing searches every tab. Enter or click toggles a
+boolean, opens a choice popup, or opens a dedicated text editor inside
+Settings. Enter saves, Esc goes back, Ctrl+U clears the editor, Ctrl+R
+restores the built-in default, and Shift+Enter inserts a newline. A failed
+validation or save is shown inside Settings; the chat draft is untouched.
+The same controls work in Classic and native Tern. Model changes retain
+the session-switch behavior of `/model`; theme and tool-profile choices
+retain their original behavior. Secrets show only whether they are set;
+the replacement editor is masked and never preloads an existing key.
+Input/output device popups offer Auto (the OS default) and uniquely named
+devices reported by the compiled native audio backend. Device selection
+does not start a stream; unavailable saved names are not silently replaced.
 
 ```text
 /settings                      the list
 /settings omni                 focus Realtime / Omni (Model tab)
-/settings review               a value picker (or the value and how to set it)
+/settings review               a focused value popup in Settings
 /settings review auto          set and save
 /settings budgets.idle_budget -   restore the built-in default (removes the key)
 /settings budgets.keep_work_going true  compact and resume after a model cut-off or loop

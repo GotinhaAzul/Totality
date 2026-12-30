@@ -980,3 +980,118 @@ async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation()
             .contains("llama.cpp")
     );
 }
+
+#[tokio::test]
+async fn settings_native_popup_preserves_draft_masks_secret_and_rejects_stale_click() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let caps = rich();
+    app.input.set_text("draft stays here");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"settings-open","act":"settings-open"}),
+        None,
+    )
+    .await;
+    assert!(!view::extended(&app));
+    let (tree, focus) = document(&app, &caps);
+    assert!(find(&tree, "settings").is_some() && find(&tree, view::EDITOR).is_none());
+    assert!(focus.is_none());
+    app.overlay.modal = None;
+    app.run_command("/settings omni.api_key").await;
+    let marker = "fixture-secret-not-on-wire";
+    app.handle_paste(marker);
+    let (tree, _) = document(&app, &caps);
+    assert!(!serde_json::to_string(&tree).unwrap().contains(marker));
+    let save_id = find_button(&tree, "Save value · Enter");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    // Endpoint is not explicitly set, so the failure stays in the editor.
+    let (tree, _) = document(&app, &caps);
+    assert!(find(&tree, "settings.notice").is_some());
+    assert!(app.config.omni.api_key.is_empty());
+    app.handle_key(press(KeyCode::Esc)).await;
+    app.overlay.modal = None;
+    app.run_command("/settings session.dir").await;
+    app.handle_paste("new path");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(
+        !app.config
+            .session
+            .dir
+            .to_string_lossy()
+            .contains("new path")
+    );
+    let (tree, _) = document(&app, &caps);
+    let save_id = find_button(&tree, "Save value · Enter");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(
+        app.config
+            .session
+            .dir
+            .to_string_lossy()
+            .contains("new path")
+    );
+    assert_eq!(app.input.text(), "draft stays here");
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+}
+
+#[tokio::test]
+async fn settings_unchanged_auto_click_survives_device_discovery() {
+    use crate::media::audio::{AudioDevice, DeviceDirection};
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let caps = rich();
+    // Join a pending scan without touching hardware; supply its fixture
+    // enumeration result after the first acknowledged popup.
+    app.overlay.settings_device_scan = Some(DeviceDirection::Input);
+    app.run_command("/settings omni.input_device").await;
+    let (before, _) = document(&app, &caps);
+    let id = find_button(&before, "Auto · system default · in use");
+    assert!(!id.is_empty());
+    app.finish_settings_devices(
+        DeviceDirection::Input,
+        Ok(vec![AudioDevice {
+            name: "fixture-device".into(),
+            is_default: true,
+        }]),
+    );
+    let (after, _) = document(&app, &caps);
+    assert_eq!(find_button(&after, "Auto · system default · in use"), id);
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(view)) if view.panel.is_none()));
+    assert!(app.config.omni.input_device.is_empty());
+    assert!(!app.talk_media.active());
+}
+
+fn find_button(tree: &[Value], label: &str) -> String {
+    for node in tree {
+        if node["k"] == "button" && node["p"]["text"] == label {
+            return node["id"].as_str().unwrap().to_owned();
+        }
+        if let Some(kids) = node["c"].as_array() {
+            let found = find_button(kids, label);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    String::new()
+}

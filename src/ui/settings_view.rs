@@ -3,7 +3,8 @@
 //! headings, what the highlighted key does below, and the keys that drive it
 //! at the bottom. Typing searches every tab at once.
 
-use std::cell::Cell;
+use ratatui_textarea::{CursorMove, TextArea};
+use std::cell::{Cell, RefCell};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -17,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::settings::Setting;
 use crate::ui::theme::{Role, Theme};
-use crate::ui::widgets::{PickAction, clip_end};
+use crate::ui::widgets::clip_end;
 
 /// Tabs in display order.
 pub const TABS: &[&str] = &[
@@ -42,7 +43,6 @@ pub struct SettingsRow {
     /// Why the saved value might not be what this session uses.
     pub notes: Vec<String>,
     pub about: String,
-    pub action: PickAction,
 }
 
 /// Where a key is shown: its tab, its section, and its label there.
@@ -115,6 +115,191 @@ fn lower(text: &str) -> String {
     }
 }
 
+/// A settings choice's raw value is never a slash command. Device names and
+/// model IDs remain data even if they contain whitespace or command syntax.
+#[derive(Debug, Clone)]
+pub struct SettingChoice {
+    pub label: String,
+    pub detail: String,
+    pub raw: Option<String>,
+    pub edit: bool,
+}
+
+impl SettingChoice {
+    pub fn value(
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        raw: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            raw: Some(raw.into()),
+            edit: false,
+        }
+    }
+
+    pub fn manual() -> Self {
+        Self {
+            label: "Enter a model ID…".into(),
+            detail: "Edit the value directly".into(),
+            raw: None,
+            edit: true,
+        }
+    }
+}
+
+/// Never include a credential draft in Debug, TSP nodes, or the chat editor.
+#[derive(Clone)]
+pub struct SettingText {
+    pub editor: Box<TextArea<'static>>,
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for SettingText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingText")
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SettingText {
+    pub fn new(value: &str, secret: bool) -> Self {
+        let value = crate::sanitize::paste(value);
+        let mut editor = TextArea::new(value.split('\n').map(str::to_owned).collect());
+        editor.move_cursor(CursorMove::Bottom);
+        editor.move_cursor(CursorMove::End);
+        Self {
+            editor: Box::new(editor),
+            secret,
+        }
+    }
+
+    pub fn raw(&self) -> String {
+        self.editor.lines().join("\n")
+    }
+
+    /// Use a separate masked snapshot; the terminal widget and Tern never
+    /// receive the real secret in their render buffers or protocol frames.
+    pub fn shown(&self) -> String {
+        if self.secret {
+            return if self.raw().is_empty() {
+                "(enter replacement key)".into()
+            } else {
+                "•••••••• (replacement entered)".into()
+            };
+        }
+        let cursor = self.editor.cursor();
+        let (row, col) = (cursor.0, cursor.1);
+        let mut lines = self.editor.lines().to_vec();
+        if let Some(line) = lines.get_mut(row) {
+            let at = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+            line.insert(at, '▏');
+        }
+        crate::sanitize::display(&lines.join("\n")).into_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsPanel {
+    Choices {
+        key: String,
+        items: Vec<SettingChoice>,
+        selected: usize,
+        filter: String,
+        detail: String,
+        loading: bool,
+    },
+    Text {
+        key: String,
+        text: SettingText,
+    },
+    Info {
+        text: String,
+        scroll: usize,
+    },
+}
+
+impl SettingsPanel {
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Choices { key, .. } | Self::Text { key, .. } => Some(key),
+            Self::Info { .. } => None,
+        }
+    }
+
+    pub fn filtered_choices(&self) -> Vec<&SettingChoice> {
+        match self {
+            Self::Choices { items, filter, .. } => {
+                let filter = filter.to_lowercase();
+                items
+                    .iter()
+                    .filter(|item| {
+                        item.label.to_lowercase().contains(&filter)
+                            || item.detail.to_lowercase().contains(&filter)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+    /// Keep filter and the actual selected action stable across async
+    /// discovery. When that action disappeared, clamp to a visible row;
+    /// never reset to an unrelated first item or clear the user's query.
+    pub fn replace_choices(&mut self, items: Vec<SettingChoice>, detail: String) {
+        let old = match self {
+            Self::Choices { selected, .. } => {
+                let index = *selected;
+                (
+                    index,
+                    self.filtered_choices()
+                        .get(index)
+                        .map(|item| (**item).clone()),
+                )
+            }
+            _ => return,
+        };
+        if let Self::Choices {
+            items: existing,
+            detail: message,
+            loading,
+            ..
+        } = self
+        {
+            *existing = items;
+            *message = detail;
+            *loading = false;
+        }
+        let choices = self.filtered_choices();
+        let selected = old
+            .1
+            .as_ref()
+            .and_then(|action| {
+                choices.iter().position(|item| {
+                    item.raw == action.raw && item.edit == action.edit && item.label == action.label
+                })
+            })
+            .unwrap_or(old.0.min(choices.len().saturating_sub(1)));
+        if let Self::Choices {
+            selected: index, ..
+        } = self
+        {
+            *index = selected;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsClick {
+    Tab(usize),
+    Row(String),
+    Choice(usize),
+    Save,
+    Reset,
+    Back,
+}
+
 /// The `/settings` screen's state.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsModal {
@@ -128,6 +313,10 @@ pub struct SettingsModal {
     /// The last render found the terminal too small; keys other than Esc are
     /// ignored so they cannot act on an invisible screen.
     pub too_small: Cell<bool>,
+    pub panel: Option<SettingsPanel>,
+    pub notice: Option<(String, Role)>,
+    pub generation: u64,
+    pub hitboxes: RefCell<Vec<(Rect, SettingsClick)>>,
 }
 
 impl SettingsModal {
@@ -255,6 +444,7 @@ impl SettingsModal {
 /// Draw the screen over most of `area`.
 pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme) {
     let rect = area;
+    view.hitboxes.borrow_mut().clear();
     if rect.width < 30 || rect.height < 10 {
         // Never leave an invisible modal capturing keys. Say why, and let
         // the key handler ignore everything but Esc.
@@ -269,6 +459,10 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
         return;
     }
     view.too_small.set(false);
+    if let Some(panel) = &view.panel {
+        render_panel(frame, view, panel, rect, theme);
+        return;
+    }
     frame.render_widget(Clear, rect);
     let block = WidgetBlock::default()
         .borders(Borders::ALL)
@@ -288,10 +482,20 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
     ])
     .areas(inner);
 
-    frame.render_widget(
-        Paragraph::new(tabs_line(view, tabs.width as usize, theme)),
-        tabs,
-    );
+    let tab_line = tabs_line(view, tabs.width as usize, theme);
+    if view.filter.is_empty() {
+        let mut x = tabs.x;
+        for span in &tab_line.spans {
+            let width = span.width() as u16;
+            if let Some(index) = TABS.iter().position(|tab| *tab == span.content.trim()) {
+                view.hitboxes
+                    .borrow_mut()
+                    .push((Rect::new(x, tabs.y, width, 1), SettingsClick::Tab(index)));
+            }
+            x = x.saturating_add(width);
+        }
+    }
+    frame.render_widget(Paragraph::new(tab_line), tabs);
     let rule_line = || Line::styled("─".repeat(inner.width as usize), theme.style(Role::Border));
     frame.render_widget(Paragraph::new(rule_line()), rule);
     frame.render_widget(Paragraph::new(rule_line()), about_rule);
@@ -344,6 +548,7 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
     let room = right.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut selected_line = 0usize;
+    let mut row_lines = Vec::new();
     let mut previous: Option<&str> = None;
     for (index, row) in visible.iter().enumerate() {
         if previous != Some(row.section) {
@@ -358,6 +563,7 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
             ]));
             previous = Some(row.section);
         }
+        row_lines.push((lines.len(), row.key.clone()));
         let is_selected = index == view.selected;
         if is_selected {
             selected_line = lines.len();
@@ -408,6 +614,14 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
     let scroll = selected_line
         .saturating_sub(height.saturating_sub(4))
         .min(total.saturating_sub(height));
+    for (line, key) in row_lines {
+        if line >= scroll && line - scroll < height {
+            view.hitboxes.borrow_mut().push((
+                Rect::new(right.x, right.y + (line - scroll) as u16, right.width, 1),
+                SettingsClick::Row(key),
+            ));
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines).scroll((scroll as u16, 0)),
         right.inner(Margin::new(1, 0)),
@@ -427,33 +641,49 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
     }
 
     // What the highlighted key does.
-    let about_lines = match selected {
-        Some(row) => {
-            let mut first = vec![Span::styled(
-                format!("  {}", row.about),
-                theme.style(Role::Fg),
-            )];
-            if !row.notes.is_empty() {
-                first.push(Span::styled(
-                    format!("  ({})", row.notes.join(" · ")),
-                    theme.style(Role::Warning),
-                ));
+    let about_lines = if let Some((notice, role)) = &view.notice {
+        vec![
+            Line::styled(
+                crate::sanitize::display(notice).into_owned(),
+                theme.style(*role),
+            ),
+            Line::styled(
+                selected.map(|row| row.key.clone()).unwrap_or_default(),
+                theme.style(Role::Muted),
+            ),
+        ]
+    } else {
+        match selected {
+            Some(row) => {
+                let mut first = vec![Span::styled(
+                    format!("  {}", row.about),
+                    theme.style(Role::Fg),
+                )];
+                if !row.notes.is_empty() {
+                    first.push(Span::styled(
+                        format!("  ({})", row.notes.join(" · ")),
+                        theme.style(Role::Warning),
+                    ));
+                }
+                vec![
+                    Line::from(first),
+                    Line::styled(
+                        if row.key.starts_with('/') {
+                            format!("  {}", row.key)
+                        } else {
+                            format!("  {} · /settings {} <value>", row.key, row.key)
+                        },
+                        theme.style(Role::Muted),
+                    ),
+                ]
             }
-            vec![
-                Line::from(first),
-                Line::styled(
-                    if row.key.starts_with('/') {
-                        format!("  {}", row.key)
-                    } else {
-                        format!("  {} · /settings {} <value>", row.key, row.key)
-                    },
-                    theme.style(Role::Muted),
-                ),
-            ]
+            None => Vec::new(),
         }
-        None => Vec::new(),
     };
-    frame.render_widget(Paragraph::new(about_lines), about);
+    frame.render_widget(
+        Paragraph::new(about_lines).wrap(ratatui::widgets::Wrap { trim: true }),
+        about,
+    );
 
     let hint = if view.filter.is_empty() {
         "  ⏎ change · ⇥ next section · ←/→ tabs · ↑↓ move · type to search · esc close"
@@ -467,6 +697,161 @@ pub fn render(frame: &mut Frame, view: &SettingsModal, area: Rect, theme: &Theme
         )),
         keys,
     );
+}
+
+/// Focused popup content. Kept inside the settings surface, not the chat
+/// composer. Hit targets are rebuilt on every render (including resize).
+fn render_panel(
+    frame: &mut Frame,
+    view: &SettingsModal,
+    panel: &SettingsPanel,
+    area: Rect,
+    theme: &Theme,
+) {
+    frame.render_widget(Clear, area);
+    let title = panel.key().map_or_else(
+        || "Settings · Files".into(),
+        |key| format!("Settings · {key}"),
+    );
+    let block = WidgetBlock::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.style(Role::AccentDim))
+        .title(Span::styled(format!(" {title} "), theme.bold(Role::Accent)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [header, body, status, controls] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(2),
+        Constraint::Length(2),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let about = view
+        .selected_row()
+        .map(|row| row.about.as_str())
+        .unwrap_or("");
+    let detail = match panel {
+        SettingsPanel::Choices { detail, filter, .. } => format!("{detail}\nFilter: {filter}▏"),
+        SettingsPanel::Text { text, .. } => {
+            if text.secret {
+                "Replace the key. Existing credentials are never displayed.".into()
+            } else {
+                about.into()
+            }
+        }
+        SettingsPanel::Info { .. } => "Files and collections (read-only here)".into(),
+    };
+    frame.render_widget(
+        Paragraph::new(crate::sanitize::display(&detail).into_owned())
+            .style(theme.style(Role::Muted))
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        header,
+    );
+    match panel {
+        SettingsPanel::Choices { selected, .. } => {
+            let items = panel.filtered_choices();
+            let start = selected.saturating_sub(body.height.saturating_sub(1) as usize);
+            let mut lines = Vec::new();
+            for (i, item) in items
+                .into_iter()
+                .enumerate()
+                .skip(start)
+                .take(body.height as usize)
+            {
+                let selected = i == *selected;
+                let text = format!(
+                    "{} {}{}",
+                    if selected { "›" } else { " " },
+                    item.label,
+                    if item.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  {}", item.detail)
+                    }
+                );
+                lines.push(Line::styled(
+                    crate::sanitize::display(&text).into_owned(),
+                    theme.style(if selected { Role::Accent } else { Role::Fg }),
+                ));
+                if item.raw.is_some() || item.edit {
+                    view.hitboxes.borrow_mut().push((
+                        Rect::new(body.x, body.y + (i - start) as u16, body.width, 1),
+                        SettingsClick::Choice(i),
+                    ));
+                }
+            }
+            if lines.is_empty() {
+                lines.push(Line::styled(
+                    "No matches · Backspace to widen",
+                    theme.style(Role::Muted),
+                ));
+            }
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        SettingsPanel::Text { text, .. } => {
+            if text.secret {
+                frame.render_widget(
+                    Paragraph::new(text.shown()).style(theme.style(Role::Fg)),
+                    body,
+                );
+            } else {
+                let mut editor = text.editor.clone();
+                editor.set_wrap_mode(ratatui_textarea::WrapMode::WordOrGlyph);
+                editor.set_style(theme.style(Role::Fg));
+                frame.render_widget(editor.as_ref(), body);
+            }
+        }
+        SettingsPanel::Info { text, scroll } => {
+            frame.render_widget(
+                Paragraph::new(crate::sanitize::display(text).into_owned())
+                    .scroll(((*scroll).min(u16::MAX as usize) as u16, 0)),
+                body,
+            );
+        }
+    }
+    if let Some((notice, role)) = &view.notice {
+        frame.render_widget(
+            Paragraph::new(crate::sanitize::display(notice).into_owned())
+                .style(theme.style(*role))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            status,
+        );
+    }
+    let actions: Vec<(&str, SettingsClick)> = match panel {
+        SettingsPanel::Text { .. } => vec![
+            (" Enter Save ", SettingsClick::Save),
+            (" Ctrl+R Reset ", SettingsClick::Reset),
+            (" Esc Back ", SettingsClick::Back),
+        ],
+        SettingsPanel::Choices { .. } | SettingsPanel::Info { .. } => {
+            vec![(" Esc Back ", SettingsClick::Back)]
+        }
+    };
+    let mut x = controls.x;
+    let mut spans = Vec::new();
+    for (label, action) in actions {
+        let width = label.width() as u16;
+        if x.saturating_add(width) <= controls.right() {
+            view.hitboxes
+                .borrow_mut()
+                .push((Rect::new(x, controls.y, width, 1), action));
+            spans.push(Span::styled(label, theme.style(Role::Accent)));
+            x = x.saturating_add(width);
+        }
+    }
+    if matches!(panel, SettingsPanel::Text { .. }) {
+        spans.push(Span::styled(
+            " Ctrl+U clear · Shift+Enter newline",
+            theme.style(Role::Muted),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " ↑↓ move · Enter select",
+            theme.style(Role::Muted),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), controls);
 }
 
 /// The tab strip, or the search when one is typed.
@@ -535,8 +920,52 @@ mod tests {
             value: "v".into(),
             notes: Vec::new(),
             about: format!("about {key}"),
-            action: PickAction::Run(format!("/settings {key}")),
         }
+    }
+
+    #[test]
+    fn async_choices_keep_filter_and_selected_action_not_an_index() {
+        let mut panel = SettingsPanel::Choices {
+            key: "model.model".into(),
+            items: vec![
+                SettingChoice::value("m-one", "", "m-one"),
+                SettingChoice::value("m-two", "", "m-two"),
+                SettingChoice::value("other", "", "other"),
+            ],
+            selected: 1,
+            filter: "m-".into(),
+            detail: String::new(),
+            loading: true,
+        };
+        panel.replace_choices(
+            vec![
+                SettingChoice::value("m-zero", "", "m-zero"),
+                SettingChoice::value("m-two", "in use", "m-two"),
+                SettingChoice::value("m-one", "", "m-one"),
+            ],
+            "ready".into(),
+        );
+        let SettingsPanel::Choices {
+            filter,
+            selected,
+            loading,
+            ..
+        } = &panel
+        else {
+            panic!()
+        };
+        assert_eq!(filter, "m-");
+        assert_eq!(
+            panel.filtered_choices()[*selected].raw.as_deref(),
+            Some("m-two")
+        );
+        assert!(!loading);
+        panel.replace_choices(
+            vec![SettingChoice::value("other", "", "other")],
+            "ready".into(),
+        );
+        assert!(panel.filtered_choices().is_empty());
+        assert!(matches!(panel, SettingsPanel::Choices { selected: 0, .. }));
     }
 
     #[test]

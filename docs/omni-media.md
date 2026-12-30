@@ -26,8 +26,10 @@ text-only build; set `[omni] output_audio = false` to request text output.
 The TUI uses the system's default microphone and speaker unless exact names
 are set in global `[omni] input_device` and `output_device`. The native
 device layer can enumerate names and rejects missing or ambiguous explicit
-names; it never silently falls back to another device. There is no in-app
-device picker yet. Device choice does not start capture.
+names; it never silently falls back to another device. In `/settings omni`, the input and output rows open device pickers with Auto
+(the OS default) and real, uniquely named devices. If native audio is not
+compiled in or a device is unavailable, the popup says so. Device choice
+does not start capture or playback.
 
 - Enter `/talk` to switch to the compact conversation view. This does not
   activate the microphone.

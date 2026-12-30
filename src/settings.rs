@@ -296,6 +296,12 @@ pub const SETTINGS: &[Setting] = &[
         "ring the terminal bell when something waits on you",
     ),
     s(
+        "ui.suggestions",
+        Kind::Bool,
+        Rebuild,
+        "suggest relevant settings changes after a turn (at most once per session)",
+    ),
+    s(
         "ui.mouse",
         Kind::Bool,
         Restart,
@@ -352,6 +358,12 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Float { min: 0.0, max: 1.0 },
         Rebuild,
         "nucleus sampling cutoff (a model profile may override)",
+    ),
+    s(
+        "model.top_k",
+        Kind::OptInt { min: 0 },
+        Rebuild,
+        "top-k sampling; unset leaves the server's",
     ),
     s(
         "model.min_p",
@@ -535,6 +547,12 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Bool,
         Rebuild,
         "attach files a prompt names without @",
+    ),
+    s(
+        "prompt.state_block",
+        Kind::Choice(&["always", "after_compaction", "off"]),
+        Rebuild,
+        "when the runtime state block accompanies model requests",
     ),
     s(
         "skills.index",
@@ -1205,6 +1223,73 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len(), "duplicate setting keys");
+    }
+
+    #[test]
+    fn every_global_scalar_is_listed_except_explicit_collections() {
+        // Materialize optional scalar values so serde cannot hide them from
+        // the reverse check. Collection definitions have their own schema
+        // and are explicitly listed in the Settings Files panel.
+        let mut config = Config::builtin();
+        config.model.context_window = Some(8192);
+        config.model.top_k = Some(20);
+        config.model.min_p = Some(0.05);
+        config.model.repeat_penalty = Some(1.1);
+        config.model.dry_multiplier = Some(0.2);
+        config.model.dry_base = Some(1.75);
+        config.model.xtc_probability = Some(0.1);
+        config.model.seed = Some(1);
+        config.budgets.result_cap_chars = Some(5000);
+        config.budgets.batch_cap_chars = Some(8000);
+        fn leaves(prefix: &str, value: &toml::Value, keys: &mut Vec<String>) {
+            if matches!(
+                prefix,
+                "profile" | "model_profile" | "mcp" | "permissions.rules" | "verify.steps"
+            ) {
+                return;
+            }
+            match value {
+                toml::Value::Table(table) => {
+                    for (key, item) in table {
+                        let path = if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        };
+                        leaves(&path, item, keys);
+                    }
+                }
+                _ => keys.push(prefix.into()),
+            }
+        }
+        let value = toml::Value::try_from(&config).unwrap();
+        let mut keys = Vec::new();
+        leaves("", &value, &mut keys);
+        for key in keys {
+            assert!(find(&key).is_some(), "scalar missing from Settings: {key}");
+        }
+        for (key, raw) in [
+            ("model.top_k", "40"),
+            ("ui.suggestions", "off"),
+            ("prompt.state_block", "after_compaction"),
+        ] {
+            let setting = find(key).unwrap();
+            config = with_value(&config, setting, parse(setting, raw, &config).unwrap()).unwrap();
+        }
+        assert_eq!(config.model.top_k, Some(40));
+        assert!(!config.ui.suggestions);
+        assert_eq!(
+            config.prompt.state_block,
+            crate::config::StateBlockMode::AfterCompaction
+        );
+        let top_k = find("model.top_k").unwrap();
+        assert_eq!(
+            with_value(&config, top_k, parse(top_k, "auto", &config).unwrap())
+                .unwrap()
+                .model
+                .top_k,
+            None
+        );
     }
 
     #[test]

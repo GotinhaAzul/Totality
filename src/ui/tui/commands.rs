@@ -71,7 +71,12 @@ impl App {
                 // The Omni options and focused list are local settings.
                 // They do not change unrelated completion sources, and
                 // refreshing those could block while reading skills.
-                if rest == "omni"
+                if self
+                    .overlay
+                    .modal
+                    .as_ref()
+                    .is_some_and(|modal| matches!(modal, ModalData::Settings(_)))
+                    || rest == "omni"
                     || rest
                         .split_whitespace()
                         .next()

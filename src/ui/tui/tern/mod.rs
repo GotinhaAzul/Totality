@@ -180,6 +180,17 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         if e["ev"] != "action" {
             return;
         }
+        if matches!(&app.overlay.modal, Some(ModalData::Settings(_))) {
+            if act == "settings-action" {
+                // Both compact and wide documents derive IDs from the exact row.
+                if let Some(click) =
+                    view::settings_action(app, id, 9).or_else(|| view::settings_action(app, id, 5))
+                {
+                    app.handle_settings_click(click).await;
+                }
+            }
+            return;
+        }
         if id == "picker-close" && act == "close" {
             // Esc clears a filter before it closes; the button always closes.
             if let Some(ModalData::Picker(view)) = &mut app.overlay.modal {
@@ -249,6 +260,7 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         {
             app.command_talk_setup();
         }
+        (Some("action"), "settings-open", "settings-open") => app.run_command("/settings").await,
         (Some("action"), "model", "models") => app.run_command("/model").await,
         (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
         (Some("action"), "history", "history") => app.open_history_search(),

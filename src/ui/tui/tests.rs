@@ -2815,11 +2815,20 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     // A choice opens a value picker; Enter on a value saves and returns.
     app.run_command("/settings review").await;
-    let Some(ModalData::Picker(values)) = &app.overlay.modal else {
-        panic!("expected the value picker");
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("expected the settings screen");
     };
-    assert_eq!(values.command, "settings-value");
-    assert_eq!(values.current, "off");
+    let Some(crate::ui::settings_view::SettingsPanel::Choices {
+        key: setting_key,
+        items,
+        selected,
+        ..
+    }) = &view.panel
+    else {
+        panic!("expected nested choices");
+    };
+    assert_eq!(setting_key, "review");
+    assert_eq!(items[*selected].label, "off");
     app.overlay.modal = None;
 
     app.run_command("/settings review always").await;
@@ -2889,7 +2898,9 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     app.overlay.modal = None;
     app.run_command("/settings where").await;
-    assert!(app.overlay.modal.is_none());
+    assert!(
+        matches!(&app.overlay.modal, Some(ModalData::Settings(view)) if matches!(view.panel, Some(crate::ui::settings_view::SettingsPanel::Info { .. })))
+    );
 }
 
 #[tokio::test]
@@ -4407,4 +4418,129 @@ async fn unexpected_native_leftover_is_restored_without_a_text_provider_send() {
     assert!(!app.turn.turn_active);
     assert_eq!(app.input.text(), "unsent instruction");
     assert!(app.talk.enabled);
+}
+
+#[tokio::test]
+async fn settings_text_edits_stay_inside_and_do_not_leak_to_draft_or_history() {
+    use crate::ui::settings_view::SettingsPanel;
+    let (dir, mut app) = test_app().await;
+    let history = app.input.history().to_vec();
+    app.input.set_text("existing draft");
+    app.run_command("/settings session.dir").await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_paste("my actual directory with spaces");
+    assert_eq!(app.input.text(), "existing draft");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("returned to chat");
+    };
+    assert!(view.panel.is_none());
+    assert_eq!(view.selected_row().unwrap().key, "session.dir");
+    assert!(view.notice.as_ref().unwrap().0.contains("saved"));
+    let path = dir.path().join("config/config.toml");
+    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        persisted["session"]["dir"].as_str(),
+        Some("my actual directory with spaces")
+    );
+    app.overlay.modal = None;
+    app.run_command("/settings budgets.idle_budget").await;
+    let before = std::fs::read(&path).unwrap();
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_paste("not-a-number");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("validation left settings");
+    };
+    assert!(matches!(view.panel, Some(SettingsPanel::Text { .. })));
+    assert_eq!(view.notice.as_ref().unwrap().1, Role::Error);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    app.handle_modal_key(key(KeyCode::Esc)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+    app.handle_modal_key(key(KeyCode::Esc)).await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "existing draft");
+    assert_eq!(app.input.history(), history);
+}
+
+#[tokio::test]
+async fn settings_secret_replacement_is_masked_and_requires_explicit_clear() {
+    use crate::ui::settings_view::SettingsPanel;
+    let (dir, mut app) = test_app().await;
+    let endpoint = app.config.model.endpoint.clone();
+    app.run_command(&format!("/settings omni.endpoint {endpoint}"))
+        .await;
+    app.run_command("/settings omni.api_key initial-key").await;
+    let path = dir.path().join("config/config.toml");
+    let before = std::fs::read(&path).unwrap();
+    app.input.set_text("chat draft");
+    app.run_command("/settings omni.api_key").await;
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let marker = "secret-replacement-fixture-792";
+    app.handle_paste(marker);
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("missing secret editor");
+    };
+    let Some(SettingsPanel::Text { text, .. }) = &view.panel else {
+        panic!("missing text editor");
+    };
+    assert!(!text.shown().contains(marker));
+    assert!(!format!("{view:?}").contains(marker));
+    let mut screen = EmulatedScreen::new(110, 30);
+    screen.frame(&mut app, "masked credentials");
+    assert!(!screen.parser.screen().contents().contains(marker));
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+    assert_eq!(app.config.omni.api_key, marker);
+    assert_eq!(app.input.text(), "chat draft");
+    assert!(!app.input.history().iter().any(|line| line.contains(marker)));
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(persisted.contains(marker));
+    app.overlay.modal = None;
+    app.run_command("/settings omni.api_key").await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .await;
+    assert!(app.config.omni.api_key.is_empty());
+    assert!(!Config::file_sets_key(&path, "omni.api_key"));
+}
+
+#[tokio::test]
+async fn settings_mouse_selects_exact_visible_row_and_escape_keeps_screen() {
+    use crate::ui::settings_view::{SettingsClick, SettingsPanel};
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/settings").await;
+    for ch in "omni.output_device".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).await;
+    }
+    let mut screen = EmulatedScreen::new(110, 30);
+    screen.frame(&mut app, "filtered device row");
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("settings");
+    };
+    let (rect, _) = view
+        .hitboxes
+        .borrow()
+        .iter()
+        .find(|(_, click)| *click == SettingsClick::Row("omni.output_device".into()))
+        .unwrap()
+        .clone();
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_event(Event::Mouse(mouse)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("settings");
+    };
+    assert!(
+        matches!(&view.panel, Some(SettingsPanel::Choices { key, items, .. }) if key == "omni.output_device" && items[0].label.starts_with("Auto"))
+    );
+    assert!(!app.talk_media.active());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
 }

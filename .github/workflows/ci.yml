@@ -39,6 +39,14 @@ jobs:
       - run: cargo test --locked
       - run: umask 077 && cargo test --locked --lib tools::write::tests
       - run: cargo run --locked --quiet -- skill lint --all
+      - name: Settings entrypoint (Classic and native Tern)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/totality-settings-test"
+          "$RUNNER_TEMP/totality-settings-test/bin/pip" install pyte==0.8.2
+          cargo build --locked --bin tot
+          "$RUNNER_TEMP/totality-settings-test/bin/python" tests/manual/settings_pty.py target/debug/tot
+          "$RUNNER_TEMP/totality-settings-test/bin/python" tests/manual/settings_endpoint_keys.py target/debug/tot
+          "$RUNNER_TEMP/totality-settings-test/bin/python" tests/manual/vision_endpoint_probe.py target/debug/tot
 
   macos:
     name: fmt, clippy, test (macOS ${{ matrix.target }})

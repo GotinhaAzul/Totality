@@ -287,6 +287,11 @@ enum BgEvent {
         scan: u64,
         result: std::result::Result<Vec<String>, String>,
     },
+    /// Enumerated audio names; no stream is opened.
+    SettingsDevices {
+        direction: crate::media::audio::DeviceDirection,
+        result: std::result::Result<Vec<crate::media::audio::AudioDevice>, String>,
+    },
     /// A project file index built off the event loop.
     Files {
         root: PathBuf,
@@ -690,7 +695,8 @@ struct Overlay {
     /// dismissed.
     theme_before_preview: Option<String>,
     /// A `/settings` picker ran the next command, so a change returns to it.
-    settings_return: bool,
+    settings_generation: u64,
+    settings_device_scan: Option<crate::media::audio::DeviceDirection>,
 }
 
 struct App {
@@ -849,7 +855,8 @@ impl App {
                 pending_mode_confirm: None,
                 hunk_edit: None,
                 theme_before_preview: None,
-                settings_return: false,
+                settings_generation: 0,
+                settings_device_scan: None,
             },
             quit: false,
             fatal: None,
@@ -1040,7 +1047,11 @@ impl App {
                 {
                     return;
                 }
+                self.finish_settings_models(&result);
                 self.finish_models_refresh(result);
+            }
+            BgEvent::SettingsDevices { direction, result } => {
+                self.finish_settings_devices(direction, result)
             }
             BgEvent::Permission(pending) => {
                 self.close_queue_for_turn_control();
@@ -1084,6 +1095,7 @@ impl App {
                             Switch::Profile(_) => "profile change",
                         };
                         self.set_notice(format!("{what} failed: {error}"), Role::Error);
+                        self.finish_settings_switch();
                         return;
                     }
                 };
@@ -1127,6 +1139,7 @@ impl App {
                         ),
                     },
                 }
+                self.finish_settings_switch();
             }
         }
     }

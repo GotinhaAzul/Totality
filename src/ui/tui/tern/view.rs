@@ -673,7 +673,7 @@ pub(super) fn extended(app: &App) -> bool {
                 m.command.as_str(),
                 "model" | "history" | "permissions" | "profile" | "skill" | "talk-setup"
             ),
-            Some(ModalData::Sessions(_)) | None => false,
+            Some(ModalData::Sessions(_) | ModalData::Settings(_)) | None => false,
             _ => true,
         }
 }
@@ -1354,12 +1354,261 @@ fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>,
     cache.blocks = blocks;
     (main, conversational)
 }
+use crate::ui::settings_view::{SettingsClick, SettingsModal, SettingsPanel, TABS};
+
+/// The click target names the exact screen and data, never an index alone.
+/// Stale events from a previous list, popup, or filter cannot apply a
+/// different setting. The same keyboard state machine handles both UIs.
+fn settings_actions(
+    view: &SettingsModal,
+    rows: usize,
+) -> Vec<(String, SettingsClick, String, bool)> {
+    let make = |tag: &str, label: String, click: SettingsClick, active| {
+        let id = format!(
+            "setting-{:x}",
+            finger((
+                view.generation,
+                view.panel.as_ref().and_then(SettingsPanel::key),
+                tag,
+                &label
+            ))
+        );
+        (id, click, label, active)
+    };
+    let mut actions = Vec::new();
+    match &view.panel {
+        None => {
+            for (i, tab) in TABS.iter().enumerate() {
+                actions.push(make(
+                    "tab",
+                    (*tab).into(),
+                    SettingsClick::Tab(i),
+                    i == view.tab && view.filter.is_empty(),
+                ));
+            }
+            let visible = view.visible();
+            for (i, row) in visible
+                .iter()
+                .enumerate()
+                .skip(view.selected.saturating_sub(rows / 2))
+                .take(rows)
+            {
+                let label = format!(
+                    "{} · {}{}",
+                    row.label,
+                    row.value,
+                    if row.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", row.notes.join(", "))
+                    }
+                );
+                actions.push(make(
+                    &row.key,
+                    label,
+                    SettingsClick::Row(row.key.clone()),
+                    i == view.selected,
+                ));
+            }
+        }
+        Some(panel @ SettingsPanel::Choices { selected, .. }) => {
+            for (i, choice) in panel
+                .filtered_choices()
+                .iter()
+                .enumerate()
+                .skip(selected.saturating_sub(rows / 2))
+                .take(rows)
+            {
+                if choice.raw.is_some() || choice.edit {
+                    let label = if choice.detail.is_empty() {
+                        choice.label.clone()
+                    } else {
+                        format!("{} · {}", choice.label, choice.detail)
+                    };
+                    actions.push(make(
+                        &format!("choice-{i}-{:x}", finger((&choice.raw, choice.edit))),
+                        label,
+                        SettingsClick::Choice(i),
+                        i == *selected,
+                    ));
+                }
+            }
+        }
+        Some(SettingsPanel::Text { .. }) => {
+            actions.push(make(
+                "save",
+                "Save value · Enter".into(),
+                SettingsClick::Save,
+                false,
+            ));
+            actions.push(make(
+                "reset",
+                "Restore default · Ctrl+R".into(),
+                SettingsClick::Reset,
+                false,
+            ));
+        }
+        Some(SettingsPanel::Info { .. }) => {}
+    }
+    actions.push(make(
+        "back",
+        if view.panel.is_some() {
+            "Back to Settings".into()
+        } else {
+            "Close Settings".into()
+        },
+        SettingsClick::Back,
+        false,
+    ));
+    actions
+}
+
+pub(super) fn settings_action(app: &App, id: &str, rows: usize) -> Option<SettingsClick> {
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        return None;
+    };
+    settings_actions(view, rows)
+        .into_iter()
+        .find(|(key, ..)| key == id)
+        .map(|(_, click, ..)| click)
+}
+
+fn settings_panel(view: &SettingsModal, c: &wire::Caps) -> Value {
+    let rows = if c.cols < 60 { 5 } else { 9 };
+    let heading = view
+        .panel
+        .as_ref()
+        .and_then(SettingsPanel::key)
+        .map_or_else(|| "Settings".into(), |key| format!("Settings · {key}"));
+    let mut children = vec![txt(
+        "settings.title",
+        &heading,
+        "tot.review-title",
+        "neutral",
+    )];
+    match &view.panel {
+        None => {
+            let tab = TABS.get(view.tab).copied().unwrap_or("");
+            let context = if view.filter.is_empty() {
+                format!("{tab} · type to search every setting")
+            } else {
+                format!("Filter: {}", view.filter)
+            };
+            children.push(txt("settings.filter", &context, "tot.scope", "muted"));
+            if let Some(row) = view.selected_row() {
+                children.push(txt(
+                    "settings.about",
+                    &format!("{} · {}", row.key, row.about),
+                    "tot.scope",
+                    "neutral",
+                ));
+            } else {
+                children.push(txt(
+                    "settings.empty",
+                    "No matching settings",
+                    "tot.scope",
+                    "muted",
+                ));
+            }
+        }
+        Some(SettingsPanel::Choices { detail, filter, .. }) => {
+            children.push(txt("settings.detail", detail, "tot.scope", "neutral"));
+            children.push(txt(
+                "settings.filter",
+                &format!("Filter: {filter}"),
+                "tot.keys",
+                "muted",
+            ));
+        }
+        Some(SettingsPanel::Text { text, .. }) => {
+            children.push(txt(
+                "settings.value",
+                &text.shown(),
+                "tot.settings-value",
+                "neutral",
+            ));
+            children.push(txt(
+                "settings.edit-hint",
+                "Type or paste · Ctrl+U clear · Shift+Enter newline · Enter save · Ctrl+R reset",
+                "tot.keys",
+                "muted",
+            ));
+        }
+        Some(SettingsPanel::Info { text, scroll }) => {
+            let body = text
+                .lines()
+                .skip(*scroll)
+                .take(rows)
+                .collect::<Vec<_>>()
+                .join("\n");
+            children.push(txt("settings.files", &body, "tot.scope", "neutral"));
+        }
+    }
+    let mut tabs = Vec::new();
+    let mut buttons = Vec::new();
+    let mut close = None;
+    for (id, click, label, active) in settings_actions(view, rows) {
+        let mut button = btn(&id, &label, "settings-action");
+        button["p"]["role"] = json!("tot.settings-choice");
+        if active {
+            button["p"]["on"] = json!(true);
+            button["p"]["mark"] = json!("pick");
+        }
+        match click {
+            SettingsClick::Tab(_) => tabs.push(button),
+            SettingsClick::Back => {
+                close = Some(button);
+            }
+            _ => buttons.push(button),
+        }
+    }
+    if !tabs.is_empty() {
+        children.push(node(
+            "settings.tabs",
+            kind(c, "row", "col"),
+            json!({"role":"tot.nav","responsive":true}),
+            tabs,
+        ));
+    }
+    children.extend(buttons);
+    if let Some((message, role)) = &view.notice {
+        children.push(txt(
+            "settings.notice",
+            message,
+            "tot.scope",
+            match role {
+                Role::Error => "error",
+                Role::Warning => "warning",
+                Role::Success => "success",
+                _ => "muted",
+            },
+        ));
+    }
+    if let Some(back) = close {
+        children.push(back);
+    }
+    children.push(txt(
+        "settings.keys",
+        "↑↓ move · Enter change · Esc back · ←/→ tabs · Tab next section",
+        "tot.keys",
+        "muted",
+    ));
+    wrap(
+        "settings",
+        json!({"role":"tot.settings","gap":"xs"}),
+        children,
+    )
+}
+
 pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     cache.refresh_mic(app);
     // For a pending approval or mode confirmation, restore the ordinary
     // transcript and its exact review card on the same native surface.
     let in_talk = (app.talk_compact() && simple(app)) || app.talk_setup_background();
-    let (main, conversational) = if in_talk {
+    let settings_open = matches!(&app.overlay.modal, Some(ModalData::Settings(_)));
+    let (main, conversational) = if let Some(ModalData::Settings(view)) = &app.overlay.modal {
+        (vec![Arc::new(settings_panel(view, c))], true)
+    } else if in_talk {
         (
             vec![Arc::new(talk_view::document(app, c, &cache.mic))],
             true,
@@ -1441,7 +1690,8 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     if active {
         dock.push(working(app, c));
     }
-    if app.overlay.pending_mode_confirm.is_none()
+    if !settings_open
+        && app.overlay.pending_mode_confirm.is_none()
         && let Some((s, role, _)) = &app.notice
     {
         dock.push(notice(s, *role));
@@ -1535,6 +1785,7 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
             navigation.extend([
                 nav("sessions", "Sessions", "sessions", "history"),
                 nav("history", "History", "history", "prompt"),
+                nav("settings-open", "Settings", "settings-open", "settings"),
             ]);
         }
         if retry_prompt(app).is_some() {

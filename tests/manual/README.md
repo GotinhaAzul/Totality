@@ -62,3 +62,15 @@ the binary named by `TOT_BIN`; skips rounds that already have a result; and
 writes one `<run>/result.json` per task and round with `id`, `round`, `score`
 (0 to 1), `status`, `tool_calls`, `tool_errors`, `caught.policy` (refusals by
 code) and `tokens.prompt`. Totality does not ship one.
+
+
+### Settings PTY regression
+
+Run `python3 -m pip install pyte==0.8.2` in a disposable virtual environment,
+then `cargo build --locked --bin tot` and
+`python3 tests/manual/settings_pty.py target/debug/tot`. The test exercises
+the actual CLI in Classic and acknowledged native TSP, using only a
+temporary config and a loopback fixture. It checks device Auto choices,
+click/keyboard, validation, cancel, save and restart; it does not open
+an audio device or require physical devices. The Ubuntu CI lane runs it
+against the text-only build.
