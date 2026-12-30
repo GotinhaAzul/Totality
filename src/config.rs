@@ -26,7 +26,7 @@ pub enum OmniProtocol {
     LlamaCpp,
     /// minicpmo-utils Python FC dialect.
     MiniCpm,
-    /// OpenBMB C++ worker, native AV in and text out.
+    /// OpenBMB C++ worker, native AV in and optional speech out.
     MiniCpmCpp,
 }
 
@@ -35,6 +35,10 @@ impl OmniProtocol {
         matches!(self, Self::MiniCpm | Self::MiniCpmCpp)
     }
 }
+
+pub const OMNI_LANGUAGES: &[&str] = &[
+    "auto", "pt-br", "en", "es", "fr", "de", "it", "ja", "ko", "zh-cn",
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,12 +56,17 @@ pub struct OmniConfig {
     pub output_device: String,
     /// Native audio output, not a separate text-to-speech service.
     pub output_audio: bool,
+    /// Preferred spoken response language; auto follows the user.
+    pub response_language: String,
     /// Explicit authorization to send captured media to a non-loopback TLS
     /// endpoint. Never inferred from the ordinary chat endpoint selection.
     pub allow_remote: bool,
     /// Exact remote endpoint authorized by the user in global settings.
     pub remote_endpoint: String,
-    /// Bound each spoken turn independently of the model's text budget.
+    /// Whether to impose a user-selected timer on live MiniCPM FC input.
+    /// With no timer, only the model context and the user's explicit stop bound it.
+    pub limit_live_duration: bool,
+    /// Bound files, turn-based speech and optionally live FC input.
     pub max_audio_seconds: u32,
 }
 
@@ -71,7 +80,9 @@ impl std::fmt::Debug for OmniConfig {
             .field("api_key_set", &!self.api_key.is_empty())
             .field("reference_audio_set", &!self.reference_audio.is_empty())
             .field("output_audio", &self.output_audio)
+            .field("response_language", &self.response_language)
             .field("allow_remote", &self.allow_remote)
+            .field("limit_live_duration", &self.limit_live_duration)
             .field("max_audio_seconds", &self.max_audio_seconds)
             .finish_non_exhaustive()
     }
@@ -87,8 +98,10 @@ impl Default for OmniConfig {
             input_device: String::new(),
             output_device: String::new(),
             output_audio: cfg!(feature = "omni-audio"),
+            response_language: "auto".into(),
             allow_remote: false,
             remote_endpoint: String::new(),
+            limit_live_duration: false,
             max_audio_seconds: 30,
         }
     }
@@ -582,6 +595,9 @@ impl Config {
         }
         if self.model.max_output_tokens == 0 {
             bail!("model.max_output_tokens must be greater than 0");
+        }
+        if !OMNI_LANGUAGES.contains(&self.omni.response_language.as_str()) {
+            bail!("omni.response_language must be a supported language choice");
         }
         if !(1..=120).contains(&self.omni.max_audio_seconds) {
             bail!("omni.max_audio_seconds must be between 1 and 120");
@@ -1084,6 +1100,8 @@ pub struct UiConfig {
     pub theme: String,
     pub color_mode: ColorMode,
     pub show_reasoning: bool,
+    /// Show model captions in native voice conversation mode.
+    pub voice_captions: bool,
     /// Capture the mouse so the wheel scrolls the conversation. Terminal text
     /// selection then needs Shift (Option on macOS) held while dragging.
     pub mouse: bool,
@@ -1101,6 +1119,7 @@ impl Default for UiConfig {
             theme: "default".into(),
             color_mode: ColorMode::Auto,
             show_reasoning: false,
+            voice_captions: false,
             mouse: true,
             bell: true,
             suggestions: true,
@@ -2149,6 +2168,7 @@ mod tests {
     #[test]
     fn realtime_audio_bound_is_validated() {
         let mut config = Config::builtin();
+        assert!(!config.omni.limit_live_duration);
         config.omni.max_audio_seconds = 0;
         assert!(config.validate().is_err());
         config.omni.max_audio_seconds = 121;

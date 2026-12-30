@@ -13,7 +13,7 @@ pub(super) fn initial_config(cfg: &RealtimeConfig) -> Value {
     json!({"type":"session.init","payload":{
         "mode":"full_duplex", "fc_duplex":true,
         "input_mode": if cfg.video { "omni" } else { "audio" },
-        "use_tts":false, "generate_audio":false,
+        "use_tts":cfg.output_audio, "generate_audio":cfg.output_audio,
         "system":{"segments":[{"kind":"text","text":cfg.instructions}],
                   "tools":super::super::tools_payload(&cfg.tools)},
         "max_spoken_tokens":spoken,
@@ -23,7 +23,7 @@ pub(super) fn initial_config(cfg: &RealtimeConfig) -> Value {
     }})
 }
 
-pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<(), Error> {
+pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<bool, Error> {
     // Built from the *validated* WS endpoint so proxies, credentials and path
     // prefixes cannot silently point this check at a different deployment.
     let scheme = if url.scheme() == "wss" {
@@ -38,23 +38,50 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
         .map_err(|_| Error::Configuration("invalid model discovery path"))?
         .pop()
         .push("models");
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(3))
         .build()
-        .map_err(|_| Error::Transport)?;
-    let mut req = http.get(url);
-    if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
-    }
-    let mut res = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            Error::Timeout
-        } else {
-            Error::Transport
+        .map_err(|_| Error::DiscoveryFailure("could not initialize the HTTP client"))?;
+    // A local supervised tunnel can be briefly unavailable while reconnecting.
+    // Retry only an idempotent model-list GET before the session/media exists;
+    // never retry a WebSocket send, handshake rejection, remote endpoint or
+    // partial response. Bound the whole discovery stage to 15 seconds.
+    let mut res = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut retries = 0;
+        loop {
+            let mut req = http.get(url.clone());
+            if let Some(key) = cfg.api_key.as_ref().filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
+                Ok(response) => return Ok(response),
+                Err(e) if loopback && e.is_connect() && !e.is_timeout() && retries < 5 => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(e) if e.is_timeout() => return Err(Error::DiscoveryFailure(
+                    "gateway model-list request timed out; no audio was sent"
+                )),
+                Err(e) if e.is_connect() => return Err(Error::DiscoveryFailure(
+                    "cannot reach the gateway; check its network connection or local SSH tunnel (no audio was sent)"
+                )),
+                Err(_) => return Err(Error::DiscoveryFailure(
+                    "gateway model-list request failed; no audio was sent"
+                )),
+            }
         }
-    })?;
+    }).await.map_err(|_| Error::DiscoveryFailure(
+        "gateway model-list request timed out; no audio was sent"
+    ))??;
     if res.status() != reqwest::StatusCode::OK {
         return Err(Error::Protocol(
             "C++ worker model discovery failed; no session opened",
@@ -67,7 +94,9 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
         return Err(Error::Protocol("C++ worker discovery body too large"));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|_| Error::Transport)? {
+    while let Some(chunk) = res.chunk().await.map_err(|_| {
+        Error::DiscoveryFailure("model-list response interrupted; no audio was sent")
+    })? {
         if chunk.len() > MAX_MODELS_BYTES - body.len() {
             return Err(Error::Protocol("C++ worker discovery body too large"));
         }
@@ -78,34 +107,50 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
     verify_listing(cfg, &listing)
 }
 
-fn verify_listing(cfg: &RealtimeConfig, listing: &Value) -> Result<(), Error> {
-    // The pinned worker ignores ?model= and does not echo it. This adapter
-    // supports that single-model worker, not arbitrary multi-model gateways.
-    let Some([one]) = listing["data"].as_array().map(Vec::as_slice) else {
-        return Err(Error::Protocol(
-            "MiniCPM C++ requires a single-model worker",
-        ));
+// Return true only for the LocalAI-style flat catalog whose /v1/realtime
+// selects the exact alias in its model query and relays native /backend JSON.
+// Dedicated OpenBMB workers retain their original single-model contract.
+fn verify_listing(cfg: &RealtimeConfig, listing: &Value) -> Result<bool, Error> {
+    let Some(models) = listing["data"].as_array() else {
+        return Err(Error::Protocol("invalid MiniCPM C++ model catalog"));
     };
+    if listing["object"] != "list" {
+        return Err(Error::Protocol("invalid MiniCPM C++ model catalog"));
+    }
+    let mut matching = models
+        .iter()
+        .filter(|m| m["id"].as_str() == Some(cfg.model.as_str()));
+    let Some(one) = matching.next() else {
+        return Err(Error::Protocol("MiniCPM C++ alias not found"));
+    };
+    if matching.next().is_some() || one["object"] != "model" {
+        return Err(Error::Protocol("ambiguous MiniCPM C++ model alias"));
+    }
+    let has = |v: &Value, s: &str| {
+        v.as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(s)))
+    };
+    let caps = &one["capabilities"];
+    if one["owned_by"] == "localai"
+        && caps.is_array()
+        && has(caps, "realtime")
+        && has(caps, "audio_input")
+        && (!cfg.video || (has(caps, "vision") && has(caps, "video")))
+        && (!cfg.output_audio || has(caps, "audio_output"))
+    {
+        return Ok(true);
+    }
     let (mode, route) = if cfg.video {
         ("omni", "omni_duplex")
     } else {
         ("audio", "audio_duplex")
     };
-    let has = |v: &Value, s: &str| {
-        v.as_array()
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(s)))
-    };
-    if listing["object"] != "list"
-        || one["object"] != "model"
-        || one["id"].as_str() != Some(cfg.model.as_str())
-        || !has(&one["capabilities"]["modes"], mode)
-        || !has(&one["capabilities"]["request_types"], route)
-    {
-        return Err(Error::Protocol(
-            "MiniCPM C++ worker model alias or input capability mismatch",
-        ));
+    if models.len() == 1 && has(&caps["modes"], mode) && has(&caps["request_types"], route) {
+        return Ok(false);
     }
-    Ok(())
+    Err(Error::Protocol(
+        "MiniCPM C++ worker model alias or input/output capability mismatch",
+    ))
 }
 
 pub(super) fn verify_created(
@@ -130,7 +175,7 @@ pub(super) fn verify_created(
             .is_some_and(|v| v.as_bool() != Some(true))
         || reply["model_family"] != "o5"
         || reply["input_mode"] != init["input_mode"]
-        || reply["generate_audio"] != false
+        || reply["generate_audio"] != cfg.output_audio
         || reply["tts_pad_protocol"] != "revised"
         || reply["max_spoken_tokens"] != init["max_spoken_tokens"]
         || reply["decode_mode"] != init["decode_mode"]
@@ -142,7 +187,7 @@ pub(super) fn verify_created(
             != json!([init["non_spoken_budget_while_speaking"]])
     {
         return Err(Error::Protocol(
-            "server did not confirm MiniCPM C++ O5 FC text-output and budget policy",
+            "server did not confirm MiniCPM C++ O5 FC output and budget policy",
         ));
     }
     Ok(())

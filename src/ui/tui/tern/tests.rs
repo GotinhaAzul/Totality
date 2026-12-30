@@ -1268,3 +1268,36 @@ async fn conversation_actions_open_from_toolbar_without_consuming_draft() {
     assert!(app.turn.turn_active && !app.turn.omni_turn && app.talk.enabled);
     app.cancel_turn();
 }
+
+#[cfg(feature = "omni-audio")]
+#[tokio::test]
+async fn native_voice_caption_preference_changes_only_projection() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.transcript.set_session(vec![
+        render::Block::user(crate::agent::omni::VOICE_INPUT_LABEL),
+        render::Block::assistant("Voice fixture retained", None),
+    ]);
+    app.command_talk();
+    app.talk.tool_start("tc-fixture", "read", "fixture.txt");
+    let c = rich();
+    let (hidden, _) = document(&app, &c);
+    assert!(find(&hidden, "talk-caption-model").is_none());
+    assert!(find(&hidden, "talk-receipt-0").is_some());
+    assert_eq!(app.talk.caption().1, "Voice fixture retained");
+    app.command_settings("ui.voice_captions true").await;
+    let (shown, _) = document(&app, &c);
+    assert_eq!(
+        find(&shown, "talk-caption-model.text").unwrap()["p"]["text"],
+        "Voice fixture retained"
+    );
+    app.apply_talk_action(crate::ui::widgets::TalkAction::HideCaptions);
+    let (hidden_again, _) = document(&app, &c);
+    assert!(find(&hidden_again, "talk-caption-model").is_none());
+    assert!(find(&hidden_again, "talk-receipt-0").is_some());
+    app.leave_talk();
+    let (chat, _) = document(&app, &c);
+    assert!(
+        chat.iter()
+            .any(|n| n.to_string().contains("Voice fixture retained"))
+    );
+}

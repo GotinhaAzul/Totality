@@ -3,7 +3,7 @@
 //! tool execution, transcribing, speech synthesis or screen capture here.
 //!
 //! Explicit commit stops reading microphone input. The final partial audio-only
-//! unit is zero-padded to the server's required size. Up to five additional
+//! unit is zero-padded to the server's required size. Up to sixteen additional audio-only (five AV)
 //! silence units let the model consume tool results and end its speech; video
 //! sessions cannot drain without real images unless an explicit frozen frame or prerecorded
 //! CommitFile authorizes holding the last actual frame (the upstream file
@@ -23,9 +23,11 @@ use super::{
 };
 
 const SAMPLES: usize = 16_000;
-const MAX_SECONDS: u32 = 120;
-const MAX_DRAIN_UNITS: usize = 5;
+const CAPTURE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DRAIN_UNITS: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(180);
+const CPP_AUDIO_QUIET: Duration = Duration::from_secs(3);
+const CPP_AUDIO_MAX_DRAIN: Duration = Duration::from_secs(12);
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const CHANNEL_BOUND: usize = 64;
@@ -86,7 +88,8 @@ impl MiniLiveHandle {
         cancel: CancellationToken,
     ) -> Result<Self, Error> {
         if !config.protocol.is_mini_fc()
-            || !(1..=MAX_SECONDS).contains(&max_audio_seconds)
+            || max_audio_seconds == 0
+            || (max_audio_seconds as usize).checked_mul(SAMPLES).is_none()
             || max_drain_units > MAX_DRAIN_UNITS
         {
             return Err(Error::Configuration(
@@ -109,7 +112,7 @@ impl MiniLiveHandle {
         let failed_admission = admission.clone().drop_guard();
         let actor_cancel = cancel.clone();
         let task = tokio::spawn(async move {
-            let result = Actor::new(
+            let mut actor = Actor::new(
                 session,
                 input,
                 output,
@@ -117,15 +120,22 @@ impl MiniLiveHandle {
                 event_tx,
                 (max_audio_seconds, max_drain_units),
                 actor_cancel,
-            )
-            .run()
-            .await;
-            // A failure invalidates queued calls, even if the consumer is
-            // busy with an earlier tool batch when this happens.
+            );
+            let result = actor.run().await;
             let failed = result.is_err();
-            term_tx.send_replace(Some(result));
-            if !failed {
+            // Revoke queued tool admission before waiting for the wire close.
+            if failed {
+                drop(failed_admission);
+            } else {
                 let _ = failed_admission.disarm();
+            }
+            term_tx.send_replace(Some(result));
+            if failed {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    actor.session.send(ClientEvent::Close),
+                )
+                .await;
             }
         });
         Ok(Self {
@@ -210,8 +220,15 @@ impl MiniLiveHandle {
     }
 
     pub async fn close(&mut self) {
-        self.cancel();
-        if let Some(task) = self.task.take() {
+        // Give the native relay a brief application-close window to release
+        // its single-model lease. Never block on a stuck server.
+        self.cancel.cancel();
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
             let _ = task.await;
         }
     }
@@ -246,11 +263,14 @@ struct Actor {
     committed: bool,
     deadline: Option<Instant>,
     capture_deadline: Instant,
+    capture_idle_deadline: Instant,
     drain_units: usize,
     max_drain_units: usize,
     hold_last_frame: bool,
     last_real_image: Option<Vec<u8>>,
     natural_end: bool,
+    speech_drain_deadline: Option<Instant>,
+    last_audio: Option<Instant>,
     // A ToolCall becomes visible to the harness only with its UnitCommitted.
     unit_calls: Vec<ToolCall>,
     pending_calls: HashSet<String>,
@@ -286,19 +306,24 @@ impl Actor {
             inflight: false,
             committed: false,
             deadline: None,
-            capture_deadline: Instant::now() + Duration::from_secs(u64::from(max_seconds) + 30),
+            // The producer owns the sample/context limit. Slow but advancing
+            // inference must not expire at the old capture-length + 30s.
+            capture_deadline: Instant::now() + Duration::from_secs(u64::from(max_seconds) * 4 + 60),
+            capture_idle_deadline: Instant::now() + CAPTURE_IDLE_TIMEOUT,
             drain_units: 0,
             max_drain_units,
             hold_last_frame: false,
             last_real_image: None,
             natural_end: false,
+            speech_drain_deadline: None,
+            last_audio: None,
             unit_calls: Vec::new(),
             pending_calls: HashSet::new(),
             awaiting_consumption: HashSet::new(),
         }
     }
 
-    async fn run(mut self) -> Result<(), Error> {
+    async fn run(&mut self) -> Result<(), Error> {
         self.ui(MiniLiveOutput::ReadyForAudio).await?;
         loop {
             self.flush_backlog()?;
@@ -332,36 +357,57 @@ impl Actor {
                             // server completes it, or report exhaustion.
                             // Natural FC speech boundary + no outstanding
                             // tool results. Never equate a unit with this.
-                            self.finish().await?;
-                            return Ok(());
-                        }
-                        if self.video && !self.hold_last_frame {
-                            return Err(Error::Unsupported(
-                                "live AV session needs a real frame to finish pending speech/tool results",
-                            ));
-                        }
-                        if self.drain_units >= self.max_drain_units {
-                            return Err(Error::Protocol(
-                                "MiniCPM did not settle within the bounded silence drain",
-                            ));
-                        }
-                        self.drain_units += 1;
-                        let image_png =
-                            if self.video {
+                            if self.session.codec.cpp_audio_draining() {
+                                // Native C++ TTS may outlive unit.committed. Wait
+                                // for correlated PCM and timing without replaying
+                                // microphone samples or fabricating video frames.
+                                let hard_deadline = *self
+                                    .speech_drain_deadline
+                                    .get_or_insert_with(|| Instant::now() + CPP_AUDIO_MAX_DRAIN);
+                                let start = hard_deadline - CPP_AUDIO_MAX_DRAIN;
+                                // Timing messages are best-effort and may never
+                                // arrive. Once PCM arrived for every spoken utterance,
+                                // allow a bounded quiet tail before closing.
+                                if !self.session.codec.cpp_audio_waiting_for_first_pcm()
+                                    && Instant::now()
+                                        >= self.last_audio.map_or(start, |t| t.max(start))
+                                            + CPP_AUDIO_QUIET
+                                {
+                                    self.finish().await?;
+                                    return Ok(());
+                                }
+                            } else {
+                                self.finish().await?;
+                                return Ok(());
+                            }
+                        } else {
+                            if self.video && !self.hold_last_frame {
+                                return Err(Error::Unsupported(
+                                    "live AV session needs a real frame to finish pending speech/tool results",
+                                ));
+                            }
+                            if self.drain_units >= self.max_drain_units {
+                                return Err(Error::StageTimeout(
+                                    "MiniCPM did not finish pending speech/tool results within the reserved silence units; start another conversation",
+                                ));
+                            }
+                            self.drain_units += 1;
+                            let image_png = if self.video {
                                 Some(self.last_real_image.clone().ok_or(Error::Protocol(
                                     "no real frame for prerecorded drain",
                                 ))?)
                             } else {
                                 None
                             };
-                        self.send_unit(
-                            Unit {
-                                pcm: vec![0; SAMPLES],
-                                image_png,
-                            },
-                            false,
-                        )
-                        .await?;
+                            self.send_unit(
+                                Unit {
+                                    pcm: vec![0; SAMPLES],
+                                    image_png,
+                                },
+                                false,
+                            )
+                            .await?;
+                        }
                     }
                     // Otherwise wait for the harness to return its current
                     // tool results; don't keep paying for empty audio units.
@@ -374,15 +420,30 @@ impl Actor {
                 Flush,
                 Cancel,
                 Deadline,
+                CaptureDeadline,
+                CaptureIdle,
+                AudioQuiet,
             }
             let deadline = self
                 .deadline
                 .unwrap_or_else(|| Instant::now() + DRAIN_TIMEOUT);
+            let deadline = self
+                .speech_drain_deadline
+                .map_or(deadline, |d| d.min(deadline));
+            let audio_quiet = self
+                .speech_drain_deadline
+                .filter(|_| !self.session.codec.cpp_audio_waiting_for_first_pcm())
+                .map(|hard| {
+                    let start = hard - CPP_AUDIO_MAX_DRAIN;
+                    self.last_audio.map_or(start, |t| t.max(start)) + CPP_AUDIO_QUIET
+                });
             let next = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Next::Cancel,
                 _ = tokio::time::sleep_until(deadline), if self.committed => Next::Deadline,
-                _ = tokio::time::sleep_until(self.capture_deadline), if !self.committed => Next::Deadline,
+                _ = tokio::time::sleep_until(self.capture_deadline), if !self.committed => Next::CaptureDeadline,
+                _ = tokio::time::sleep_until(self.capture_idle_deadline), if !self.committed => Next::CaptureIdle,
+                _ = tokio::time::sleep_until(audio_quiet.unwrap_or(deadline)), if audio_quiet.is_some() => Next::AudioQuiet,
                 command = self.commands.recv() => Next::Command(command),
                 wire = self.session.recv() => Next::Wire(wire),
                 permit = self.events.reserve(), if !self.backlog.is_empty() => {
@@ -393,8 +454,26 @@ impl Actor {
             };
             match next {
                 Next::Cancel => return Err(Error::Cancelled),
-                Next::Deadline => return Err(Error::Timeout),
-                Next::Flush => {}
+                Next::CaptureDeadline => {
+                    return Err(Error::StageTimeout(
+                        "MiniCPM capture could not drain the context-bounded input",
+                    ));
+                }
+                Next::CaptureIdle => {
+                    return Err(Error::StageTimeout(
+                        "MiniCPM did not commit an audio unit within 60 seconds",
+                    ));
+                }
+                Next::Deadline => {
+                    return Err(Error::StageTimeout(
+                        if self.speech_drain_deadline.is_some() {
+                            "MiniCPM native speech did not deliver all pending audio in time"
+                        } else {
+                            "MiniCPM did not finish pending speech or tool results"
+                        },
+                    ));
+                }
+                Next::Flush | Next::AudioQuiet => {}
                 Next::Input(None) | Next::Command(None) => return Err(Error::Closed),
                 Next::Input(Some(item)) => self.on_input(item)?,
                 Next::Command(Some(command)) => self.on_command(command).await?,
@@ -476,6 +555,7 @@ impl Actor {
             .await?;
         self.inflight = true;
         self.natural_end = false;
+        self.speech_drain_deadline = None;
         Ok(())
     }
 
@@ -507,15 +587,35 @@ impl Actor {
 
     async fn on_wire(&mut self, event: ServerEvent) -> Result<(), Error> {
         match event {
-            ServerEvent::Ready => {}
+            ServerEvent::Ready | ServerEvent::AudioUnitDrained => {}
             ServerEvent::AudioDelta { pcm, sample_rate } => {
+                self.last_audio = Some(Instant::now());
                 self.playback_samples = self.playback_samples.saturating_add(pcm.len());
-                if self.playback_samples > sample_rate as usize * MAX_SECONDS as usize {
+                // Native units are individually PCM bounded by the codec;
+                // scale the cumulative bound to the actual session budget.
+                let max_output = (self.max_samples / SAMPLES + self.max_drain_units)
+                    .saturating_mul(4)
+                    .saturating_mul(sample_rate as usize);
+                if self.playback_samples > max_output {
                     return Err(Error::Protocol(
                         "MiniCPM audio-output duration bound exceeded",
                     ));
                 }
-                self.ui(MiniLiveOutput::Audio { pcm, sample_rate }).await?;
+                // The wire permits four seconds at 24 kHz; the device API
+                // deliberately accepts at most two. Split before the bounded
+                // UI channel (not after its validation or backlog check).
+                let cap = sample_rate as usize;
+                if pcm.len() <= cap {
+                    self.ui(MiniLiveOutput::Audio { pcm, sample_rate }).await?;
+                } else {
+                    for chunk in pcm.chunks(cap) {
+                        self.ui(MiniLiveOutput::Audio {
+                            pcm: chunk.to_vec(),
+                            sample_rate,
+                        })
+                        .await?;
+                    }
+                }
             }
             ServerEvent::TextDelta(text) => {
                 self.ui(MiniLiveOutput::LiveCaption(text.clone())).await?;
@@ -555,6 +655,7 @@ impl Actor {
                     return Err(Error::Protocol("live unit committed without pending input"));
                 }
                 self.inflight = false;
+                self.capture_idle_deadline = Instant::now() + CAPTURE_IDLE_TIMEOUT;
                 if !self.unit_calls.is_empty() {
                     for call in std::mem::take(&mut self.unit_calls) {
                         if !self.pending_calls.insert(call.id.clone()) {

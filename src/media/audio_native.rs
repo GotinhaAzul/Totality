@@ -16,7 +16,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_WAIT: Duration = Duration::from_millis(250);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 /// Up to 400 ms of unconsumed microphone audio; overrun fails closed.
-const CAPTURE_QUEUE_FRAMES: usize = 20;
+// Allow two seconds of 20-ms frames (64 kB of PCM at 16 kHz mono).
+// CPAL may legally deliver a whole period late or in a burst. This bounded
+// queue absorbs short scheduling stalls without discarding speech.
+const CAPTURE_QUEUE_FRAMES: usize = 100;
 /// Bound total software playback delay, independent of incoming packet sizes.
 const PLAYBACK_SECONDS: usize = 2;
 const MAX_CHANNELS: u16 = 32;

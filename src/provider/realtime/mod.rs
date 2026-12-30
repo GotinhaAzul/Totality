@@ -125,6 +125,8 @@ pub enum ServerEvent {
     Listening,
     /// MiniCPM spoken turn_eos, not a completed session or task.
     SpeechEnded,
+    /// Native C++ asynchronous audio timing was received for a tracked unit.
+    AudioUnitDrained,
     /// MiniCPM acknowledged consumption of a previously sent tool result.
     ToolResultConsumed {
         call_id: String,
@@ -147,6 +149,7 @@ impl std::fmt::Debug for ServerEvent {
             Self::Usage(_) => "Usage",
             Self::Listening => "Listening",
             Self::SpeechEnded => "SpeechEnded",
+            Self::AudioUnitDrained => "AudioUnitDrained",
             Self::ToolResultConsumed { .. } => "ToolResultConsumed",
             Self::UnitCommitted => "UnitCommitted",
             Self::Closed => "Closed",
@@ -167,14 +170,70 @@ pub enum RealtimeError {
     Protocol(&'static str),
     #[error("realtime WebSocket transport failed")]
     Transport,
+    #[error("realtime model discovery failed: {0}")]
+    DiscoveryFailure(&'static str),
+    #[error("realtime connection rejected (HTTP {status}): {help}")]
+    HandshakeRejected { status: u16, help: &'static str },
+    #[error("realtime socket {0}")]
+    LinkFailure(&'static str),
     #[error("realtime operation timed out")]
     Timeout,
+    #[error("realtime timeout: {0}")]
+    StageTimeout(&'static str),
     #[error("realtime session cancelled")]
     Cancelled,
     #[error("realtime socket closed; server session cannot be resumed")]
     Closed,
     #[error("realtime server rejected the request ({0})")]
     Remote(String),
+}
+
+fn socket_error(err: tokio_tungstenite::tungstenite::Error) -> RealtimeError {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    match err {
+        WsError::Http(response) => {
+            let status = response.status().as_u16();
+            let help = match status {
+                429 => {
+                    "model session busy; close the other voice session or wait briefly, then start again"
+                }
+                409 => {
+                    "model session or gateway lease is reserved; finish the existing request first"
+                }
+                401 | 403 => "authorization rejected; review the realtime endpoint and its key",
+                404 => "realtime route not found; verify the gateway endpoint",
+                502..=504 => {
+                    "gateway cannot reach or start the native model right now; check its status"
+                }
+                _ => "gateway refused the WebSocket upgrade; check the selected alias and route",
+            };
+            RealtimeError::HandshakeRejected { status, help }
+        }
+        WsError::Io(e) => {
+            use std::io::ErrorKind;
+            RealtimeError::LinkFailure(match e.kind() {
+                ErrorKind::ConnectionRefused => {
+                    "connection refused; check the local gateway or tunnel"
+                }
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => {
+                    "connection lost; start another turn (audio will not be replayed)"
+                }
+                ErrorKind::TimedOut => "connection timed out",
+                _ => "network I/O failed",
+            })
+        }
+        WsError::Tls(_) => RealtimeError::LinkFailure("TLS handshake failed"),
+        WsError::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        ) => RealtimeError::LinkFailure(
+            "connection lost without a close frame; start another turn (audio will not be replayed)",
+        ),
+        WsError::ConnectionClosed | WsError::AlreadyClosed => RealtimeError::Closed,
+        WsError::Protocol(_) => RealtimeError::LinkFailure("WebSocket protocol negotiation failed"),
+        _ => RealtimeError::Transport,
+    }
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -196,7 +255,7 @@ impl RealtimeSession {
     ) -> Result<Self, RealtimeError> {
         validate_config(&config)?;
         let uri = endpoint(&config)?;
-        if config.protocol == RealtimeProtocol::MiniCpmCpp {
+        let flat_gateway = if config.protocol == RealtimeProtocol::MiniCpmCpp {
             // The C++ worker does not select a model from the WS query or echo
             // its alias. Refuse ambiguous routes before sending session data.
             tokio::select! {
@@ -204,7 +263,9 @@ impl RealtimeSession {
                 _ = cancel.cancelled() => return Err(RealtimeError::Cancelled),
                 result = mini_cpp::verify_worker(&config, uri.clone()) => result?,
             }
-        }
+        } else {
+            false
+        };
         let mut request = uri
             .as_str()
             .into_client_request()
@@ -217,7 +278,7 @@ impl RealtimeSession {
             auth.set_sensitive(true);
             request.headers_mut().insert(header::AUTHORIZATION, auth);
         }
-        if config.protocol.is_mini_fc() {
+        if config.protocol.is_mini_fc() && !flat_gateway {
             request.headers_mut().insert(
                 header::SEC_WEBSOCKET_PROTOCOL,
                 header::HeaderValue::from_static("map.realtime"),
@@ -231,7 +292,7 @@ impl RealtimeSession {
             biased;
             _ = cancel.cancelled() => return Err(RealtimeError::Cancelled),
             result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(request, Some(limits), false)) => {
-                result.map_err(|_| RealtimeError::Timeout)?.map_err(|_| RealtimeError::Transport)?
+                result.map_err(|_| RealtimeError::Timeout)?.map_err(socket_error)?
             }
         };
         let mut session = Self {
@@ -435,7 +496,7 @@ impl RealtimeSession {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled(), if observe_cancel => Err(RealtimeError::Cancelled),
-            result = send => result.map_err(|_| RealtimeError::Timeout)?.map_err(|_| RealtimeError::Transport),
+            result = send => result.map_err(|_| RealtimeError::Timeout)?.map_err(socket_error),
         }
     }
 
@@ -462,14 +523,14 @@ impl RealtimeSession {
                         biased;
                         _ = self.cancel.cancelled() => return Err(RealtimeError::Cancelled),
                         result = tokio::time::timeout(SEND_TIMEOUT, socket.flush()) => {
-                            result.map_err(|_| RealtimeError::Timeout)?.map_err(|_| RealtimeError::Transport)?;
+                            result.map_err(|_| RealtimeError::Timeout)?.map_err(socket_error)?;
                         }
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_))) | None => return Ok(None),
                 Some(Ok(_)) => return Err(RealtimeError::Protocol("binary frame not negotiated")),
-                Some(Err(_)) => return Err(RealtimeError::Transport),
+                Some(Err(e)) => return Err(socket_error(e)),
             }
         }
     }

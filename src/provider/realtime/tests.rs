@@ -469,7 +469,8 @@ async fn mini_video_drain_holds_only_explicitly_authorized_real_frame() {
                 if !authorized {
                     // A generic AV commit without speech end must not replay
                     // the image (socket dropped, no synthetic next frame).
-                    assert!(!matches!(ws.next().await,Some(Ok(Message::Text(_)))));
+                    let close=match ws.next().await.unwrap().unwrap(){Message::Text(s)=>serde_json::from_str::<Value>(&s).unwrap(),_=>panic!("expected close without replay")};
+                    assert_eq!(close,json!({"type":"session.close"}));
                     return;
                 }
                 let next=match ws.next().await.unwrap().unwrap(){Message::Text(s)=>serde_json::from_str::<Value>(&s).unwrap(),_=>panic!("expected permitted drain")};

@@ -68,6 +68,10 @@ impl OmniTurnProvider {
             // Prior conversation from the ledger is deliberately not inserted
             // in system instructions: the FC protocol does not provide
             // historical user/assistant/tool roles on session.init.
+            let native_instructions = format!(
+                "{instructions}\n\nUse native function-call events. This live connection has fresh conversation context; listen for the user's present instruction.\n{}",
+                spoken_language_instruction(&self.response_language)
+            );
             let config = RealtimeConfig {
                 endpoint: self.endpoint.clone(),
                 model: request.model.clone(),
@@ -77,24 +81,26 @@ impl OmniTurnProvider {
                     OmniProtocol::MiniCpmCpp => RealtimeProtocol::MiniCpmCpp,
                     _ => return Err(failure("Not a MiniCPM FC transport.")),
                 },
-                instructions: format!(
-                    "{instructions}\n\nUse native function-call events. This live connection has fresh conversation context; listen for the user's present instruction."
-                ),
+                instructions: native_instructions.clone(),
                 tools,
                 output_audio: self.output_audio,
                 max_output_tokens: request.max_tokens,
                 reference_audio_wav: self.reference_audio_wav.clone(),
                 video,
             };
-            let fixed = instructions
+            let fixed = native_instructions
                 .len()
                 .saturating_add(shape.len())
                 .div_ceil(2)
                 .saturating_add(request.max_tokens as usize);
             // Bound native units before any selected file is sent. Reserve
-            // as many of the five documented drain units as fit, for both
+            // as many of the bounded drain units as fit, for both
             // audio and explicit prerecorded video's held real final frame.
             let unit_tokens = if video { 4_096 } else { 256 };
+            // Audio-only FC can need several units to acknowledge tool results
+            // and produce a final spoken slot. AV drain holds the explicitly
+            // authorized last image, so retain its smaller resource budget.
+            let drain_budget = if video { 5 } else { 16 };
             let available_units =
                 (self.context_window as usize).saturating_sub(fixed) / unit_tokens;
             let max_live = if let Some(units) = known_units {
@@ -105,16 +111,22 @@ impl OmniTurnProvider {
                 }
                 units
             } else {
-                let reserve = 5.min(available_units.saturating_sub(1));
-                (self.capture_seconds as usize).min(available_units.saturating_sub(reserve))
+                let reserve = drain_budget.min(available_units.saturating_sub(1));
+                let context_units = available_units.saturating_sub(reserve);
+                if self.capture_seconds == 0 {
+                    context_units
+                } else {
+                    (self.capture_seconds as usize).min(context_units)
+                }
             };
             if max_live == 0 {
                 return Err(failure(
                     "MiniCPM audio/video session has insufficient conservative context budget.",
                 ));
             }
-            let max_drain_units = 5.min(available_units.saturating_sub(max_live));
-            let max_seconds = max_live as u32;
+            let max_drain_units = drain_budget.min(available_units.saturating_sub(max_live));
+            let max_seconds = u32::try_from(max_live)
+                .map_err(|_| failure("MiniCPM context unit count exceeds supported range"))?;
             if known_units.is_none() {
                 output(&self.output, OmniOutput::CaptureLimit(max_seconds), cancel).await?;
             }
@@ -255,6 +267,7 @@ impl OmniTurnProvider {
                 | ServerEvent::Ready
                 | ServerEvent::UnitCommitted
                 | ServerEvent::SpeechEnded
+                | ServerEvent::AudioUnitDrained
                 | ServerEvent::ToolResultConsumed { .. }
                 | ServerEvent::Listening => {
                     // UI audio and captions are independently routed by the

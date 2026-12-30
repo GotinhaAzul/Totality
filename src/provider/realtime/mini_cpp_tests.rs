@@ -254,7 +254,7 @@ async fn mini_cpp_refuses_wrong_or_ambiguous_worker_before_websocket() {
 }
 
 #[test]
-fn mini_cpp_requires_o5_cpp_identity_input_bounds_and_text_output() {
+fn mini_cpp_requires_o5_cpp_identity_input_bounds_and_requested_output() {
     let mut cfg = config(RealtimeProtocol::MiniCpmCpp);
     let init = initial_config(&cfg, 16000).unwrap();
     let good = created("audio");
@@ -289,7 +289,14 @@ fn mini_cpp_requires_o5_cpp_identity_input_bounds_and_text_output() {
         );
     }
     cfg.output_audio = true;
-    assert!(validate_config(&cfg).is_err());
+    assert!(validate_config(&cfg).is_ok());
+    let init = initial_config(&cfg, 16000).unwrap();
+    assert_eq!(init["payload"]["use_tts"], true);
+    assert_eq!(init["payload"]["generate_audio"], true);
+    assert!(mini_cpp::verify_created(&cfg, &good, &init["payload"]).is_err());
+    let mut speech = good;
+    speech["session_config"]["generate_audio"] = json!(true);
+    assert!(mini_cpp::verify_created(&cfg, &speech, &init["payload"]).is_ok());
     cfg.output_audio = false;
     cfg.reference_audio_wav = Some(vec![1]);
     assert!(validate_config(&cfg).is_err());
@@ -370,4 +377,775 @@ async fn mini_cpp_and_python_handshakes_are_not_interchangeable() {
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();
+}
+
+fn gateway_listing(audio_output: bool) -> Value {
+    let caps = if audio_output {
+        json!([
+            "chat",
+            "vision",
+            "audio_input",
+            "audio_output",
+            "video",
+            "realtime"
+        ])
+    } else {
+        json!(["chat", "vision", "audio_input", "video", "realtime"])
+    };
+    json!({"object":"list","data":[
+        {"object":"model","id":"other-model","owned_by":"localai","capabilities":["chat"]},
+        {"object":"model","id":"test-model","owned_by":"localai","capabilities":caps}
+    ]})
+}
+
+async fn gateway_native_audio_late_drain(with_metrics: bool) {
+    use super::live::{MiniLiveHandle, MiniLiveInput, MiniLiveOutput};
+    use tokio::sync::mpsc;
+    let run = async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut cfg = worker_cfg(listener.local_addr().unwrap(), false);
+        cfg.output_audio = true;
+        let peer = tokio::spawn(async move {
+            respond_http(
+                &listener,
+                "200 OK",
+                "",
+                &serde_json::to_vec(&gateway_listing(true)).unwrap(),
+            )
+            .await;
+            let (tcp, _) = listener.accept().await.unwrap();
+            let callback = fixture_callback(|req: &Request, res: Response| {
+                assert_eq!(req.uri().query(), Some("model=test-model&mode=audio"));
+                assert!(!req.headers().contains_key(header::SEC_WEBSOCKET_PROTOCOL));
+                assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fixture-only");
+                res
+            });
+            let mut ws = accept_hdr_async(tcp, callback).await.unwrap();
+            let init = next(&mut ws).await;
+
+            assert_eq!(init["payload"]["use_tts"], true);
+            assert_eq!(init["payload"]["generate_audio"], true);
+            assert!(init["payload"].get("tts_prompt_audio").is_none());
+            let mut accepted = created("audio");
+            accepted["session_config"]["generate_audio"] = json!(true);
+            send(&mut ws, accepted).await;
+            let unit = next(&mut ws).await;
+
+            let id = unit["input"]["input_id"].clone();
+            send(
+                &mut ws,
+                json!({"type":"response.unit.started","input_id":id,"unit_index":0}),
+            )
+            .await;
+            send(&mut ws, json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"Hello"}]})).await;
+            send(
+                &mut ws,
+                json!({"type":"response.spoken.end","unit_index":0,"reason":"turn_eos"}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type":"response.unit.committed","unit_index":0}),
+            )
+            .await;
+            // A premature Close (the former text-only actor behavior) fails.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), ws.next())
+                    .await
+                    .is_err()
+            );
+            let audio = base64::engine::general_purpose::STANDARD.encode(0.5f32.to_le_bytes());
+            send(&mut ws, json!({"type":"response.spoken.delta","unit_index":0,"sample_rate":24000,"audio":audio})).await;
+            if with_metrics {
+                send(&mut ws, json!({"type":"response.unit.metrics","schema":"o5.unit.metrics.v1","status":"ok","unit_index":0,"cost_token2wav_ms":7})).await;
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(500), ws.next())
+                        .await
+                        .is_err(),
+                    "closed before bounded quiet tail"
+                );
+            }
+            assert_eq!(next(&mut ws).await, json!({"type":"session.close"}));
+        });
+        let (input, input_rx) = mpsc::channel(4);
+        let (output, mut ui) = mpsc::channel(12);
+        let mut actor =
+            MiniLiveHandle::start(cfg, input_rx, output, 2, 2, CancellationToken::new())
+                .await
+                .unwrap();
+        assert!(matches!(
+            ui.recv().await,
+            Some(MiniLiveOutput::ReadyForAudio)
+        ));
+        input
+            .send(MiniLiveInput::Frame(vec![0; 16000]))
+            .await
+            .unwrap();
+        input.send(MiniLiveInput::Commit).await.unwrap();
+        let mut heard = false;
+        let mut closed = false;
+        while !heard || !closed {
+            tokio::select! {
+                event = actor.recv(), if !closed => {
+                    if matches!(event.unwrap(), ServerEvent::Closed) { closed=true; }
+                }
+                event = ui.recv(), if !heard => {
+                    if let Some(MiniLiveOutput::Audio{pcm,sample_rate}) = event {
+                        assert_eq!(pcm, vec![16384]); assert_eq!(sample_rate,24000); heard=true;
+                    }
+                }
+            }
+        }
+        peer.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(8), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mini_cpp_gateway_native_audio_arriving_after_unit_commit_drains_before_close() {
+    gateway_native_audio_late_drain(true).await;
+}
+#[tokio::test]
+async fn mini_cpp_gateway_missing_best_effort_metrics_still_finishes_after_audio_quiet_tail() {
+    gateway_native_audio_late_drain(false).await;
+}
+
+#[tokio::test]
+async fn mini_cpp_gateway_rejects_missing_audio_output_and_duplicate_alias() {
+    for i in 0..2 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut cfg = worker_cfg(listener.local_addr().unwrap(), false);
+        cfg.output_audio = true;
+        let mut list = gateway_listing(i == 1);
+        if i == 1 {
+            let one = list["data"][1].clone();
+            list["data"].as_array_mut().unwrap().push(one);
+        }
+        let peer = tokio::spawn(async move {
+            respond_http(&listener, "200 OK", "", &serde_json::to_vec(&list).unwrap()).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        assert!(matches!(
+            RealtimeSession::connect(cfg, &CancellationToken::new()).await,
+            Err(RealtimeError::Protocol(_))
+        ));
+        peer.await.unwrap();
+    }
+}
+
+#[test]
+fn mini_cpp_speech_rejects_future_unit_late_text_and_invalid_pcm() {
+    let mut cfg = config(RealtimeProtocol::MiniCpmCpp);
+    cfg.output_audio = true;
+    for event in [
+        json!({"type":"response.spoken.delta","unit_index":1,"sample_rate":24000,"audio":"AAAAAA=="}),
+        json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"stale"}]}),
+        json!({"type":"response.spoken.delta","unit_index":0,"sample_rate":24000,"audio":"AACAfw=="}),
+        json!({"type":"response.spoken.delta","unit_index":0,"sample_rate":16000,"audio":"AAAAAA=="}),
+    ] {
+        let mut codec = Codec::new(&cfg);
+        let mut q = VecDeque::new();
+        codec
+            .encode(ClientEvent::Unit {
+                pcm: vec![0; 16000],
+                image_png: None,
+            })
+            .unwrap();
+        codec
+            .decode(
+                &json!({"type":"response.unit.started","input_id":"input_000001","unit_index":0}),
+                &mut q,
+            )
+            .unwrap();
+        codec
+            .decode(
+                &json!({"type":"response.unit.committed","unit_index":0}),
+                &mut q,
+            )
+            .unwrap();
+        assert!(codec.decode(&event, &mut q).is_err());
+        assert!(!q.iter().any(|e| matches!(
+            e,
+            ServerEvent::AudioDelta { .. } | ServerEvent::TextDelta(_)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn mini_cpp_gateway_reports_busy_without_leaking_response_body() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let cfg = worker_cfg(listener.local_addr().unwrap(), false);
+    let peer = tokio::spawn(async move {
+        respond_http(
+            &listener,
+            "200 OK",
+            "",
+            &serde_json::to_vec(&gateway_listing(true)).unwrap(),
+        )
+        .await;
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut req = Vec::new();
+        while !req.ends_with(b"\r\n\r\n") {
+            assert!(req.len() < 8192);
+            req.push(tcp.read_u8().await.unwrap());
+        }
+        let body = b"private-body-must-not-be-exposed";
+        tcp.write_all(
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        tcp.write_all(body).await.unwrap();
+    });
+    let err = match RealtimeSession::connect(cfg, &CancellationToken::new()).await {
+        Ok(_) => panic!("busy server accepted"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        RealtimeError::HandshakeRejected { status: 429, .. }
+    ));
+    let msg = err.to_string();
+    assert!(msg.contains("session busy"));
+    assert!(!msg.contains("private-body"));
+    peer.await.unwrap();
+}
+#[tokio::test]
+async fn mini_cpp_explicit_cancel_closes_gateway_session_before_return() {
+    use super::live::{MiniLiveHandle, MiniLiveOutput};
+    use tokio::sync::mpsc;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let cfg = worker_cfg(listener.local_addr().unwrap(), false);
+    let peer = tokio::spawn(async move {
+        respond_http(
+            &listener,
+            "200 OK",
+            "",
+            &serde_json::to_vec(&listing()).unwrap(),
+        )
+        .await;
+        let mut ws = socket(&listener, false).await;
+        next(&mut ws).await;
+        send(&mut ws, created("audio")).await;
+        let end = next(&mut ws).await;
+        assert_eq!(end, json!({"type":"session.close"}));
+    });
+    let (_input, rx) = mpsc::channel(2);
+    let (out, mut ui) = mpsc::channel(2);
+    let mut actor = MiniLiveHandle::start(cfg, rx, out, 2, 0, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ui.recv().await,
+        Some(MiniLiveOutput::ReadyForAudio)
+    ));
+    actor.close().await;
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+#[test]
+fn mini_cpp_metrics_cannot_substitute_for_missing_speech() {
+    let mut cfg = config(RealtimeProtocol::MiniCpmCpp);
+    cfg.output_audio = true;
+    let mut c = Codec::new(&cfg);
+    let mut q = VecDeque::new();
+    c.encode(ClientEvent::Unit {
+        pcm: vec![0; 16000],
+        image_png: None,
+    })
+    .unwrap();
+    for e in [
+        json!({"type":"response.unit.started","input_id":"input_000001","unit_index":0}),
+        json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"Hello"}]}),
+        json!({"type":"response.spoken.end","unit_index":0,"reason":"turn_eos"}),
+        json!({"type":"response.unit.committed","unit_index":0}),
+        json!({"type":"response.unit.metrics","schema":"o5.unit.metrics.v1","status":"ok","unit_index":0,"cost_token2wav_ms":null}),
+    ] {
+        c.decode(&e, &mut q).unwrap();
+    }
+    assert!(c.cpp_audio_waiting_for_first_pcm());
+    assert!(c.cpp_audio_draining());
+    c.decode(&json!({"type":"response.spoken.delta","unit_index":0,"sample_rate":24000,"audio":"AAAAAA=="}),&mut q).unwrap();
+    assert!(!c.cpp_audio_waiting_for_first_pcm());
+    assert!(c.cpp_audio_draining());
+}
+
+#[tokio::test]
+async fn mini_cpp_context_bounded_session_crosses_old_120_second_limit() {
+    use super::live::{MiniLiveHandle, MiniLiveInput, MiniLiveOutput};
+    use tokio::sync::mpsc;
+    let run = async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut cfg = worker_cfg(listener.local_addr().unwrap(), false);
+        cfg.output_audio = true;
+        let peer = tokio::spawn(async move {
+            respond_http(
+                &listener,
+                "200 OK",
+                "",
+                &serde_json::to_vec(&listing()).unwrap(),
+            )
+            .await;
+            let mut ws = socket(&listener, false).await;
+            next(&mut ws).await;
+            let mut accepted = created("audio");
+            accepted["session_config"]["generate_audio"] = json!(true);
+            send(&mut ws, accepted).await;
+            for i in 0..130 {
+                let unit = next(&mut ws).await;
+                let id = unit["input"]["input_id"].clone();
+                send(
+                    &mut ws,
+                    json!({"type":"response.unit.started","unit_index":i,"input_id":id}),
+                )
+                .await;
+                // Simulate two text+PCM replies and quiet listening units
+                // in a single session, without requiring any commit between.
+                if i == 0 || i == 120 {
+                    send(&mut ws, json!({"type":"response.spoken.delta","unit_index":i,"steps":[{"kind":"text","text":"Hello"}]})).await;
+                    send(&mut ws, json!({"type":"response.spoken.delta","unit_index":i,"sample_rate":24000,"audio":"AAAAAA=="})).await;
+                    send(
+                        &mut ws,
+                        json!({"type":"response.spoken.end","unit_index":i,"reason":"turn_eos"}),
+                    )
+                    .await;
+                } else {
+                    send(
+                        &mut ws,
+                        json!({"type":"response.spoken.end","unit_index":i,"reason":"listen"}),
+                    )
+                    .await;
+                }
+                send(
+                    &mut ws,
+                    json!({"type":"response.unit.committed","unit_index":i}),
+                )
+                .await;
+            }
+            assert_eq!(next(&mut ws).await, json!({"type":"session.close"}));
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let (out, mut ui) = mpsc::channel(16);
+        let mut actor = MiniLiveHandle::start(cfg, rx, out, 130, 5, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            ui.recv().await,
+            Some(MiniLiveOutput::ReadyForAudio)
+        ));
+        let producer = tokio::spawn(async move {
+            for _ in 0..130 {
+                tx.send(MiniLiveInput::Unit {
+                    pcm: vec![0; 16000],
+                    image_png: None,
+                })
+                .await
+                .unwrap();
+            }
+            tx.send(MiniLiveInput::Commit).await.unwrap();
+        });
+        let mut captions = 0;
+        let mut audio = 0;
+        loop {
+            tokio::select! {
+                e=actor.recv()=> if matches!(e.unwrap(), ServerEvent::Closed) { break; },
+                e=ui.recv()=>match e {
+                    Some(MiniLiveOutput::LiveCaption(_))=>captions+=1,
+                    Some(MiniLiveOutput::Audio{..})=>audio+=1,
+                    _=>{}
+                }
+            }
+        }
+        while let Ok(e) = ui.try_recv() {
+            match e {
+                MiniLiveOutput::LiveCaption(_) => captions += 1,
+                MiniLiveOutput::Audio { .. } => audio += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((captions, audio), (2, 2));
+        producer.await.unwrap();
+        peer.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mini_cpp_discovery_recovers_when_local_tunnel_starts_late() {
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let cfg = worker_cfg(addr, false);
+    let peer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let listener = TcpListener::bind(addr).await.unwrap();
+        respond_http(
+            &listener,
+            "200 OK",
+            "",
+            &serde_json::to_vec(&listing()).unwrap(),
+        )
+        .await;
+        let mut ws = socket(&listener, false).await;
+        assert_eq!(next(&mut ws).await["type"], "session.init");
+        send(&mut ws, created("audio")).await;
+        assert_eq!(next(&mut ws).await, json!({"type":"session.close"}));
+    });
+    let mut session = RealtimeSession::connect(cfg, &CancellationToken::new())
+        .await
+        .unwrap();
+    session.send(ClientEvent::Close).await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn mini_cpp_unreachable_local_discovery_is_not_reported_as_websocket_failure() {
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let cfg = worker_cfg(addr, false);
+    let start = tokio::time::Instant::now();
+    let error = match RealtimeSession::connect(cfg, &CancellationToken::new()).await {
+        Ok(_) => panic!("unreachable gateway unexpectedly accepted"),
+        Err(e) => e,
+    };
+    assert!(matches!(error, RealtimeError::DiscoveryFailure(_)));
+    assert!(error.to_string().contains("local SSH tunnel"));
+    assert!(error.to_string().contains("no audio was sent"));
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(16));
+}
+
+#[tokio::test]
+async fn mini_cpp_audio_can_finish_after_more_than_five_reserved_silence_units() {
+    use super::live::{MiniLiveHandle, MiniLiveInput, MiniLiveOutput};
+    use tokio::sync::mpsc;
+    let run = async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let cfg = worker_cfg(listener.local_addr().unwrap(), false);
+        let peer = tokio::spawn(async move {
+            respond_http(
+                &listener,
+                "200 OK",
+                "",
+                &serde_json::to_vec(&listing()).unwrap(),
+            )
+            .await;
+            let mut ws = socket(&listener, false).await;
+            next(&mut ws).await;
+            send(&mut ws, created("audio")).await;
+            for i in 0..=7 {
+                let input = next(&mut ws).await;
+                assert_eq!(input["type"], "input.append");
+                let pcm = base64::engine::general_purpose::STANDARD
+                    .decode(input["input"]["audio_base64"].as_str().unwrap())
+                    .unwrap();
+                assert_eq!(pcm.len(), 64000);
+                if i > 0 {
+                    assert!(pcm.iter().all(|b| *b == 0));
+                }
+                send(&mut ws, json!({"type":"response.unit.started","unit_index":i,"input_id":input["input"]["input_id"]})).await;
+                if i == 7 {
+                    send(&mut ws, json!({"type":"response.spoken.delta","unit_index":i,"steps":[{"kind":"text","text":"Finished"}]})).await;
+                    send(
+                        &mut ws,
+                        json!({"type":"response.spoken.end","unit_index":i,"reason":"turn_eos"}),
+                    )
+                    .await;
+                } else {
+                    send(
+                        &mut ws,
+                        json!({"type":"response.spoken.end","unit_index":i,"reason":"slot_end"}),
+                    )
+                    .await;
+                }
+                send(
+                    &mut ws,
+                    json!({"type":"response.unit.committed","unit_index":i}),
+                )
+                .await;
+            }
+            assert_eq!(next(&mut ws).await, json!({"type":"session.close"}));
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let (out, mut ui) = mpsc::channel(8);
+        let mut actor = MiniLiveHandle::start(cfg, rx, out, 1, 16, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            ui.recv().await,
+            Some(MiniLiveOutput::ReadyForAudio)
+        ));
+        tx.send(MiniLiveInput::Frame(vec![1; 16000])).await.unwrap();
+        tx.send(MiniLiveInput::Commit).await.unwrap();
+        let mut got_text = false;
+        loop {
+            match actor.recv().await.unwrap() {
+                ServerEvent::TextDelta(text) => {
+                    assert_eq!(text, "Finished");
+                    got_text = true;
+                }
+                ServerEvent::Closed => break,
+                _ => {}
+            }
+        }
+        assert!(got_text);
+        peer.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap();
+}
+
+fn speech_codec() -> (Codec, VecDeque<ServerEvent>) {
+    let mut cfg = config(RealtimeProtocol::MiniCpmCpp);
+    cfg.output_audio = true;
+    (Codec::new(&cfg), VecDeque::new())
+}
+
+fn native_spoken_slot(
+    c: &mut Codec,
+    q: &mut VecDeque<ServerEvent>,
+    index: u64,
+    text: bool,
+    end: &str,
+) {
+    c.encode(ClientEvent::Unit {
+        pcm: vec![0; 16000],
+        image_png: None,
+    })
+    .unwrap();
+    c.decode(&json!({"type":"response.unit.started","input_id":format!("input_{:06}",index+1),"unit_index":index}),q).unwrap();
+    if text {
+        c.decode(&json!({"type":"response.spoken.delta","unit_index":index,"steps":[{"kind":"text","text":"fixture"}]}),q).unwrap();
+    }
+    c.decode(
+        &json!({"type":"response.spoken.end","unit_index":index,"reason":end}),
+        q,
+    )
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.unit.committed","unit_index":index}),
+        q,
+    )
+    .unwrap();
+}
+
+fn native_late_pcm(c: &mut Codec, q: &mut VecDeque<ServerEvent>, index: u64) {
+    c.decode(&json!({"type":"response.spoken.delta","unit_index":index,"sample_rate":24000,"audio":"AAAAPw=="}),q).unwrap();
+}
+
+#[test]
+fn native_tts_lookahead_never_aborts_healthy_long_conversation() {
+    let (mut c, mut q) = speech_codec();
+    native_spoken_slot(&mut c, &mut q, 0, true, "slot_eos");
+    c.decode(&json!({"type":"response.unit.metrics","schema":"o5.unit.metrics.v1","status":"ok","unit_index":0,"cost_token2wav_ms":null}),&mut q).unwrap();
+    native_spoken_slot(&mut c, &mut q, 1, true, "turn_eos");
+    assert!(c.cpp_audio_waiting_for_first_pcm());
+    native_late_pcm(&mut c, &mut q, 1);
+    assert!(
+        !c.cpp_audio_waiting_for_first_pcm(),
+        "the next native unit voiced the same utterance"
+    );
+    for i in 2..81 {
+        native_spoken_slot(&mut c, &mut q, i, false, "listen");
+    }
+    native_spoken_slot(&mut c, &mut q, 81, true, "turn_eos");
+    assert!(
+        c.cpp_audio_waiting_for_first_pcm(),
+        "the old reply must not mask a new silent reply"
+    );
+}
+
+#[test]
+fn native_listen_only_suppresses_unfinished_utterance_not_completed_reply() {
+    let (mut c, mut q) = speech_codec();
+    native_spoken_slot(&mut c, &mut q, 0, true, "turn_eos");
+    native_spoken_slot(&mut c, &mut q, 1, true, "slot_eos");
+    native_spoken_slot(&mut c, &mut q, 2, false, "listen");
+    q.clear();
+    native_late_pcm(&mut c, &mut q, 1);
+    assert!(q.is_empty(), "never resume the interrupted answer");
+    native_late_pcm(&mut c, &mut q, 0);
+    assert!(
+        matches!(q.pop_front(), Some(ServerEvent::AudioDelta { .. })),
+        "completed earlier phrase still owns its tail"
+    );
+}
+
+#[test]
+fn native_best_effort_timing_is_not_a_playback_barrier() {
+    let (mut c, mut q) = speech_codec();
+    native_spoken_slot(&mut c, &mut q, 0, true, "turn_eos");
+    native_late_pcm(&mut c, &mut q, 0);
+    c.decode(&json!({"type":"response.unit.metrics","schema":"o5.unit.metrics.v1","status":"ok","unit_index":0,"cost_token2wav_ms":0.1}),&mut q).unwrap();
+    q.clear();
+    native_late_pcm(&mut c, &mut q, 0);
+    assert!(matches!(
+        q.pop_front(),
+        Some(ServerEvent::AudioDelta { .. })
+    ));
+}
+
+#[tokio::test]
+async fn native_three_second_voice_tail_reaches_device_as_valid_frames_in_order() {
+    use super::live::{MiniLiveHandle, MiniLiveInput, MiniLiveOutput};
+    use tokio::sync::mpsc;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut cfg = worker_cfg(listener.local_addr().unwrap(), false);
+    cfg.output_audio = true;
+    let expected = (0..72_013)
+        .map(|i| ((i % 12_000) as i16) - 6000)
+        .collect::<Vec<_>>();
+    let bytes = expected
+        .iter()
+        .flat_map(|&s| (f32::from(s) / 32768.0).to_le_bytes())
+        .collect::<Vec<_>>();
+    let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let peer = tokio::spawn(async move {
+        respond_http(
+            &listener,
+            "200 OK",
+            "",
+            &serde_json::to_vec(&listing()).unwrap(),
+        )
+        .await;
+        let mut ws = socket(&listener, false).await;
+        next(&mut ws).await;
+        let mut accepted = created("audio");
+        accepted["session_config"]["generate_audio"] = json!(true);
+        send(&mut ws, accepted).await;
+        let unit = next(&mut ws).await;
+        send(&mut ws,json!({"type":"response.unit.started","unit_index":0,"input_id":unit["input"]["input_id"]})).await;
+        send(&mut ws,json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"original test"}]})).await;
+        send(
+            &mut ws,
+            json!({"type":"response.spoken.end","unit_index":0,"reason":"turn_eos"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"response.unit.committed","unit_index":0}),
+        )
+        .await;
+        send(&mut ws,json!({"type":"response.spoken.delta","unit_index":0,"audio":payload,"sample_rate":24000})).await;
+        assert_eq!(next(&mut ws).await, json!({"type":"session.close"}));
+    });
+    let (input, rx) = mpsc::channel(5);
+    let (out, mut ui) = mpsc::channel(12);
+    let mut actor = MiniLiveHandle::start(cfg, rx, out, 2, 2, CancellationToken::new())
+        .await
+        .unwrap();
+    input
+        .send(MiniLiveInput::Frame(vec![0; 16000]))
+        .await
+        .unwrap();
+    input.send(MiniLiveInput::Commit).await.unwrap();
+    let mut heard = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(x) = ui.recv().await {
+            if let MiniLiveOutput::Audio { pcm, sample_rate } = x {
+                assert_eq!(sample_rate, 24000);
+                let frame = crate::media::audio::PcmFrame::new(sample_rate, pcm)
+                    .expect("the speaker must not mute on a legal packet");
+                heard.extend(frame.samples);
+                if heard.len() >= expected.len() {
+                    break;
+                }
+            }
+        }
+        while !matches!(actor.recv().await.unwrap(), ServerEvent::Closed) {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(heard, expected);
+    peer.await.unwrap();
+}
+
+#[test]
+fn native_tool_handoff_preserves_delayed_speech_across_listen() {
+    let (mut c, mut q) = speech_codec();
+    c.encode(ClientEvent::Unit {
+        pcm: vec![0; 16000],
+        image_png: None,
+    })
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.unit.started","input_id":"input_000001","unit_index":0}),
+        &mut q,
+    )
+    .unwrap();
+    c.decode(&json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"I'll look."}]}), &mut q).unwrap();
+    c.decode(
+        &json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}),
+        &mut q,
+    )
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.tool_call.begin","unit_index":0,"tool_call_id":"tc_01"}),
+        &mut q,
+    )
+    .unwrap();
+    // The span can finish over a subsequent non-spoken slot.
+    c.decode(
+        &json!({"type":"response.unit.committed","unit_index":0}),
+        &mut q,
+    )
+    .unwrap();
+    native_spoken_slot(&mut c, &mut q, 1, false, "listen");
+    q.clear();
+    native_late_pcm(&mut c, &mut q, 0);
+    assert!(matches!(
+        q.pop_front(),
+        Some(ServerEvent::AudioDelta { .. })
+    ));
+}
+
+#[test]
+fn native_tool_handoff_does_not_split_utterance_before_next_spoken_slot() {
+    let (mut c, mut q) = speech_codec();
+    c.encode(ClientEvent::Unit {
+        pcm: vec![0; 16000],
+        image_png: None,
+    })
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.unit.started","input_id":"input_000001","unit_index":0}),
+        &mut q,
+    )
+    .unwrap();
+    c.decode(&json!({"type":"response.spoken.delta","unit_index":0,"steps":[{"kind":"text","text":"I'll look."}]}), &mut q).unwrap();
+    c.decode(
+        &json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_eos"}),
+        &mut q,
+    )
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.tool_call.begin","unit_index":0,"tool_call_id":"tc_01"}),
+        &mut q,
+    )
+    .unwrap();
+    c.decode(
+        &json!({"type":"response.unit.committed","unit_index":0}),
+        &mut q,
+    )
+    .unwrap();
+    native_spoken_slot(&mut c, &mut q, 1, true, "turn_eos");
+    native_late_pcm(&mut c, &mut q, 1);
+    assert!(!c.cpp_audio_waiting_for_first_pcm());
 }

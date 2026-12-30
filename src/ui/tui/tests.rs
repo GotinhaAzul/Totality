@@ -4184,8 +4184,10 @@ async fn omni_settings_update_only_transport_and_keep_shared_core_state() {
         ("omni.input_device", "Fixture microphone"),
         ("omni.output_device", "Fixture speaker"),
         ("omni.output_audio", "false"),
+        ("omni.response_language", "pt-BR"),
         ("omni.remote_endpoint", "https://voice.example.invalid/v1"),
         ("omni.allow_remote", "true"),
+        ("omni.limit_live_duration", "true"),
         ("omni.max_audio_seconds", "41"),
     ];
     for (key, value) in fields {
@@ -4351,7 +4353,7 @@ async fn omni_setup_explicit_choice_cancel_keeps_draft_session_and_other_setting
             .iter()
             .filter(|row| row.key.starts_with("omni."))
             .count(),
-        10
+        12
     );
     assert_eq!(app.input.text(), draft);
 }
@@ -5020,4 +5022,73 @@ async fn vision_picker_rejects_typeahead_and_allows_cancel_before_paint() {
     app.command_vision();
     assert_ne!(app.guarded_talk_picker().unwrap().consent_epoch(), epoch);
     app.handle_key(key(KeyCode::Esc)).await;
+}
+
+#[cfg(feature = "omni-audio")]
+#[tokio::test]
+async fn voice_captions_default_hidden_then_saved_and_chat_retains_words() {
+    let (_dir, mut app) = test_app().await;
+    assert!(!app.config.ui.voice_captions);
+    app.transcript.set_session(vec![
+        render::Block::user(crate::agent::omni::VOICE_INPUT_LABEL),
+        render::Block::assistant("Full voice fixture", None),
+    ]);
+    app.command_talk();
+    assert!(app.talk.is_voice_input());
+    // No native audio device is opened. The model's caption is retained.
+    assert_eq!(app.talk.caption().1, "Full voice fixture");
+    let mut screen = EmulatedScreen::new(110, 34);
+    screen.frame(&mut app, "voice default hidden");
+    assert!(
+        !screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Full voice fixture")
+    );
+    app.apply_talk_action(crate::ui::widgets::TalkAction::ShowCaptions);
+    assert!(app.config.ui.voice_captions);
+    let path = app.core().unwrap().paths.config_file();
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["ui"]["voice_captions"].as_bool(), Some(true));
+    screen.frame(&mut app, "voice captions on");
+    assert!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Full voice fixture")
+    );
+    app.command_settings("ui.voice_captions false").await;
+    assert!(!app.config.ui.voice_captions);
+    screen.frame(&mut app, "voice captions hidden again");
+    assert!(
+        !screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Full voice fixture")
+    );
+    app.leave_talk();
+    screen.frame(&mut app, "canonical chat history");
+    assert!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Full voice fixture")
+    );
+    app.transcript.set_session(vec![
+        render::Block::user("A typed prompt"),
+        render::Block::assistant("Typed response fixture", None),
+    ]);
+    app.command_talk();
+    screen.frame(&mut app, "typed conversation always visible");
+    assert!(
+        screen
+            .parser
+            .screen()
+            .contents()
+            .contains("Typed response fixture")
+    );
 }

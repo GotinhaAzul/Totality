@@ -49,8 +49,10 @@ impl OmniTurnProvider {
                 )
             })?;
             let payload = opening_payload(&request.messages)?;
+            let language_instruction = spoken_language_instruction(&self.response_language);
             let estimated = system
                 .len()
+                .saturating_add(language_instruction.len())
                 .saturating_add(payload.len())
                 .saturating_add(shape.len())
                 .div_ceil(2);
@@ -84,7 +86,7 @@ impl OmniTurnProvider {
                 api_key: (!self.api_key.is_empty()).then(|| self.api_key.clone()),
                 protocol: RealtimeProtocol::LlamaCpp,
                 instructions: format!(
-                    "{system}\n\nUse the native realtime function-call events, not textual tool calls."
+                    "{system}\n\nUse the native realtime function-call events, not textual tool calls.\n{language_instruction}"
                 ),
                 tools: request.tools.clone(),
                 output_audio: self.output_audio,
@@ -337,6 +339,7 @@ impl OmniTurnProvider {
                 ServerEvent::UnitCommitted
                 | ServerEvent::Listening
                 | ServerEvent::SpeechEnded
+                | ServerEvent::AudioUnitDrained
                 | ServerEvent::ToolResultConsumed { .. } => {
                     // Never reinterpret asynchronous FC units as a settled
                     // turn-based response.

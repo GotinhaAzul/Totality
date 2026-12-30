@@ -189,6 +189,12 @@ pub const SETTINGS: &[Setting] = &[
         "request native speech alongside text in talk mode",
     ),
     s(
+        "omni.response_language",
+        Kind::Choice(crate::config::OMNI_LANGUAGES),
+        Omni,
+        "preferred spoken reply language; auto follows the user",
+    ),
+    s(
         "omni.allow_remote",
         Kind::Bool,
         Omni,
@@ -201,10 +207,16 @@ pub const SETTINGS: &[Setting] = &[
         "exact TLS endpoint permitted for native realtime media",
     ),
     s(
+        "omni.limit_live_duration",
+        Kind::Bool,
+        Omni,
+        "limit live FC conversation by time instead of only context",
+    ),
+    s(
         "omni.max_audio_seconds",
         Kind::Int { min: 1 },
         Omni,
-        "maximum spoken turn length (1 to 120 seconds)",
+        "media duration (1–120 seconds; live FC only when timer enabled)",
     ),
     s(
         "review",
@@ -290,6 +302,12 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Bool,
         Ui,
         "expand model thinking in the transcript (Ctrl+T toggles)",
+    ),
+    s(
+        "ui.voice_captions",
+        Kind::Bool,
+        Ui,
+        "show model speech captions in Conversation (text chat stays visible)",
     ),
     s(
         "ui.bell",

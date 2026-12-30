@@ -206,6 +206,7 @@ pub(crate) struct TalkView {
     caption: String,
     live_caption: String,
     user_caption: String,
+    voice_input: bool,
     tools: VecDeque<ToolRow>,
 }
 
@@ -235,7 +236,25 @@ fn append_bounded(target: &mut String, text: &str) {
     }
 }
 
+fn media_turn_label(text: &str) -> bool {
+    matches!(
+        text,
+        crate::agent::omni::VOICE_INPUT_LABEL
+            | "[Video/audio input; media is not saved in this session]"
+    ) || (text.starts_with("[Live ") && text.ends_with(" + microphone]"))
+        || text.starts_with("Selected audio file: ")
+        || text.starts_with("Selected video file: ")
+}
+
 impl TalkView {
+    pub(crate) fn set_voice_input(&mut self, voice: bool) {
+        self.voice_input = voice;
+    }
+
+    pub(crate) fn is_voice_input(&self) -> bool {
+        self.voice_input
+    }
+
     pub(crate) fn invalidate_buttons(&mut self) {
         self.buttons.get_mut().clear();
         self.pressed = None;
@@ -265,6 +284,7 @@ impl TalkView {
     }
 
     pub fn begin(&mut self, text: &str) {
+        self.voice_input = false;
         self.caption.clear();
         self.live_caption.clear();
         self.user_caption.clear();
@@ -406,6 +426,7 @@ impl TalkView {
     }
 
     pub fn restore_from<'a>(&mut self, blocks: impl IntoIterator<Item = &'a Block>) {
+        self.voice_input = false;
         self.caption.clear();
         self.live_caption.clear();
         self.user_caption.clear();
@@ -413,6 +434,7 @@ impl TalkView {
         for block in blocks {
             match &block.kind {
                 BlockKind::User(text) => {
+                    self.voice_input = media_turn_label(text);
                     self.caption.clear();
                     self.user_caption(text);
                 }
@@ -444,6 +466,7 @@ impl TalkView {
 /// Device/action statuses are declarative, not inferred from the model name.
 pub(crate) struct Presentation<'a> {
     pub view: &'a TalkView,
+    pub voice_captions: bool,
     pub plan: &'a [(String, PlanStatus)],
     pub state: &'a str,
     pub state_role: Role,
@@ -471,6 +494,21 @@ pub(crate) struct Presentation<'a> {
 }
 
 impl Presentation<'_> {
+    // Display policy only. Canonical transcript and the accumulated live
+    // text are unchanged; turning captions back on reveals them immediately.
+    pub(crate) fn visible_caption(&self) -> (&'static str, &str) {
+        if self.voice_captions
+            || !self.view.is_voice_input()
+            || !self.speaker_available
+            || self.speaker_muted
+            || self.audio_error.is_some()
+        {
+            self.view.caption()
+        } else {
+            ("Model", "")
+        }
+    }
+
     pub(crate) fn welcome(&self) -> bool {
         !self.animating
             && !self.playback_active
@@ -1101,7 +1139,7 @@ fn controls(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) 
     }
     let mut buttons = Vec::new();
     if p.mic_on {
-        buttons.push((Finish, "Finish recording", Role::Success));
+        buttons.push((Finish, "End live input", Role::Success));
     }
     if (p.playback_active || p.playback_buffering) && !p.speaker_muted {
         buttons.push((Mute, "Mute reply", Role::Sun));
@@ -1226,7 +1264,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
             } else {
                 render_meter(frame, at(area, 2, 1), p, theme);
                 if area.height > 3 {
-                    let (label, text) = p.view.caption();
+                    let (label, text) = p.visible_caption();
                     let (label, text, user) = if text.is_empty() {
                         ("You", p.view.user_text(), true)
                     } else {
@@ -1273,7 +1311,11 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     let remaining = area.height.saturating_sub(cursor);
     let footer_rows = u16::from(remaining >= 3);
     let reserved_meter_row = u16::from(remaining > 0);
-    let caption_rows = if remaining >= 5 {
+    let caption_rows = if p.view.is_voice_input() && p.visible_caption().1.is_empty() {
+        remaining
+            .saturating_sub(footer_rows + reserved_meter_row)
+            .min(2)
+    } else if remaining >= 5 {
         (remaining / 2).clamp(3, 7)
     } else {
         remaining.saturating_sub(footer_rows + reserved_meter_row)
@@ -1284,7 +1326,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         cursor += wave_rows;
     }
     if caption_rows > 0 {
-        if p.view.caption().1.is_empty() && p.view.user_caption.is_empty() {
+        if p.visible_caption().1.is_empty() && p.view.user_caption.is_empty() {
             if caption_rows >= 2 && p.protocol.is_some() {
                 let hint = if p.mic_available {
                     "Tab for voice, vision and settings"
@@ -1301,7 +1343,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
             }
             cursor += caption_rows;
         } else if !p.view.user_caption.is_empty()
-            && !p.view.caption().1.is_empty()
+            && !p.visible_caption().1.is_empty()
             && caption_rows >= 5
         {
             caption_block(
@@ -1317,15 +1359,15 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
             caption_block(
                 frame,
                 at(area, cursor, caption_rows - 2),
-                p.view.caption().0,
-                p.view.caption().1,
+                p.visible_caption().0,
+                p.visible_caption().1,
                 false,
                 p.streaming,
                 theme,
             );
             cursor += caption_rows - 2;
         } else {
-            let caption = p.view.caption();
+            let caption = p.visible_caption();
             let (label, text, user) = if caption.1.is_empty() {
                 ("You", p.view.user_text(), true)
             } else {
@@ -1599,6 +1641,7 @@ mod tests {
         view.tool_finish("one", "read", false);
         let p = Presentation {
             view: &view,
+            voice_captions: false,
             plan: &[],
             state: "Ready",
             state_role: Role::Success,
@@ -1711,6 +1754,7 @@ mod tests {
             .observe(crate::media::audio::AudioLevel::from_pcm(&[8_192; 480]).rms);
         let mut p = Presentation {
             view: &view,
+            voice_captions: false,
             plan: &[],
             state: "Speaking",
             state_role: Role::Muted,
@@ -1976,6 +2020,7 @@ mod tests {
         ];
         let p = Presentation {
             view: &view,
+            voice_captions: false,
             plan: &plan,
             state: "Recording",
             state_role: Role::Warning,

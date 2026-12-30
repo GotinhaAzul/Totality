@@ -65,12 +65,19 @@ pub(super) fn validate_config(cfg: &RealtimeConfig) -> Result<(), Error> {
                 "llama.cpp realtime does not accept a reference WAV",
             ));
         }
-    } else if cfg.protocol == RealtimeProtocol::MiniCpmCpp
-        && (cfg.output_audio || cfg.reference_audio_wav.is_some())
-    {
-        // Its async Token2Wav has no unit-commit playback boundary and uses a
-        // deployment-wide voice cache even if a client supplies a reference.
-        return Err(unsupported("MiniCPM C++ FC supports text output only"));
+    } else if cfg.protocol == RealtimeProtocol::MiniCpmCpp {
+        // Native C++ uses its deployment-wide voice cache. Never send a
+        // client reference waveform; request native TTS only when selected.
+        if cfg.reference_audio_wav.is_some() {
+            return Err(unsupported(
+                "MiniCPM C++ uses the backend voice; reference WAV is not supported",
+            ));
+        }
+        if cfg.max_output_tokens < 2 {
+            return Err(Error::Configuration(
+                "MiniCPM requires budget for spoken and non-spoken slots",
+            ));
+        }
     } else if cfg.max_output_tokens < 2 {
         return Err(Error::Configuration(
             "MiniCPM requires budget for spoken and non-spoken slots",
@@ -138,7 +145,7 @@ fn valid_reference_wav(bytes: &[u8]) -> bool {
                 return false;
             }
         } else if chunk == b"data" {
-            if data || len == 0 || len % 2 != 0 {
+            if data || len == 0 || !len.is_multiple_of(2) {
                 return false;
             }
             data = true;
@@ -368,6 +375,8 @@ struct CallDraft {
 
 #[derive(Default)]
 struct Mini {
+    // Native C++ Token2Wav may emit PCM after the generating unit commits.
+    cpp_audio: Option<CppSpeech>,
     sequence: u64,
     inflight: VecDeque<String>,
     current_unit: Option<u64>,
@@ -379,6 +388,114 @@ struct Mini {
     tool_open: HashMap<String, usize>,
     submitted_results: HashSet<String>,
     calls: Vec<ToolCall>,
+}
+
+/// The O5 talker can buffer a text slot with *zero* PCM and voice it
+/// together with the next slot. Unit indexes still authenticate late packets
+/// and bound their sizes; audibility is a property of a spoken utterance.
+#[derive(Default)]
+struct CppSpeech {
+    units: VecDeque<CppAudioUnit>,
+    open_phrase: Option<u64>,
+    tool_handoff: bool,
+}
+
+#[derive(Default)]
+struct CppAudioUnit {
+    index: u64,
+    phrase: Option<u64>,
+    samples: usize,
+    expects_voice: bool,
+    phrase_heard: bool,
+    interrupted: bool,
+    optional_voice: bool,
+}
+
+impl CppAudioUnit {
+    fn missing_voice(&self) -> bool {
+        self.expects_voice && !self.phrase_heard && !self.interrupted && !self.optional_voice
+    }
+}
+
+impl CppSpeech {
+    fn start(&mut self, index: u64) -> Result<(), Error> {
+        // Keep fixed correlation metadata, never an unbounded PCM history.
+        if self.units.len() == 48 {
+            if self.units.front().is_some_and(CppAudioUnit::missing_voice) {
+                return Err(invalid(
+                    "native speech produced no audio within the correlation window",
+                ));
+            }
+            self.units.pop_front();
+        }
+        let phrase = self.open_phrase;
+        let phrase_heard = phrase.is_some()
+            && self
+                .units
+                .iter()
+                .any(|u| u.phrase == phrase && u.phrase_heard);
+        self.units.push_back(CppAudioUnit {
+            index,
+            phrase,
+            phrase_heard,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn text(&mut self, index: u64) -> Result<(), Error> {
+        let u = self
+            .units
+            .back_mut()
+            .filter(|u| u.index == index)
+            .ok_or(invalid("unknown native speech unit"))?;
+        u.phrase = Some(*self.open_phrase.get_or_insert(index));
+        u.expects_voice = true;
+        u.phrase_heard |= u.samples > 0;
+        Ok(())
+    }
+
+    /// True means the validated packet may be played. Even suppressed
+    /// packets count toward their hard per-unit cap.
+    fn audio(&mut self, index: u64, count: usize) -> Result<bool, Error> {
+        let u = self
+            .units
+            .iter_mut()
+            .find(|u| u.index == index)
+            .ok_or(invalid("unknown or expired native audio unit"))?;
+        u.samples = u.samples.saturating_add(count);
+        if u.samples > MAX_AUDIO_OUTPUT {
+            return Err(invalid("MiniCPM unit audio exceeds total bound"));
+        }
+        if u.interrupted {
+            return Ok(false);
+        }
+        u.phrase_heard = true;
+        if let Some(phrase) = u.phrase {
+            for peer in self.units.iter_mut().filter(|p| p.phrase == Some(phrase)) {
+                peer.phrase_heard = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn end(&mut self, interrupted: bool) {
+        let handoff = std::mem::take(&mut self.tool_handoff);
+        if let Some(phrase) = self.open_phrase.take()
+            && interrupted
+        {
+            for unit in self.units.iter_mut().filter(|u| u.phrase == Some(phrase)) {
+                if handoff {
+                    // A tool handoff can have a listen slot before the
+                    // synthesizer returns PCM, or no PCM at all. Keep late
+                    // packets eligible without requiring an individual packet.
+                    unit.optional_voice = true;
+                } else {
+                    unit.interrupted = true;
+                }
+            }
+        }
+    }
 }
 
 enum State {
@@ -413,7 +530,11 @@ impl Codec {
             dispatched: HashSet::new(),
             awaiting_results: HashSet::new(),
             state: if mini {
-                State::Mini(Mini::default())
+                State::Mini(Mini {
+                    cpp_audio: (cfg.protocol == RealtimeProtocol::MiniCpmCpp && cfg.output_audio)
+                        .then(CppSpeech::default),
+                    ..Mini::default()
+                })
             } else {
                 State::Llama(Llama::default())
             },
@@ -422,6 +543,16 @@ impl Codec {
 
     pub(super) fn has_open_fc_tool(&self) -> bool {
         matches!(&self.state, State::Mini(s) if !s.tool_open.is_empty())
+    }
+
+    pub(super) fn cpp_audio_draining(&self) -> bool {
+        matches!(&self.state, State::Mini(s) if s.cpp_audio.as_ref().is_some_and(|audio|
+            audio.units.iter().any(|u| (u.expects_voice || u.samples > 0) && !u.interrupted)))
+    }
+
+    pub(super) fn cpp_audio_waiting_for_first_pcm(&self) -> bool {
+        matches!(&self.state, State::Mini(s) if s.cpp_audio.as_ref().is_some_and(|audio|
+            audio.units.iter().any(CppAudioUnit::missing_voice)))
     }
 
     pub(super) fn encode(&mut self, event: ClientEvent) -> Result<Option<Value>, Error> {
@@ -963,6 +1094,9 @@ fn decode_mini(
                 return Err(invalid("unsolicited or mismatched MiniCPM unit start"));
             }
             s.current_unit = Some(s.next_unit_index);
+            if let Some(audio) = &mut s.cpp_audio {
+                audio.start(s.next_unit_index)?;
+            }
             if let Some(events) = v.get("tool_events") {
                 let events = events
                     .as_array()
@@ -989,14 +1123,30 @@ fn decode_mini(
             s.calls.clear();
         }
         "response.spoken.delta" => {
-            check_mini_unit(s, v)?;
+            let unit = v
+                .get("unit_index")
+                .and_then(Value::as_u64)
+                .ok_or(invalid("missing MiniCPM spoken unit"))?;
             let text = steps_text(v)?;
-            s.output_text_bytes += text.len();
-            if s.output_text_bytes > MAX_TEXT {
-                return Err(invalid("MiniCPM unit text exceeds total bound"));
+            let active = s.current_unit == Some(unit);
+            let late_audio = s.cpp_audio.is_some()
+                && !active
+                && text.is_empty()
+                && v.get("audio").is_some_and(|a| !a.is_null());
+            if !active && !late_audio {
+                return Err(invalid("event does not belong to active MiniCPM unit"));
             }
-            if !text.is_empty() {
-                pending.push_back(ServerEvent::TextDelta(text));
+            if active {
+                s.output_text_bytes += text.len();
+                if s.output_text_bytes > MAX_TEXT {
+                    return Err(invalid("MiniCPM unit text exceeds total bound"));
+                }
+                if !text.is_empty() {
+                    if let Some(audio) = &mut s.cpp_audio {
+                        audio.text(unit)?;
+                    }
+                    pending.push_back(ServerEvent::TextDelta(text));
+                }
             }
             if let Some(audio) = v.get("audio").filter(|x| !x.is_null()) {
                 let rate = parse_rate(
@@ -1007,11 +1157,17 @@ fn decode_mini(
                     return Err(invalid("unexpected MiniCPM output sample rate"));
                 }
                 let bytes = audio_bytes(audio.as_str().ok_or(invalid("invalid spoken audio"))?, 4)?;
-                s.output_samples += bytes.len() / 4;
-                if s.output_samples > MAX_AUDIO_OUTPUT {
-                    return Err(invalid("MiniCPM unit audio exceeds total bound"));
+                let count = bytes.len() / 4;
+                let mut suppressed = false;
+                if let Some(audio) = &mut s.cpp_audio {
+                    suppressed = !audio.audio(unit, count)?;
+                } else {
+                    s.output_samples += count;
+                    if s.output_samples > MAX_AUDIO_OUTPUT {
+                        return Err(invalid("MiniCPM unit audio exceeds total bound"));
+                    }
                 }
-                let mut pcm = Vec::with_capacity(bytes.len() / 4);
+                let mut pcm = Vec::with_capacity(count);
                 for &chunk in bytes.as_chunks::<4>().0 {
                     let f = f32::from_le_bytes(chunk);
                     if !f.is_finite() {
@@ -1019,20 +1175,46 @@ fn decode_mini(
                     }
                     pcm.push((f * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
                 }
-                pending.push_back(ServerEvent::AudioDelta {
-                    pcm,
-                    sample_rate: rate,
-                });
+                if !suppressed {
+                    pending.push_back(ServerEvent::AudioDelta {
+                        pcm,
+                        sample_rate: rate,
+                    });
+                }
             }
         }
         "response.spoken.end" => {
             check_mini_unit(s, v)?;
             match v.get("reason").and_then(Value::as_str) {
-                Some("listen") => pending.push_back(ServerEvent::Listening),
-                Some("turn_eos") => pending.push_back(ServerEvent::SpeechEnded),
+                Some("listen") => {
+                    // A listen transition during unfinished speech is a
+                    // native interruption. Never play queued old PCM after it.
+                    if let Some(audio) = &mut s.cpp_audio {
+                        audio.end(true);
+                    }
+                    pending.push_back(ServerEvent::Listening);
+                }
+                Some("turn_eos") => {
+                    if let Some(audio) = &mut s.cpp_audio {
+                        audio.end(false);
+                    }
+                    pending.push_back(ServerEvent::SpeechEnded);
+                }
                 _ => {}
             }
-            // turn_eos ends audible speech, not the duplex agent's session or unit.
+        }
+        "response.unit.metrics" => {
+            // Timing is advisory: the native synthesizer can report an
+            // intermediate work packet before its eventual final PCM.
+            // It neither substitutes for voice nor invalidates late audio.
+            if let Some(audio) = &s.cpp_audio
+                && v["schema"] == "o5.unit.metrics.v1"
+                && v["status"] == "ok"
+                && let Some(index) = v["unit_index"].as_u64()
+                && audio.units.iter().any(|u| u.index == index)
+            {
+                pending.push_back(ServerEvent::AudioUnitDrained);
+            }
         }
         "response.think.delta" => {
             check_mini_unit(s, v)?;
@@ -1080,6 +1262,11 @@ fn decode_mini(
         "response.tool_call.begin" => {
             check_mini_unit(s, v)?;
             let call_id = id(v, "tool_call_id")?.to_string();
+            if let Some(audio) = &mut s.cpp_audio {
+                // Don't close an ongoing utterance: later spoken slots can
+                // carry the PCM for these text tokens.
+                audio.tool_handoff = audio.open_phrase.is_some();
+            }
             if s.tool_open.len() >= MAX_CALLS_PER_TURN || s.tool_open.insert(call_id, 0).is_some() {
                 return Err(invalid("duplicate or excessive MiniCPM tool spans"));
             }
