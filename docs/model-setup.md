@@ -5,28 +5,55 @@ models or start servers.
 
 ## Login and model selection
 
-The harness opens even when no endpoint is reachable or no model is selected.
-The TUI shows `not logged in` and blocks turns until `/login` succeeds:
+### Connect inside the harness
+
+On a fresh installation, open **Settings → Model → Connect a provider**, or type
+`/login setup`. No configuration file is required. Enter the server URL and,
+if it requires a key, use the **masked credential field**. Test the connection,
+choose a model and review the destination. Testing only lists models; it does
+not send a prompt. Use HTTPS for a remote endpoint that needs a key. **Back** is selected by default;
+**Connect and save** applies the choice. Canceling keeps the old configuration.
+
+If `GET /v1/models` is unsupported (404/405/501) or returns an empty list,
+the setup offers an explicitly **unverified** manual model ID. Authentication
+errors, unreachable servers and malformed responses require a retry instead.
+`/login` by itself shows connection status without changing it. `/model` opens
+a filterable picker for the current endpoint; selecting a model there changes
+only the current session. The guided connection saves a default without
+replacing engine or model profiles. A retained key stays in its original
+source; the wizard does not copy an environment or project key into global settings. CLI,
+environment or trusted-project overrides can still take precedence at launch.
+
+### Advanced: positional login
+
+The positional form remains supported for existing workflows. Use guided
+setup rather than typing a credential into the chat. For example:
 
 ```text
 /login http://127.0.0.1:8080             auto-select the endpoint's only model
 /login http://127.0.0.1:8080 qwen3       choose a model
-/login http://host:8000 model sk-...     remote endpoint with a bearer token
-/login                                   show the current settings and usage
+/login https://example.org/v1 model -   explicitly clear the saved key
 ```
 
-`/login` probes `GET /v1/models`, rejects a model the endpoint does not list,
-and saves `endpoint`, `model`, and `api_key` to the global config. Re-login to a
-different endpoint without a model clears the old model and API key before
-auto-selecting. `/model` opens a picker over every model the endpoint lists. Behind a gateway
-(LiteLLM, OpenRouter, a vLLM router) that is every connected model; type to
-filter, arrows to move, Enter to switch. `/model <name>` switches directly. The
-switch lasts for the session; `/login` saves a default. If the endpoint cannot
-list models, `/model` prints the error instead.
+`/help login` documents the full positional syntax. It verifies the model
+against the endpoint's listing; use the guided, unverified option if that
+listing is unsupported. Headless clients can still use `--endpoint`, `--model`,
+`TOT_ENDPOINT` and `TOT_MODEL`.
 
-If the endpoint does not implement `/v1/models`, set the connection manually in
-`~/.config/totality/config.toml`, `--endpoint`/`--model`, or `TOT_ENDPOINT`/
-`TOT_MODEL`.
+### Concurrent connection edits
+
+Endpoint and key changes compare the saved global credential destinations and
+trusted-project/environment overrides before and during the short config
+transaction. A stale edit is rejected rather than saved under a different URL.
+Reset also refuses to erase a different destination’s nonempty saved key.
+Explicitly reconnect before clearing it; the guided connection can replace a
+confirmed endpoint and credential together.
+Provider preparation does not hold the config lock. In a Settings credential
+field, Esc cancels an in-flight check and keeps the draft; retry explicitly.
+A retained key remains in its source. A key rotated elsewhere on the same
+endpoint can differ from the one in this running session; reconnect before
+relying on the newly saved credential. External file editors do not cooperate
+with Totality's sidecar lock, so avoid editing the same file concurrently.
 
 ## llama.cpp
 
@@ -406,8 +433,8 @@ the server reported nothing; the harness falls back to the configured
 - **context too small**: raise the engine context or set
   `[model] context_window`; `/compact` forces a deterministic summary.
 - **model not found**: `/model` lists installed models; switch with
-  `/model <name>` or run `/login <endpoint> <model>`.
-- **not logged in**: start the inference server, then `/login`; headless
+  `/model <name>` or open `/login setup` to change providers.
+- **not logged in**: start the inference server, then use `/login setup`; headless
   `--print` needs `--model` or a configured model.
 - **checked edits show no diagnostics**: install the language server for the
   file type and open it inside a project with a marker (`Cargo.toml`,

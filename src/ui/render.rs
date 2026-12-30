@@ -1,5 +1,7 @@
 //! Transcript model, block rendering, layout, and the frame painter.
 
+mod contact;
+pub(crate) use contact::ComposerContact;
 mod search;
 pub(super) use search::TranscriptHit;
 
@@ -171,6 +173,8 @@ pub struct Transcript {
     /// later turns render below them.
     extra: Vec<(usize, Block)>,
     banner: Option<Block>,
+    session_has_chat: bool,
+    compact_banner: bool,
     turn: Vec<Block>,
     /// Indices into `turn` of notes pushed with [`Transcript::push_note`]
     /// during the live turn; they outlive it in `extra`.
@@ -234,6 +238,8 @@ impl Transcript {
             session: Vec::new(),
             extra: Vec::new(),
             banner: None,
+            session_has_chat: false,
+            compact_banner: false,
             turn: Vec::new(),
             turn_notes: Vec::new(),
             turn_session_notes: Vec::new(),
@@ -315,6 +321,12 @@ impl Transcript {
     }
 
     pub fn set_session(&mut self, blocks: Vec<Block>) {
+        self.session_has_chat = blocks.iter().any(|b| {
+            matches!(
+                b.kind,
+                BlockKind::User(_) | BlockKind::Assistant { .. } | BlockKind::Tool { .. }
+            )
+        });
         self.session = blocks;
         self.mark_dirty();
     }
@@ -399,6 +411,7 @@ impl Transcript {
 
     pub fn clear_view(&mut self) {
         self.session.clear();
+        self.session_has_chat = false;
         self.extra.clear();
         self.turn.clear();
         self.turn_notes.clear();
@@ -722,6 +735,13 @@ impl Transcript {
         if width != self.built_width || theme_key != self.built_theme {
             self.dirty = true;
         }
+        // The welcome illustration is not a historical message. Rebuild the
+        // stable prefix once at the transition, never per streamed delta.
+        let compact = self.session_has_chat || self.live_user.is_some();
+        if self.compact_banner != compact {
+            self.compact_banner = compact;
+            self.dirty = true;
+        }
         if !self.dirty && !self.tail_dirty {
             return;
         }
@@ -745,7 +765,20 @@ impl Transcript {
             self.block_rows.clear();
             let mut lines = Vec::new();
             if let Some(banner) = &self.banner {
-                lines.extend(render_block(banner, width, theme, opts));
+                if compact && let BlockKind::Banner { rows, .. } = &banner.kind {
+                    // Preserve actual setup facts; surrender art and general help.
+                    for (_, value, warn) in rows {
+                        let role = if *warn { Role::Warning } else { Role::Muted };
+                        let value = crate::sanitize::display(value);
+                        lines.extend(
+                            wrap_plain(&value, width)
+                                .into_iter()
+                                .map(|s| Line::styled(s, theme.style(role))),
+                        );
+                    }
+                } else {
+                    lines.extend(render_block(banner, width, theme, opts));
+                }
             }
             // Session blocks in order, with notes placed at their anchors.
             let ordered = Self::ordered_prefix(&self.session, &self.extra);
@@ -2448,7 +2481,7 @@ pub fn draw(frame: &mut Frame, scene: &Scene<'_>, theme: &Theme) {
                 .map(|hit| hit.fragments)
         })
         .unwrap_or_default();
-    draw_with_fragments(frame, scene, theme, &fragments, None);
+    draw_with_fragments(frame, scene, theme, &fragments, None, None);
 }
 
 // The live TUI already has the selected fragments from its last search.
@@ -2458,13 +2491,24 @@ pub(super) fn draw_with_fragments(
     theme: &Theme,
     fragments: &[String],
     talk: Option<&crate::ui::talk::Presentation<'_>>,
+    contact: Option<ComposerContact>,
 ) {
     let area = frame.area();
     frame.render_widget(WidgetBlock::default().style(theme.style(Role::Fg)), area);
     let rects = split_with(area, scene.layout_spec(area.width));
 
     if let Some(talk) = talk {
-        crate::ui::talk::draw(frame, rects.transcript, talk, theme);
+        if talk.welcome() && scene.modal.is_some() {
+            // Keep the picker clear of welcome art and inactive click targets.
+            frame.render_widget(
+                Paragraph::new("CONVERSATION")
+                    .centered()
+                    .style(theme.bold(Role::Accent)),
+                rects.transcript,
+            );
+        } else {
+            crate::ui::talk::draw(frame, rects.transcript, talk, theme);
+        }
     } else if rects.transcript.height > 0 {
         // Hand the widget only the visible window: the transcript is already
         // wrapped, so cloning (and scrolling through) every line each frame
@@ -2492,7 +2536,6 @@ pub(super) fn draw_with_fragments(
             }
         }
         frame.render_widget(Paragraph::new(lines), rects.transcript);
-        render_scroll_badge(frame, scene.transcript, rects.transcript, theme);
     }
 
     if rects.activity.height > 0
@@ -2556,7 +2599,7 @@ pub(super) fn draw_with_fragments(
     }
 
     if rects.input.height > 0 {
-        render_input(frame, scene, rects.input, theme);
+        render_input(frame, scene, rects.input, talk.is_none(), contact, theme);
     }
 
     if rects.debug.height > 0 && !scene.debug_lines.is_empty() {
@@ -2610,44 +2653,37 @@ pub(super) fn draw_with_fragments(
     }
 }
 
-/// Where the reader is when scrolled away from the bottom.
-fn render_scroll_badge(frame: &mut Frame, transcript: &Transcript, area: Rect, theme: &Theme) {
-    if transcript.follow || area.height == 0 {
-        return;
-    }
-    let (_, below) = transcript.hidden_lines();
-    if below == 0 {
-        return;
-    }
-    let (text, role) = if transcript.new_output {
-        (
-            format!(" ↓ new output · {below} lines below · End "),
-            Role::Warning,
-        )
-    } else {
-        (format!(" ↓ {below} lines below · End "), Role::AccentDim)
-    };
-    let width = UnicodeWidthStr::width(text.as_str());
-    if width >= area.width as usize {
-        return;
-    }
-    frame.buffer_mut().set_stringn(
-        area.right().saturating_sub(width as u16 + 1),
-        area.bottom().saturating_sub(1),
-        &text,
-        width,
-        theme.bold(Role::Bg).bg(theme.color(role)),
-    );
-}
-
 /// The message bar: thin rules above and below, a `›` prompt, and soft-wrapped
 /// text. The glyph turns into `↑` when earlier lines are scrolled off.
-fn render_input(frame: &mut Frame, scene: &Scene<'_>, area: Rect, theme: &Theme) {
+fn render_input(
+    frame: &mut Frame,
+    scene: &Scene<'_>,
+    area: Rect,
+    show_history: bool,
+    contact: Option<ComposerContact>,
+    theme: &Theme,
+) {
     if area.height < 3 || area.width < PROMPT_WIDTH + 2 {
         return;
     }
     let rule = Line::styled("─".repeat(area.width as usize), theme.style(Role::Border));
-    frame.render_widget(Paragraph::new(rule.clone()), Rect { height: 1, ..area });
+    let empty = scene.input.lines().iter().all(|line| line.is_empty());
+    let history = (show_history && !scene.transcript.follow)
+        .then(|| {
+            let (_, below) = scene.transcript.hidden_lines();
+            (below, scene.transcript.new_output)
+        })
+        .filter(|(below, _)| *below > 0);
+    frame.render_widget(
+        Paragraph::new(contact::rail(
+            contact,
+            history,
+            !empty,
+            area.width as usize,
+            theme,
+        )),
+        Rect { height: 1, ..area },
+    );
     frame.render_widget(
         Paragraph::new(rule),
         Rect {
@@ -2669,7 +2705,6 @@ fn render_input(frame: &mut Frame, scene: &Scene<'_>, area: Rect, theme: &Theme)
         ..text
     };
 
-    let empty = scene.input.lines().iter().all(|line| line.is_empty());
     if empty {
         // Draw the placeholder ourselves with the cursor on its first letter.
         let placeholder = scene.input.placeholder_text();
@@ -2869,6 +2904,9 @@ fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme)
         crate::ui::decision::render(frame, view, area, theme);
         return;
     }
+    if let ModalData::Provider(view) = modal {
+        return crate::ui::provider_setup::render(frame, view, area, theme);
+    }
     if let ModalData::Settings(view) = modal {
         crate::ui::settings_view::render(frame, view, area, theme);
         return;
@@ -2934,7 +2972,33 @@ fn render_modal(frame: &mut Frame, modal: &ModalData, area: Rect, theme: &Theme)
         (_, _, Some(lines)) => (lines, scroll as u16),
         _ => unreachable!("a non-picker modal must have full lines"),
     };
-    let (title, keys) = modal.popup_chrome_count(picker_count);
+    let (mut title, keys) = modal.popup_chrome_count(picker_count);
+    if let ModalData::Picker(view) = modal
+        && view.consent_epoch().is_some()
+    {
+        // Do not confirm a clipped destination or a hidden source. The
+        // selected row is re-anchored above even in a short split.
+        let visible = inner_height > 0
+            && view.selected_item().is_some_and(|item| {
+                UnicodeWidthStr::width(title.as_str()) + 2 <= inner_width
+                    && keys
+                        .split(" · ↑↓ move")
+                        .next()
+                        .is_some_and(|required| UnicodeWidthStr::width(required) + 2 <= inner_width)
+                    && lines.iter().any(|line| {
+                        let text = line
+                            .spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>();
+                        text.contains(&item.label)
+                    })
+            });
+        view.mark_consent_visible(visible);
+        if !visible && view.selected_item().is_some() {
+            title = "Widen window to confirm".into();
+        }
+    }
     let title = clip_end(&format!(" {} ", title.replace('\n', " ")), inner_width);
     let keys = clip_end(&format!(" {} ", keys.replace('\n', " ")), inner_width);
     let block = WidgetBlock::default()
@@ -3704,6 +3768,45 @@ mod perf_bench {
         crate::ui::lines_text(lines)
     }
 
+    #[test]
+    fn welcome_collapses_to_diagnostics_without_touching_the_conversation() {
+        let mut t = Transcript::new(false);
+        let theme = Theme::bundled("default");
+        t.set_banner(Some(Block {
+            kind: BlockKind::Banner {
+                title: "Totality 0.8.1".into(),
+                hint: "/help".into(),
+                rows: vec![
+                    ("verify".into(), "verify not configured".into(), false),
+                    ("window".into(), "context is a guess".into(), true),
+                ],
+            },
+            ts: None,
+        }));
+        t.prepare(64, &theme, false);
+        assert!(text(t.lines()).contains("the loop, enforced"));
+        t.begin_turn("Where are the tests?");
+        for width in [64, 37, 100] {
+            t.prepare(width, &theme, false);
+            let lines = text(t.lines());
+            assert!(
+                lines.contains("Where are the tests?")
+                    && lines.contains("context is a guess")
+                    && lines.contains("verify not configured")
+            );
+            assert!(!lines.contains("the loop, enforced"));
+        }
+        t.set_session(vec![Block::user("Where are the tests?")]);
+        t.finish_turn();
+        t.prepare(64, &theme, false);
+        let lines = text(t.lines());
+        assert_eq!(lines.matches("Where are the tests?").count(), 1);
+        assert!(!lines.contains("the loop, enforced"));
+        t.clear_view();
+        t.prepare(64, &theme, false);
+        assert!(text(t.lines()).contains("the loop, enforced"));
+    }
+
     /// The incremental rebuild must paint exactly what a from-scratch build
     /// paints, through streaming, tool updates, notes, and a width change.
     #[test]
@@ -3711,7 +3814,7 @@ mod perf_bench {
         let theme = Theme::bundled("default");
         let fresh = |t: &Transcript, width: usize| {
             let mut copy = Transcript::new(false);
-            copy.session = t.session.clone();
+            copy.set_session(t.session.clone());
             copy.extra = t.extra.clone();
             copy.banner = t.banner.clone();
             copy.turn = t.turn.clone();

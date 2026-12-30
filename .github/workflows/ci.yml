@@ -37,6 +37,12 @@ jobs:
       - name: Functional contracts (no skipped fixtures)
         run: sh tests/contracts.sh --tests-only
       - run: cargo test --locked
+      - name: Interactive system journeys (Classic and Tern)
+        timeout-minutes: 5
+        uses: ./.github/actions/ui-journeys
+        with:
+          binary: target/debug/tot
+          settings: "true"
       - run: umask 077 && cargo test --locked --lib tools::write::tests
       - run: cargo run --locked --quiet -- skill lint --all
 
@@ -66,6 +72,14 @@ jobs:
       - if: matrix.os == 'macos-15'
         run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
       - run: cargo test --locked --target ${{ matrix.target }}
+      - name: Interactive system journeys (Classic and Tern)
+        # Both macOS jobs compile/test the application; the terminal journey
+        # also runs on Linux and needs only one native macOS host.
+        if: matrix.os == 'macos-15-intel'
+        timeout-minutes: 5
+        uses: ./.github/actions/ui-journeys
+        with:
+          binary: target/${{ matrix.target }}/debug/tot
       - name: Files follow a restrictive umask
         run: |
           umask 077
@@ -92,8 +106,9 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run library unit tests
         run: cargo test --locked --lib
-      - name: Smoke-test the Windows CLI edit and verify flow
-        run: cargo test --locked --test headless native_cli_edits_and_verifies_a_crlf_file
+      - name: Verify portable CLI edits, streaming and session recovery (required fixtures)
+        shell: bash
+        run: sh tests/contracts.sh --portable-cli
       - name: Smoke-test graceful Windows console shutdown
         run: cargo test --locked --test serve_shutdown -- --exact windows_console_ctrl_c_stops_the_server_cleanly
 
@@ -112,7 +127,7 @@ jobs:
           components: clippy
       - name: Install ALSA development libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev ffmpeg
       - uses: Swatinem/rust-cache@v2
         with:
           key: native-audio
@@ -120,8 +135,19 @@ jobs:
       # Deterministic DSP, protocol, and UI tests; do not require a physical
       # microphone or open one without a user request.
       - run: "cargo test --locked --features omni-audio --lib media::"
+        env:
+          TOT_TEST_REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '' }}
       - run: "cargo test --locked --features omni-audio --lib provider::realtime::"
       - run: "cargo test --locked --features omni-audio --lib ui::talk::"
+      - name: Native settings devices and live vision (private fixtures)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/totality-native-ui-test"
+          "$RUNNER_TEMP/totality-native-ui-test/bin/python" -m pip install --require-hashes --only-binary=:all: -r tests/requirements-ui.txt
+          "$RUNNER_TEMP/totality-native-ui-test/bin/python" -m pip install aiohttp==3.11.13
+          cargo build --locked --features omni-audio --bin tot
+          "$RUNNER_TEMP/totality-native-ui-test/bin/python" tests/manual/settings_device_pty.py target/debug/tot
+          "$RUNNER_TEMP/totality-native-ui-test/bin/python" tests/manual/live_vision_pty.py target/debug/tot
       - name: Verify the microphone permission in the native CLI
         if: runner.os == 'macOS'
         run: |

@@ -313,6 +313,13 @@ private DACL grants only the current user instead of a mode. A failed
 write leaves the change active for the session and shows a warning.
 `/permissions` remains session-only.
 
+Changing an ordinary or image-describer endpoint through settings does not
+forward a key saved for another API destination. Clear the old key first,
+or pin the original vision endpoint if its key is inherited. An environment
+or trusted-project key must be addressed at its source before changing its
+inherited endpoint. The `/login` command replaces the ordinary connection
+credentials but also protects a separately configured inherited vision key.
+
 ### `/settings`
 
 `/settings` opens a full-screen view of every scalar key in this file. Tabs
@@ -322,31 +329,39 @@ keys with their current values sit on the right under section headings; the
 line below says what the highlighted key does, when a change takes effect,
 and why the saved value may not be the one in use (an environment variable or
 the project config overriding it). Left/Right switch tabs, Tab jumps to the
-next section, and typing searches every tab. Enter toggles a boolean, opens a
-value list for a fixed choice, or puts `/settings <key> <current value>` in
-the prompt to edit. A change picked from the value list reopens the view on
-the same key; a value typed in the prompt does not.
-`ui.theme`, `model.model`, and `default_profile` go through `/theme`, `/model`,
-and `/profile`. Secrets are never shown, only `(set)` or `(empty)`.
+next section, and typing searches every tab. Enter or click toggles a
+boolean, opens a choice popup, or opens a dedicated text editor inside
+Settings. Enter saves, Esc goes back, Ctrl+U clears the editor, Ctrl+R
+restores the built-in default, and Shift+Enter inserts a newline. A failed
+validation or save is shown inside Settings; the chat draft is untouched.
+The same controls work in Classic and native Tern. Model changes retain
+the session-switch behavior of `/model`; theme and tool-profile choices
+retain their original behavior. Secrets show only whether they are set;
+the replacement editor is masked and never preloads an existing key.
+Input/output device popups offer Auto (the OS default) and uniquely named
+devices reported by the compiled native audio backend. Device selection
+does not start a stream; unavailable saved names are not silently replaced.
 
 ```text
 /settings                      the list
 /settings omni                 focus Realtime / Omni (Model tab)
-/settings review               a value picker (or the value and how to set it)
+/settings review               a focused value popup in Settings
 /settings review auto          set and save
 /settings budgets.idle_budget -   restore the built-in default (removes the key)
 /settings budgets.keep_work_going true  compact and resume after a model cut-off or loop
 /settings where                config files, directories, and collections
+/settings collections          edit and review saved global definitions
 ```
 
-A change is validated against the same rules as loading the file, applied to
+A scalar change is validated against the same rules as loading the file, applied to
 the running session (the runtime is rebuilt when the agent reads it), and
 only then saved. Keys read only at startup (`session.*`, `ui.mouse`,
 `model.start_command`) are saved and marked `next launch`. A row also says
 when a `TOT_*` variable or a trusted project config overrides the saved
-value. Collections (`[profile.*]`, `[model_profile.*]`, `[mcp.*]`,
-`[hooks.*]`, `[[permissions.rules]]`, verify steps) are listed by
-`/settings where` and edited in the file or through their commands.
+value. For global profiles, model profiles, hooks, MCP limits, permission rules,
+and verification steps, use **Files → Manage collections**. Unlike scalars,
+these changes are reviewed drafts, saved for the next configuration load.
+See [collection fields and safety boundaries](settings-collections.md).
 
 `model_profile = "auto"` matches by model-name prefix declared in `match`; the
 `default` model profile is the fallback. `[model] context_window` is used only
@@ -858,9 +873,10 @@ it as JSON. `--no-agents-md` or `TOT_AGENTS_MD=0` disables loading for one run.
 The files remain untrusted, advisory instructions.
 
 The TUI does not require `[model]` to be resolved at startup. If the endpoint is
-down or `model` is empty, the harness opens with `not logged in`; `/login`
-validates `GET /v1/models`, applies the selection, and writes `endpoint`,
-`model`, and `api_key` to the global config file (replacing only those keys,
+down or `model` is empty, the harness opens with `not logged in`. Use `/login setup`
+to test the connection, select a model and confirm. The wizard writes the
+connection fields to global config, leaving a retained key in its original source
+(replacing only endpoint, model, and any explicitly changed key,
 with `0600` permissions, or a current-user-only DACL on Windows). `/model` opens a filterable picker over the endpoint's
 models and switches the current session without rewriting the config. Headless `--print` exits with an
 error until a model is selected.

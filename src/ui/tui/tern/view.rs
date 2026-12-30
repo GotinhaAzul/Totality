@@ -643,8 +643,13 @@ pub(super) fn retry_prompt(app: &App) -> Option<&str> {
     if app.turn.turn_active || !app.input.is_empty() || !simple(app) {
         return None;
     }
+    failed_turn_prompt(app.transcript.surface_blocks().into_iter())
+}
+fn failed_turn_prompt<'a>(
+    blocks: impl DoubleEndedIterator<Item = &'a render::Block>,
+) -> Option<&'a str> {
     let mut failed = false;
-    for item in app.transcript.surface_blocks().into_iter().rev() {
+    for item in blocks.rev() {
         match &item.kind {
             BlockKind::Error { .. } | BlockKind::Note { is_error: true, .. } => failed = true,
             BlockKind::User(s) => {
@@ -671,9 +676,17 @@ pub(super) fn extended(app: &App) -> bool {
         || match app.overlay.modal.as_ref() {
             Some(ModalData::Picker(m)) => !matches!(
                 m.command.as_str(),
-                "model" | "history" | "permissions" | "profile" | "skill" | "talk-setup"
+                "model"
+                    | "history"
+                    | "permissions"
+                    | "profile"
+                    | "skill"
+                    | "talk-setup"
+                    | "talk-vision"
+                    | "talk-actions"
             ),
-            Some(ModalData::Sessions(_)) | None => false,
+            Some(ModalData::Sessions(_) | ModalData::Settings(_) | ModalData::Provider(_))
+            | None => false,
             _ => true,
         }
 }
@@ -890,7 +903,10 @@ pub(super) fn picker_rows(app: &App) -> Option<(String, Vec<PickerRow>)> {
                         format!(
                             "pick{}-{:x}",
                             i,
-                            finger((&view.command, &it.label, &it.description))
+                            view.consent_epoch().map_or_else(
+                                || finger((&view.command, &it.label, &it.description)),
+                                |epoch| finger((&view.command, epoch, &it.label, &it.description)),
+                            )
                         ),
                         it.label.clone(),
                         it.description.clone(),
@@ -927,7 +943,30 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         _ => "",
     };
     let setup_context = match &app.overlay.modal {
-        Some(ModalData::Picker(p)) if p.command == "talk-setup" => Some(p.subtitle.as_str()),
+        Some(ModalData::Picker(p))
+            if matches!(
+                p.command.as_str(),
+                "talk-setup" | "talk-vision" | "talk-actions"
+            ) =>
+        {
+            Some(if p.consent_epoch().is_some() {
+                p.selected_item().map_or_else(
+                    || p.subtitle.clone(),
+                    |item| {
+                        if p.command == "talk-vision" {
+                            format!(
+                                "{} · {} · {} · {}",
+                                p.title, item.label, item.description, p.subtitle
+                            )
+                        } else {
+                            format!("{} · {} · {}", item.label, item.description, p.subtitle)
+                        }
+                    },
+                )
+            } else {
+                p.subtitle.clone()
+            })
+        }
         _ => None,
     };
     let close_label = if setup_context.is_some() {
@@ -969,7 +1008,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         .map(|(_, id, ..)| id.clone());
     if !native {
         let mut children = vec![txt("picker.title", &title, "tot.review-title", "neutral")];
-        if let Some(context) = setup_context {
+        if let Some(context) = setup_context.as_deref() {
             children.push(txt("picker.setup-context", context, "tot.scope", "muted"));
         }
         if let Some(f) = &filter {
@@ -1003,7 +1042,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     close["p"]["size"] = json!("sm");
     close["p"]["keys"] = json!(["esc"]);
     let mut kids = vec![close];
-    if let Some(context) = setup_context {
+    if let Some(context) = setup_context.as_deref() {
         kids.push(txt("picker.setup-context", context, "tot.scope", "muted"));
     }
     kids.push(node("picker.rows", "list", list, items));
@@ -1017,10 +1056,15 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
             (" move  ", "muted"),
             ("enter", "key"),
             (
-                if setup_context.is_some() {
-                    " save protocol"
-                } else {
-                    " open"
+                match &app.overlay.modal {
+                    Some(ModalData::Picker(p)) if p.command == "talk-vision" => {
+                        " share with microphone"
+                    }
+                    Some(ModalData::Picker(p)) if p.command == "talk-actions" => {
+                        " confirm selected action"
+                    }
+                    Some(ModalData::Picker(p)) if p.command == "talk-setup" => " save protocol",
+                    _ => " open",
                 },
                 "muted",
             ),
@@ -1103,7 +1147,11 @@ fn working(app: &App, c: &wire::Caps) -> Value {
             vec![],
         ));
     }
-    let mut stop = btn("stop", "Stop", "stop");
+    let mut stop = btn(
+        "stop",
+        if app.talk.enabled { "End turn" } else { "Stop" },
+        "stop",
+    );
     stop["p"]["variant"] = json!("quiet");
     stop["p"]["size"] = json!("sm");
     // While a question is open Esc answers it instead.
@@ -1231,6 +1279,8 @@ pub(super) struct Doc {
 pub(super) struct Cache {
     stamp: Option<u64>,
     main: Vec<Arc<Value>>,
+    conversational: bool,
+    retry_available: bool,
     blocks: HashMap<usize, (u64, Arc<Value>)>,
     mic: talk_view::MicControl,
     mic_core: Option<usize>,
@@ -1261,13 +1311,6 @@ impl Cache {
     }
 }
 fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>, bool) {
-    let all = app.transcript.surface_blocks();
-    let conversational = all.iter().any(|b| {
-        matches!(
-            &b.kind,
-            BlockKind::User(_) | BlockKind::Assistant { .. } | BlockKind::Tool { .. }
-        )
-    });
     let reasoning = app.transcript.shows_reasoning();
     let reviewing = app
         .overlay
@@ -1285,8 +1328,15 @@ fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>,
         (&app.header.cwd, app.header.logged_in),
     ));
     if cache.stamp == Some(stamp) {
-        return (cache.main.clone(), conversational);
+        return (cache.main.clone(), cache.conversational);
     }
+    let all = app.transcript.surface_blocks();
+    let conversational = all.iter().any(|b| {
+        matches!(
+            &b.kind,
+            BlockKind::User(_) | BlockKind::Assistant { .. } | BlockKind::Tool { .. }
+        )
+    });
     let start = all.len().saturating_sub(160);
     let mut main = vec![];
     if !conversational {
@@ -1351,15 +1401,362 @@ fn transcript(app: &App, c: &wire::Caps, cache: &mut Cache) -> (Vec<Arc<Value>>,
     }
     cache.stamp = Some(stamp);
     cache.main = main.clone();
+    cache.conversational = conversational;
+    // Only a visibility hint. A click must still check the current app state.
+    cache.retry_available =
+        !app.turn.turn_active && failed_turn_prompt(all.iter().copied()).is_some();
     cache.blocks = blocks;
     (main, conversational)
 }
+use crate::ui::settings_view::{SettingsClick, SettingsModal, SettingsPanel, TABS};
+
+/// The click target names the exact screen and data, never an index alone.
+/// Stale events from a previous list, popup, or filter cannot apply a
+/// different setting. The same keyboard state machine handles both UIs.
+fn settings_actions(
+    view: &SettingsModal,
+    rows: usize,
+) -> Vec<(String, SettingsClick, String, bool)> {
+    let make = |tag: &str, label: String, click: SettingsClick, active| {
+        let id = format!(
+            "setting-{:x}",
+            finger((
+                view.generation,
+                view.panel.as_ref().and_then(SettingsPanel::key),
+                tag,
+                &label
+            ))
+        );
+        (id, click, label, active)
+    };
+    let mut actions = Vec::new();
+    match &view.panel {
+        None => {
+            for (i, tab) in TABS.iter().enumerate() {
+                actions.push(make(
+                    "tab",
+                    (*tab).into(),
+                    SettingsClick::Tab(i),
+                    i == view.tab && view.filter.is_empty(),
+                ));
+            }
+            let visible = view.visible();
+            for (i, row) in visible
+                .iter()
+                .enumerate()
+                .skip(view.selected.saturating_sub(rows / 2))
+                .take(rows)
+            {
+                let label = format!(
+                    "{} · {}{}",
+                    row.label,
+                    row.value,
+                    if row.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", row.notes.join(", "))
+                    }
+                );
+                actions.push(make(
+                    &row.key,
+                    label,
+                    SettingsClick::Row(row.key.clone()),
+                    i == view.selected,
+                ));
+            }
+        }
+        Some(panel @ SettingsPanel::Choices { selected, .. }) => {
+            for (i, choice) in panel
+                .filtered_choices()
+                .iter()
+                .enumerate()
+                .skip(selected.saturating_sub(rows / 2))
+                .take(rows)
+            {
+                if choice.raw.is_some() || choice.edit {
+                    let label = if choice.detail.is_empty() {
+                        choice.label.clone()
+                    } else {
+                        format!("{} · {}", choice.label, choice.detail)
+                    };
+                    actions.push(make(
+                        &format!("choice-{i}-{:x}", finger((&choice.raw, choice.edit))),
+                        label,
+                        SettingsClick::Choice(i),
+                        i == *selected,
+                    ));
+                }
+            }
+        }
+        Some(SettingsPanel::Text { .. }) => {
+            actions.push(make(
+                "save",
+                if view.collection.is_some() {
+                    "Set draft · Enter"
+                } else {
+                    "Save value · Enter"
+                }
+                .into(),
+                SettingsClick::Save,
+                false,
+            ));
+            actions.push(make(
+                "reset",
+                if view.collection.is_some() {
+                    "Clear override · Ctrl+R"
+                } else {
+                    "Restore default · Ctrl+R"
+                }
+                .into(),
+                SettingsClick::Reset,
+                false,
+            ));
+        }
+        Some(SettingsPanel::Info { .. }) => {}
+    }
+    actions.push(make(
+        "back",
+        if view.collection.is_some() {
+            "Back · Esc".into()
+        } else if view.panel.is_some() {
+            "Back to Settings".into()
+        } else {
+            "Close Settings".into()
+        },
+        SettingsClick::Back,
+        false,
+    ));
+    actions
+}
+
+pub(super) fn settings_action(app: &App, id: &str, rows: usize) -> Option<SettingsClick> {
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        return None;
+    };
+    settings_actions(view, rows)
+        .into_iter()
+        .find(|(key, ..)| key == id)
+        .map(|(_, click, ..)| click)
+}
+
+fn settings_panel(view: &SettingsModal, c: &wire::Caps) -> Value {
+    let rows = if c.cols < 60 { 5 } else { 9 };
+    let heading = view
+        .panel
+        .as_ref()
+        .and_then(SettingsPanel::key)
+        .map_or_else(|| "Settings".into(), |key| format!("Settings · {key}"));
+    let mut children = vec![txt(
+        "settings.title",
+        &heading,
+        "tot.review-title",
+        "neutral",
+    )];
+    match &view.panel {
+        None => {
+            let tab = TABS.get(view.tab).copied().unwrap_or("");
+            let context = if view.filter.is_empty() {
+                format!("{tab} · type to search every setting")
+            } else {
+                format!("Filter: {}", view.filter)
+            };
+            children.push(txt("settings.filter", &context, "tot.scope", "muted"));
+            if let Some(row) = view.selected_row() {
+                children.push(txt(
+                    "settings.about",
+                    &format!("{} · {}", row.key, row.about),
+                    "tot.scope",
+                    "neutral",
+                ));
+            } else {
+                children.push(txt(
+                    "settings.empty",
+                    "No matching settings",
+                    "tot.scope",
+                    "muted",
+                ));
+            }
+        }
+        Some(
+            panel @ SettingsPanel::Choices {
+                detail,
+                filter,
+                selected,
+                ..
+            },
+        ) => {
+            if view.collection.is_some() {
+                // Read-only preview lines are text, not action buttons.
+                for (i, c) in panel
+                    .filtered_choices()
+                    .iter()
+                    .enumerate()
+                    .skip(selected.saturating_sub(rows / 2))
+                    .take(rows)
+                {
+                    if c.raw.is_none() && !c.edit {
+                        children.push(txt(
+                            &format!("settings.review.{i}"),
+                            &c.label,
+                            "tot.scope",
+                            "neutral",
+                        ));
+                    }
+                }
+            }
+            children.push(txt("settings.detail", detail, "tot.scope", "neutral"));
+            children.push(txt(
+                "settings.filter",
+                &format!("Filter: {filter}"),
+                "tot.keys",
+                "muted",
+            ));
+        }
+        Some(SettingsPanel::Text { text, .. }) => {
+            children.push(txt(
+                "settings.value",
+                &view.shown_text(text),
+                "tot.settings-value",
+                "neutral",
+            ));
+            children.push(txt(
+                "settings.edit-hint",
+                view.collection.as_ref().and_then(|c|c.text_hint()).unwrap_or("Type or paste · Ctrl+U clear · Shift+Enter newline · Enter save · Ctrl+R reset"),
+                "tot.keys",
+                "muted",
+            ));
+        }
+        Some(SettingsPanel::Info { text, scroll }) => {
+            let body = text
+                .lines()
+                .skip(*scroll)
+                .take(rows)
+                .collect::<Vec<_>>()
+                .join("\n");
+            children.push(txt("settings.files", &body, "tot.scope", "neutral"));
+        }
+    }
+    let mut tabs = Vec::new();
+    let mut buttons = Vec::new();
+    let mut close = None;
+    for (id, click, label, active) in settings_actions(view, rows) {
+        let mut button = btn(&id, &label, "settings-action");
+        button["p"]["role"] = json!("tot.settings-choice");
+        if active {
+            button["p"]["on"] = json!(true);
+            button["p"]["mark"] = json!("pick");
+        }
+        match click {
+            SettingsClick::Tab(_) => tabs.push(button),
+            SettingsClick::Back => {
+                close = Some(button);
+            }
+            _ => buttons.push(button),
+        }
+    }
+    if !tabs.is_empty() {
+        children.push(node(
+            "settings.tabs",
+            kind(c, "row", "col"),
+            json!({"role":"tot.nav","responsive":true}),
+            tabs,
+        ));
+    }
+    children.extend(buttons);
+    if let Some((message, role)) = &view.notice {
+        children.push(txt(
+            "settings.notice",
+            message,
+            "tot.scope",
+            match role {
+                Role::Error => "error",
+                Role::Warning => "warning",
+                Role::Success => "success",
+                _ => "muted",
+            },
+        ));
+    }
+    if let Some(back) = close {
+        children.push(back);
+    }
+    children.push(txt(
+        "settings.keys",
+        if view.collection.is_some() {
+            if matches!(view.panel, Some(SettingsPanel::Text { .. })) {
+                "Enter set draft · Esc cancel field"
+            } else {
+                "↑↓ move · Enter select · type to filter · Esc back"
+            }
+        } else {
+            "↑↓ move · Enter change · Esc back · ←/→ tabs · Tab next section"
+        },
+        "tot.keys",
+        "muted",
+    ));
+    wrap(
+        "settings",
+        json!({"role":"tot.settings","gap":"xs"}),
+        children,
+    )
+}
+
+fn provider_panel(v: &crate::ui::provider_setup::ProviderSetup, c: &wire::Caps) -> Value {
+    let mut rows = vec![
+        txt("provider.title", "Provider setup", "tot.title", "accent"),
+        txt("provider.summary", &v.summary(), "tot.body", ""),
+    ];
+    if v.editing() {
+        rows.push(txt("provider.field", &v.entry(), "tot.value", "accent"));
+    }
+    for i in v.visible(if c.compact() { 5 } else { 9 }) {
+        let mut row = btn(
+            &v.id(i),
+            &format!("{}{}", if i == v.selected { "› " } else { "" }, v.row(i)),
+            "provider-select",
+        );
+        if i == v.selected {
+            row["p"]["variant"] = json!("selected");
+        }
+        rows.push(row);
+    }
+    if !v.note.is_empty() {
+        rows.push(txt(
+            "provider.note",
+            &v.note,
+            "tot.status",
+            if v.saved { "success" } else { "warning" },
+        ));
+    }
+    if v.editing() {
+        rows.push(btn(
+            &format!("provider.accept.{}", v.generation),
+            "Accept",
+            "provider-accept",
+        ));
+    }
+    rows.push(btn(
+        &format!("provider.back.{}", v.generation),
+        "Back",
+        "provider-back",
+    ));
+    rows.push(txt("provider.keys", v.keys(), "tot.hint", "muted"));
+    wrap("provider.setup", json!({"role":"tot.settings"}), rows)
+}
+
 pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     cache.refresh_mic(app);
     // For a pending approval or mode confirmation, restore the ordinary
     // transcript and its exact review card on the same native surface.
     let in_talk = (app.talk_compact() && simple(app)) || app.talk_setup_background();
-    let (main, conversational) = if in_talk {
+    let settings_open = matches!(
+        &app.overlay.modal,
+        Some(ModalData::Settings(_) | ModalData::Provider(_))
+    );
+    let (main, conversational) = if let Some(ModalData::Settings(view)) = &app.overlay.modal {
+        (vec![Arc::new(settings_panel(view, c))], true)
+    } else if let Some(ModalData::Provider(v)) = &app.overlay.modal {
+        (vec![Arc::new(provider_panel(v, c))], true)
+    } else if in_talk {
         (
             vec![Arc::new(talk_view::document(app, c, &cache.mic))],
             true,
@@ -1379,6 +1776,11 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
             format!("MIC ON · audio to {origin} (server may retain it) · Ctrl+C cancels the turn")
         } else {
             "MIC ON · local audio input · Ctrl+C cancels the turn".to_owned()
+        };
+        let warning = if let Some(source) = app.talk_media.vision_label() {
+            format!("Sharing {source} · {warning}")
+        } else {
+            warning
         };
         dock.push(txt(
             "talk-review-mic",
@@ -1441,7 +1843,8 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     if active {
         dock.push(working(app, c));
     }
-    if app.overlay.pending_mode_confirm.is_none()
+    if !settings_open
+        && app.overlay.pending_mode_confirm.is_none()
         && let Some((s, role, _)) = &app.notice
     {
         dock.push(notice(s, *role));
@@ -1452,21 +1855,33 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     }
     let mut composer = vec![];
     if editable {
-        let protocol_ok = in_talk
-            && app
-                .core()
-                .is_some_and(|core| crate::agent::omni::availability(core).is_ok());
         let placeholder = if active && app.turn.omni_turn {
             "Realtime active · draft kept until ready"
         } else if active {
             "Steer this turn…"
         } else if in_talk {
-            app.talk_input_hint(protocol_ok)
+            app.talk_input_hint()
         } else if conversational {
             "Reply, or type / for commands"
         } else {
             "Describe a change, or type / for commands"
         };
+        let contact = (!in_talk).then(|| app.composer_contact());
+        if let Some(cue) = contact {
+            let mut line = spans(
+                "contact",
+                cue.surface_role(),
+                &[
+                    (cue.mark(), "mark strong"),
+                    ("  ", ""),
+                    (cue.label(), "strong"),
+                    ("  ·  ", "muted"),
+                    (cue.hint(c.compact()), "muted"),
+                ],
+            );
+            line["p"]["aria"] = json!(format!("{}: {}", cue.label(), cue.hint(false)));
+            composer.push(line);
+        }
         composer.push(node(EDITOR,"editor",json!({"role":"tot.editor","text":app.input.text(),"cursor":app.input.before_cursor().encode_utf16().count(),"placeholder":placeholder,"aria":"Message Totality","markdown":true,"sendable":!active && app.input.is_empty() && app.jobs.switching.is_none() && app.header.logged_in}),vec![]));
         if !floating_completions(c)
             && let Some(co) = app.current_completion()
@@ -1530,24 +1945,37 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
         if in_talk {
             // A compact conversation keeps the draft and permissions;
             // model/session/history changes remain available from chat.
-            navigation.push(nav("talk-chat", "Chat · Alt+C", "talk-chat", "prompt"));
+            navigation.push(nav("talk-actions", "Actions", "talk-actions", "menu"));
+            navigation.push(nav("talk-chat", "Chat", "talk-chat", "prompt"));
         } else {
             navigation.extend([
                 nav("sessions", "Sessions", "sessions", "history"),
                 nav("history", "History", "history", "prompt"),
+                nav("settings-open", "Settings", "settings-open", "settings"),
             ]);
         }
-        if retry_prompt(app).is_some() {
+        let retry = if in_talk {
+            retry_prompt(app).is_some()
+        } else {
+            !active && app.input.is_empty() && cache.retry_available
+        };
+        if retry {
             navigation.push(nav("retry", "Edit and retry", "retry", "redo"));
         }
         // Reserve the action's hitbox even with an empty draft. The first
         // character must not reflow the toolbar under the user's pointer.
         let mut send = btn(
             "submit",
-            if active && app.turn.omni_turn {
+            if let Some(cue) = contact {
+                cue.button()
+            } else if active && app.turn.omni_turn {
                 "Draft"
             } else if active {
                 "Steer"
+            } else if in_talk && app.text_via_chat() {
+                "Send via chat"
+            } else if in_talk {
+                "Send realtime"
             } else {
                 "Send"
             },
@@ -1556,7 +1984,12 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
         send["p"]["role"] = json!("tot.submit");
         send["p"]["variant"] = json!("primary");
         send["p"]["icon"] = json!("send");
-        send["p"]["disabled"] = json!(app.input.is_empty() || (active && app.turn.omni_turn));
+        send["p"]["disabled"] = json!(
+            app.input.is_empty() || contact.map_or(active && app.turn.omni_turn, |cue| cue.held())
+        );
+        if let Some(cue) = contact {
+            send["p"]["aria"] = json!(format!("{}: {}", cue.label(), cue.hint(false)));
+        }
         let mut bar = vec![
             model,
             node(

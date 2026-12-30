@@ -195,7 +195,7 @@ async fn resolve_startup_model(config: &mut Config) -> Result<(String, bool, Vec
             warnings.push(format!("model endpoint is not available: {error}"));
         }
         // The TUI must open without a model so the user can configure one
-        // with /login. Auto-select only when the endpoint names one model;
+        // with the guided /login setup. Auto-select only when the endpoint names one model;
         // every other outcome becomes a warning.
         let api = crate::provider::endpoint_urls(&config.model.endpoint).api;
         let probed =
@@ -203,19 +203,19 @@ async fn resolve_startup_model(config: &mut Config) -> Result<(String, bool, Vec
         match probed {
                 Ok(Ok(models)) => match models.len() {
                     0 => warnings.push(format!(
-                        "not logged in: {api}/models reports no models; load a model, then run /login"
+                        "not logged in: {api}/models reports no models; load a model or open /login setup to connect another provider"
                     )),
                     1 => model = models[0].clone(),
                     _ => warnings.push(format!(
-                        "not logged in: {api}/models exposes multiple models ({}); run /login <endpoint> <model>",
-                        models.join(", ")
+                        "not logged in: {api}/models exposes {} models; open /login setup to choose one",
+                        models.len()
                     )),
                 },
                 Ok(Err(error)) => warnings.push(format!(
-                    "not logged in: no model is set and {api}/models failed: {error}. Start the inference server, then run /login"
+                    "not logged in: no model is set and {api}/models failed: {error}. Start the inference server or open /login setup to connect another provider"
                 )),
                 Err(_) => warnings.push(format!(
-                    "not logged in: no model is set and {api}/models did not answer within 3s. Start the inference server, then run /login"
+                    "not logged in: no model is set and {api}/models did not answer within 3s. Start the inference server or open /login setup to connect another provider"
                 )),
             }
     }
@@ -1379,6 +1379,34 @@ impl PreparedRebuild {
     /// Accept the candidate immediately before installation, with no await
     /// between recording its effects and installing it.
     pub(crate) fn commit(self, current: &Arc<Core>) -> Result<Arc<Core>> {
+        self.commit_inner(current, || Ok(()))
+    }
+
+    /// An explicitly persisted credential transition must pass its short
+    /// compare-and-save transaction after session identity validation, but
+    /// before mutating session receipts or installing the prepared core.
+    pub(crate) fn commit_with(
+        self,
+        current: &Arc<Core>,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Core>> {
+        // A credential-only edit must not have the fallible policy receipt
+        // append after the disk transaction. If the policy changed during
+        // preparation, refuse before touching either owner, not "saved" but
+        // with an uninstalled core.
+        if self.permissions_changed {
+            bail!(
+                "Permission policy changed while preparing the credential edit; reopen the connection and retry."
+            );
+        }
+        self.commit_inner(current, save)
+    }
+
+    fn commit_inner(
+        self,
+        current: &Arc<Core>,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Core>> {
         if !Arc::ptr_eq(current, &self.previous) || current.permissions.mode() != self.previous_mode
         {
             bail!("the running configuration changed while preparing this switch; try again");
@@ -1391,6 +1419,7 @@ impl PreparedRebuild {
             if session.tree.active_leaf_id() != self.repo_map_leaf {
                 bail!("the session changed while preparing this switch; try again");
             }
+            save()?;
             if self.permissions_changed {
                 let permissions = &self.core.permissions;
                 session.append(EntryKind::Custom(
@@ -2832,6 +2861,43 @@ mod tests {
         assert_eq!(count(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         drop(cancelled);
+
+        // A failed disk CAS records no candidate map, and an unrelated
+        // policy transition is refused before invoking the credential save.
+        let rejected_save = prepare_rebuild(&old, config.clone()).await.unwrap();
+        assert!(
+            rejected_save
+                .commit_with(&old, || bail!("fixture stale binding"))
+                .is_err()
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let mut other_policy = config.clone();
+        other_policy
+            .permissions
+            .rules
+            .push(crate::policy::RuleConfig {
+                id: Some("fixture-policy-change".into()),
+                tool: Some("write".into()),
+                path: None,
+                command: None,
+                network: None,
+                action: crate::policy::RuleAction::Deny,
+            });
+        let rejected_policy = prepare_rebuild(&old, other_policy).await.unwrap();
+        assert!(rejected_policy.permissions_changed);
+        let called = std::cell::Cell::new(false);
+        assert!(
+            rejected_policy
+                .commit_with(&old, || {
+                    called.set(true);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!called.get());
+        assert_eq!(count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
 
         // A stale candidate is rejected by the commit guard, also without
         // recording the map. An invalidated plan must not alter disk or memory.

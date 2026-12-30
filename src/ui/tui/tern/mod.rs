@@ -30,7 +30,8 @@ impl Handoff {
             started: Instant::now(),
             decoder: std::mem::take(&mut wire.parser),
             guarded: app.overlay.pending_ask.is_some()
-                || app.overlay.pending_mode_confirm.is_some(),
+                || app.overlay.pending_mode_confirm.is_some()
+                || app.guarded_talk_picker().is_some(),
         }
     }
 
@@ -180,6 +181,40 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         if e["ev"] != "action" {
             return;
         }
+        if matches!(&app.overlay.modal, Some(ModalData::Settings(_))) {
+            if act == "settings-action" {
+                // Both compact and wide documents derive IDs from the exact row.
+                if let Some(click) =
+                    view::settings_action(app, id, 9).or_else(|| view::settings_action(app, id, 5))
+                {
+                    app.handle_settings_click(click).await;
+                }
+            }
+            return;
+        }
+        if let Some(ModalData::Provider(v)) = &app.overlay.modal {
+            use crate::ui::provider_setup::Action;
+            let action = match act {
+                "provider-back" if id == format!("provider.back.{}", v.generation) => {
+                    Some(Action::Back)
+                }
+                "provider-accept"
+                    if v.editing() && id == format!("provider.accept.{}", v.generation) =>
+                {
+                    Some(Action::Accept)
+                }
+                "provider-select" => id
+                    .strip_prefix(&format!("provider.{}.", v.generation))
+                    .and_then(|n| n.parse().ok())
+                    .filter(|i| v.visible(9).contains(i))
+                    .map(Action::Row),
+                _ => None,
+            };
+            if let Some(action) = action {
+                app.provider_action(action);
+            }
+            return;
+        }
         if id == "picker-close" && act == "close" {
             // Esc clears a filter before it closes; the button always closes.
             if let Some(ModalData::Picker(view)) = &mut app.overlay.modal {
@@ -194,6 +229,18 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         {
             match &mut app.overlay.modal {
                 Some(ModalData::Sessions(v)) => v.selected = *i,
+                // A queued host click must never acquire a camera, desktop or mic.
+                // Only a separate Enter confirms the highlighted vision source.
+                Some(ModalData::Picker(v))
+                    if matches!(v.command.as_str(), "talk-vision" | "talk-actions") =>
+                {
+                    if v.consent_visible() && v.selected != *i {
+                        v.selected = *i;
+                        v.revoke_consent();
+                        app.repaint = true;
+                    }
+                    return;
+                }
                 Some(ModalData::Picker(v)) => v.selected = *i,
                 _ => return,
             }
@@ -241,14 +288,29 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "submit", "submit") if !app.input.is_empty() => {
             app.handle_key(press(KeyCode::Enter)).await
         }
+        (Some("action"), "talk-actions", "talk-actions") if app.talk_compact() => {
+            app.open_talk_actions()
+        }
+        (Some("action"), "talk-voice-setup", "talk-voice-setup")
+            if app.talk_compact() && app.talk_setup_available() =>
+        {
+            app.apply_talk_action(crate::ui::widgets::TalkAction::SetupVoice)
+        }
         (Some("action"), "talk-chat", "talk-chat") if app.talk.enabled => {
             app.leave_talk();
         }
+        (Some("action"), "talk-vision", "talk-vision")
+            if app.talk_compact() && app.talk_setup_available() =>
+        {
+            app.command_vision()
+        }
+        (Some("action"), "talk-mute", "talk-mute") if app.talk_compact() => app.silence_reply(),
         (Some("action"), "talk-setup", "talk-setup")
             if app.talk_compact() && app.talk_setup_available() =>
         {
             app.command_talk_setup();
         }
+        (Some("action"), "settings-open", "settings-open") => app.run_command("/settings").await,
         (Some("action"), "model", "models") => app.run_command("/model").await,
         (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
         (Some("action"), "history", "history") => app.open_history_search(),
@@ -307,6 +369,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
     let mut dirty = true;
     let mut shown = None;
     let mut mode_shown = None;
+    let mut picker_shown = None;
     loop {
         if app.quit {
             break;
@@ -330,6 +393,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
             app.set_notice(notice, Role::Warning);
         }
         if extended || oversized || !valid {
+            app.revoke_talk_picker();
             app.jobs.bg_rx = Some(bg);
             return Ok(Exit::Classic(Handoff::new(app, &mut wire)));
         }
@@ -349,6 +413,12 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
             if mode_shown.map(|(mode, _)| mode) != pending_mode {
                 mode_shown = pending_mode.map(|mode| (mode, wire.sequence()));
             }
+            let picker_epoch = app
+                .guarded_talk_picker()
+                .and_then(PickerModal::consent_epoch);
+            if picker_shown.map(|(epoch, _)| epoch) != picker_epoch {
+                picker_shown = picker_epoch.map(|epoch| (epoch, wire.sequence()));
+            }
             dirty = false;
         }
         let mut rx = app.turn.agent_rx.take();
@@ -366,6 +436,10 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                 for _ in 0..64{let Some(input)=wire.parser.ready.pop_front() else{break};
                     // A decision is interactive only after the host has displayed it.
                     let visible = shown.filter(|(_, frame)| wire.visible(*frame)).map(|(g, _)| g);
+                    if let Some(view) = app.guarded_talk_picker() {
+                        view.mark_consent_visible(picker_shown.is_some_and(|(epoch, frame)|
+                            view.consent_epoch() == Some(epoch) && wire.visible(frame)));
+                    }
                     match input{
                         Input::Host(e) if e["ev"]=="ack"=>wire.acknowledge(&e),
                         // A cosmetic parse warning is not an invalid document. A host
@@ -383,6 +457,7 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                             // microphone capture from a now-stale frame.
                             if matches!(e["ev"].as_str(), Some("resize" | "features")) {
                                 cache.revoke_mic();
+                                app.revoke_talk_picker();
                             }
                             if !wire.caps.valid() {
                                 stop_talk_for_surface_loss(app);
@@ -400,7 +475,10 @@ pub(super) async fn run(app: &mut App, mut wire: wire::Wire) -> Result<Exit> {
                             dirty=true;
                         }
                         Input::Host(e)=>{host(app,&e,visible).await;dirty=true;}
-                        Input::Key(Event::Key(k)) if alt_char(&k,'t')=>{classic=true;break}
+                        Input::Key(Event::Key(k)) if alt_char(&k,'t')=>{
+                            app.revoke_talk_picker();
+                            classic=true;break
+                        }
                         Input::Key(Event::Key(k)) if ctrl_char(&k,'g') && view::simple(app)=>{
                             // The editor must open after the classic terminal guard
                             // and input reader exist, before any following typeahead.

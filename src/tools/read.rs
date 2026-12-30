@@ -403,7 +403,7 @@ fn run_one(ctx: &ToolContext, args: &Value, budget: usize) -> Result<ToolResult,
                 line,
                 width = width
             ),
-            None => format!("{:>width$}  {}\n", number, line, width = width),
+            None => format!("{number:>width$}  {line}\n"),
         };
         let chars = rendered.chars().count();
         // Always show at least one line; an overlong single line is left to

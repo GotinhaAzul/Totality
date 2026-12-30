@@ -4,6 +4,8 @@
 //! built-in defaults. Environment variables sit between project and global
 //! where noted.
 
+pub(crate) mod collections;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -798,6 +800,7 @@ impl Config {
     /// unrelated key. The file is replaced atomically; its mode is kept, and a
     /// new file is created `0600` on Unix.
     pub fn save_setting(path: &Path, section: &str, key: &str, value: toml::Value) -> Result<()> {
+        let _transaction = config_edit_lock(path)?;
         let mut file = read_config_value(path)?;
         {
             let root = file.as_table_mut().context("config root is not a table")?;
@@ -822,7 +825,21 @@ impl Config {
         value: Option<toml::Value>,
         private: bool,
     ) -> Result<()> {
-        let mut file = read_config_value(path)?;
+        Self::save_key_checked(path, key, value, private, |_| Ok(()))
+    }
+
+    /// The check receives the exact source read under the cooperative lock.
+    /// Never hold this lock while preparing a provider or waiting on a server.
+    pub(crate) fn save_key_checked(
+        path: &Path,
+        key: &str,
+        value: Option<toml::Value>,
+        private: bool,
+        check: impl FnOnce(&toml::Value) -> Result<()>,
+    ) -> Result<()> {
+        let _transaction = config_edit_lock(path)?;
+        let mut file = read_config_value(path).map_err(|_| anyhow::anyhow!("Cannot read the current configuration for this transaction; inspect the file and retry."))?;
+        check(&file)?;
         {
             let parts: Vec<&str> = key.split('.').collect();
             let (leaf, sections) = parts.split_last().context("empty setting key")?;
@@ -877,6 +894,7 @@ impl Config {
     /// Append one rule to `[[permissions.rules]]` in the global config,
     /// preserving every other key. A rule with the same id is not added twice.
     pub fn save_permission_rule(path: &Path, rule: &crate::policy::RuleConfig) -> Result<()> {
+        let _transaction = config_edit_lock(path)?;
         let mut file = read_config_value(path)?;
         {
             let root = file.as_table_mut().context("config root is not a table")?;
@@ -909,6 +927,7 @@ impl Config {
         if name.is_empty() {
             bail!("default profile name is empty");
         }
+        let _transaction = config_edit_lock(path)?;
         let mut file = read_config_value(path)?;
         {
             let root = file.as_table_mut().context("config root is not a table")?;
@@ -1016,7 +1035,24 @@ impl ModelConfig {
     /// Persist endpoint, model, and API key under `[model]` in `path`,
     /// preserving every other setting. Used by `/login` and `/model`.
     pub fn save_connection(&self, path: &Path) -> Result<()> {
-        let mut value = read_config_value(path)?;
+        self.save_connection_fields(path, true)
+    }
+
+    /// A retained key stays in its current source (e.g. environment or
+    /// trusted workspace). Do not copy an effective secret into global TOML.
+    pub(crate) fn save_connection_fields(&self, path: &Path, write_key: bool) -> Result<()> {
+        self.save_connection_checked(path, write_key, |_| Ok(()))
+    }
+
+    pub(crate) fn save_connection_checked(
+        &self,
+        path: &Path,
+        write_key: bool,
+        check: impl FnOnce(&toml::Value) -> Result<()>,
+    ) -> Result<()> {
+        let _transaction = config_edit_lock(path)?;
+        let mut value = read_config_value(path).map_err(|_| anyhow::anyhow!("Cannot read the current configuration for this transaction; inspect the file and retry."))?;
+        check(&value)?;
         {
             let root = value.as_table_mut().context("config root is not a table")?;
             let model = root
@@ -1031,10 +1067,12 @@ impl ModelConfig {
                 "model".to_string(),
                 toml::Value::String(self.model.trim().to_string()),
             );
-            model.insert(
-                "api_key".to_string(),
-                toml::Value::String(self.api_key.clone()),
-            );
+            if write_key {
+                model.insert(
+                    "api_key".to_string(),
+                    toml::Value::String(self.api_key.clone()),
+                );
+            }
         }
         write_private_config_value(path, &value)
     }
@@ -1941,6 +1979,38 @@ fn read_toml(path: &Path) -> Result<toml::Value> {
     let value: toml::Value =
         toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", path.display()))?;
     Ok(value)
+}
+
+/// Serialize cooperating read/modify/write operations across running instances.
+/// Never wait on an interactive path. The stable sidecar remains after unlock
+/// to avoid two processes acquiring different inodes.
+fn config_edit_lock(path: &Path) -> Result<std::fs::File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        crate::platform::fs::create_private_dir(parent)?;
+    }
+    let mut name = path
+        .file_name()
+        .context("invalid config filename")?
+        .to_os_string();
+    name.push(".edit.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let lock = options.open(parent.join(name))?;
+    anyhow::ensure!(lock.metadata()?.is_file(), "invalid config lock file");
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .context("another config transaction is active; retry")?;
+    Ok(lock)
 }
 
 /// Read a config file for editing; a missing file is an empty table.

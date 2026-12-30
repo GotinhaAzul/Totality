@@ -89,8 +89,7 @@ async fn run_inner(
         return Err(ToolResult::err(
             "TEST_TIMEOUT",
             format!(
-                "{} did not finish within {seconds}s; the process group was killed. Narrow the run with \"test\", pass a single \"path\", or raise \"timeout\" (max {MAX_TIMEOUT_SECS}).",
-                display
+                "{display} did not finish within {seconds}s; the process group was killed. Narrow the run with \"test\", pass a single \"path\", or raise \"timeout\" (max {MAX_TIMEOUT_SECS})."
             ),
         ));
     }

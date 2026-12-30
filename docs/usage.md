@@ -31,15 +31,9 @@ vllm serve Qwen/Qwen3-35B-A3B --enable-auto-tool-choice --tool-call-parser herme
 tot --endpoint http://127.0.0.1:8000 --model Qwen/Qwen3-35B-A3B
 ```
 
-`tot` also starts with no reachable endpoint or model. The TUI opens with `not logged in` and turns stay disabled until you sign in:
+`tot` starts even when no model is selected. Open **Settings → Model → Connect a provider** or type `/login setup`. Enter any API key in the masked field, test the endpoint, select a model, then review and confirm. No connection change is applied before confirmation. A confirmed connection is stored privately (`0600` on Unix; current-user DACL on Windows).
 
-```text
-/login http://127.0.0.1:8080             auto-select the endpoint's only model
-/login http://127.0.0.1:8080 qwen3       choose a model
-/login http://host:8000 model sk-...     remote endpoint with a bearer token
-```
-
-`/login` validates `GET /v1/models` and saves `endpoint`, `model`, and `api_key` to the global config with `0600` permissions (a private DACL on Windows). `/model` opens a filterable picker over every model the endpoint exposes, including gateways such as LiteLLM or OpenRouter. Headless `--print` requires a selected model.
+`/login` alone reports status. `/model` opens a filterable picker for the current endpoint, including remote gateways; choosing there switches only this session. Headless `--print` needs a selected model. See [model setup](model-setup.md#advanced-positional-login) for positional commands and headless options.
 
 The picker reuses the startup model list when available and refreshes in the background. You can type to filter or press Esc even while the first list is loading. If the endpoint offers multiple models and none is selected, startup skips model-specific probes until you pick one.
 
@@ -201,6 +195,19 @@ Compaction is built from recorded session entries, not written by the model. The
 
 ## One binary, two front ends
 
+The **contact line** above your chat draft tells you what Enter will do.
+`(o) MESSAGE` sends to the model. `(/) COMMAND` submits a slash command;
+for example, `/model` opens a list, it does not change models yet.
+`(+) THIS TURN` queues steering for the running turn's next step. A queued
+instruction has **not** been applied yet.
+
+`(-) DRAFT` and `(-) NO MODEL` keep your text in the editor. A command blocked
+by a turn or model switch stays editable until you submit it again. A slash command
+with folded text (including folded arguments) is **Review**, not Send: the
+first Enter expands it without running anything. None of these states grants a tool
+permission. While reading earlier output in Classic, press **End** (or
+**Ctrl+End** with a draft) to return to live output.
+
 ### The TUI
 
 The terminal interface is the default. It speaks in two voices: the model in Skoll's amber, the harness in Hati's silver-blue (the `sun` and `moon` theme tokens). Tool calls render as compact rows grouped with the thoughts between them, diffs and streamed Markdown are styled, and the context gauge stays visible. When something needs you (a permission question, a hunk review, a commit or PR to confirm, an injection warning, a finished plan, a missing model), the bottom of the screen says so in one place: a reversed `Needs you: Approve command  $ cargo test above a numbered list` bar above the input, a `WAITING FOR YOU` badge in the footer next to the keys that answer it, the terminal title, and one bell (`[ui] bell = false` silences it). While a turn runs, Enter steers the current turn after the active step. Alt+J (or Ctrl+Enter in terminals that report it) queues a separate follow-up turn. Alt+Q opens both queues, with their destinations: select an item, then Enter edits it in place or Delete removes it. Esc closes the picker or drops an unsaved edit. Drafts are restored after editing. Undelivered messages return to the composer on cancellation or failure, rather than starting another turn. A slash command cannot be sent as a queued follow-up. A running `bash` call shows the last three lines it printed under its row, and cancelling it keeps that output in the result (marked partial). The TUI draws on the alternate screen, so the terminal's own scrollback and selection do not see the conversation: `/copy` copies the last answer (`/copy code` its last code block) with OSC 52, `/scrollback` writes the transcript into the terminal's scrollback where search and tmux copy-mode reach it, and quitting prints the session path and how to resume it. Otherwise the footer shows `working` during a turn and `✓ your turn` after it. A paste of more than eight lines or 1000 characters shows as a `[Pasted text #1 +120 lines]` chip so the rest of the draft stays visible; the full text is sent and kept in history, and `Alt+E` expands it for editing. Pasted line breaks count whether they arrive as CRLF, LF, or a lone CR (tmux's `paste-buffer`). When the engine reports a prefix-cache hit, the header shows `cache 94%`, in the warning color under 70%; `--json` usage events carry the raw counts.
@@ -242,7 +249,9 @@ When the footer offers **Alt+D review decision**, open it to review the plan, st
 
 Write `@path` in a prompt to attach a file: `fix the panic in @src/parser.rs`. Typing `@` opens a live picker over the project's files (gitignored files excluded): it matches names fuzzily, shows each file's folder, and ranks paths under a typed directory first; Tab or Enter inserts the path. The file is read through the same path as the `read` tool and appended to your message, so the model can edit it without another read. Up to eight files per prompt, within a quarter of the usable context. You can also just name a file: `the panic at src/parser.rs:88` or a pasted stack trace attaches up to three existing text files in the project the same way, with `:line` suffixes and trace formats understood; a word that only looks like a path is ignored. `[prompt] attach_named_files = false` turns that off. `@shot.png` attaches a screenshot: a model with vision input sees the image, and a text-only model can get a description from a local vision model; the `read` tool opens images too. Images are checked by content, stripped of EXIF, and sent only to local endpoints unless you opt in. See [images.md](images.md).
 
-`/settings` shows every configurable key with its current value, in tabs and sections (Left/Right switch tabs, Tab jumps sections, typing searches): Enter toggles a boolean, picks from a fixed choice, or prefills `/settings <key> <value>` to edit; the change applies to the session and is saved to the global config. `/settings where` shows the config files, directories, and the collections (profiles, MCP servers, hooks, rules, verify steps). See [configuration.md](configuration.md#settings).
+`/settings` shows every configurable key with its current value, in tabs and sections (Left/Right switch tabs, Tab jumps sections, typing searches): Enter or click toggles a boolean, opens a choice popup, or opens an editor inside Settings; Esc goes back, and save/validation feedback stays in the panel without changing the chat draft. Device popups offer Auto (OS default) and available uniquely named devices. Model changes follow the existing session switch; other settings use their existing apply/save rules. `/settings where` shows the config files, directories, and the collections (profiles, MCP servers, hooks, rules, verify steps). See [configuration.md](configuration.md#settings).
+
+To change providers without leaving the harness, open **/settings → Model → Connect a provider** (or `/login setup`). Test the endpoint, choose a model, then review before committing. See [model setup](model-setup.md#connect-inside-the-harness).
 
 Slash commands: `/help /quit /login /model /profile /theme /settings /tree /bonk /rewind /fork /init /new /resume /sessions /compact /tools /mcp /skill /workflow /sec /trust /commit /pr /plan /permissions /export /clear /debug /copy /scrollback`.
 
@@ -354,15 +363,22 @@ Global config: `~/.config/totality/config.toml` (`%APPDATA%\totality\config.toml
 ## Native conversation view
 
 Use `/talk` to switch to the compact conversation view and `/chat` to return.
-If the view says setup is required, press **Alt+S** or run `/talk setup`
-to choose a protocol. Use `/settings omni` to edit the other Omni options.
+Type and press **Enter** to send. With realtime disabled or MiniCPM FC,
+text goes to ordinary chat. With llama.cpp realtime, text goes to realtime.
+
+Press **Enter** on an empty prompt for actions. **Tab** also opens actions
+with a draft when no completion is pending. In Tern, click **Actions**.
+The [welcome screen](omni.md#first-conversation) also offers direct buttons.
+Choose voice, [vision](omni-media.md#live-vision), settings or the full
+transcript. If needed, choose a server type first. Saving leaves devices off.
+During a turn, choose **Finish recording** to submit audio or **Mute reply**
+to silence playback while work continues. **Esc** closes the menu.
+
 The live audio meter, captions, and harness panel reflect actual events.
 The fixed neutral pixel rail stays centered, while its active area grows horizontally and vertically with recent PCM energy and frequency bands (blue for you, orange for model
 output, neutral when silent). It is not a rolling audio history and never
 animates in response to text alone. Source labels remain visible without
-color. Existing
-permission prompts remain in control. `Alt+M` explicitly opens capture after
-the realtime preflight or commits the captured input. Use
+color. Existing permission prompts remain in control. Use
 `/talk audio <path>` or `/talk video <path>` for selected local media supported
 by the configured backend. For a static file on llama.cpp, use
 `/talk inspect "clip.mp4" -- What happens in the clip?` (one sanitized upload,

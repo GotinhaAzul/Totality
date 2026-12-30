@@ -183,6 +183,12 @@ pub enum VerifyCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
+    /// Private self-process device listing, before any runtime/config setup.
+    #[command(hide = true)]
+    AudioDevices {
+        #[arg(value_parser = ["input", "output"])]
+        direction: String,
+    },
     /// Show or set up the verify steps for this project.
     Verify {
         #[command(subcommand)]
@@ -480,6 +486,15 @@ pub async fn run(cli: Cli) -> Result<i32> {
     match &cli.command {
         Some(Command::Completions { shell }) => return run_completions(*shell),
         Some(Command::Man) => return run_man_page(),
+        Some(Command::AudioDevices { direction }) => {
+            let direction = match direction.as_str() {
+                "input" => crate::media::audio::DeviceDirection::Input,
+                "output" => crate::media::audio::DeviceDirection::Output,
+                _ => bail!("Unknown audio device direction"),
+            };
+            crate::media::audio_devices::emit(direction)?;
+            return Ok(0);
+        }
         _ => {}
     }
 
@@ -508,7 +523,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
 
     if cli.print.is_some() && !runtime.core.logged_in() {
         bail!(
-            "no model is selected. Start the inference server and run `/login` in the TUI, or pass --model (or set TOT_MODEL)."
+            "no model is selected. Start the inference server and open `/login setup` in the TUI, or pass --model (or set TOT_MODEL)."
         );
     }
 
@@ -2168,7 +2183,7 @@ async fn run_workflow_command(
             });
             if needs_model && !runtime.core.logged_in() {
                 bail!(
-                    "no model is selected. Start the inference server and pass --model (or set TOT_MODEL), or run `/login` in the TUI."
+                    "no model is selected. Start the inference server and pass --model (or set TOT_MODEL), or open `/login setup` in the TUI."
                 );
             }
             print_startup_warnings(&runtime);

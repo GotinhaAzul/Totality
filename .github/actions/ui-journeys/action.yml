@@ -1,0 +1,38 @@
+name: Totality interactive journeys
+description: Drive an already-built CLI through Classic and Tern, using loopback fixtures.
+inputs:
+  binary:
+    description: Path to the debug tot executable produced by this job.
+    required: true
+  settings:
+    description: Also run the contained settings and endpoint journeys (Linux).
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        TOT_UI_BINARY: ${{ inputs.binary }}
+        TOT_UI_SETTINGS: ${{ inputs.settings }}
+      run: |
+        set -eu
+        venv="$RUNNER_TEMP/tot-ui-journeys"
+        python -m venv "$venv"
+        "$venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r tests/requirements-ui.txt
+        "$venv/bin/python" -u -m unittest discover -s tests/manual -p test_terminal_restore.py -v
+        "$venv/bin/python" -u tests/system_journeys.py "$TOT_UI_BINARY"
+        # The existing protocol edge cases complement full user journeys:
+        # partial handshakes, modal acknowledgements and live Tern/VT handoff.
+        env -i PATH="$PATH" HOME="$venv" LANG=C.UTF-8 \
+          "$venv/bin/python" -u tests/manual/tern_pty.py "$TOT_UI_BINARY"
+        if [ "$TOT_UI_SETTINGS" = "true" ]; then
+          "$venv/bin/python" -u tests/manual/settings_pty.py "$TOT_UI_BINARY"
+          "$venv/bin/python" -u tests/manual/settings_collections_pty.py "$TOT_UI_BINARY"
+          "$venv/bin/python" -u tests/manual/settings_endpoint_keys.py "$TOT_UI_BINARY"
+          "$venv/bin/python" -u tests/manual/settings_credential_cas.py "$TOT_UI_BINARY"
+          "$venv/bin/python" -u tests/manual/vision_endpoint_probe.py "$TOT_UI_BINARY"
+        fi

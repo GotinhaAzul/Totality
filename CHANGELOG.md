@@ -5,6 +5,41 @@ All notable changes to Totality are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
+## [0.8.5]
+
+### Added
+
+- Keep model-provider setup, connection validation and setting edits inside
+  Totality. The contained settings interface groups options and opens
+  field-specific choice or replacement panels without using the chat draft.
+- Use system-default microphone and speaker devices automatically or choose
+  another available device from the settings panel. Audio device discovery
+  stays outside the terminal transport.
+- Review and edit supported profile overrides and configuration collections
+  inside the settings interface.
+- Conversation mode exposes microphone and vision controls, with explicit
+  consent tied to the reviewed source and receiving endpoint.
+- A predictable composer contact indicator distinguishes the route of a draft
+  before submission, including slash commands and active-turn steering.
+
+### Fixed
+
+- Preserve endpoint-bound credentials across contained setup and validation;
+  do not copy replacement credentials into conversation or prompt history.
+- Detect and reject conflicting settings writes rather than silently applying
+  stale endpoint or credential state from another session.
+- Keep settings navigation and permission decisions within the owning
+  interface, including when native Tern rendering is delayed.
+
+### Tests
+
+- Exercise the compiled CLI in Classic and Tern through model changes, streamed
+  replies, cancellation, stale responses, restart and session persistence,
+  approvals, local provider errors, offline setup and frame backpressure.
+- Gate previously manual Tern protocol and contained settings journeys in CI,
+  and require the selected portable CLI tests on Windows. Real model or audio
+  hardware is not required by these deterministic fixtures.
+
 ## [0.8.1]
 
 ### Added
@@ -1186,7 +1221,10 @@ packaging, and a local HTTP API. It includes all work merged in PRs
   event-log lock, and refuses a cross-root session-id collision instead of
   replacing the live entry ([PR #113](https://github.com/GotinhaAzul/LocalHarness/pull/113)).
 
-[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/GotinhaAzul/Totality/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/GotinhaAzul/Totality/compare/v0.8.1...v0.8.5
+[0.8.1]: https://github.com/GotinhaAzul/Totality/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/GotinhaAzul/Totality/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/GotinhaAzul/Totality/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/GotinhaAzul/Totality/compare/v0.6.1...v0.6.5
 [0.6.1]: https://github.com/GotinhaAzul/Totality/compare/v0.6.0...v0.6.1

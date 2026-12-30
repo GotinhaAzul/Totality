@@ -18,7 +18,7 @@ impl App {
             return;
         }
 
-        if self.jobs.switching.is_some() && matches!(name, "model" | "login" | "profile") {
+        if self.jobs.switching.is_some() && command_waits_for_switch(text) {
             self.set_notice(
                 "a switch is still loading; try again when it finishes",
                 Role::Warning,
@@ -44,6 +44,7 @@ impl App {
                     .command_talk_protocol(rest["setup ".len()..].trim())
                     .await;
             }
+            "talk" if rest == "vision" => return self.command_vision(),
             "talk" => self.command_talk_media(rest),
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),
@@ -55,6 +56,8 @@ impl App {
                 self.command_model(rest).await;
                 return;
             }
+            "login" if rest == "setup" => return self.open_provider_setup(),
+            "settings" if rest == "provider" => return self.open_provider_setup(),
             "login" => {
                 self.command_login(rest).await;
                 if rest.is_empty() {
@@ -66,7 +69,27 @@ impl App {
             }
             "profile" => self.command_profile(rest).await,
             "theme" => self.command_theme(rest),
-            "settings" => self.command_settings(rest).await,
+            "settings" => {
+                self.command_settings(rest).await;
+                // The Omni options and focused list are local settings.
+                // They do not change unrelated completion sources, and
+                // refreshing those could block while reading skills.
+                if self.jobs.switching.is_some()
+                    || self
+                        .overlay
+                        .modal
+                        .as_ref()
+                        .is_some_and(|modal| matches!(modal, ModalData::Settings(_)))
+                    || rest == "omni"
+                    || rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(crate::settings::find)
+                        .is_some_and(|setting| setting.apply == crate::settings::Apply::Omni)
+                {
+                    return;
+                }
+            }
             "tree" => self.command_tree(),
             "bonk" => self.command_bonk(rest),
             "rewind" => self.command_rewind(rest),
@@ -265,7 +288,8 @@ impl App {
         ];
         if let Some(error) = error {
             lines.push(format!("cannot list models: {error}"));
-            lines.push("start the server, or run /login <endpoint> [model] [api-key]".into());
+            lines
+                .push("Start the server, or open /login setup to connect another provider.".into());
         } else {
             lines.push("available models: (the endpoint reports none)".into());
             lines.push("load a model, then run /model again".into());
@@ -313,7 +337,10 @@ impl App {
         let model = parts.next();
         let api_key = parts.next();
         if parts.next().is_some() {
-            self.set_notice("usage: /login <endpoint> [model] [api-key]", Role::Error);
+            self.set_notice(
+                "Open /login setup for a guided connection, or /help login for advanced syntax.",
+                Role::Error,
+            );
             return;
         }
         let endpoint = normalize_endpoint(endpoint);
@@ -337,6 +364,35 @@ impl App {
                 api_key.to_string()
             };
         }
+
+        // Ordinary credentials are replaced above, but an optional vision
+        // key can inherit this endpoint independently of the chat key.
+        // Keeping the same connection never flattens an environment or
+        // trusted-project key into global TOML. An explicit replacement, or
+        // an endpoint switch which clears the key, writes the complete pair.
+        let write_key = api_key.is_some() || endpoint_changed;
+        let path = core.paths.config_file();
+        let project = self.trusted_project_config();
+        let binding = crate::settings::guard_connection_transition(
+            &self.config,
+            &candidate,
+            &path,
+            project.as_deref(),
+            write_key,
+        )
+        .and_then(|()| {
+            let snapshot =
+                crate::settings::credential_binding::Snapshot::capture(&path, project.as_deref())?;
+            snapshot.validate_connection(&candidate, write_key)?;
+            Ok(snapshot)
+        });
+        let binding = match binding {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.set_notice(error.to_string(), Role::Error);
+                return;
+            }
+        };
 
         let models = match probe_endpoint_models(&candidate.model).await {
             Ok(models) => models,
@@ -398,12 +454,24 @@ impl App {
             return;
         }
 
-        let previous = self.config.clone();
-        if let Err(error) = self.rebuild_core_with(candidate).await {
-            self.config = previous;
-            self.set_notice(format!("login failed: {error}"), Role::Error);
-            return;
-        }
+        let connection = candidate.model.clone();
+        let result = app::prepare_rebuild(&core, candidate)
+            .await
+            .and_then(|prepared| {
+                let current = self.core().context("No running configuration")?;
+                prepared.commit_with(current, || binding.save_connection(&connection, write_key))
+            });
+        let rebuilt = match result {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                self.set_notice(
+                    format!("login failed · not applied, not saved: {error}"),
+                    Role::Error,
+                );
+                return;
+            }
+        };
+        self.apply_core(rebuilt);
         // Only publish the candidate listing after the connection commits.
         self.install_models(models);
         self.completion.completion_sources.endpoint = self.config.model.endpoint.clone();
@@ -413,37 +481,15 @@ impl App {
         } else {
             "set"
         };
-        match self.persist_connection() {
-            Ok(path) => {
-                self.transcript.push_note(
-                    "login",
-                    format!(
-                        "endpoint: {endpoint}\nmodel: {model}\napi key: {key_state}\nsaved: {}",
-                        path.display()
-                    ),
-                    false,
-                );
-                self.set_notice(format!("logged in · {model} · saved"), Role::Success);
-            }
-            Err(error) => {
-                self.transcript.push_note(
-                    "login",
-                    format!("logged in as {model}, but settings were not saved: {error}"),
-                    true,
-                );
-                self.set_notice(
-                    format!("logged in · settings not saved: {error}"),
-                    Role::Warning,
-                );
-            }
-        }
-    }
-
-    pub(super) fn persist_connection(&self) -> Result<PathBuf> {
-        let core = self.core().context("no runtime")?;
-        let path = core.paths.config_file();
-        core.config.model.save_connection(&path)?;
-        Ok(path)
+        self.transcript.push_note(
+            "login",
+            format!(
+                "endpoint: {endpoint}\nmodel: {model}\napi key: {key_state}\nsaved: {}",
+                path.display()
+            ),
+            false,
+        );
+        self.set_notice(format!("logged in · {model} · saved"), Role::Success);
     }
 
     /// Persist one `[ui]` setting to the global config.

@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Config;
 
+pub(crate) mod credential_binding;
+
 /// The shape of a setting's value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -54,6 +56,9 @@ pub enum Apply {
     Ui,
     /// The runtime is rebuilt with the new config (tools, prompt, provider).
     Rebuild,
+    /// Native media transport settings are consumed from Core.config on
+    /// the next explicit Omni action; no ordinary provider rebuild.
+    Omni,
     /// The session's permission level changes too.
     Permission,
     /// Read only at startup: saved now, used from the next launch.
@@ -63,7 +68,7 @@ pub enum Apply {
 impl Apply {
     pub fn label(self) -> &'static str {
         match self {
-            Apply::Ui | Apply::Permission | Apply::Rebuild => "applied now",
+            Apply::Ui | Apply::Permission | Apply::Rebuild | Apply::Omni => "applied now",
             Apply::Restart => "next launch",
         }
     }
@@ -136,7 +141,7 @@ pub const ENGINES: &[&str] = &[
     "generic",
 ];
 
-use Apply::{Permission, Rebuild, Restart, Ui};
+use Apply::{Omni, Permission, Rebuild, Restart, Ui};
 
 /// Every setting, in display order.
 pub const SETTINGS: &[Setting] = &[
@@ -144,61 +149,61 @@ pub const SETTINGS: &[Setting] = &[
     s(
         "omni.protocol",
         Kind::Choice(&["disabled", "llama_cpp", "mini_cpm", "mini_cpm_cpp"]),
-        Rebuild,
+        Omni,
         "native realtime conversation protocol; disabled by default",
     ),
     s(
         "omni.endpoint",
         Kind::Text,
-        Rebuild,
+        Omni,
         "optional realtime gateway endpoint; empty uses model.endpoint",
     ),
     s(
         "omni.api_key",
         Kind::Secret,
-        Rebuild,
+        Omni,
         "realtime gateway API key; never displayed or copied across endpoints",
     ),
     s(
         "omni.reference_audio",
         Kind::Text,
-        Rebuild,
+        Omni,
         "explicit local MiniCPM speech reference WAV",
     ),
     s(
         "omni.input_device",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact input audio device name; empty uses the OS default",
     ),
     s(
         "omni.output_device",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact output audio device name; empty uses the OS default",
     ),
     s(
         "omni.output_audio",
         Kind::Bool,
-        Rebuild,
+        Omni,
         "request native speech alongside text in talk mode",
     ),
     s(
         "omni.allow_remote",
         Kind::Bool,
-        Rebuild,
+        Omni,
         "allow captured media only to the approved TLS endpoint",
     ),
     s(
         "omni.remote_endpoint",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact TLS endpoint permitted for native realtime media",
     ),
     s(
         "omni.max_audio_seconds",
         Kind::Int { min: 1 },
-        Rebuild,
+        Omni,
         "maximum spoken turn length (1 to 120 seconds)",
     ),
     s(
@@ -293,6 +298,12 @@ pub const SETTINGS: &[Setting] = &[
         "ring the terminal bell when something waits on you",
     ),
     s(
+        "ui.suggestions",
+        Kind::Bool,
+        Rebuild,
+        "suggest relevant settings changes after a turn (at most once per session)",
+    ),
+    s(
         "ui.mouse",
         Kind::Bool,
         Restart,
@@ -349,6 +360,12 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Float { min: 0.0, max: 1.0 },
         Rebuild,
         "nucleus sampling cutoff (a model profile may override)",
+    ),
+    s(
+        "model.top_k",
+        Kind::OptInt { min: 0 },
+        Rebuild,
+        "top-k sampling; unset leaves the server's",
     ),
     s(
         "model.min_p",
@@ -532,6 +549,12 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Bool,
         Rebuild,
         "attach files a prompt names without @",
+    ),
+    s(
+        "prompt.state_block",
+        Kind::Choice(&["always", "after_compaction", "off"]),
+        Rebuild,
+        "when the runtime state block accompanies model requests",
     ),
     s(
         "skills.index",
@@ -789,6 +812,179 @@ pub fn parse(setting: &Setting, raw: &str, config: &Config) -> Result<Option<tom
     Ok(Some(value))
 }
 
+fn api_endpoint(endpoint: &str) -> String {
+    crate::provider::endpoint_urls(endpoint).api
+}
+
+fn vision_endpoint(config: &Config) -> &str {
+    let endpoint = config.vision.endpoint.trim();
+    if endpoint.is_empty() {
+        &config.model.endpoint
+    } else {
+        endpoint
+    }
+}
+
+/// The fallback describer may use a dedicated key on the ordinary endpoint.
+/// Check its *effective* destination, including changes made by /login.
+pub(crate) fn guard_vision_key_destination(before: &Config, after: &Config) -> Result<()> {
+    if !before.vision.api_key.is_empty()
+        && api_endpoint(vision_endpoint(before)) != api_endpoint(vision_endpoint(after))
+    {
+        bail!(
+            "Clear vision.api_key before changing its effective endpoint; enter a key for the new endpoint separately, or pin vision.endpoint first."
+        );
+    }
+    Ok(())
+}
+
+fn guard_model_key_destination(before: &Config, after: &Config) -> Result<()> {
+    if !before.model.api_key.is_empty()
+        && api_endpoint(&before.model.endpoint) != api_endpoint(&after.model.endpoint)
+    {
+        bail!(
+            "Clear model.api_key before changing its endpoint; enter a key for the new endpoint separately."
+        );
+    }
+    Ok(())
+}
+
+fn saved_binding_values(path: &std::path::Path) -> Result<Option<toml::Value>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(path).ok().and_then(|text| toml::from_str::<toml::Value>(&text).ok()).map(Some)
+        .context("Cannot verify saved API key destination; inspect the config file before changing endpoints.")
+}
+
+fn apply_saved_binding_values(config: &mut Config, raw: &toml::Value) -> Result<()> {
+    for (key, slot) in [
+        ("model.endpoint", &mut config.model.endpoint),
+        ("model.api_key", &mut config.model.api_key),
+        ("vision.endpoint", &mut config.vision.endpoint),
+        ("vision.api_key", &mut config.vision.api_key),
+    ] {
+        if let Some(saved) = get(raw, key) {
+            *slot = saved
+                .as_str()
+                .context(
+                    "Cannot verify saved API key destination; check the endpoint and key types.",
+                )?
+                .to_owned();
+        }
+    }
+    Ok(())
+}
+
+/// Both positional login and the guided connection must check the current
+/// and persisted destinations before any probe or rebuild can use them.
+pub(crate) fn guard_connection_transition(
+    before: &Config,
+    after: &Config,
+    global: &std::path::Path,
+    project: Option<&std::path::Path>,
+    replace_key: bool,
+) -> Result<()> {
+    let env = environment_key_is_set();
+    guard_environment_key_destination(&before.model.endpoint, &after.model.endpoint, env)?;
+    guard_vision_key_destination(before, after)?;
+    guard_saved_endpoint_change(
+        global,
+        project,
+        "model.endpoint",
+        Some(&toml::Value::String(after.model.endpoint.clone())),
+        replace_key,
+        env,
+    )
+}
+
+pub(crate) fn environment_key_is_set() -> bool {
+    crate::paths::env_var("API_KEY").is_ok_and(|key| !key.is_empty())
+}
+
+pub(crate) fn guard_environment_key_destination(
+    before: &str,
+    after: &str,
+    environment_key: bool,
+) -> Result<()> {
+    if environment_key && api_endpoint(before) != api_endpoint(after) {
+        bail!(
+            "Remove the TOT_API_KEY environment override before changing its endpoint; set the key for the new endpoint separately."
+        );
+    }
+    Ok(())
+}
+
+/// Settings persist a single global key. Even if overrides hide a saved
+/// key in the running config, changing its endpoint on disk must not pair
+/// that key with a different destination on the next launch. For a trusted
+/// project, check its merged view too. /login replaces the ordinary global
+/// connection atomically, but cannot replace an independent project key.
+pub(crate) fn guard_saved_endpoint_change(
+    path: &std::path::Path,
+    project: Option<&std::path::Path>,
+    key: &str,
+    value: Option<&toml::Value>,
+    model_key_replaced: bool,
+    environment_key: bool,
+) -> Result<()> {
+    if !matches!(key, "model.endpoint" | "vision.endpoint") {
+        return Ok(());
+    }
+    let mut before = Config::builtin();
+    if let Some(raw) = saved_binding_values(path)? {
+        apply_saved_binding_values(&mut before, &raw)?;
+    }
+    let mut after = before.clone();
+    let default = Config::builtin();
+    match key {
+        "model.endpoint" => {
+            after.model.endpoint = value
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default.model.endpoint);
+            guard_environment_key_destination(
+                &before.model.endpoint,
+                &after.model.endpoint,
+                environment_key,
+            )?;
+        }
+        "vision.endpoint" => {
+            after.vision.endpoint = value
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default.vision.endpoint);
+        }
+        _ => unreachable!(),
+    }
+    if !model_key_replaced {
+        guard_model_key_destination(&before, &after)?;
+    }
+    guard_vision_key_destination(&before, &after)?;
+    if let Some(path) = project
+        && let Some(raw) = saved_binding_values(path)?
+    {
+        apply_saved_binding_values(&mut before, &raw)?;
+        apply_saved_binding_values(&mut after, &raw)?;
+        let project_key_set = get(&raw, "model.api_key")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|key| !key.is_empty());
+        if (!model_key_replaced || project_key_set)
+            && guard_model_key_destination(&before, &after).is_err()
+        {
+            bail!(
+                "Clear the model.api_key override in the trusted project config before changing its inherited endpoint."
+            );
+        }
+        if guard_vision_key_destination(&before, &after).is_err() {
+            bail!(
+                "Clear vision.api_key or pin vision.endpoint in the trusted project config before changing its inherited endpoint."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `config` with `setting` changed to `value` (`None` restores the built-in
 /// default), validated. Runtime-only state (the selected profile, trust,
 /// sandbox, detected verify steps) is carried over unchanged.
@@ -825,6 +1021,12 @@ pub fn with_value(
     let mut next: Config = tree
         .try_into()
         .with_context(|| format!("invalid value for {}", setting.key))?;
+    if setting.key == "model.endpoint" {
+        guard_model_key_destination(config, &next)?;
+    }
+    if matches!(setting.key, "model.endpoint" | "vision.endpoint") {
+        guard_vision_key_destination(config, &next)?;
+    }
     if setting.key == "omni.endpoint"
         && next.omni.endpoint.trim() != config.omni.endpoint.trim()
         && !config.omni.api_key.is_empty()
@@ -870,6 +1072,164 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_and_inherited_vision_keys_never_follow_changed_endpoints() {
+        let mut conf = Config::builtin();
+        conf.model.endpoint = "http://localhost:8081/v1".into();
+        conf.model.api_key = "ordinary-fixture".into();
+        let key = find("model.endpoint").unwrap();
+        let set = |text: &str| Some(toml::Value::String(text.to_owned()));
+        assert!(with_value(&conf, key, set("http://localhost:8082")).is_err());
+        assert!(with_value(&conf, key, set("http://localhost:8081/v1/")).is_ok());
+        assert!(with_value(&conf, key, None).is_err());
+        conf.model.api_key.clear();
+        conf.vision.api_key = "vision-fixture".into();
+        assert!(with_value(&conf, key, set("http://localhost:8082")).is_err());
+        assert!(with_value(&conf, key, set("http://localhost:8081/v1/")).is_ok());
+        let visual = find("vision.endpoint").unwrap();
+        assert!(with_value(&conf, visual, set("http://localhost:8082")).is_err());
+        // Pin the same effective destination first, then the ordinary model
+        // can move independently without moving the vision credential.
+        conf = with_value(&conf, visual, set("http://localhost:8081")).unwrap();
+        let after = with_value(&conf, key, set("http://localhost:8082")).unwrap();
+        let mut inherited = conf.clone();
+        inherited.vision.endpoint.clear();
+        inherited.vision.model = "fixture-vision".into();
+        let mut moved = inherited.clone();
+        moved.model.endpoint = "http://localhost:8082".into();
+        let describer = crate::media::vision::VisionSettings::resolve(&moved, Some(false), None)
+            .describer
+            .unwrap();
+        assert_eq!(describer.config.endpoint, moved.model.endpoint);
+        assert_eq!(describer.config.api_key, inherited.vision.api_key);
+        assert!(guard_vision_key_destination(&inherited, &moved).is_err());
+        assert!(guard_vision_key_destination(&conf, &after).is_ok());
+    }
+
+    #[test]
+    fn saved_keys_hidden_by_session_overrides_cannot_follow_a_new_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[model]\nendpoint='http://localhost:8081/v1'\napi_key='saved-fixture'\n[vision]\napi_key='inherited-fixture'\n").unwrap();
+        let changed = toml::Value::String("http://localhost:8082/v1".into());
+        let same = toml::Value::String("http://localhost:8081/".into());
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&same), false, false)
+                .is_ok()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&changed), true, false)
+                .is_err(),
+            "login must also protect inherited vision key"
+        );
+        Config::save_key(&path, "vision.api_key", None, true).unwrap();
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&changed), true, false)
+                .is_ok(),
+            "login replaces the ordinary key"
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_err()
+        );
+        Config::save_key(&path, "model.api_key", None, true).unwrap();
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn endpoint_guard_respects_environment_and_trusted_project_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(&global, "[model]\nendpoint='http://localhost:8081/v1'\n").unwrap();
+        std::fs::write(&project, "[model]\napi_key='project-fixture'\n").unwrap();
+        let changed = toml::Value::String("http://localhost:8082".into());
+        let same = toml::Value::String("http://localhost:8081/v1/".into());
+        assert!(
+            guard_saved_endpoint_change(&global, None, "model.endpoint", Some(&same), false, true)
+                .is_ok()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                Some(&project),
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_ok(),
+            "untrusted project does not apply"
+        );
+        std::fs::write(
+            &project,
+            "[model]\nendpoint='http://localhost:8081/v1'\napi_key='project-fixture'\n",
+        )
+        .unwrap();
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                Some(&project),
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_ok(),
+            "explicit project endpoint stays pinned"
+        );
+    }
+
+    #[test]
     fn every_setting_resolves_against_the_builtin_config() {
         let config = Config::builtin();
         let serialized = toml::Value::try_from(&config).unwrap();
@@ -887,6 +1247,73 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len(), "duplicate setting keys");
+    }
+
+    #[test]
+    fn every_global_scalar_is_listed_except_explicit_collections() {
+        // Materialize optional scalar values so serde cannot hide them from
+        // the reverse check. Collection definitions have their own schema
+        // and are explicitly listed in the Settings Files panel.
+        let mut config = Config::builtin();
+        config.model.context_window = Some(8192);
+        config.model.top_k = Some(20);
+        config.model.min_p = Some(0.05);
+        config.model.repeat_penalty = Some(1.1);
+        config.model.dry_multiplier = Some(0.2);
+        config.model.dry_base = Some(1.75);
+        config.model.xtc_probability = Some(0.1);
+        config.model.seed = Some(1);
+        config.budgets.result_cap_chars = Some(5000);
+        config.budgets.batch_cap_chars = Some(8000);
+        fn leaves(prefix: &str, value: &toml::Value, keys: &mut Vec<String>) {
+            if matches!(
+                prefix,
+                "profile" | "model_profile" | "mcp" | "permissions.rules" | "verify.steps"
+            ) {
+                return;
+            }
+            match value {
+                toml::Value::Table(table) => {
+                    for (key, item) in table {
+                        let path = if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        };
+                        leaves(&path, item, keys);
+                    }
+                }
+                _ => keys.push(prefix.into()),
+            }
+        }
+        let value = toml::Value::try_from(&config).unwrap();
+        let mut keys = Vec::new();
+        leaves("", &value, &mut keys);
+        for key in keys {
+            assert!(find(&key).is_some(), "scalar missing from Settings: {key}");
+        }
+        for (key, raw) in [
+            ("model.top_k", "40"),
+            ("ui.suggestions", "off"),
+            ("prompt.state_block", "after_compaction"),
+        ] {
+            let setting = find(key).unwrap();
+            config = with_value(&config, setting, parse(setting, raw, &config).unwrap()).unwrap();
+        }
+        assert_eq!(config.model.top_k, Some(40));
+        assert!(!config.ui.suggestions);
+        assert_eq!(
+            config.prompt.state_block,
+            crate::config::StateBlockMode::AfterCompaction
+        );
+        let top_k = find("model.top_k").unwrap();
+        assert_eq!(
+            with_value(&config, top_k, parse(top_k, "auto", &config).unwrap())
+                .unwrap()
+                .model
+                .top_k,
+            None
+        );
     }
 
     #[test]

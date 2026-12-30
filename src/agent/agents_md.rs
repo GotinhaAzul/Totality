@@ -562,7 +562,7 @@ mod tests {
             .args(["init", "-q"])
             .output()
             .expect("run git init");
-        assert!(output.status.success(), "{:?}", output);
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]

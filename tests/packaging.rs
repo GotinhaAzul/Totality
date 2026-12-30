@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn sha(seed: u8) -> String {
-    format!("{:02x}", seed).repeat(32)
+    format!("{seed:02x}").repeat(32)
 }
 
 fn sums(version: &str, targets: &[&str]) -> String {

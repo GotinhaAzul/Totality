@@ -15,7 +15,7 @@ use crate::media::audio::AudioLevel;
 use crate::tools::todo::PlanStatus;
 use crate::ui::render::{Block, BlockKind, ToolStatus};
 use crate::ui::theme::{Role, Theme};
-use crate::ui::widgets::clip_end;
+use crate::ui::widgets::{TalkAction, clip_end};
 
 const METER_STEPS: u8 = 24;
 pub(crate) const METER_MAX_WIDTH: usize = 43;
@@ -197,6 +197,9 @@ struct ToolRow {
 
 #[derive(Default)]
 pub(crate) struct TalkView {
+    // Only the cells actually painted by Classic are clickable.
+    buttons: std::cell::RefCell<Vec<(Rect, TalkAction)>>,
+    pressed: Option<(Rect, TalkAction)>,
     pub enabled: bool,
     pub mic: LiveMeter,
     pub speaker: LiveMeter,
@@ -233,6 +236,34 @@ fn append_bounded(target: &mut String, text: &str) {
 }
 
 impl TalkView {
+    pub(crate) fn invalidate_buttons(&mut self) {
+        self.buttons.get_mut().clear();
+        self.pressed = None;
+    }
+
+    pub(crate) fn pointer(&mut self, x: u16, y: u16, down: bool) -> Option<TalkAction> {
+        let hit = self
+            .buttons
+            .get_mut()
+            .iter()
+            .find(|(r, _)| r.contains((x, y).into()))
+            .copied();
+        if down {
+            self.pressed = hit;
+            return None;
+        }
+        let pressed = self.pressed.take()?;
+        if hit != Some(pressed) {
+            return None;
+        }
+        self.invalidate_buttons();
+        Some(pressed.1)
+    }
+
+    pub(crate) fn empty_conversation(&self) -> bool {
+        self.user_text().is_empty() && self.caption().1.is_empty() && self.tools.is_empty()
+    }
+
     pub fn begin(&mut self, text: &str) {
         self.caption.clear();
         self.live_caption.clear();
@@ -419,9 +450,11 @@ pub(crate) struct Presentation<'a> {
     pub protocol: Option<&'a str>,
     pub destination: Option<&'a str>,
     pub unavailable: Option<&'a str>,
+    pub setup_needed: bool,
     pub mic_available: bool,
     pub mic_opening: bool,
     pub mic_on: bool,
+    pub speaker_muted: bool,
     pub speaker_available: bool,
     pub speaker_on: bool,
     pub playback_buffering: bool,
@@ -438,6 +471,18 @@ pub(crate) struct Presentation<'a> {
 }
 
 impl Presentation<'_> {
+    pub(crate) fn welcome(&self) -> bool {
+        !self.animating
+            && !self.playback_active
+            && !self.mic_on
+            && self.attention.is_none()
+            && self.view.empty_conversation()
+            && self.plan.is_empty()
+            && self.active_tools == 0
+            && self.unavailable.is_none()
+            && self.audio_error.is_none()
+    }
+
     /// Both sides can be live in a duplex session. Device flags also mask
     /// any residual value immediately when the mic/speaker is closed.
     pub(crate) fn meter_lanes(&self) -> impl Iterator<Item = (bool, MeterSnapshot)> {
@@ -1022,10 +1067,22 @@ fn render_state_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme:
         ("○ ", theme.style(Role::Muted))
     };
     let sep = if glyph.ends_with(' ') { "" } else { " " };
-    let text = clip_label(
-        p.state,
-        (area.width as usize).saturating_sub(glyph.chars().count() + sep.len()),
-    );
+    let speaker = if p.speaker_muted {
+        " · Speaker muted"
+    } else if !p.speaker_available {
+        " · Speaker off"
+    } else if p.speaker_on {
+        " · Speaker ready"
+    } else {
+        " · Speaker idle"
+    };
+    let available = (area.width as usize).saturating_sub(glyph.chars().count() + sep.len());
+    let state = if p.state.chars().count() + speaker.chars().count() <= available {
+        format!("{}{speaker}", p.state)
+    } else {
+        p.state.to_owned()
+    };
+    let text = clip_label(&state, available);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!("{glyph}{sep}"), glyph_style),
@@ -1035,53 +1092,114 @@ fn render_state_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme:
     );
 }
 
-fn render_controls_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
-    let (mic_text, mic_style) = if p.mic_on {
-        (
-            "Mic ON · Alt+M send",
-            Style::default().fg(meter_color(theme, true)),
-        )
-    } else if p.mic_opening {
-        ("Mic opening · Alt+M cancel", theme.style(Role::Warning))
-    } else if p.mic_available {
-        ("Mic off · Alt+M record", theme.style(Role::Fg))
+/// Draw a row and register exactly the same cells for pointer input.
+/// No partial target on a terminal too small for a whole label.
+fn controls(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    use TalkAction::*;
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let mut buttons = Vec::new();
+    if p.mic_on {
+        buttons.push((Finish, "Finish recording", Role::Success));
+    }
+    if (p.playback_active || p.playback_buffering) && !p.speaker_muted {
+        buttons.push((Mute, "Mute reply", Role::Sun));
+    }
+    if p.animating || p.playback_active || p.mic_on {
+        buttons.push((
+            Stop,
+            if p.mic_opening { "Cancel" } else { "End turn" },
+            Role::Warning,
+        ));
     } else {
-        ("Mic unavailable", theme.style(Role::Muted))
+        if p.mic_available {
+            buttons.push((Voice, "Start microphone", Role::Accent));
+        } else {
+            buttons.push((SetupVoice, "Set up voice", Role::Accent));
+        }
+        buttons.push((Vision, "Share vision", Role::Moon));
+        buttons.push((Chat, "Back to chat", Role::Fg));
+    }
+    let tall = area.height >= 3;
+    let padding = if tall { 6 } else { 4 };
+    let total = |items: &[(TalkAction, &str, Role)]| {
+        items
+            .iter()
+            .map(|(_, s, _)| s.len() as u16 + padding + 2)
+            .sum::<u16>()
+            .saturating_sub(2)
     };
-    let (speaker_text, speaker_style) = if p.playback_active {
-        (
-            "Speaker playing",
-            Style::default().fg(meter_color(theme, false)),
-        )
-    } else if p.playback_buffering {
-        ("Speaker starting", theme.style(Role::Sun))
-    } else if !p.speaker_available {
-        ("Speaker unavailable/off", theme.style(Role::Muted))
-    } else if p.speaker_on {
-        ("Speaker ready", theme.style(Role::Fg))
-    } else {
-        ("Speaker idle", theme.style(Role::Muted))
-    };
-    let full_len = mic_text.chars().count() + 3 + speaker_text.chars().count();
-    if (area.width as usize) >= full_len {
+    while total(&buttons) > area.width && !buttons.is_empty() {
+        buttons.pop();
+    }
+    if buttons.is_empty() {
+        line(frame, area, "Tab actions", Role::Muted, theme);
+        return;
+    }
+    let mut x = area.x + (area.width - total(&buttons)) / 2;
+    for (action, label, role) in buttons {
+        let width = label.len() as u16 + padding;
+        let rect = Rect::new(x, area.y, width, if tall { 3 } else { 1 });
+        let mut text = Paragraph::new(if tall {
+            label.to_string()
+        } else {
+            format!("[ {label} ]")
+        })
+        .centered()
+        .style(theme.bold(role));
+        if tall {
+            text = text.block(
+                ratatui::widgets::Block::bordered()
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(theme.style(role)),
+            );
+        }
+        frame.render_widget(text, rect);
+        p.view.buttons.borrow_mut().push((rect, action));
+        x += width + 2;
+    }
+}
+
+fn welcome(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    let area = inset(area, 1);
+    let y = if area.height >= 22 {
+        let top = (area.height - 20) / 2;
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(mic_text, mic_style),
-                Span::styled(" │ ", theme.style(Role::Border)),
-                Span::styled(speaker_text, speaker_style),
-            ])),
-            at(area, 0, 1),
+            Paragraph::new(crate::ui::art::welcome(area.width as usize, theme)),
+            at(area, top + 1, 8),
         );
+        top + 9
     } else {
-        let controls = format!("{mic_text} | {speaker_text}");
-        line(
-            frame,
-            area,
-            &controls,
-            if p.mic_on { Role::Success } else { Role::Muted },
-            theme,
+        (area.height - 11) / 2
+    };
+    let mut put = |y, text: &str, style| {
+        frame.render_widget(
+            Paragraph::new(text.to_owned()).centered().style(style),
+            at(area, y, 1),
+        );
+    };
+    put(0, "CONVERSATION", theme.bold(Role::Accent));
+    put(y + 1, "How can I help?", theme.bold(Role::Fg));
+    put(
+        y + 3,
+        "Type a message, speak or share what you see.",
+        theme.style(Role::Muted),
+    );
+    let status = if p.setup_needed {
+        "Text chat  ·  Microphone and vision off"
+    } else {
+        "Ready  ·  Microphone and vision off"
+    };
+    put(y + 9, status, theme.style(Role::Muted));
+    if let Some(origin) = p.destination {
+        put(
+            area.height - 1,
+            &format!("Live media to {origin}"),
+            theme.style(Role::Warning),
         );
     }
+    controls(frame, at(area, y + 5, 3), p, theme);
 }
 
 fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
@@ -1101,7 +1219,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                 line(
                     frame,
                     at(area, 2, 1),
-                    &format!("Audio to {destination}"),
+                    &format!("Media to {destination}"),
                     Role::Warning,
                     theme,
                 );
@@ -1134,7 +1252,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         line(
             frame,
             at(area, cursor, 1),
-            &format!("Audio to {destination}"),
+            &format!("Media to {destination}"),
             Role::Warning,
             theme,
         );
@@ -1144,7 +1262,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         line(frame, at(area, cursor, 1), error, Role::Warning, theme);
         cursor += 1;
     }
-    render_controls_line(frame, at(area, cursor, 1), p, theme);
+    controls(frame, at(area, cursor, 1), p, theme);
     cursor += 1;
 
     if area.height.saturating_sub(cursor) >= 9 {
@@ -1169,9 +1287,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         if p.view.caption().1.is_empty() && p.view.user_caption.is_empty() {
             if caption_rows >= 2 && p.protocol.is_some() {
                 let hint = if p.mic_available {
-                    "Press Alt+M to speak, or type a message below"
+                    "Tab for voice, vision and settings"
                 } else {
-                    "Type a message below, or send a file with /talk audio <wav>"
+                    "Type a message or choose an action"
                 };
                 line(
                     frame,
@@ -1227,9 +1345,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     if footer_rows > 0 {
         let footer = if p.mic_on || p.playback_active || p.animating {
-            "Alt+C chat · Esc stop · live screen unavailable"
+            "Tab actions · Esc stop"
         } else {
-            "Alt+S setup · Alt+C chat · live screen unavailable"
+            "Enter on empty prompt · Conversation actions"
         };
         line(frame, at(area, cursor, 1), footer, Role::Muted, theme);
     }
@@ -1330,7 +1448,7 @@ fn harness(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
         let hidden = lines.len() - limit + 1;
         lines.truncate(limit - 1);
         lines.push(Line::styled(
-            clip_end(&format!("+{hidden} · Alt+C details"), width),
+            clip_end(&format!("+{hidden} · Chat details"), width),
             theme.style(Role::Muted),
         ));
     }
@@ -1339,6 +1457,11 @@ fn harness(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
 }
 
 pub(crate) fn draw(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
+    p.view.buttons.borrow_mut().clear();
+    if p.welcome() && area.width >= 46 && area.height >= 14 {
+        welcome(frame, area, p, theme);
+        return;
+    }
     // Large screens match the sketch: voice at left, narrow harness at right.
     // Small terminals stack, keeping state and actual pending approvals visible.
     if area.width >= 76 {
@@ -1482,9 +1605,11 @@ mod tests {
             protocol: Some("llama.cpp"),
             destination: None,
             unavailable: None,
+            setup_needed: false,
             mic_available: true,
             mic_opening: false,
             mic_on: false,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: false,
             playback_buffering: false,
@@ -1592,9 +1717,11 @@ mod tests {
             protocol: Some("test"),
             destination: None,
             unavailable: None,
+            setup_needed: false,
             mic_available: true,
             mic_opening: false,
             mic_on: true,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: true,
             playback_buffering: false,
@@ -1862,9 +1989,11 @@ mod tests {
             recording_elapsed: Some(Duration::from_secs(4)),
             max_audio_seconds: 30,
             turn_elapsed: None,
+            setup_needed: false,
             mic_available: true,
             mic_opening: false,
             mic_on: true,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: true,
             playback_buffering: false,

@@ -2,10 +2,12 @@
 # A small, named slice of the existing suite. Run from the project root.
 set -eu
 
+portable=no
 case "${1:-}" in
     '') lint=yes ;;
     --tests-only) lint=no ;;
-    *) echo 'usage: sh tests/contracts.sh [--tests-only]' >&2; exit 2 ;;
+    --portable-cli) lint=no; portable=yes ;;
+    *) echo 'usage: sh tests/contracts.sh [--tests-only | --portable-cli]' >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 for tool in cargo git bash sh; do
@@ -46,6 +48,12 @@ set -- \
     blocked_steer_restores_fifo_without_replay \
     cancelling_during_a_steer_hook_restores_fifo_without_replay \
     accepted_steer_keeps_its_own_hook_context_once
+if [ "$portable" = yes ]; then
+    set -- \
+        native_cli_edits_and_verifies_a_crlf_file \
+        piped_text_drops_partial_stream_even_when_usage_arrived \
+        continue_after_a_partial_session_write_preserves_the_next_turn
+fi
 
 # Require a passing result for every exact name. Cargo itself returns zero
 # for an empty filter, and our test kit can skip a fixture at runtime.
@@ -77,11 +85,22 @@ fi
 
 report="$tmp/results"
 unset RUST_TEST_NOCAPTURE
-if ! cargo test --locked --no-fail-fast --lib --test agent_loop --test headless --test workflows \
-        -- --exact --format pretty --color never --show-output "$@" >"$report"; then
-    cat "$report" >&2
+run_selected() {
+    set -- -- --exact --format pretty --color never --show-output "$@"
+    if [ "$portable" = yes ]; then
+        set -- --test headless "$@"
+    else
+        set -- --lib --test agent_loop --test headless --test workflows "$@"
+    fi
+    cargo test --locked --no-fail-fast "$@"
+}
+if ! run_selected "$@" >"$tmp/raw-results"; then
+    cat "$tmp/raw-results" >&2
     exit 1
 fi
+# A native Windows process may emit CRLF even under Git Bash. Normalize
+# line endings before requiring exact, uncolored test names.
+tr -d '\r' <"$tmp/raw-results" >"$report"
 cat "$report"
 require_passes "$@"
 echo "contracts: $# passed, none skipped"

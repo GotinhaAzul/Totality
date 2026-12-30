@@ -432,7 +432,7 @@ async fn mini_actor_keeps_receiving_media_while_harness_waits_for_tool() {
 }
 
 #[tokio::test]
-async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
+async fn mini_video_drain_holds_only_explicitly_authorized_real_frame() {
     use super::live::{MiniLiveHandle, MiniLiveInput, MiniLiveOutput};
     use base64::Engine;
     use tokio::net::TcpListener;
@@ -440,7 +440,12 @@ async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
     use tokio_tungstenite::accept_hdr_async;
     let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==").unwrap();
 
-    for prerecorded in [false, true] {
+    for commit in [
+        MiniLiveInput::Commit,
+        MiniLiveInput::CommitFile,
+        MiniLiveInput::CommitFrozen,
+    ] {
+        let authorized = !matches!(commit, MiniLiveInput::Commit);
         let png = png.clone();
         tokio::time::timeout(Duration::from_secs(10),async move {
             let listener=TcpListener::bind(("127.0.0.1",0)).await.unwrap();
@@ -461,7 +466,7 @@ async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
                     json!({"type":"response.spoken.end","unit_index":0,"reason":"slot_end"}),
                     json!({"type":"response.unit.committed","unit_index":0}),
                 ]{ws.send(Message::Text(event.to_string().into())).await.unwrap();}
-                if !prerecorded {
+                if !authorized {
                     // A generic AV commit without speech end must not replay
                     // the image (socket dropped, no synthetic next frame).
                     assert!(!matches!(ws.next().await,Some(Ok(Message::Text(_)))));
@@ -484,8 +489,8 @@ async fn mini_prerecorded_drain_holds_only_explicitly_authorized_real_frame() {
             let mut actor=MiniLiveHandle::start(cfg,rx,out,2,1,CancellationToken::new()).await.unwrap();
             assert!(matches!(media.recv().await,Some(MiniLiveOutput::ReadyForAudio)));
             tx.send(MiniLiveInput::Unit{pcm:vec![7;16_000],image_png:Some(png)}).await.unwrap();
-            tx.send(if prerecorded{MiniLiveInput::CommitFile}else{MiniLiveInput::Commit}).await.unwrap();
-            if prerecorded {assert!(matches!(actor.recv().await,Ok(ServerEvent::Closed)));}
+            tx.send(commit).await.unwrap();
+            if authorized {assert!(matches!(actor.recv().await,Ok(ServerEvent::Closed)));}
             else {assert!(matches!(actor.recv().await,Err(RealtimeError::Unsupported(_))));}
             peer.await.unwrap();
         }).await.unwrap();

@@ -34,6 +34,7 @@ pub use limits::{RunLimits, RunProgress, StopReason};
 pub use run::{TurnOutcome, TurnStatus, run_turn};
 
 /// The selected tools and their cached serialized specs.
+#[derive(Clone)]
 pub struct ToolSurface {
     pub registry: ToolRegistry,
     pub tools: Vec<Arc<dyn Tool>>,
@@ -71,6 +72,7 @@ pub struct ContextWindow {
 }
 
 /// The model selected for this core and the state that shapes its requests.
+#[derive(Clone)]
 pub struct Model {
     pub provider: Arc<dyn Provider>,
     pub model_profile: ModelProfile,
@@ -262,6 +264,55 @@ impl ContextWindow {
 }
 
 impl Core {
+    /// A new immutable native-transport configuration snapshot, for use
+    /// between turns when some background holder still owns the old core.
+    /// Changing Omni options does not change ordinary prompts, tools, model,
+    /// MCP or server metadata. Retain their exact state and all shared
+    /// session/authorization handles instead of constructing a new provider.
+    pub(crate) fn with_omni_config(&self, omni: crate::config::OmniConfig) -> Self {
+        let mut config = self.config.clone();
+        config.omni = omni;
+        // No turn may be active when changing Omni settings. Preserve even
+        // the already-emitted one-shot context notice in this idle snapshot.
+        let window_notice_sent = std::sync::Once::new();
+        if self.window.window_notice_sent.is_completed() {
+            window_notice_sent.call_once(|| {});
+        }
+        Self {
+            config,
+            paths: self.paths.clone(),
+            surface: self.surface.clone(),
+            session: self.session.clone(),
+            artifacts: self.artifacts.clone(),
+            services: self.services.clone(),
+            provenance: self.provenance.clone(),
+            model: self.model.clone(),
+            limits: self.limits.clone(),
+            system_prompt: self.system_prompt.clone(),
+            repo_brief: self.repo_brief.clone(),
+            cancel: self.cancel.clone(),
+            tool_timeout: self.tool_timeout,
+            path_jail: self.path_jail,
+            window: ContextWindow {
+                server_window: self.window.server_window.clone(),
+                usage_check: self.window.usage_check.clone(),
+                window_source: self.window.window_source,
+                window_truth: self.window.window_truth.clone(),
+                window_notice: self.window.window_notice.clone(),
+                window_notice_sent,
+                detected_window: self.window.detected_window.clone(),
+                window_cache: self.window.window_cache.clone(),
+            },
+            startup: self.startup.clone(),
+            mcp: self.mcp.clone(),
+            approver: self.approver.clone(),
+            reviewer: std::sync::RwLock::new(self.reviewer()),
+            permissions: self.permissions.clone(),
+            gate_errors: self.gate_errors.clone(),
+            steering: self.steering.clone(),
+        }
+    }
+
     /// Queue a message for the running turn (see [`Core::steering`]).
     pub fn steer(&self, text: String) {
         if let Ok(mut queue) = self.steering.lock() {

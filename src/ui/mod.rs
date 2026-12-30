@@ -1,11 +1,13 @@
 //! TUI application.
 
 pub(crate) mod art;
+pub(crate) mod collection_settings;
 pub(crate) mod complete;
 pub(crate) mod decision;
 pub(crate) mod highlight;
 pub(crate) mod input;
 pub(crate) mod markdown;
+pub(crate) mod provider_setup;
 pub mod render;
 pub(crate) mod settings_view;
 pub(crate) mod talk;

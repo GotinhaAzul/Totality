@@ -320,8 +320,7 @@ impl BashTool {
         let mut content = String::new();
         let is_error = if timed_out {
             content.push_str(&format!(
-                "[timeout] command exceeded {timeout_secs}s and was terminated (SIGTERM, then SIGKILL after 2s); reduce the work, raise timeout up to {}s, or use bg for long-running commands.\n\n",
-                MAX_TIMEOUT_SECS
+                "[timeout] command exceeded {timeout_secs}s and was terminated (SIGTERM, then SIGKILL after 2s); reduce the work, raise timeout up to {MAX_TIMEOUT_SECS}s, or use bg for long-running commands.\n\n"
             ));
             true
         } else if cancelled {

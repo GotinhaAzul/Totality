@@ -54,6 +54,85 @@ fn caps() -> wire::Caps {
         revision: 0,
     }
 }
+#[tokio::test]
+async fn editor_contact_matches_the_route_without_stealing_drafts_or_review_focus() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let mut c = caps();
+    c.reduce = true;
+    for (draft, active, button, hint) in [
+        ("Map this", false, "Send", "Enter sends to model"),
+        ("/model", false, "Open", "Enter opens model list"),
+        ("/settings", false, "Open", "Enter opens settings"),
+        ("/model local", false, "Submit", "Enter submits command"),
+        (
+            "One more detail",
+            true,
+            "Queue",
+            "Enter queues for next step",
+        ),
+    ] {
+        app.turn.turn_active = active;
+        app.input.set_text(draft);
+        let (doc, _) = document(&app, &c);
+        assert_eq!(find(&doc, "submit").unwrap()["p"]["text"], button);
+        assert_eq!(find(&doc, "submit").unwrap()["p"]["disabled"], false);
+        assert!(
+            find(&doc, "contact").unwrap()["p"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(hint)
+        );
+        assert_eq!(find(&doc, "editor").unwrap()["p"]["text"], draft);
+    }
+    app.input.set_text("  ");
+    let (doc, _) = document(&app, &c);
+    assert_eq!(find(&doc, "submit").unwrap()["p"]["text"], "Draft");
+    assert_eq!(find(&doc, "submit").unwrap()["p"]["disabled"], true);
+    app.input.set_text("One more detail");
+    app.turn.omni_turn = true;
+    let (doc, _) = document(&app, &c);
+    assert_eq!(find(&doc, "submit").unwrap()["p"]["disabled"], true);
+    app.input.set_text("/help");
+    let (doc, _) = document(&app, &c);
+    assert_eq!(find(&doc, "submit").unwrap()["p"]["disabled"], false);
+    app.turn.omni_turn = false;
+    app.turn.turn_active = false;
+    let (ask, rx) = pending("note.txt", false);
+    app.show_permission_request(ask);
+    let (doc, _) = document(&app, &c);
+    assert!(find(&doc, "contact").is_none() && find(&doc, "submit").is_none());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert!(matches!(rx.await.unwrap(), AskAnswer::Deny));
+    assert_eq!(app.input.text(), "/help");
+}
+
+#[tokio::test]
+async fn open_prediction_matches_actual_click_without_selecting_a_model() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let original = app.header.model.clone();
+    let click = json!({"sf":wire::SF,"ev":"action","id":"submit","act":"submit"});
+    for cmd in ["/model", "/settings"] {
+        app.input.set_text(cmd);
+        let (doc, _) = document(&app, &caps());
+        assert_eq!(find(&doc, "submit").unwrap()["p"]["text"], "Open");
+        host(&mut app, &click, None).await;
+        if cmd == "/model" {
+            assert!(
+                matches!(app.overlay.modal.as_ref(),Some(ModalData::Picker(v)) if v.command=="model")
+            );
+        } else {
+            assert!(matches!(
+                app.overlay.modal.as_ref(),
+                Some(ModalData::Settings(_))
+            ));
+        }
+        assert!(!app.turn.turn_active);
+        assert_eq!(app.header.model, original);
+        app.handle_key(press(KeyCode::Esc)).await;
+        assert!(app.overlay.modal.is_none());
+    }
+}
+
 #[test]
 fn fragmented_apc_and_clipboard_are_not_keys_and_pastes_are_not_events() {
     let apc = b"\x1b_tsp;e;{\"sf\":\"totality\",\"ev\":\"action\",\"id\":\"button\"}\x1b\\";
@@ -907,6 +986,10 @@ async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation()
     app.input.set_text("retained draft");
     let caps = rich();
     let (before, _) = document(&app, &caps);
+    assert!(find(&before, "talk-welcome").is_some());
+    assert!(find(&before, "talk-harness").is_none());
+    assert!(find(&before, "talk-vision").is_some());
+    assert!(find(&before, "talk-voice-setup").is_some());
     let button = find(&before, "talk-setup").expect("setup action before configuration");
     assert_eq!(button["p"]["actions"]["click"], "talk-setup");
     host(
@@ -979,4 +1062,209 @@ async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation()
             .unwrap()
             .contains("llama.cpp")
     );
+}
+
+#[tokio::test]
+async fn settings_native_popup_preserves_draft_masks_secret_and_rejects_stale_click() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let caps = rich();
+    app.input.set_text("draft stays here");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"settings-open","act":"settings-open"}),
+        None,
+    )
+    .await;
+    assert!(!view::extended(&app));
+    let (tree, focus) = document(&app, &caps);
+    assert!(find(&tree, "settings").is_some() && find(&tree, view::EDITOR).is_none());
+    assert!(focus.is_none());
+    app.overlay.modal = None;
+    app.run_command("/settings omni.api_key").await;
+    let marker = "fixture-secret-not-on-wire";
+    app.handle_paste(marker);
+    let (tree, _) = document(&app, &caps);
+    assert!(!serde_json::to_string(&tree).unwrap().contains(marker));
+    let save_id = find_button(&tree, "Save value · Enter");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    // Endpoint is not explicitly set, so the failure stays in the editor.
+    let (tree, _) = document(&app, &caps);
+    assert!(find(&tree, "settings.notice").is_some());
+    assert!(app.config.omni.api_key.is_empty());
+    app.handle_key(press(KeyCode::Esc)).await;
+    app.overlay.modal = None;
+    app.run_command("/settings session.dir").await;
+    app.handle_paste("new path");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(
+        !app.config
+            .session
+            .dir
+            .to_string_lossy()
+            .contains("new path")
+    );
+    let (tree, _) = document(&app, &caps);
+    let save_id = find_button(&tree, "Save value · Enter");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":save_id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(
+        app.config
+            .session
+            .dir
+            .to_string_lossy()
+            .contains("new path")
+    );
+    assert_eq!(app.input.text(), "draft stays here");
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+}
+
+#[tokio::test]
+async fn settings_unchanged_auto_click_survives_device_discovery() {
+    use crate::media::audio::{AudioDevice, DeviceDirection};
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let caps = rich();
+    // Join a pending scan without touching hardware; supply its fixture
+    // enumeration result after the first acknowledged popup.
+    app.overlay.settings_device_scan = Some(DeviceDirection::Input);
+    app.run_command("/settings omni.input_device").await;
+    let (before, _) = document(&app, &caps);
+    let id = find_button(&before, "Auto · system default · in use");
+    assert!(!id.is_empty());
+    app.repaint = false;
+    app.finish_settings_devices(
+        DeviceDirection::Input,
+        Ok(crate::media::audio_devices::DeviceScan {
+            devices: vec![AudioDevice {
+                name: "fixture-device".into(),
+                is_default: true,
+            }],
+            diagnostics: false,
+        }),
+    );
+    assert!(
+        app.repaint,
+        "Classic must repaint after backend diagnostics"
+    );
+    let (after, _) = document(&app, &caps);
+    assert_eq!(find_button(&after, "Auto · system default · in use"), id);
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":id,"act":"settings-action"}),
+        None,
+    )
+    .await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(view)) if view.panel.is_none()));
+    assert!(app.config.omni.input_device.is_empty());
+    assert!(!app.talk_media.active());
+}
+
+fn find_button(tree: &[Value], label: &str) -> String {
+    for node in tree {
+        if node["k"] == "button" && node["p"]["text"] == label {
+            return node["id"].as_str().unwrap().to_owned();
+        }
+        if let Some(kids) = node["c"].as_array() {
+            let found = find_button(kids, label);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    String::new()
+}
+
+#[tokio::test]
+async fn vision_click_only_selects_and_repeat_never_opens_devices() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.run_command("/talk setup mini_cpm").await;
+    app.input.set_text("draft");
+    let (doc, _) = document(&app, &rich());
+    assert!(find(&doc, "talk-vision").is_some());
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"talk-vision","act":"talk-vision"}),
+        None,
+    )
+    .await;
+    let (_, rows) = view::picker_rows(&app).unwrap();
+    let (i, id, ..) = rows.last().unwrap();
+    let click = json!({"ev":"action","sf":"totality","id":id,"act":"choose"});
+    let before = view::picker_index(&app);
+    host(&mut app, &click, None).await;
+    assert_eq!(view::picker_index(&app), before, "pre-ACK click");
+    app.handle_key(press(KeyCode::Enter)).await;
+    assert!(app.guarded_talk_picker().is_some());
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    // The native event loop marks this epoch visible only after wire ACK.
+    app.guarded_talk_picker()
+        .unwrap()
+        .mark_consent_visible(true);
+    host(&mut app, &click, None).await;
+    assert_eq!(view::picker_index(&app), *i);
+    if *i != before {
+        assert!(!app.guarded_talk_picker().unwrap().consent_visible());
+    }
+    app.handle_event(Event::Resize(80, 24)).await;
+    app.guarded_talk_picker()
+        .unwrap()
+        .mark_consent_visible(true);
+    let (_, resized) = view::picker_rows(&app).unwrap();
+    assert_ne!(&resized.last().unwrap().1, id);
+    host(&mut app, &click, None).await;
+    app.handle_key(press(KeyCode::Esc)).await;
+    app.command_vision();
+    let (_, reopened) = view::picker_rows(&app).unwrap();
+    assert_ne!(&reopened.last().unwrap().1, id);
+    app.guarded_talk_picker()
+        .unwrap()
+        .mark_consent_visible(true);
+    host(&mut app, &click, None).await;
+    assert_eq!(view::picker_index(&app), 0, "stale prior opening click");
+    let mut repeat = press(KeyCode::Enter);
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    app.handle_key(repeat).await;
+    assert!(app.talk_setup_background());
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert_eq!(app.input.text(), "draft");
+}
+
+#[tokio::test]
+async fn conversation_actions_open_from_toolbar_without_consuming_draft() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.command_talk();
+    app.input.set_text("draft");
+    let (before, _) = document(&app, &rich());
+    assert!(find(&before, "talk-actions").is_some());
+    host(
+        &mut app,
+        &json!({"sf":"totality","ev":"action","id":"talk-actions","act":"talk-actions"}),
+        None,
+    )
+    .await;
+    assert!(!view::extended(&app));
+    assert!(app.talk_setup_background());
+    let (open, _) = document(&app, &rich());
+    assert!(find(&open, "picker.rows").is_some());
+    assert!(find(&open, view::EDITOR).is_none());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert_eq!(app.input.text(), "draft");
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(press(KeyCode::Enter)).await;
+    assert!(app.turn.turn_active && !app.turn.omni_turn && app.talk.enabled);
+    app.cancel_turn();
 }

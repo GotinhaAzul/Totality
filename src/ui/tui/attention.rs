@@ -101,7 +101,7 @@ impl App {
             return Some(Attention::new(
                 "Connect a model",
                 "no model is selected",
-                "/login <endpoint> [model]",
+                "/login setup",
                 false,
             ));
         }

@@ -1,7 +1,9 @@
 //! Header, footer, and modal widgets.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -621,9 +623,24 @@ pub struct ToolsModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkAction {
+    SetupVoice,
+    Voice,
+    Finish,
+    Mute,
+    Stop,
+    Send,
+    Vision,
+    Settings,
+    Chat,
+}
+
 /// What choosing a picker row does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickAction {
+    Talk(TalkAction),
+    Share(crate::media::live_vision::Source),
     /// Run this slash command line, for example `/model qwen3`.
     Run(String),
     /// Put this text in the prompt so the user can finish it, for example
@@ -656,6 +673,24 @@ impl PickItem {
     }
 }
 
+/// Confirmation menus need a visible selection, not just a queued Enter.
+/// Each change gets a fresh ID for the native host and invalidates its grant.
+#[derive(Debug, Clone)]
+pub(crate) struct PickerConsent {
+    epoch: u64,
+    visible: Cell<bool>,
+}
+
+impl PickerConsent {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            epoch: NEXT.fetch_add(1, Ordering::Relaxed),
+            visible: Cell::new(false),
+        }
+    }
+}
+
 /// A filterable menu behind every slash command that chooses from a list
 /// (`/model`, `/theme`, `/profile`, `/skill`, `/workflow`, `/sec`). Typing
 /// narrows the list with a case-insensitive match on the label and the
@@ -677,6 +712,7 @@ pub struct PickerModal {
     /// Index into [`PickerModal::filtered`].
     pub selected: usize,
     pub scroll: usize,
+    consent: Option<PickerConsent>,
 }
 
 impl PickerModal {
@@ -691,8 +727,11 @@ impl PickerModal {
             .iter()
             .position(|item| item.label == current)
             .unwrap_or(0);
+        let command = command.into();
+        let consent =
+            matches!(command.as_str(), "talk-actions" | "talk-vision").then(PickerConsent::new);
         PickerModal {
-            command: command.into(),
+            command,
             title: title.into(),
             subtitle: String::new(),
             keys: String::new(),
@@ -701,6 +740,27 @@ impl PickerModal {
             filter: String::new(),
             selected,
             scroll: 0,
+            consent,
+        }
+    }
+
+    pub(crate) fn consent_epoch(&self) -> Option<u64> {
+        self.consent.as_ref().map(|c| c.epoch)
+    }
+
+    pub(crate) fn consent_visible(&self) -> bool {
+        self.consent.as_ref().is_none_or(|c| c.visible.get())
+    }
+
+    pub(crate) fn mark_consent_visible(&self, visible: bool) {
+        if let Some(c) = &self.consent {
+            c.visible.set(visible);
+        }
+    }
+
+    pub(crate) fn revoke_consent(&mut self) {
+        if self.consent.is_some() {
+            self.consent = Some(PickerConsent::new());
         }
     }
 
@@ -785,6 +845,7 @@ impl PickerModal {
 
 #[derive(Debug, Clone)]
 pub enum ModalData {
+    Provider(Box<crate::ui::provider_setup::ProviderSetup>),
     Tree(TreeView),
     Sessions(SessionsModal),
     Tools(ToolsModal),
@@ -793,7 +854,7 @@ pub enum ModalData {
     HunkReview(HunkReviewModal),
     Init(InitReview),
     /// `/settings`, drawn by [`crate::ui::settings_view`].
-    Settings(crate::ui::settings_view::SettingsModal),
+    Settings(Box<crate::ui::settings_view::SettingsModal>),
 }
 
 /// The `/init` proposal, one row per file to accept or reject. The content
@@ -960,6 +1021,24 @@ impl ModalData {
             ),
             ModalData::Tools(_) => ("Tools".into(), "Esc close · ↑↓ move".into()),
             ModalData::Picker(view) => {
+                if view.consent_epoch().is_some() {
+                    let title = if view.command == "talk-vision" {
+                        view.title.clone()
+                    } else {
+                        view.selected_item()
+                            .map_or_else(|| view.title.clone(), |item| item.description.clone())
+                    };
+                    let retention = if view.command == "talk-vision"
+                        || view
+                            .selected_item()
+                            .is_some_and(|item| item.action == PickAction::Talk(TalkAction::Voice))
+                    {
+                        " · server may retain"
+                    } else {
+                        ""
+                    };
+                    return (title, format!("{}{retention} · ↑↓ move", view.keys));
+                }
                 let shown = picker_count.unwrap_or_else(|| view.filtered().len());
                 let filter = if view.filter.is_empty() {
                     "type to filter".to_string()
@@ -986,6 +1065,7 @@ impl ModalData {
                 )
             }
             ModalData::Decision(view) => (view.pending.title().into(), String::new()),
+            ModalData::Provider(_) => ("Provider setup".into(), String::new()),
             ModalData::Settings(_) => ("Settings".into(), String::new()),
             ModalData::Init(view) => (
                 format!(
@@ -1021,7 +1101,7 @@ impl ModalData {
             ModalData::Init(view) => init_rows(view)
                 .iter()
                 .position(|(index, _, _)| *index == Some(view.selected)),
-            ModalData::Decision(_) | ModalData::Settings(_) => None,
+            ModalData::Provider(_) | ModalData::Decision(_) | ModalData::Settings(_) => None,
         }
     }
 
@@ -1035,6 +1115,7 @@ impl ModalData {
             ModalData::HunkReview(view) => view.hunks.len().max(1),
             ModalData::Init(view) => init_rows(view).len().max(1),
             ModalData::Decision(_) => 0,
+            ModalData::Provider(_) => 0,
             ModalData::Settings(view) => view.visible().len().max(1),
         }
     }
@@ -1047,7 +1128,7 @@ impl ModalData {
             ModalData::Picker(view) => view.scroll,
             ModalData::HunkReview(view) => view.scroll,
             ModalData::Init(view) => view.scroll,
-            ModalData::Decision(_) | ModalData::Settings(_) => 0,
+            ModalData::Provider(_) | ModalData::Decision(_) | ModalData::Settings(_) => 0,
         }
     }
 
@@ -1092,7 +1173,7 @@ impl ModalData {
             // A handful of files with their detail lines: always fits.
             ModalData::Init(view) => view.scroll = 0,
             // Scrolls itself to the selection when drawn.
-            ModalData::Decision(_) | ModalData::Settings(_) => {}
+            ModalData::Provider(_) | ModalData::Decision(_) | ModalData::Settings(_) => {}
         }
     }
 
@@ -1105,7 +1186,7 @@ impl ModalData {
             ModalData::Picker(view) => picker_lines(view, width, theme),
             ModalData::HunkReview(view) => hunk_review_lines(view, width, theme),
             ModalData::Init(view) => init_lines(view, width, theme),
-            ModalData::Decision(_) | ModalData::Settings(_) => Vec::new(),
+            ModalData::Provider(_) | ModalData::Decision(_) | ModalData::Settings(_) => Vec::new(),
         }
     }
 }

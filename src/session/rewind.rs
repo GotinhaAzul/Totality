@@ -460,8 +460,7 @@ pub fn apply(session: &mut Session, plan: &RewindPlan, force: bool) -> Result<Re
             }
             if rollback_errors.is_empty() {
                 bail!(
-                    "{error}; rolled back {} earlier file(s), so the conversation did not move",
-                    index
+                    "{error}; rolled back {index} earlier file(s), so the conversation did not move"
                 );
             }
             bail!(

@@ -32,7 +32,7 @@ pub(super) async fn probe_endpoint_models(
 pub(super) fn login_status(core: &Core) -> String {
     let config = &core.config;
     format!(
-        "status: {}\nendpoint: {}\nmodel: {}\napi key: {}\n\nusage:\n  /login <endpoint> [model] [api-key]\n  /login http://127.0.0.1:8080             auto-select one model\n  /login http://127.0.0.1:8080 <model>     choose a model\n  /login <endpoint> <model> -             clear the API key\n\nendpoint, model, and key are saved to {}.",
+        "status: {}\nendpoint: {}\nmodel: {}\napi key: {}\n\nOpen /login setup or Settings → Model → Connect a provider to change this connection. Enter any API key in the masked field. /help login documents the advanced syntax.\n\nGlobal config: {}.",
         if core.logged_in() {
             "logged in"
         } else {
