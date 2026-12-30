@@ -117,4 +117,6 @@ The positive vision test sent real nonzero virtual PCM and validated PNG frames 
 - [ ] Verify the new contact line and scroll behavior in both frontends.
 - [ ] Review final exact-head CI and limitations before authorizing merge/release.
 
-RC3 source tree `e1053cd47c8faa1046f4e6ebc65bebd6d38b5fba` contains only strict-lint cleanup after RC2 (equivalent conditions/formatting and boxed settings modal). Fresh validation of RC3 is tracked in this PR.
+## Final source cleanup
+
+Final source tree `b3914083be11ac901ca869a5b0cbb1fc4e922400` (local revision `a6fca31b93d76c5394092d0d0e8572c7caafa548`) includes mechanical strict MSRV lint cleanup after RC2: equivalent conditions/formatting, boxed settings modal, and a strengthened runtime assertion for bundled workflows. Strict Rust 1.88 Clippy, all targets, passed on both portable and native Omni builds without warning suppression. Independent review found no semantic change to configuration, capture, or credential authorization in the production delta. The final runtime and platform CI gates are tracked in the PR. The images remain labeled RC2.

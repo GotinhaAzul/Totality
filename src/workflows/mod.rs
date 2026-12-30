@@ -535,7 +535,8 @@ mod tests {
 
     #[test]
     fn installable_toml_copies_parse_and_name_their_prompt() {
-        assert!(!BUNDLED.is_empty());
+        assert!(!all().is_empty());
+        assert_eq!(all().len(), BUNDLED.len());
         for (name, raw) in BUNDLED {
             let file: WorkflowFile = toml::from_str(raw)
                 .unwrap_or_else(|error| panic!("{name} is not valid TOML: {error}"));
