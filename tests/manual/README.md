@@ -62,3 +62,59 @@ the binary named by `TOT_BIN`; skips rounds that already have a result; and
 writes one `<run>/result.json` per task and round with `id`, `round`, `score`
 (0 to 1), `status`, `tool_calls`, `tool_errors`, `caught.policy` (refusals by
 code) and `tokens.prompt`. Totality does not ship one.
+
+
+### Settings PTY regression
+
+Run `python3 -m pip install pyte==0.8.2` in a disposable virtual environment,
+then `cargo build --locked --bin tot` and
+`python3 tests/manual/settings_pty.py target/debug/tot`. The test exercises
+the actual CLI in Classic and acknowledged native TSP, using only a
+temporary config and a loopback fixture. It checks device Auto choices,
+click/keyboard, validation, cancel, save and restart; it does not open
+an audio device or require physical devices. The Ubuntu CI lane runs it
+against the text-only build.
+
+
+For native Linux device enumeration, build with
+`cargo build --locked --features omni-audio --bin tot` and run
+`python3 tests/manual/settings_device_pty.py target/debug/tot`.
+This lane uses a private ALSA configuration with null PCM endpoints: it
+selects the names actually enumerated by CPAL, saves both directions,
+removes those endpoints, and restarts to verify unavailable names are
+reported and preserved. It does not start capture or playback, use physical
+devices, or modify system ALSA settings. Linux native-audio CI runs it.
+
+### Live vision consent and producer lifetime (Linux native)
+
+`python3 tests/manual/live_vision_pty.py target/debug/tot` requires
+`pyte==0.8.2`, `aiohttp==3.11.13`, FFmpeg, and a build with `omni-audio`.
+It uses actual CLI keyboard input, Classic PTY cells and native Tern TSP
+frames with withheld acknowledgements. A scripted loopback FC endpoint
+and a private FFmpeg executable intercept the X11 command, with no display,
+camera, or physical audio device available. The producer is held before its
+first frame, emits an invalid frame, or executes real FFmpeg with lavfi.
+The test checks fresh visible consent, cancellation and exact child reaping;
+it does not claim physical-device capture or model qualification.
+
+### Global collections editor (Classic and native Tern)
+
+Run `python tests/manual/settings_collections_pty.py target/debug/tot` in the
+same test environment as `settings_pty.py` (Python 3.11+, pyte 0.8.2). This
+drives **Settings → Files → Manage collections**, stages and cancels a masked
+hook change, verifies review-before-save and stale-write rejection, restarts
+the real CLI and removes the saved profile. All sources and services are local
+fixtures; the test asserts that the inactive MCP server was never contacted.
+
+### Concurrent credential destination transactions
+
+Run `python3 tests/manual/settings_credential_cas.py target/debug/tot` on Linux
+with the existing pinned pyte dependency. Two real Classic or Tern processes
+share one disposable global file but have independent homes and data directories.
+A third launch proves the persisted model destination with loopback HTTP. Tests
+cover stale model/vision/Omni key drafts, a held provider rebuild racing a second
+field save, stale reset, Esc and Ctrl+C cancellation/retry, and the guided
+provider's tested snapshot.
+Only fixture keys and loopback endpoints are used; no physical media or model
+weights. `--expect-red` is a separate predecessor control for the original
+model key leak, not part of the green CI run.

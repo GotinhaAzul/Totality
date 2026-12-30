@@ -229,6 +229,47 @@ impl InputState {
             .any(|(chip, _)| text.contains(chip.as_str()))
     }
 
+    /// A collapsed chip can conceal a leading slash or arguments to a visible
+    /// slash command. Ordinary prose before the chip stays ordinary prose.
+    /// Do not expand whole pasted documents on each editor frame.
+    pub(super) fn conceals_command(&self) -> bool {
+        if self.pastes.is_empty() {
+            return false;
+        }
+        let Some(first) = self
+            .textarea
+            .lines()
+            .iter()
+            .map(|s| s.trim_start())
+            .find(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if first.starts_with('/') {
+            return self.pastes.iter().any(|(chip, _)| {
+                self.textarea
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains(chip.as_str()))
+            });
+        }
+        let Some((_, content)) = self
+            .pastes
+            .iter()
+            .find(|(chip, _)| first.starts_with(chip.as_str()))
+        else {
+            return false;
+        };
+        let prefix = content.trim_start();
+        if prefix.is_empty() || prefix.starts_with("[Pasted text #") {
+            // Whitespace followed by another token, or nested duplicated chips:
+            // use the same expansion that submit would use.
+            self.expanded_text().trim_start().starts_with('/')
+        } else {
+            prefix.starts_with('/')
+        }
+    }
+
     /// Would replacing this byte range cut a displayed paste marker? A zero
     /// width insertion at either edge is fine; one inside the marker is not.
     pub(super) fn overlaps_paste_marker(&self, text: &str, from: usize, to: usize) -> bool {

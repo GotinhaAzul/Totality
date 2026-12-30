@@ -370,7 +370,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn decode_png(bytes: Vec<u8>) -> Result<Vec<u8>, FileMediaError> {
+pub(super) fn decode_png(bytes: Vec<u8>) -> Result<Vec<u8>, FileMediaError> {
     if bytes.len() > MAX_PNG_BYTES {
         return Err(FileMediaError::Limit("PNG size"));
     }

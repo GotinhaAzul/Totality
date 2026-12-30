@@ -20,6 +20,8 @@ import termios
 import threading
 import time
 
+from terminal_restore import assert_tty_restored
+
 ST = b"\x1b\\"
 APC = b"\x1b_tsp;"
 SF = "totality"
@@ -86,21 +88,28 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Pane:
-    def __init__(self, path, binary, port, mode, editor=None):
+    def __init__(self, path, binary, port, mode, editor=None, reuse=False, color=False, startup_model="local-fixture"):
         self.cwd = path / "workspace"
-        self.cwd.mkdir()
         cfg = path / "config"
-        cfg.mkdir()
-        (cfg / "config.toml").write_text('[[permissions.rules]]\nid = "fixture-write"\ntool = "write"\naction = "ask"\n')
+        if not reuse:
+            self.cwd.mkdir()
+            cfg.mkdir()
+            (cfg / "config.toml").write_text('[[permissions.rules]]\nid = "fixture-write"\ntool = "write"\naction = "ask"\n')
         self.master, slave = pty.openpty()
         self.slave = slave
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 100, 0, 0))
         self.was = termios.tcgetattr(slave)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TOT_", "LH_", "XDG_")) and k not in ("TMUX", "ZELLIJ", "STY", "TERN_TSP")}
         env.update(HOME=str(path), TERM="xterm-256color", TERM_PROGRAM="tern", TOTALITY_UI=mode, TOT_CONFIG_DIR=str(cfg), TOT_DATA_DIR=str(path / "data"), NO_COLOR="1")
+        if color:
+            env.pop("NO_COLOR", None)
+            env["COLORTERM"] = "truecolor"
         if editor is not None:
             env.update(EDITOR=str(editor), VISUAL=str(editor))
-        self.child = subprocess.Popen([binary, "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "local-fixture", "--no-session", "--no-agents-md"],
+        connection = [] if port is None else ["--endpoint", f"http://127.0.0.1:{port}/v1"]
+        if port is not None and startup_model is not None:
+            connection += ["--model", startup_model]
+        self.child = subprocess.Popen([binary, *connection, "--no-session", "--no-agents-md"],
                                       cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         self.buf = b""
         self.out = b""
@@ -352,7 +361,7 @@ def main():
                     p.tx(b"\x04")
                     p.child.wait(timeout=8)
                     assert p.child.returncode == 0
-                    assert termios.tcgetattr(p.slave) == p.was, "tty settings not restored"
+                    assert_tty_restored(p.slave, p.was, mode)
                     print(f"PASS {mode}: {p.frames} native frames; tty restored")
 
 

@@ -55,6 +55,7 @@ mod decisions;
 mod git_commands;
 mod keys;
 mod permission;
+mod provider_setup;
 mod queue;
 mod review;
 mod settings;
@@ -91,7 +92,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new(
         "talk",
         "conversation view, Omni setup, or send selected media file",
-        "/talk [setup | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]",
+        "/talk [setup | vision | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]",
     ),
     SlashCommand::new("chat", "return to the regular transcript view", ""),
     SlashCommand::new(
@@ -102,7 +103,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new(
         "login",
         "configure the endpoint, model, and API key",
-        "/login [endpoint] [model] [api-key|-]   (no arguments: show status)",
+        "/login setup | /login [endpoint] [model] [api-key|-]   (no arguments: show status)",
     ),
     SlashCommand::new(
         "profile",
@@ -117,7 +118,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new(
         "settings",
         "see and change every setting, and where config lives",
-        "/settings [omni | where | <key> [value|-]]   (no argument: pick; - restores the default)",
+        "/settings [provider | omni | where | <key> [value|-]]   (no argument: pick; - restores the default)",
     ),
     SlashCommand::new(
         "tree",
@@ -225,6 +226,16 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     }
 }
 
+fn command_waits_for_switch(line: &str) -> bool {
+    matches!(
+        line.trim_start()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next(),
+        Some("model" | "login" | "profile")
+    )
+}
+
 /// Key bindings, shown by `/help` after the generated command list.
 const HELP_KEYS: &str = "\
 A command that chooses from a list opens a picker when run without an
@@ -236,9 +247,9 @@ Tab complete commands, arguments, and paths · Shift+Tab previous choice
 [Pasted text #1 +N lines] and is sent in full; Alt+E expands it for editing
 Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · Alt+P toggle the plan
 /talk conversation view · /talk audio|video <path> sends a selected media file
-Alt+S Omni setup (/talk setup) · /settings omni for all Omni settings
-Alt+M record/send (mic never starts automatically)
-Alt+C chat · Alt+V screen status · Esc stop the realtime turn
+In /talk, type and press Enter to send. Enter on an empty prompt or Tab opens actions.
+Choose voice, vision, mute, chat or settings. Esc dismisses the menu or stops work.
+Optional shortcuts: Alt+M mic · Alt+V vision · Alt+B mute · Alt+C chat · Alt+G send via chat · Alt+S setup
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
 Ctrl+U clear to line start · Ctrl+W/Ctrl+K kill word/to end · Ctrl+_ or Ctrl+Z undo · Alt+Z redo
 Ctrl+L redraw the screen (if it ever looks garbled)
@@ -281,11 +292,17 @@ fn help_text() -> String {
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Results of work the TUI runs off the event loop so it never freezes.
 enum BgEvent {
+    Provider(provider_setup::ProviderEvent),
     /// A `/v1/models` listing for `endpoint`.
     Models {
         endpoint: String,
         scan: u64,
         result: std::result::Result<Vec<String>, String>,
+    },
+    /// Enumerated audio names; no stream is opened.
+    SettingsDevices {
+        direction: crate::media::audio::DeviceDirection,
+        result: std::result::Result<crate::media::audio_devices::DeviceScan, String>,
     },
     /// A project file index built off the event loop.
     Files {
@@ -308,6 +325,10 @@ enum BgEvent {
     OmniFileLoaded {
         generation: u64,
         result: std::result::Result<talk::PreparedFile, String>,
+    },
+    OmniVisionOpened {
+        generation: u64,
+        result: std::result::Result<crate::media::live_vision::Stream, String>,
     },
     OmniCaptureOpened {
         generation: u64,
@@ -332,6 +353,7 @@ enum BgEvent {
 enum Switch {
     Model(String),
     Profile(String),
+    Credential(&'static str, u64),
 }
 
 impl Switch {
@@ -339,6 +361,7 @@ impl Switch {
         match self {
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
+            Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
         }
     }
 }
@@ -375,13 +398,10 @@ struct HunkEdit {
 }
 
 const LOGIN_HINT: &str = "\
-No model is selected, so turns are disabled.
-Start an OpenAI-compatible server, then:
-  /login http://127.0.0.1:8080            auto-select when it exposes one model
-  /login http://127.0.0.1:8080 <model>    choose a model
-  /login <endpoint> <model> <api-key>     remote endpoint with a bearer token
-
-/model lists the models the current endpoint exposes.";
+Connect a model to start a turn.
+Open /login setup, or Settings → Model → Connect a provider.
+Set the server URL, enter any API key in the masked field, then test and choose a model.
+Nothing switches until you confirm.";
 
 pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let mut app = App::new(runtime, options)?;
@@ -479,6 +499,14 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     while !app.quit {
         if needs_draw && (urgent || last_draw.elapsed() >= FRAME_INTERVAL) {
             app.draw(&mut terminal)?;
+            if !event_rx.is_empty()
+                && let Some(view) = app.guarded_talk_picker()
+            {
+                // Keys that entered the queue during paint must not use a
+                // just-painted consent as their authorization. Drain them
+                // normally (including Escape), then draw the current choice.
+                view.mark_consent_visible(false);
+            }
             last_draw = Instant::now();
             needs_draw = false;
             urgent = false;
@@ -641,6 +669,8 @@ struct Telemetry {
     window: u32,
 }
 
+type CachedCompletion = (String, bool, Option<Arc<Completion>>);
+
 /// Slash-command and `@`-file completion state, and the newest file scan.
 struct CompletionState {
     /// What slash-command arguments can complete to.
@@ -648,7 +678,7 @@ struct CompletionState {
     /// The last completion, keyed by the text before the cursor and whether
     /// the popup was opened, so frames do not recompute (or re-list
     /// directories) while nothing changed.
-    completion_cache: RefCell<Option<(String, bool, Option<Completion>)>>,
+    completion_cache: RefCell<Option<CachedCompletion>>,
     /// The prompt text whose live `@` popup Esc dismissed.
     completion_dismissed: RefCell<Option<String>>,
     /// The newest project file scan, so stale scans do not overwrite it.
@@ -665,6 +695,12 @@ struct Jobs {
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
     /// A model or profile switch in flight.
     switching: Option<Switch>,
+    /// Credential destination and exact field pending an off-thread rebuild.
+    credential_edit: Option<settings::PendingCredential>,
+    credential_task: Option<tokio::task::AbortHandle>,
+    credential_generation: u64,
+    /// One cancellable device-capability child, reaped before process exit.
+    settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
     init_job: Option<tokio_util::sync::CancellationToken>,
     /// A `/bonk distill` draft in flight; Esc cancels it.
@@ -690,7 +726,8 @@ struct Overlay {
     /// dismissed.
     theme_before_preview: Option<String>,
     /// A `/settings` picker ran the next command, so a change returns to it.
-    settings_return: bool,
+    settings_generation: u64,
+    settings_device_scan: Option<crate::media::audio::DeviceDirection>,
 }
 
 struct App {
@@ -837,6 +874,10 @@ impl App {
                 bg_tx,
                 bg_rx: Some(bg_rx),
                 switching: None,
+                credential_edit: None,
+                credential_task: None,
+                credential_generation: 0,
+                settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
                 bonk_proposal: None,
@@ -849,7 +890,8 @@ impl App {
                 pending_mode_confirm: None,
                 hunk_edit: None,
                 theme_before_preview: None,
-                settings_return: false,
+                settings_generation: 0,
+                settings_device_scan: None,
             },
             quit: false,
             fatal: None,
@@ -884,7 +926,7 @@ impl App {
         }
         if !app.header.logged_in {
             app.transcript.push_note("login", LOGIN_HINT, false);
-            app.set_notice("no model selected; run /login", Role::Warning);
+            app.set_notice("no model selected; open /login setup", Role::Warning);
         }
         Ok(app)
     }
@@ -1016,6 +1058,7 @@ impl App {
 
     async fn handle_bg(&mut self, event: BgEvent) {
         match event {
+            BgEvent::Provider(event) => self.provider_event(event),
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
                 if scan != self.completion.files_scan || current.as_deref() != Some(root.as_path())
@@ -1040,7 +1083,11 @@ impl App {
                 {
                     return;
                 }
+                self.finish_settings_models(&result);
                 self.finish_models_refresh(result);
+            }
+            BgEvent::SettingsDevices { direction, result } => {
+                self.finish_settings_devices(direction, result)
             }
             BgEvent::Permission(pending) => {
                 self.close_queue_for_turn_control();
@@ -1050,6 +1097,9 @@ impl App {
             BgEvent::BonkDistill(result) => self.show_bonk_proposal(result),
             BgEvent::OmniFileLoaded { generation, result } => {
                 self.talk_file_loaded(generation, result);
+            }
+            BgEvent::OmniVisionOpened { generation, result } => {
+                self.vision_opened(generation, result)
             }
             BgEvent::OmniCaptureOpened { generation, result } => {
                 self.capture_opened(generation, result);
@@ -1064,6 +1114,17 @@ impl App {
                 self.playback_opened(generation, result);
             }
             BgEvent::Rebuilt { switch, result } => {
+                if let Switch::Credential(key, _) = &switch {
+                    if self.jobs.switching.as_ref() != Some(&switch) {
+                        return;
+                    }
+                    self.jobs.switching = None;
+                    self.jobs.credential_task = None;
+                    if let Some(edit) = self.jobs.credential_edit.take() {
+                        self.finish_credential_edit(key, edit, result);
+                    }
+                    return;
+                }
                 self.jobs.switching = None;
                 let result = result.and_then(|prepared| {
                     let current = self
@@ -1082,8 +1143,10 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
+                            Switch::Credential(..) => unreachable!("handled above"),
                         };
                         self.set_notice(format!("{what} failed: {error}"), Role::Error);
+                        self.finish_settings_switch();
                         return;
                     }
                 };
@@ -1115,6 +1178,7 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
+                    Switch::Credential(..) => unreachable!("handled above"),
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
                         Ok(_) => {
                             self.config.default_profile = name.clone();
@@ -1127,6 +1191,7 @@ impl App {
                         ),
                     },
                 }
+                self.finish_settings_switch();
             }
         }
     }
@@ -1140,12 +1205,20 @@ impl App {
         let tx = self.jobs.bg_tx.clone();
         self.set_notice(switch.label(), Role::Muted);
         self.jobs.switching = Some(switch.clone());
-        tokio::spawn(async move {
-            let result = app::prepare_rebuild(&old, config)
-                .await
-                .map_err(|error| format!("{error:#}"));
+        let credential = matches!(&switch, Switch::Credential(..));
+        let task = tokio::spawn(async move {
+            let result = app::prepare_rebuild(&old, config).await.map_err(|error| {
+                if matches!(&switch, Switch::Credential(..)) {
+                    "Could not prepare the connection. Nothing was saved or applied.".into()
+                } else {
+                    format!("{error:#}")
+                }
+            });
             let _ = tx.send(BgEvent::Rebuilt { switch, result });
         });
+        if credential {
+            self.jobs.credential_task = Some(task.abort_handle());
+        }
     }
 
     /// Wait for background switches to land (tests drive the app without
@@ -1165,7 +1238,7 @@ impl App {
 
     /// The completion for the prompt as it stands, or `None` when there is
     /// nothing useful to show.
-    fn current_completion(&self) -> Option<Completion> {
+    fn current_completion(&self) -> Option<Arc<Completion>> {
         let before = self.input.before_cursor();
         if self.completion.completion_dismissed.borrow().as_deref() == Some(before.as_str()) {
             return None;
@@ -1183,7 +1256,8 @@ impl App {
             &self.completion.completion_sources,
             popup,
         )
-        .filter(|completion| !completion.is_settled());
+        .filter(|completion| !completion.is_settled())
+        .map(Arc::new);
         self.completion
             .completion_cache
             .replace(Some((before, popup, completion.clone())));
@@ -1324,7 +1398,7 @@ impl App {
         if !core.logged_in() {
             rows.push((
                 "login".to_string(),
-                "not logged in · run /login".to_string(),
+                "not logged in · /login setup".to_string(),
                 true,
             ));
         }
@@ -1357,6 +1431,9 @@ impl App {
     }
 
     fn update_from_core(&mut self) {
+        if self.guarded_talk_picker().is_some() {
+            self.overlay.modal = None;
+        }
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -1445,6 +1522,27 @@ impl App {
         format!("{state}{place} · totality{suffix}")
     }
 
+    fn composer_contact(&self) -> render::ComposerContact {
+        let raw = render::ComposerContact::classify(
+            self.input.textarea.lines(),
+            self.turn.turn_active,
+            self.turn.omni_turn,
+            self.jobs.switching.is_some(),
+            self.header.logged_in,
+            self.input.completion_selected,
+        );
+        if raw == render::ComposerContact::Command
+            && (self.turn.turn_active || self.jobs.switching.is_some())
+            && let Some(held) = self.held_command(self.enter_completion().as_ref())
+        {
+            return held;
+        }
+        if self.input.conceals_command() {
+            return render::ComposerContact::RevealCommand;
+        }
+        raw
+    }
+
     fn draw_frame<B>(&mut self, terminal: &mut Terminal<B>) -> Result<()>
     where
         B: ratatui::backend::Backend,
@@ -1482,7 +1580,7 @@ impl App {
                 .ok_or_else(|| "no model selected".to_string())
                 .and_then(|core| crate::agent::omni::availability(core))
         });
-        let talk_hint = self.talk_input_hint(protocol.as_ref().is_some_and(Result::is_ok));
+        let talk_hint = self.talk_input_hint();
         let busy = self.turn.turn_active;
         let blocked = self.attention().is_some_and(|attention| attention.blocking);
         self.input
@@ -1495,13 +1593,13 @@ impl App {
             } else if self.queue.is_editing() {
                 "editing queue · Enter saves · Esc cancels"
             } else if busy && self.turn.omni_turn {
-                "realtime turn active · draft kept until ready"
+                "Draft kept · Tab actions · Esc stop"
             } else if busy {
-                "Enter: steer now · Alt+J: next turn · Alt+Q: queue"
+                "steer this turn · Alt+J: next turn · Alt+Q: queue"
             } else if talk_view {
                 talk_hint
             } else if self.jobs.switching.is_some() {
-                "type ahead · Enter sends when ready"
+                "type ahead · send again when ready"
             } else {
                 "ask anything · / for commands"
             });
@@ -1567,8 +1665,8 @@ impl App {
             .map(|completion| {
                 completion
                     .candidates
-                    .into_iter()
-                    .map(|candidate| (candidate.label, candidate.description))
+                    .iter()
+                    .map(|candidate| (candidate.label.clone(), candidate.description.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -1577,6 +1675,9 @@ impl App {
             .completion_index
             .min(completions.len().saturating_sub(1));
         let header = self.header.clone();
+        if let Some(view) = self.guarded_talk_picker() {
+            view.mark_consent_visible(false);
+        }
         let modal = self.overlay.modal.as_ref();
         let transcript = &self.transcript;
         let input = &self.input.textarea;
@@ -1640,6 +1741,15 @@ impl App {
                     &self.theme,
                     fragments,
                     talk_presentation.as_ref(),
+                    (!talk_view
+                        && !blocked
+                        && self.overlay.modal.is_none()
+                        && self.overlay.pending_ask.is_none()
+                        && self.overlay.hunk_edit.is_none()
+                        && self.overlay.pending_mode_confirm.is_none()
+                        && self.transcript_search.is_none()
+                        && !self.queue.is_editing())
+                    .then(|| self.composer_contact()),
                 );
                 if let Some(search) = &self.transcript_search
                     && rects.footer.height > 0
@@ -1652,6 +1762,9 @@ impl App {
                 }
             })
             .context("cannot draw the TUI")?;
+        if !self.talk_compact() || !completions.is_empty() || self.queue.is_editing() {
+            self.talk.invalidate_buttons();
+        }
         #[cfg(test)]
         {
             self.last_frame = Some(_completed.buffer.clone());
@@ -1666,11 +1779,15 @@ impl App {
             return FooterData {
                 hints: attention.keys,
                 hints_role: Role::Warning,
-                status: match (attention.blocking, self.talk_media.recording()) {
-                    (true, true) => " WAITING FOR YOU · MIC ON ".into(),
-                    (true, false) => " WAITING FOR YOU ".into(),
-                    (false, true) => " ACTION NEEDED · MIC ON ".into(),
-                    (false, false) => " ACTION NEEDED ".into(),
+                status: if let Some(source) = self.talk_media.vision_label() {
+                    format!(" {} + MIC ON · Ctrl+C cancel ", source)
+                } else {
+                    match (attention.blocking, self.talk_media.recording()) {
+                        (true, true) => " WAITING FOR YOU · MIC ON ".into(),
+                        (true, false) => " WAITING FOR YOU ".into(),
+                        (false, true) => " ACTION NEEDED · MIC ON ".into(),
+                        (false, false) => " ACTION NEEDED ".into(),
+                    }
                 },
                 status_role: Role::Warning,
                 status_badge: true,
@@ -1692,11 +1809,31 @@ impl App {
             hints: if self.queue.is_editing() {
                 "Enter save · Esc cancel edit".into()
             } else if self.turn.omni_turn {
-                "Esc stop · Alt+C chat".into()
+                "Esc stop · Tab actions".into()
+            } else if self.turn.turn_active && !self.talk.enabled {
+                // The contact line owns Enter. A slash command cannot be a
+                // queued follow-up, so do not advertise Alt+J while editing it.
+                let slash = self
+                    .input
+                    .textarea
+                    .lines()
+                    .iter()
+                    .map(|s| s.trim_start())
+                    .find(|s| !s.is_empty())
+                    .is_some_and(|s| s.starts_with('/'));
+                if slash || self.input.conceals_command() {
+                    "Alt+Q view queue".into()
+                } else {
+                    "Alt+J queue next turn · Alt+Q view queue".into()
+                }
             } else if self.turn.turn_active {
                 "Enter steer · Alt+J next turn · Alt+Q queue".into()
             } else if self.talk.enabled {
-                "Alt+C chat".into()
+                if self.text_via_chat() {
+                    "Enter → chat · Tab actions".into()
+                } else {
+                    "Enter → realtime · Tab actions".into()
+                }
             } else {
                 String::new()
             },
@@ -2009,7 +2146,7 @@ impl App {
         };
         if !runtime.core.logged_in() {
             self.transcript.push_note("login", LOGIN_HINT, false);
-            self.set_notice("no model selected; run /login", Role::Warning);
+            self.set_notice("no model selected; open /login setup", Role::Warning);
             return;
         }
         let core = runtime.core.clone();
@@ -2357,6 +2494,16 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        if let Some((cancel, mut job)) = self.jobs.settings_device_job.take() {
+            cancel.cancel();
+            if tokio::time::timeout(Duration::from_secs(2), &mut job)
+                .await
+                .is_err()
+            {
+                job.abort();
+                let _ = job.await;
+            }
+        }
         self.reset_talk_media();
         if self.turn.turn_active {
             self.turn.turn_cancel.cancel();

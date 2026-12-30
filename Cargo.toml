@@ -1,6 +1,6 @@
 [package]
 name = "totality"
-version = "0.8.1"
+version = "0.8.5"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -50,6 +50,8 @@ ignore = "0.4"
 globset = "0.4"
 similar = "2"
 fs2 = "0.4"
+# Private, same-directory atomic config transactions.
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
@@ -84,7 +86,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
 bytes = "1"
 axum = "0.8"
 vt100 = "0.18.1"

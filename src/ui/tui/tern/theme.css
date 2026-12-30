@@ -78,9 +78,20 @@
 .sf[data-role="tot.summary"] { font-family: var(--mono); font-size: 12px; }
 .sf[data-role="tot.summary"] .sf-rule-label { font-family: var(--mono); }
 
+/* The welcome's eclipse becomes a contact line at the edge of the draft. */
+.sf[data-role^="tot.contact"] {
+  min-width: 0; padding: 2px 8px 6px; border-bottom: 1px solid var(--l3);
+  color: var(--t1); font: 500 11px/16px var(--mono);
+}
+.sf[data-role^="tot.contact"] .sf-t-mark { color: light-dark(#415880,#bfcef0); background: transparent; }
+.sf[data-role="tot.contact-steer"] .sf-t-mark { color: light-dark(#85441c,#ffc486); }
+.sf[data-role="tot.contact-held"] .sf-t-mark { color: var(--t1); }
+@media (forced-colors: active) {
+  .sf[data-role^="tot.contact"] .sf-t-mark { color: CanvasText; }
+}
 /* Composer: Tern's field look, our controls in one quiet bar. */
 .sf[data-role="tot.composer"] {
-  gap: 4px; padding: 10px 10px 8px; border-radius: 16px; border: 1px solid var(--l3);
+  gap: 4px; padding: 10px 10px 8px; border-radius: 5px 16px 16px 16px; border: 1px solid var(--l3);
   background-color: var(--sf-card-bg, var(--page));
   box-shadow: 0 1px 2px light-dark(#0000000d,#00000040), 0 6px 24px light-dark(#0000000a,#00000033);
 }

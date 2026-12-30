@@ -50,6 +50,7 @@ impl OmniTurnProvider {
                 )
             })?;
             let (input, video, known_units) = match input {
+                OmniInput::LiveVision(input) => (input, true, None),
                 OmniInput::Audio(input) => (input, false, None),
                 OmniInput::AudioFile { input, samples } => {
                     (input, false, Some(samples.div_ceil(AUDIO_RATE)))
@@ -114,6 +115,9 @@ impl OmniTurnProvider {
             }
             let max_drain_units = 5.min(available_units.saturating_sub(max_live));
             let max_seconds = max_live as u32;
+            if known_units.is_none() {
+                output(&self.output, OmniOutput::CaptureLimit(max_seconds), cancel).await?;
+            }
             let live = MiniLiveHandle::start(
                 config,
                 input,

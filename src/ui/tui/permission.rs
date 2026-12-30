@@ -142,6 +142,7 @@ impl App {
         if pending.reply.is_closed() {
             return;
         }
+        self.close_talk_actions();
         // A newer question replaces an unanswered one; the old one is denied.
         if let Some(previous) = self.overlay.pending_ask.take() {
             let _ = previous.reply.send(AskAnswer::Deny);

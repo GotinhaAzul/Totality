@@ -106,7 +106,7 @@ tot
 ```
 
 That's it: with one model on the endpoint, Totality picks it. Elsewhere, use
-`tot --endpoint http://host:11434 --model qwen3`, or type `/login` inside the
+`tot --endpoint http://host:11434 --model qwen3`, or type `/login setup` inside the
 app. Then ask for something:
 
 ```text

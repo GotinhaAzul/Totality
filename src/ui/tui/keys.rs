@@ -1,7 +1,7 @@
 //! Keyboard, mouse, and paste handling, including modal pickers.
 
 use super::*;
-use crate::ui::settings_view::SettingsModal;
+use crate::ui::settings_view::{SettingsClick, SettingsModal, SettingsPanel};
 
 /// A modal key handler's decision: `None` parks the modal for the next key.
 type ModalKey = Option<ModalFlow>;
@@ -14,20 +14,59 @@ impl App {
             // escapes; either would leave the editor's cursor out of step
             // with the screen.
             Event::Paste(text) => self.handle_paste(&text),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Mouse(mouse) => self.handle_mouse(mouse).await,
             // Some terminals reflow the old contents on resize; start clean.
-            Event::Resize(_, _) => self.repaint = true,
+            Event::Resize(_, _) => {
+                self.talk.invalidate_buttons();
+                self.revoke_talk_picker();
+                self.repaint = true;
+                if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
+                    view.hitboxes.borrow_mut().clear();
+                }
+            }
             // The screen may have been redrawn by someone else meanwhile
             // (a multiplexer reattaching, a terminal restoring a tab).
-            Event::FocusGained => self.repaint = true,
-            _ => {}
+            Event::FocusGained | Event::FocusLost => {
+                self.revoke_talk_picker();
+                self.repaint = true;
+            }
         }
     }
 
     /// A paste: cleaned, and collapsed to a chip when large (except while a
     /// hunk is open for editing, where the text itself is what is edited).
     pub(super) fn handle_paste(&mut self, text: &str) {
+        if let Some(ModalData::Provider(view)) = &mut self.overlay.modal {
+            if !view.too_small.get() {
+                view.insert(text);
+            }
+            return;
+        }
         use crate::ui::tree::{MAX_LABEL_CHARS, MAX_QUERY_CHARS, TreeEditor};
+        if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
+            if !view.too_small.get() {
+                let clean = crate::sanitize::paste(text);
+                match &mut view.panel {
+                    Some(SettingsPanel::Text { text, .. }) => {
+                        text.editor.insert_str(clean.as_ref());
+                    }
+                    Some(SettingsPanel::Choices {
+                        filter, selected, ..
+                    }) => {
+                        filter.push_str(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
+                        *selected = 0;
+                    }
+                    None => {
+                        view.filter
+                            .push_str(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
+                        view.selected = 0;
+                    }
+                    _ => {}
+                }
+                view.hitboxes.borrow_mut().clear();
+            }
+            return;
+        }
         if let Some(ModalData::Tree(view)) = &mut self.overlay.modal {
             let text = crate::sanitize::display(text);
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -67,10 +106,12 @@ impl App {
             return;
         }
         if let Some(chip) = self.input.insert_paste(&text) {
-            self.set_notice(
-                format!("pasted as {chip}; the full text is sent · Alt+E expands it here"),
-                Role::Muted,
-            );
+            let hint = if self.input.conceals_command() {
+                "command text is folded · Alt+E to review"
+            } else {
+                "full text kept in draft · Alt+E to expand"
+            };
+            self.set_notice(format!("pasted as {chip} · {hint}"), Role::Muted);
         }
     }
 
@@ -134,7 +175,68 @@ impl App {
         }
     }
 
-    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub(super) async fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
+            if view.too_small.get() {
+                return;
+            }
+            let click = match mouse.kind {
+                MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left) => view
+                    .hitboxes
+                    .borrow()
+                    .iter()
+                    .find(|(rect, _)| {
+                        rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                    })
+                    .map(|(_, click)| click.clone()),
+                _ => None,
+            };
+            if let Some(click) = click {
+                self.handle_settings_click(click).await;
+            } else if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                let direction = if mouse.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                self.handle_modal_key(KeyEvent::new(direction, KeyModifiers::NONE))
+                    .await;
+            }
+            return;
+        }
+        if let Some(ModalData::Provider(view)) = &self.overlay.modal {
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left)
+            ) && let Some(action) = view.hit(mouse.column, mouse.row)
+            {
+                self.provider_action(action);
+            }
+            return;
+        }
+        if self.talk.enabled {
+            use crossterm::event::MouseButton::Left;
+            if !self.talk_compact()
+                || self.queue.is_editing()
+                || self.transcript_search.is_some()
+                || self.current_completion().is_some()
+            {
+                self.talk.invalidate_buttons();
+                return;
+            }
+            let down = match mouse.kind {
+                MouseEventKind::Down(Left) => true,
+                MouseEventKind::Up(Left) => false,
+                _ => return,
+            };
+            if let Some(action) = self.talk.pointer(mouse.column, mouse.row, down) {
+                self.apply_talk_action(action);
+            }
+            return;
+        }
         if self.overlay.modal.is_some() || self.transcript_search.is_some() || self.talk_compact() {
             return;
         }
@@ -150,7 +252,33 @@ impl App {
             return;
         }
 
+        self.talk.invalidate_buttons();
+        // Cancel the outstanding credential check before the idle modal
+        // consumes either gesture as a generic Back/Reset action.
+        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_credential_edit() {
+            return;
+        }
+        // Ctrl+C still interrupts active turns/media; in an idle settings
+        // editor it cancels the local edit rather than clearing the chat draft.
+        if !self.turn.turn_active
+            && !self.talk_media.active()
+            && self.overlay.pending_ask.is_none()
+            && self.overlay.pending_mode_confirm.is_none()
+            && matches!(&self.overlay.modal, Some(ModalData::Settings(_)))
+            && ctrl_char(&key, 'c')
+        {
+            self.handle_modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .await;
+            return;
+        }
         // Turn control comes before everything: Ctrl+C must always reach it.
+        if !self.turn.turn_active
+            && ctrl_char(&key, 'c')
+            && matches!(self.overlay.modal, Some(ModalData::Provider(_)))
+        {
+            self.provider_action(crate::ui::provider_setup::Action::Back);
+            return;
+        }
         if self.handle_interrupt_key(&key) {
             return;
         }
@@ -487,15 +615,7 @@ impl App {
         self.input.handle_key(key);
     }
 
-    /// Enter with no modifiers: complete a partial command, then run or send.
-    async fn submit_prompt(&mut self, follow_up: bool) {
-        if follow_up && self.overlay.pending_ask.is_some() {
-            return;
-        }
-        if follow_up && self.input.expanded_text().trim_start().starts_with('/') {
-            self.set_notice("commands are not queued · draft kept", Role::Warning);
-            return;
-        }
+    pub(super) fn enter_completion(&self) -> Option<(usize, String)> {
         // A partial command or argument runs as its highlighted
         // completion: `/the dr` + Enter runs `/theme dracula`.
         if let Some(completion) = self.current_completion()
@@ -513,7 +633,54 @@ impl App {
                 .completion_index
                 .min(completion.candidates.len() - 1);
             let value = completion.candidates[index].value.clone();
-            self.input.replace_before_cursor(completion.start, &value);
+            Some((completion.start, value))
+        } else {
+            None
+        }
+    }
+
+    // Classify the same completed command Enter would execute. Previewing must
+    // never replace the draft, add to history or perform the operation itself.
+    pub(super) fn held_command(
+        &self,
+        completion: Option<&(usize, String)>,
+    ) -> Option<render::ComposerContact> {
+        if !self.turn.turn_active && self.jobs.switching.is_none() {
+            return None;
+        }
+        let mut text = self.input.text();
+        if let Some((start, value)) = completion {
+            text.truncate(*start); // completion is only applied at the end
+            text.push_str(value);
+        }
+        if !text.trim_start().starts_with('/') {
+            return None;
+        }
+        if self.turn.turn_active && (text.contains('\n') || !runs_during_turn(&text)) {
+            Some(render::ComposerContact::BlockedTurn)
+        } else if self.jobs.switching.is_some() && command_waits_for_switch(&text) {
+            Some(render::ComposerContact::BlockedSwitch)
+        } else {
+            None
+        }
+    }
+
+    /// Enter with no modifiers: complete a partial command, then run or send.
+    async fn submit_prompt(&mut self, follow_up: bool) {
+        if follow_up && self.overlay.pending_ask.is_some() {
+            return;
+        }
+        if follow_up && self.input.expanded_text().trim_start().starts_with('/') {
+            self.set_notice("commands are not queued · draft kept", Role::Warning);
+            return;
+        }
+        let completion = self.enter_completion();
+        if let Some(held) = self.held_command(completion.as_ref()) {
+            self.set_notice(held.hint(false), Role::Warning);
+            return;
+        }
+        if let Some((start, value)) = completion {
+            self.input.replace_before_cursor(start, &value);
         }
         // Never send a chip marker whose text is no longer attached.
         // Recover the text and make the user press Enter again.
@@ -529,14 +696,41 @@ impl App {
             );
             return;
         }
+        // Enter must not dispatch an operation the editor showed as a folded
+        // paste. Reveal its actual command and let the user submit again.
+        if self.input.conceals_command() {
+            self.input.expand_pastes();
+            self.set_notice(
+                "pasted command revealed · nothing ran · review before pressing Enter",
+                Role::Warning,
+            );
+            return;
+        }
         // While a switch loads, prose stays in the prompt (commands
         // still run) so nothing typed ahead is lost.
         let text = self.input.text();
         let command = text.trim_start().starts_with('/');
+        if !text.is_empty() && text.trim().is_empty() {
+            self.set_notice("type a message to send · nothing submitted", Role::Muted);
+            return;
+        }
         if self.turn.omni_turn && !command {
             self.set_notice(
                 "realtime turn is active; draft kept until it finishes",
                 Role::Muted,
+            );
+            return;
+        }
+        // A disconnected workspace has nowhere to deliver prose. Keep the
+        // draft intact, not in history as if the message had been sent.
+        if !command
+            && !text.trim().is_empty()
+            && self.jobs.switching.is_none()
+            && self.core().is_some_and(|core| !core.logged_in())
+        {
+            self.set_notice(
+                "no model selected · draft kept · /login for connection details",
+                Role::Warning,
             );
             return;
         }
@@ -600,6 +794,7 @@ impl App {
         }
 
         let flow = match &mut modal {
+            ModalData::Provider(view) => self.handle_provider_key(view, &key),
             ModalData::Tree(view) => self.handle_tree_key(view, &key),
             ModalData::Settings(view) => self.handle_settings_key(view, &key).await,
             ModalData::Init(view) => self.handle_init_key(view, &key),
@@ -698,21 +893,123 @@ impl App {
         self.tree_go(&row.id, rewind).then_some(ModalFlow::Close)
     }
 
+    pub(super) async fn handle_settings_click(&mut self, click: SettingsClick) {
+        if self.overlay.pending_ask.is_some() || self.overlay.pending_mode_confirm.is_some() {
+            return;
+        }
+        if !matches!(&self.overlay.modal, Some(ModalData::Settings(_))) {
+            return;
+        }
+        let Some(ModalData::Settings(mut view)) = self.overlay.modal.take() else {
+            return;
+        };
+        if view.too_small.get() {
+            self.overlay.modal = Some(ModalData::Settings(view));
+            return;
+        }
+        if click == SettingsClick::Back && view.panel.is_none() {
+            self.restore_previewed_theme();
+            return;
+        }
+        self.settings_click(&mut view, click).await;
+        if self.overlay.modal.is_none() {
+            self.overlay.modal = Some(ModalData::Settings(view));
+        }
+    }
+
     async fn handle_settings_key(&mut self, view: &mut SettingsModal, key: &KeyEvent) -> ModalKey {
+        view.hitboxes.borrow_mut().clear();
+        if self.jobs.switching.is_some() {
+            if key.code == KeyCode::Esc && view.panel.is_none() {
+                return Some(ModalFlow::Close);
+            }
+            return None;
+        }
+        if key.code == KeyCode::Esc && view.panel.is_some() {
+            self.settings_click(view, SettingsClick::Back).await;
+            return None;
+        }
+        match &mut view.panel {
+            Some(SettingsPanel::Text { text, .. }) => {
+                if ctrl_char(key, 'r') {
+                    self.settings_click(view, SettingsClick::Reset).await;
+                } else if key.code == KeyCode::Enter && !shift(key) {
+                    if key.kind == KeyEventKind::Press {
+                        self.settings_click(view, SettingsClick::Save).await;
+                    }
+                } else if ctrl_char(key, 'u') {
+                    *text = crate::ui::settings_view::SettingText::new("", text.secret);
+                } else if key.code == KeyCode::Enter && shift(key) {
+                    text.editor.insert_newline();
+                } else {
+                    text.editor.input(*key);
+                }
+                return None;
+            }
+            Some(SettingsPanel::Info { scroll, .. }) => {
+                match key.code {
+                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::Home => *scroll = 0,
+                    _ => {}
+                }
+                return None;
+            }
+            Some(SettingsPanel::Choices { .. }) => {
+                let count = view
+                    .panel
+                    .as_ref()
+                    .map_or(0, |panel| panel.filtered_choices().len());
+                if let Some(SettingsPanel::Choices {
+                    selected,
+                    filter,
+                    key: setting_key,
+                    ..
+                }) = &mut view.panel
+                {
+                    if key.code == KeyCode::Enter {
+                        if key.kind == KeyEventKind::Press {
+                            let at = *selected;
+                            self.settings_click(view, SettingsClick::Choice(at)).await;
+                        }
+                    } else {
+                        let theme = setting_key == "ui.theme";
+                        filter_nav(filter, selected, None, count, 10, key);
+                        if theme
+                            && let Some(SettingsPanel::Choices { selected, .. }) = &view.panel
+                            && let Some(choice) = view
+                                .panel
+                                .as_ref()
+                                .and_then(|p| p.filtered_choices().get(*selected).copied())
+                            && let Some(raw) = &choice.raw
+                            && raw != "-"
+                        {
+                            if self.overlay.theme_before_preview.is_none() {
+                                self.overlay.theme_before_preview = Some(self.theme.name.clone());
+                            }
+                            self.apply_theme_named(raw);
+                        }
+                    }
+                }
+                return None;
+            }
+            None => {}
+        }
+        view.notice = None;
         match key.code {
             KeyCode::Left => view.switch_tab(-1),
             KeyCode::Right => view.switch_tab(1),
             KeyCode::Tab => view.jump_section(1),
             KeyCode::BackTab => view.jump_section(-1),
-            KeyCode::Enter => {
-                let picked = view.selected_row().map(|row| row.action.clone());
-                self.overlay.settings_return = matches!(
-                    &picked,
-                    Some(PickAction::Run(command)) if command.starts_with("/settings ")
-                );
-                if let Some(action) = picked {
-                    self.apply_pick(action).await;
-                    return Some(ModalFlow::Consumed);
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(row) = view.selected_row() {
+                    let click = SettingsClick::Row(row.key.clone());
+                    self.settings_click(view, click).await;
+                    if self.overlay.modal.is_some() {
+                        return Some(ModalFlow::Consumed);
+                    }
                 }
             }
             _ => {
@@ -809,6 +1106,9 @@ impl App {
 
     async fn handle_picker_key(&mut self, view: &mut PickerModal, key: &KeyEvent) -> ModalKey {
         let mut flow = None;
+        let before = view
+            .consent_epoch()
+            .map(|_| (view.selected, view.filter.clone()));
         match key.code {
             KeyCode::Up | KeyCode::BackTab => view.move_by(-1),
             KeyCode::Down | KeyCode::Tab => view.move_by(1),
@@ -820,9 +1120,12 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if view.consent_epoch().is_some()
+                    && (key.kind != KeyEventKind::Press || !view.consent_visible())
+                {
+                    return None;
+                }
                 let picked = view.selected_item().map(|item| item.action.clone());
-                self.overlay.settings_return = view.command.starts_with("settings")
-                    && matches!(picked, Some(PickAction::Run(_)));
                 if let Some(action) = picked {
                     self.apply_pick(action).await;
                     flow = Some(ModalFlow::Consumed);
@@ -838,6 +1141,11 @@ impl App {
                 } = view;
                 flow = filter_nav(filter, selected, Some(scroll), count, 15, key);
             }
+        }
+        if before
+            .is_some_and(|(selected, filter)| selected != view.selected || filter != view.filter)
+        {
+            view.revoke_consent();
         }
         // The theme picker previews the highlighted theme live.
         if flow.is_none()
@@ -856,6 +1164,8 @@ impl App {
     /// Run a chosen picker or settings row.
     async fn apply_pick(&mut self, action: PickAction) {
         match action {
+            PickAction::Talk(action) => self.apply_talk_action(action),
+            PickAction::Share(source) => self.start_vision(source),
             PickAction::Run(command) => {
                 // A confirmed theme keeps the preview's base for `save`.
                 self.overlay.theme_before_preview = None;

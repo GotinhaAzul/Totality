@@ -2,6 +2,168 @@ use super::*;
 use ratatui::backend::TestBackend;
 use ratatui_textarea::TextArea;
 
+#[tokio::test]
+async fn disconnected_enter_keeps_a_multiline_draft_out_of_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&[]).await;
+    config.model.model = String::new();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    assert!(!app.header.logged_in);
+    let before = app.transcript.talk_blocks().count();
+    let draft = "Trace this shutdown\nwithout changing files";
+    app.input.set_text(draft);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), draft);
+    assert_eq!(app.transcript.talk_blocks().count(), before);
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.contains("draft kept"))
+    );
+}
+
+#[tokio::test]
+async fn classic_contact_changes_with_real_keys_and_leaves_history_unobstructed() {
+    let (_dir, mut app) = test_app().await;
+    let mut screen = EmulatedScreen::new(84, 16);
+    screen.frame(&mut app, "welcome");
+    assert!(screen.parser.screen().contents().contains("(o) MESSAGE"));
+    app.handle_key(key(KeyCode::Char('/'))).await;
+    screen.frame(&mut app, "slash");
+    assert!(screen.parser.screen().contents().contains("(/) COMMAND"));
+    app.input.set_text("preserve this draft");
+    let body = (0..45)
+        .map(|i| format!("History row {i:02}    keep the entire row"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.set_session(vec![render::Block::user(&body)]);
+    screen.frame(&mut app, "long conversation");
+    app.transcript.scroll_home();
+    screen.frame(&mut app, "read history");
+    let pictured = screen.parser.screen().contents();
+    let rows = pictured.lines().collect::<Vec<_>>();
+    let rail = rows
+        .iter()
+        .position(|s| s.contains("Ctrl+End"))
+        .expect("draft-aware return shortcut");
+    assert!(
+        rail > 0 && rows[rail - 1].contains("keep the entire row"),
+        "{pictured}"
+    );
+    assert!(!rows[rail - 1].contains("below"));
+    screen.resize(36, 12);
+    screen.frame(&mut app, "narrow");
+    assert!(screen.parser.screen().contents().contains("Ctrl+End"));
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL))
+        .await;
+    screen.frame(&mut app, "follow");
+    assert!(app.transcript.follow);
+    assert_eq!(app.input.text(), "preserve this draft");
+}
+
+#[tokio::test]
+async fn contact_for_a_blocked_slash_preserves_the_exact_draft_even_with_completion() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.header.model.clone();
+    app.turn.turn_active = true;
+    for draft in ["/model", "/sett", "/setti\nngs"] {
+        app.input.set_text(draft);
+        assert_eq!(app.composer_contact(), render::ComposerContact::BlockedTurn);
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert_eq!(app.input.text(), draft);
+        assert!(app.overlay.modal.is_none());
+    }
+    app.input.set_text("/hel");
+    assert_eq!(app.composer_contact(), render::ComposerContact::Command);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(
+        app.input.is_empty(),
+        "completed /help is allowed during a turn"
+    );
+    app.turn.turn_active = false;
+    app.jobs.switching = Some(Switch::Model("pending".into()));
+    app.input.set_text("/model");
+    assert_eq!(
+        app.composer_contact(),
+        render::ComposerContact::BlockedSwitch
+    );
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "/model");
+    assert_eq!(app.header.model, old);
+}
+
+#[tokio::test]
+async fn folded_slash_is_revealed_before_any_action_but_regular_prose_keeps_its_route() {
+    let (_dir, mut app) = test_app().await;
+    let command = format!("/model{}", " ".repeat(1050));
+    app.input.insert_paste(&command).expect("collapsed fixture");
+    assert_eq!(
+        app.composer_contact(),
+        render::ComposerContact::RevealCommand
+    );
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.overlay.modal.is_none());
+    assert!(!app.turn.turn_active);
+    assert_eq!(app.input.text(), command);
+    assert_eq!(app.composer_contact(), render::ComposerContact::OpenModels);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(matches!(app.overlay.modal, Some(ModalData::Picker(_))));
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.turn.turn_active = true;
+    app.input.set_text("/help ");
+    let many_lines = "fixture\n".repeat(12);
+    app.input.insert_paste(&many_lines).expect("folded args");
+    let count = app.input.history().len();
+    assert_eq!(
+        app.composer_contact(),
+        render::ComposerContact::RevealCommand
+    );
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.history().len(), count);
+    assert!(!app.input.has_collapsed_paste());
+    assert_eq!(app.composer_contact(), render::ComposerContact::BlockedTurn);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.history().len(), count);
+    app.input.set_text("/model ");
+    app.input.insert_paste(&many_lines).expect("folded args");
+    let untouched = app.input.text();
+    assert_eq!(app.composer_contact(), render::ComposerContact::BlockedTurn);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), untouched);
+    app.turn.turn_active = false;
+    app.input.set_text("Describe this text: ");
+    app.input.insert_paste(&command).expect("collapsed fixture");
+    assert_eq!(app.composer_contact(), render::ComposerContact::Message);
+}
+
+#[tokio::test]
+async fn preview_reuses_the_large_completion_list_while_typing_during_a_turn() {
+    let (_dir, mut app) = test_app().await;
+    app.completion.completion_sources.models =
+        (0..1024).map(|n| format!("fixture-{n:04}")).collect();
+    app.input.set_text("/model fixture-");
+    app.turn.turn_active = true;
+    let initial = app.current_completion().unwrap();
+    assert!(initial.candidates.len() >= 8);
+    assert_eq!(app.composer_contact(), render::ComposerContact::BlockedTurn);
+    assert!(
+        Arc::ptr_eq(&initial, &app.current_completion().unwrap()),
+        "projection and key hints should share rather than reclone candidates"
+    );
+    app.input.set_text("  ");
+    assert_eq!(app.composer_contact(), render::ComposerContact::Blank);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "  ");
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.contains("nothing submitted"))
+    );
+}
+
 #[test]
 fn bundled_workflows_are_discoverable() {
     let dir = tempfile::tempdir().unwrap();
@@ -1968,8 +2130,10 @@ async fn an_idle_footer_folds_away() {
     app.turn.turn_active = true;
     assert_eq!(
         app.footer().hints,
-        "Enter steer · Alt+J next turn · Alt+Q queue"
+        "Alt+J queue next turn · Alt+Q view queue"
     );
+    app.input.set_text("/model");
+    assert_eq!(app.footer().hints, "Alt+Q view queue");
 }
 
 #[test]
@@ -2783,7 +2947,25 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     let Some(ModalData::Settings(view)) = &app.overlay.modal else {
         panic!("expected the settings screen");
     };
-    assert_eq!(view.rows.len(), crate::settings::SETTINGS.len() + 1);
+    for setting in crate::settings::SETTINGS {
+        assert_eq!(
+            view.rows
+                .iter()
+                .filter(|row| row.key == setting.key)
+                .count(),
+            1
+        );
+    }
+    assert!(
+        view.rows
+            .iter()
+            .any(|row| row.key == crate::ui::collection_settings::KEY)
+    );
+    assert!(
+        view.rows
+            .iter()
+            .any(|row| row.key == "/settings provider" && row.tab == "Model")
+    );
     assert!(view.rows.iter().any(|row| row.key == "/settings where"));
     let review = view
         .rows
@@ -2815,11 +2997,20 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     // A choice opens a value picker; Enter on a value saves and returns.
     app.run_command("/settings review").await;
-    let Some(ModalData::Picker(values)) = &app.overlay.modal else {
-        panic!("expected the value picker");
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("expected the settings screen");
     };
-    assert_eq!(values.command, "settings-value");
-    assert_eq!(values.current, "off");
+    let Some(crate::ui::settings_view::SettingsPanel::Choices {
+        key: setting_key,
+        items,
+        selected,
+        ..
+    }) = &view.panel
+    else {
+        panic!("expected nested choices");
+    };
+    assert_eq!(setting_key, "review");
+    assert_eq!(items[*selected].label, "off");
     app.overlay.modal = None;
 
     app.run_command("/settings review always").await;
@@ -2889,7 +3080,9 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     app.overlay.modal = None;
     app.run_command("/settings where").await;
-    assert!(app.overlay.modal.is_none());
+    assert!(
+        matches!(&app.overlay.modal, Some(ModalData::Settings(view)) if matches!(view.panel, Some(crate::ui::settings_view::SettingsPanel::Info { .. })))
+    );
 }
 
 #[tokio::test]
@@ -2940,6 +3133,27 @@ async fn entered_omni_credential_is_saved_to_config_not_ctrl_r_or_prompt_history
     assert!(!format!("{:?}", app.config.omni).contains(marker));
     app.input.set_text("/settings omni.api_key");
     app.handle_key(key(KeyCode::Enter)).await;
+    // The settings editor now owns Ctrl+R (restore default). Esc returns
+    // from its secret panel to Settings, then from Settings to chat. Only
+    // exercise prompt history from the actual chat entry point.
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("credential settings editor");
+    };
+    let Some(crate::ui::settings_view::SettingsPanel::Text { text, .. }) = &view.panel else {
+        panic!("credential replacement panel");
+    };
+    assert!(text.secret);
+    assert!(
+        text.raw().is_empty(),
+        "stored credentials must not prefill the editor"
+    );
+    assert!(!text.shown().contains(marker));
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(view)) if view.panel.is_none()));
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.overlay.modal.is_none());
+    assert!(app.input.is_empty());
+    assert_eq!(app.config.omni.api_key, marker);
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
         .await;
     let Some(ModalData::Picker(view)) = &app.overlay.modal else {
@@ -2953,6 +3167,11 @@ async fn entered_omni_credential_is_saved_to_config_not_ctrl_r_or_prompt_history
     assert!(view.items.iter().any(|i| i.label == endpoint));
     assert!(view.items.iter().all(|i| !i.label.contains(marker)));
     assert!(!std::fs::read_to_string(history).unwrap().contains(marker));
+    let saved_after = std::fs::read_to_string(app.core().unwrap().paths.config_file()).unwrap();
+    assert_eq!(
+        saved_after.parse::<toml::Value>().unwrap()["omni"]["api_key"].as_str(),
+        Some(marker)
+    );
 }
 
 #[tokio::test]
@@ -3287,7 +3506,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
         .and_then(transcript_search::Search::row)
         .unwrap();
     assert!(screen.parser.screen().contents().contains("[1/2]"));
-    capture_transcript_search(&screen, "find-command");
+    capture_terminal_cells(&screen, "find-command");
     app.handle_key(expand).await;
     screen.frame(&mut app, "expand the command whose heading matched");
     assert!(
@@ -3338,7 +3557,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
     let contents = screen.parser.screen().contents();
     assert!(contents.contains("[1/1 · folded]"), "{contents}");
     assert!(!contents.contains("expected u32"));
-    capture_transcript_search(&screen, "folded-match");
+    capture_terminal_cells(&screen, "folded-match");
     app.handle_key(expand).await;
     screen.frame(&mut app, "expand only the matched tool");
     let contents = screen.parser.screen().contents();
@@ -3353,7 +3572,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
             .flat_map(|line| line.spans.iter())
             .any(|span| span.content.contains("unrelated folded tail"))
     );
-    capture_transcript_search(&screen, "expanded-match");
+    capture_terminal_cells(&screen, "expanded-match");
     let target = app.transcript.scroll;
     app.handle_key(confirm).await;
     screen.frame(&mut app, "confirm retains the found viewport");
@@ -3377,7 +3596,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
     );
 }
 
-fn capture_transcript_search(screen: &EmulatedScreen, name: &str) {
+fn capture_terminal_cells(screen: &EmulatedScreen, name: &str) {
     let Some(dir) = std::env::var_os("TOTALITY_TRANSCRIPT_CAPTURE") else {
         return;
     };
@@ -3890,33 +4109,146 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
     assert!(!app.talk_media.active());
     assert!(!app.turn.turn_active);
 
+    assert!(app.overlay.modal.is_none());
     let mut screen = EmulatedScreen::new(110, 30);
     screen.frame(&mut app, "talk opened");
     let shown = screen.parser.screen().contents();
     assert!(shown.contains("CONVERSATION"), "{shown}");
-    assert!(shown.contains("HARNESS"), "{shown}");
-    assert!(shown.contains("No active audio"), "{shown}");
+    assert!(shown.contains("How can I help?"), "{shown}");
+    assert!(shown.contains("Share vision"), "{shown}");
     screen.resize(50, 22);
     app.handle_event(Event::Resize(50, 22)).await;
     screen.frame(&mut app, "talk narrow");
 
-    // On a text-only/default profile, explicit recording and typed realtime
-    // input fail closed instead of selecting another provider or opening mic.
-    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
-        .await;
-    assert!(!app.talk_media.active());
-    app.input.set_text("Keep this draft 🐾");
+    // Inspect narrow rendering above; expand so the full guarded action
+    // and its consent copy can be displayed before exercising the menu.
+    screen.resize(110, 30);
+    app.handle_event(Event::Resize(110, 30)).await;
+    screen.frame(&mut app, "talk wide again");
+    // No chord is needed to discover voice, skip setup and return to chat.
     app.handle_key(key(KeyCode::Enter)).await;
-    assert_eq!(app.input.text(), "Keep this draft 🐾");
+    screen.frame(&mut app, "visible voice action");
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("actions")
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("Set up voice"));
+    assert!(p.consent_visible());
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.talk_media.active());
+    assert!(app.talk_setup_background());
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.input.set_text("Keep this draft 🐾");
+    app.handle_key(key(KeyCode::Tab)).await;
+    app.handle_key(key(KeyCode::End)).await;
+    screen.frame(&mut app, "visible return-to-chat action");
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("actions")
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("Return to chat"));
+    assert!(p.consent_visible());
+    app.handle_key(key(KeyCode::Enter)).await;
     assert!(!app.turn.turn_active);
-    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
-        .await;
     assert!(!app.talk.enabled);
     assert_eq!(app.input.text(), "Keep this draft 🐾");
     assert_eq!(session_of(&app).id, session_id);
     assert_eq!(session_of(&app).tree.len(), entries);
     screen.frame(&mut app, "back to chat, same session");
     assert!(!screen.parser.screen().contents().contains("HARNESS"));
+}
+
+#[tokio::test]
+async fn omni_settings_update_only_transport_and_keep_shared_core_state() {
+    let (_dir, mut app) = test_app().await;
+    // Force the immutable snapshot path by retaining a reference to the
+    // original core, as a background holder may do. No real device is open.
+    let old = app.core().unwrap().clone();
+    let old_omni = toml::Value::try_from(&old.config.omni).unwrap();
+    let session_id = session_of(&app).id.clone();
+    let entries = session_of(&app).tree.len();
+    let old_mode = old.permissions.mode();
+    old.window.window_notice_sent.call_once(|| {});
+    old.window
+        .server_window
+        .store(12345, std::sync::atomic::Ordering::Relaxed);
+    let original_prompt = old.system_prompt.clone();
+    let original_specs = old.surface.tool_specs_json.clone();
+    let original_skills = app.completion.completion_sources.skills.clone();
+    // UI-only working state is not overwritten by an Omni-only update.
+    app.config.ui.bell = !old.config.ui.bell;
+    let ui_bell = app.config.ui.bell;
+    let fields = [
+        ("omni.protocol", "llama_cpp"),
+        ("omni.endpoint", "https://voice.example.invalid/v1"),
+        ("omni.api_key", "private-fixture-key"),
+        ("omni.reference_audio", "fixture.wav"),
+        ("omni.input_device", "Fixture microphone"),
+        ("omni.output_device", "Fixture speaker"),
+        ("omni.output_audio", "false"),
+        ("omni.remote_endpoint", "https://voice.example.invalid/v1"),
+        ("omni.allow_remote", "true"),
+        ("omni.max_audio_seconds", "41"),
+    ];
+    for (key, value) in fields {
+        let setting = crate::settings::find(key).unwrap();
+        assert_eq!(setting.apply, crate::settings::Apply::Omni);
+        app.run_command(&format!("/settings {key} {value}")).await;
+        let current = app.core().unwrap();
+        assert_eq!(
+            toml::Value::try_from(&current.config.omni).unwrap(),
+            toml::Value::try_from(&app.config.omni).unwrap()
+        );
+        assert!(Arc::ptr_eq(&current.model.provider, &old.model.provider));
+        assert!(Arc::ptr_eq(&current.session, &old.session));
+        assert!(Arc::ptr_eq(&current.permissions, &old.permissions));
+        assert!(Arc::ptr_eq(&current.mcp, &old.mcp));
+        assert!(Arc::ptr_eq(&current.provenance, &old.provenance));
+        assert!(Arc::ptr_eq(&current.artifacts, &old.artifacts));
+        assert!(Arc::ptr_eq(
+            &current.window.window_cache,
+            &old.window.window_cache
+        ));
+        assert!(Arc::ptr_eq(
+            &current.window.usage_check,
+            &old.window.usage_check
+        ));
+        assert!(Arc::ptr_eq(
+            &current.window.server_window,
+            &old.window.server_window
+        ));
+        assert!(Arc::ptr_eq(&current.gate_errors, &old.gate_errors));
+        assert!(Arc::ptr_eq(&current.steering, &old.steering));
+        assert!(current.window.window_notice_sent.is_completed());
+        assert_eq!(current.permissions.mode(), old_mode);
+        assert_eq!(current.system_prompt, original_prompt);
+        assert_eq!(current.surface.tool_specs_json, original_specs);
+        assert_eq!(app.config.ui.bell, ui_bell);
+        assert_eq!(app.completion.completion_sources.skills, original_skills);
+        assert_eq!(session_of(&app).id, session_id);
+        assert_eq!(session_of(&app).tree.len(), entries);
+        assert!(!app.turn.turn_active && !app.talk_media.active());
+    }
+    assert_eq!(toml::Value::try_from(&old.config.omni).unwrap(), old_omni);
+    let file = app.core().unwrap().paths.config_file();
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved["omni"],
+        toml::Value::try_from(&app.config.omni).unwrap()
+    );
+    assert!(crate::agent::omni::availability(app.core().unwrap()).is_ok());
+    // Existing key binding forbids sending that key to an altered endpoint.
+    let before = std::fs::read(&file).unwrap();
+    app.run_command("/settings omni.endpoint https://other.example.invalid/v1")
+        .await;
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(app.config.omni.endpoint, "https://voice.example.invalid/v1");
+    // Do not accept Omni edits while an ordinary asynchronous switch is pending.
+    app.jobs.switching = Some(Switch::Model("another".into()));
+    app.run_command("/settings omni.protocol disabled").await;
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::LlamaCpp
+    );
 }
 
 #[tokio::test]
@@ -4081,18 +4413,12 @@ async fn direct_talk_file_names_approved_remote_before_decoding_without_connecti
 #[tokio::test]
 async fn talk_prompt_advertises_only_this_backends_inputs() {
     for (protocol, expected) in [
-        (
-            crate::config::OmniProtocol::Disabled,
-            "Alt+C returns to chat",
-        ),
+        (crate::config::OmniProtocol::Disabled, "Write a message"),
         (
             crate::config::OmniProtocol::LlamaCpp,
-            "type a message or /talk audio",
+            "Write a realtime message",
         ),
-        (
-            crate::config::OmniProtocol::MiniCpm,
-            "/talk audio <wav> or /talk video",
-        ),
+        (crate::config::OmniProtocol::MiniCpm, "Write a message"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::builtin();
@@ -4108,10 +4434,10 @@ async fn talk_prompt_advertises_only_this_backends_inputs() {
         let shown = screen.parser.screen().contents();
         assert!(shown.contains(expected), "{shown}");
         if protocol == crate::config::OmniProtocol::Disabled {
-            assert!(shown.contains("Setup required"), "{shown}");
+            assert!(shown.contains("Text chat"), "{shown}");
         }
         if !crate::media::audio::AUDIO_FEATURE_ENABLED {
-            assert!(!shown.contains("Alt+M record"), "{shown}");
+            assert!(!shown.contains("Start microphone"), "{shown}");
         }
         assert!(!app.turn.turn_active && !app.talk_media.active());
     }
@@ -4133,6 +4459,8 @@ async fn talk_mode_keeps_permission_modal_and_disallows_uncommitted_steering() {
     assert_eq!(app.input.text(), "Next instruction");
     assert!(app.core().unwrap().queued_steering().is_empty());
     app.input.set_text("");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.talk_setup_background());
 
     let (reply, answer) = tokio::sync::oneshot::channel();
     app.show_permission_request(permission::PendingAsk {
@@ -4312,4 +4640,333 @@ async fn unexpected_native_leftover_is_restored_without_a_text_provider_send() {
     assert!(!app.turn.turn_active);
     assert_eq!(app.input.text(), "unsent instruction");
     assert!(app.talk.enabled);
+}
+
+#[tokio::test]
+async fn settings_text_edits_stay_inside_and_do_not_leak_to_draft_or_history() {
+    use crate::ui::settings_view::SettingsPanel;
+    let (dir, mut app) = test_app().await;
+    let history = app.input.history().to_vec();
+    app.input.set_text("existing draft");
+    app.run_command("/settings session.dir").await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_paste("my actual directory with spaces");
+    assert_eq!(app.input.text(), "existing draft");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("returned to chat");
+    };
+    assert!(view.panel.is_none());
+    assert_eq!(view.selected_row().unwrap().key, "session.dir");
+    assert!(view.notice.as_ref().unwrap().0.contains("saved"));
+    let path = dir.path().join("config/config.toml");
+    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        persisted["session"]["dir"].as_str(),
+        Some("my actual directory with spaces")
+    );
+    app.overlay.modal = None;
+    app.run_command("/settings budgets.idle_budget").await;
+    let before = std::fs::read(&path).unwrap();
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .await;
+    app.handle_paste("not-a-number");
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("validation left settings");
+    };
+    assert!(matches!(view.panel, Some(SettingsPanel::Text { .. })));
+    assert_eq!(view.notice.as_ref().unwrap().1, Role::Error);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    app.handle_modal_key(key(KeyCode::Esc)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+    app.handle_modal_key(key(KeyCode::Esc)).await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "existing draft");
+    assert_eq!(app.input.history(), history);
+}
+
+#[tokio::test]
+async fn settings_secret_replacement_is_masked_and_requires_explicit_clear() {
+    use crate::ui::settings_view::SettingsPanel;
+    let (dir, mut app) = test_app().await;
+    let endpoint = app.config.model.endpoint.clone();
+    app.run_command(&format!("/settings omni.endpoint {endpoint}"))
+        .await;
+    app.run_command("/settings omni.api_key initial-key").await;
+    let path = dir.path().join("config/config.toml");
+    let before = std::fs::read(&path).unwrap();
+    app.input.set_text("chat draft");
+    app.run_command("/settings omni.api_key").await;
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let marker = "secret-replacement-fixture-792";
+    app.handle_paste(marker);
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("missing secret editor");
+    };
+    let Some(SettingsPanel::Text { text, .. }) = &view.panel else {
+        panic!("missing text editor");
+    };
+    assert!(!text.shown().contains(marker));
+    assert!(!format!("{view:?}").contains(marker));
+    let mut screen = EmulatedScreen::new(110, 30);
+    screen.frame(&mut app, "masked credentials");
+    assert!(!screen.parser.screen().contents().contains(marker));
+    app.handle_modal_key(key(KeyCode::Enter)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+    assert_eq!(app.config.omni.api_key, marker);
+    assert_eq!(app.input.text(), "chat draft");
+    assert!(!app.input.history().iter().any(|line| line.contains(marker)));
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(persisted.contains(marker));
+    app.overlay.modal = None;
+    app.run_command("/settings omni.api_key").await;
+    app.handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .await;
+    assert!(app.config.omni.api_key.is_empty());
+    assert!(!Config::file_sets_key(&path, "omni.api_key"));
+}
+
+#[tokio::test]
+async fn settings_mouse_selects_exact_visible_row_and_escape_keeps_screen() {
+    use crate::ui::settings_view::{SettingsClick, SettingsPanel};
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/settings").await;
+    for ch in "omni.output_device".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).await;
+    }
+    let mut screen = EmulatedScreen::new(110, 30);
+    screen.frame(&mut app, "filtered device row");
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("settings");
+    };
+    let (rect, _) = view
+        .hitboxes
+        .borrow()
+        .iter()
+        .find(|(_, click)| *click == SettingsClick::Row("omni.output_device".into()))
+        .unwrap()
+        .clone();
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_event(Event::Mouse(mouse)).await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("settings");
+    };
+    assert!(
+        matches!(&view.panel, Some(SettingsPanel::Choices { key, items, .. }) if key == "omni.output_device" && items[0].label.starts_with("Auto"))
+    );
+    assert!(!app.talk_media.active());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Settings(v)) if v.panel.is_none()));
+}
+
+#[tokio::test]
+async fn vision_picker_is_local_cancelable_and_preserves_draft() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    let vision = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    app.handle_key(vision).await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("vision setup")
+    };
+    assert_eq!(
+        p.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+        ["mini_cpm", "mini_cpm_cpp"]
+    );
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+    assert!(app.overlay.modal.is_none());
+    app.input.set_text("draft");
+    let mut screen = EmulatedScreen::new(106, 30);
+    let mut timings = vec![];
+    for _ in 0..30 {
+        let start = Instant::now();
+        app.handle_key(vision).await;
+        screen.frame(&mut app, "vision picker");
+        timings.push(start.elapsed().as_micros());
+        assert!(screen.parser.screen().contents().contains("Share with"));
+        assert!(app.talk_setup_background());
+        assert!(!app.turn.turn_active && !app.talk_media.active());
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.overlay.modal.is_none());
+        assert_eq!(app.input.text(), "draft");
+        screen.frame(&mut app, "back");
+    }
+    timings.sort();
+    eprintln!("vision key to emulated screen us {timings:?}");
+    app.run_command("/talk vision").await;
+    assert!(app.talk_setup_background());
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.talk.enabled && app.turn.turn_active && !app.turn.omni_turn);
+    app.cancel_turn();
+}
+
+#[tokio::test]
+async fn mute_preserves_active_turn_and_chat_send_waits_for_idle() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.begin_ui_turn("voice");
+    app.turn.omni_turn = true;
+    app.input.set_text("follow up");
+    for action in ['b', 'g'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(action), KeyModifiers::ALT))
+            .await;
+        assert!(app.turn.turn_active && !app.turn.cancelling && app.turn.omni_turn);
+        assert_eq!(app.input.text(), "follow up");
+    }
+}
+
+#[tokio::test]
+async fn conversation_buttons_follow_the_visible_frame_and_keep_devices_closed() {
+    use crossterm::event::MouseButton::Left;
+    let (_dir, mut app) = test_app().await;
+    app.header.cwd = "~/Projects/Totality".into();
+    app.header.model = "MiniCPM-o 5.5".into();
+    app.header.session = "demo".into();
+    app.theme = Theme::bundled("default");
+    app.command_talk();
+    let mut screen = EmulatedScreen::new(100, 27);
+    screen.frame(&mut app, "welcome");
+    capture_terminal_cells(&screen, "conversation");
+    let locate = |s: &EmulatedScreen, text: &str| {
+        let contents = s.parser.screen().contents();
+        contents
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(text).map(|pos| {
+                    (
+                        unicode_width::UnicodeWidthStr::width(&line[..pos]) as u16,
+                        row as u16,
+                    )
+                })
+            })
+            .unwrap_or_else(|| panic!("{text} missing: {contents}"))
+    };
+    let mouse = |(column, row), kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let voice = locate(&screen, "Set up voice");
+    let vision = locate(&screen, "Share vision");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)))
+        .await;
+    app.handle_mouse(mouse(vision, MouseEventKind::Up(Left)))
+        .await;
+    assert!(app.overlay.modal.is_none());
+    app.handle_mouse(mouse(vision, MouseEventKind::Down(Left)))
+        .await;
+    app.handle_mouse(mouse(vision, MouseEventKind::Up(Left)))
+        .await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("vision setup")
+    };
+    assert!(p.title.contains("Set up vision"));
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+    app.handle_key(key(KeyCode::Esc)).await;
+    screen.frame(&mut app, "back");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)))
+        .await;
+    app.handle_event(Event::Resize(48, 19)).await;
+    app.handle_mouse(mouse(voice, MouseEventKind::Up(Left)))
+        .await;
+    assert!(app.overlay.modal.is_none());
+    screen.resize(48, 19);
+    screen.frame(&mut app, "narrow");
+    let voice = locate(&screen, "Set up voice");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)))
+        .await;
+    app.handle_mouse(mouse(voice, MouseEventKind::Up(Left)))
+        .await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("voice setup")
+    };
+    assert!(p.title.contains("Set up voice"));
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+    app.handle_key(key(KeyCode::Esc)).await;
+    screen.resize(100, 27);
+    app.handle_event(Event::Resize(100, 27)).await;
+    app.run_command("/talk setup mini_cpm").await;
+    app.notice = None;
+    app.command_vision();
+    screen.frame(&mut app, "source picker");
+    capture_terminal_cells(&screen, "conversation-vision");
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+}
+
+#[tokio::test]
+async fn talk_picker_requires_a_fresh_classic_frame_for_each_choice() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.input.set_text("pending draft");
+    app.open_talk_actions();
+    let current = app.guarded_talk_picker().unwrap().consent_epoch();
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.guarded_talk_picker().unwrap().consent_epoch(), current);
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    assert_eq!(app.input.text(), "pending draft");
+
+    let mut screen = EmulatedScreen::new(100, 27);
+    screen.frame(&mut app, "shown action");
+    assert!(app.guarded_talk_picker().unwrap().consent_visible());
+    app.handle_event(Event::Resize(22, 8)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.guarded_talk_picker().is_some());
+    assert!(!app.turn.turn_active);
+    screen.resize(22, 8);
+    screen.frame(&mut app, "unreadable recipient");
+    assert!(!app.guarded_talk_picker().unwrap().consent_visible());
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.guarded_talk_picker().is_some());
+
+    screen.resize(100, 27);
+    app.handle_event(Event::Resize(100, 27)).await;
+    screen.frame(&mut app, "wide action");
+    let before = app.guarded_talk_picker().unwrap().consent_epoch();
+    app.handle_key(key(KeyCode::Down)).await;
+    assert_ne!(app.guarded_talk_picker().unwrap().consent_epoch(), before);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.turn.turn_active);
+    assert!(app.guarded_talk_picker().is_some());
+    app.handle_key(key(KeyCode::Up)).await;
+    screen.frame(&mut app, "send action explicitly visible");
+    let mut repeat = key(KeyCode::Enter);
+    repeat.kind = KeyEventKind::Repeat;
+    app.handle_key(repeat).await;
+    assert!(!app.turn.turn_active);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.turn.turn_active && !app.turn.omni_turn);
+    assert!(app.overlay.modal.is_none());
+    app.cancel_turn();
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn vision_picker_rejects_typeahead_and_allows_cancel_before_paint() {
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/talk setup mini_cpm").await;
+    app.input.set_text("retained before vision");
+    // No confirmed action, no device or backend can start, with or without
+    // native audio compiled. The test never confirms a vision source.
+    app.command_vision();
+    let epoch = app.guarded_talk_picker().unwrap().consent_epoch();
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.guarded_talk_picker().unwrap().consent_epoch(), epoch);
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "retained before vision");
+    app.command_vision();
+    assert_ne!(app.guarded_talk_picker().unwrap().consent_epoch(), epoch);
+    app.handle_key(key(KeyCode::Esc)).await;
 }

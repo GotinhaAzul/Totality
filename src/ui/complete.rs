@@ -469,6 +469,10 @@ fn complete_argument(
                 "setup",
                 "choose a native Omni protocol without starting capture",
             ),
+            Candidate::new(
+                "vision",
+                "choose screen or camera with microphone for MiniCPM FC",
+            ),
             Candidate::new("audio", "send a selected local WAV through realtime"),
             Candidate::new("video", "send a selected video through MiniCPM FC"),
             Candidate::new(
@@ -476,7 +480,14 @@ fn complete_argument(
                 "ask about a selected media file once via native llama.cpp HTTP",
             ),
         ],
-        ("login", []) => login_endpoints(&sources.endpoint),
+        ("login", []) => {
+            let mut values = login_endpoints(&sources.endpoint);
+            values.push(Candidate::new(
+                "setup",
+                "open the guided provider connection",
+            ));
+            values
+        }
         // Models are only known for the configured endpoint.
         ("login", [endpoint])
             if endpoint.trim_end_matches('/') == sources.endpoint.trim_end_matches('/') =>
@@ -491,8 +502,10 @@ fn complete_argument(
         }
         ("settings", []) => {
             let mut choices = vec![
+                Candidate::new("provider", "open the guided provider connection"),
                 Candidate::new("omni", "open Realtime / Omni settings"),
                 Candidate::new("where", "config files and collections"),
+                Candidate::new("collections", "edit global definitions in Settings"),
             ];
             choices.extend(
                 crate::settings::SETTINGS

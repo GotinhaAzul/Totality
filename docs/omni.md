@@ -6,11 +6,55 @@ second agent. `/talk` opens a compact live audio meter, captions and work panel;
 or changes the active tool permissions. The normal HTTP/SSE chat provider
 continues to work for text and native image input.
 
+## First conversation
+
+Open `/talk` in a fresh session. Type a message or select **Set up voice**
+or **Share vision**. When your microphone is available, **Start microphone**
+replaces setup. During capture, **Finish recording** submits the last audio.
+**End turn** cancels current work. **Mute reply** silences local playback.
+
+![Classic conversation with voice setup, screen sharing and chat controls](assets/conversation.png)
+
+In Classic, click a button with mouse capture enabled, or press **Enter**
+on the empty prompt to choose an action. In Tern, use the buttons or
+**Actions**. Check the destination and press **Enter** on a source before
+sharing. Selection alone keeps the devices closed.
+
+![Choosing the entire X11 display or camera with a microphone](assets/conversation-vision.png)
+
+These captures use the Classic terminal emulator and a local test server.
+The model label and project path are sample data. The controls adapt to
+the terminal size, build features and active provider.
+
+## Conversation routing
+
+```mermaid
+flowchart TD
+    UI["/talk · shared draft and session"] -->|Chat text| Chat["Ordinary chat · text and attachments"]
+    UI -->|Start microphone| Check["Realtime backend and permission checks"]
+    UI -->|Vision| Picker["Source and destination · devices closed"]
+    Picker -->|Enter| Check
+    Check -->|Voice only| Mic["Open microphone"]
+    Check -->|MiniCPM vision| Frame["Wait for first validated PNG"]
+    Frame --> Mic
+    Mic -->|PCM or PCM + image| Actor["Realtime session"]
+    Actor -->|Captions and audio| UI
+    Actor -->|Committed tool calls| Tools["Harness and approvals"]
+    Tools -->|Results| Actor
+    Chat --> ChatTools["Harness and approvals · ordinary chat"]
+    ChatTools --> Chat
+```
+
+**Mute reply** clears the local speaker queue while the
+realtime session and its tools keep running. **Esc** requests cancellation
+of the turn. A permission prompt owns its usual keys while visible.
+Use **Ctrl+C** to cancel the whole turn during review.
+
 ## Choose a supported backend
 
 Backend capabilities, not a model's name or marketing, determine the mode.
-Select the protocol explicitly with `/talk setup` (or **Alt+S** in the
-conversation view; Tern also has an Omni setup button). The picker shows the
+Choose **Omni settings** from the conversation actions or run `/talk setup`.
+The picker shows the
 receiving server and the supported backend choices. Use `/settings omni`
 to open the full Realtime / Omni section (Model tab), including separate
 endpoint, output audio, reference WAV, devices and exact remote TLS approval.
@@ -22,16 +66,15 @@ the corresponding persisted settings.
 | Backend | Native text / audio | Native media input | Interaction | Tools |
 | --- | --- | --- | --- | --- |
 | llama.cpp `/v1/realtime` (e.g. LFM3-Omni-2B, b11960 or later) | yes | microphone, WAV | turn-based, stop capture to commit | completed function calls, normal harness gates |
-| MiniCPM-o 5.5 FC `/v1/realtime` (minicpmo-utils Python FC dialect) | native speech and captions; typed FC prompts not supported | microphone, WAV, synchronized prerecorded video/audio | full-duplex one-second units | commit-checked calls; microphone/response processing continues while a tool runs |
-| OpenBMB C++ single-model worker (llama.cpp-omni GGUF FC dialect) | native **text output only**; no per-request voice | microphone, WAV, synchronized prerecorded video/audio | full-duplex input, one-second units | commit-checked calls; results acknowledged on a later unit |
+| MiniCPM-o 5.5 FC `/v1/realtime` (minicpmo-utils Python FC dialect) | native speech and captions; typed FC prompts not supported | microphone, WAV, live vision + mic, prerecorded video/audio | full-duplex one-second units | commit-checked calls; microphone/response processing continues while a tool runs |
+| OpenBMB C++ single-model worker (llama.cpp-omni GGUF FC dialect) | native **text output only**; no per-request voice | microphone, WAV, live vision + mic, prerecorded video/audio | full-duplex input, one-second units | commit-checked calls; results acknowledged on a later unit |
 | llama.cpp HTTP `/talk inspect` | text output, function calls; not a realtime session | one explicitly selected audio/video file after alias + input capability checks | one bounded upload, completed JSON response | normal tool/receipt gates; later requests contain only text and tool history |
 | Ordinary compatible HTTP chat provider | text | images where capability/projection is supported | turn-based | unchanged |
 
 The LFM3 realtime route does **not** currently accept images or video. Use
 ordinary chat for supported image input, or the explicit **static native HTTP**
 command below for one file. The WebSocket is never used for LFM3 video. The MiniCPM video command uses a
-selected prerecorded local file, not a live screen or camera. No generic
-realtime or desktop capture is emulated.
+selected prerecorded local file, not a live screen or camera. Choose **Vision** for [live vision](omni-media.md#live-vision).
 
 Model quality, supported media, speech latency and throughput depend on the
 backend build, weights, quantization and hardware. Verify the actual
@@ -106,10 +149,10 @@ native audio/video understanding and **text output**, with no external
 transcription/speech services. It deliberately refuses audio output and
 reference WAVs: this backend uses a deployment-wide voice cache and can
 deliver synthesized audio after the unit commits. This adapter has no
-automatic downgrade, fallback or live-camera support. Protocol loopback tests
+automatic downgrade or fallback. Protocol loopback tests
 do not qualify model quality or performance on a real GPU.
 
-MiniCPM's FC interface receives one-second audio units; prerecorded AV
+MiniCPM's FC interface receives one-second audio units; live or prerecorded AV
 adds one real PNG frame per unit. Existing Totality chat history stays in
 the durable session, but a new FC connection has a fresh model conversation
 context. Previous messages and tool results are **not** elevated to system
@@ -124,13 +167,21 @@ reopened or replayed.
 ## Controls and media files
 
 - `/talk`: enter the conversation view, without opening devices.
-- `/talk setup` / **Alt+S**: choose the native protocol for the selected model.
-  Esc cancels; Enter saves only the selected protocol. Use `/settings omni`
-  to configure the endpoint and protocol-specific requirements.
-- `Alt+M`: explicitly start capture after backend preflight, or stop and
-  commit it. The display shows setup/listening/speaking state. For a turn-based
-  backend the model responds after commit; a full-duplex backend can speak and
-  call tools while capture continues.
+- **Enter** sends typed text. The destination is ordinary chat with MiniCPM
+  FC or realtime disabled, and realtime with llama.cpp. A failed request
+  never switches providers. During live input your draft stays in the editor.
+- **Enter** on an empty prompt opens conversation actions. **Tab** works
+  with a draft when no completion is pending. Choose with the arrows, press
+  **Enter** to confirm or **Esc** to leave. Tern also has an **Actions** button.
+- **Set up voice** and **Vision** offer compatible protocols when needed.
+  Saving only changes the protocol. Select **Start microphone** or choose a
+  [vision source](omni-media.md#live-vision) to begin capture.
+- **Finish recording** submits the last audio. **Mute reply** silences
+  playback while captions, recording and tools continue. **Return to chat**
+  shows the transcript. Leaving during live capture cancels that turn.
+- The optional shortcuts remain available. **Alt+S** opens settings,
+  **Alt+M** controls the mic, **Alt+V** opens vision, **Alt+B** mutes,
+  **Alt+G** sends via ordinary chat and **Alt+C** returns to the transcript.
 - `Esc` / the existing turn-cancel shortcut: interrupt the turn; no new call
   from a cancelled/incomplete response is dispatched. Native playback is
   stopped; already-authorized effects retain their ordinary receipts.
@@ -206,8 +257,7 @@ cargo build --locked --features omni-audio
 
 Use OS audio permissions and choose an exact CPAL device name in the global
 settings if the defaults are wrong. Unsupported/missing devices are reported
-and do not silently switch to another. Linux desktop screen sharing is not
-implemented; a file selection is explicit, and no background capture runs.
+and do not silently switch to another. Live vision requires FFmpeg and explicit source selection.
 
 ## Privacy and boundaries
 
@@ -235,7 +285,7 @@ implemented; a file selection is explicit, and no background capture runs.
 - The maximum media duration is bounded independently of the text budget; a
   prerecorded file that cannot fit the conservative context estimate is
   rejected before transfer. FC audio can drain a bounded number of silence
-  units after explicit stop; selected prerecorded AV may hold its last real
+  units after explicit stop; selected live or prerecorded AV may hold its last real
   frame during this drain, never fabricate a new picture. If settlement or
   acknowledgments cannot complete, the turn reports the precise failure.
 - Existing work or permissions are never broadened by a new transport.
