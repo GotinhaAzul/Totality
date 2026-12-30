@@ -815,9 +815,11 @@ async fn mini_cpp_discovery_recovers_when_local_tunnel_starts_late() {
 
 #[tokio::test]
 async fn mini_cpp_unreachable_local_discovery_is_not_reported_as_websocket_failure() {
-    let reservation = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    // Reserve an address without listening: nothing else can claim the
+    // ephemeral port during retries and accidentally accept the request.
+    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
+    reservation.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = reservation.local_addr().unwrap();
-    drop(reservation);
     let cfg = worker_cfg(addr, false);
     let start = tokio::time::Instant::now();
     let error = match RealtimeSession::connect(cfg, &CancellationToken::new()).await {
@@ -825,10 +827,47 @@ async fn mini_cpp_unreachable_local_discovery_is_not_reported_as_websocket_failu
         Err(e) => e,
     };
     assert!(matches!(error, RealtimeError::DiscoveryFailure(_)));
-    assert!(error.to_string().contains("local SSH tunnel"));
-    assert!(error.to_string().contains("no audio was sent"));
+    assert!(error.to_string().contains("local SSH tunnel"), "{error}");
+    assert!(error.to_string().contains("no audio was sent"), "{error}");
     assert!(start.elapsed() >= Duration::from_secs(5));
     assert!(start.elapsed() < Duration::from_secs(16));
+}
+
+#[tokio::test]
+async fn mini_cpp_stalled_local_discovery_keeps_tunnel_hint_without_opening_websocket() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let cfg = worker_cfg(listener.local_addr().unwrap(), false);
+    let cancel = CancellationToken::new();
+    let connect = RealtimeSession::connect(cfg, &cancel);
+    tokio::pin!(connect);
+    // Complete TCP and read the actual model-list request, but never reply
+    // to HTTP. Unlike connection refusal this deterministically exercises
+    // the timeout path, including on Linux.
+    let receive_request = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            assert!(header.len() < 8192);
+            header.push(stream.read_u8().await.unwrap());
+        }
+        assert!(header.starts_with(b"GET /prefix/v1/models HTTP/1.1\r\n"));
+        stream
+    };
+    let _stream = tokio::select! {
+        stream = receive_request => stream,
+        _ = &mut connect => panic!("discovery finished before sending the request"),
+    };
+    let outcome = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(20), connect) =>
+            result.expect("discovery must have a deadline"),
+        _ = listener.accept() => panic!("a pending response must not be replayed or upgraded"),
+    };
+    let Err(RealtimeError::DiscoveryFailure(message)) = outcome else {
+        panic!("a stalled discovery must not be reported as a WebSocket failure");
+    };
+    for phrase in ["timed out", "local SSH tunnel", "no audio was sent"] {
+        assert!(message.contains(phrase), "{message}");
+    }
 }
 
 #[tokio::test]

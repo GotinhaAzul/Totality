@@ -3123,7 +3123,7 @@ async fn entered_omni_credential_is_saved_to_config_not_ctrl_r_or_prompt_history
     app.input
         .set_text(&format!("/settings omni.api_key {marker}"));
     app.handle_key(key(KeyCode::Enter)).await;
-    assert_eq!(app.config.omni.api_key, marker);
+    assert_eq!(app.config.omni.api_key, marker, "notice: {:?}", app.notice);
     let saved = std::fs::read_to_string(app.core().unwrap().paths.config_file()).unwrap();
     assert_eq!(
         saved.parse::<toml::Value>().unwrap()["omni"]["api_key"].as_str(),
@@ -4193,7 +4193,19 @@ async fn omni_settings_update_only_transport_and_keep_shared_core_state() {
     for (key, value) in fields {
         let setting = crate::settings::find(key).unwrap();
         assert_eq!(setting.apply, crate::settings::Apply::Omni);
+        let expected = crate::settings::parse(setting, value, &app.config).unwrap();
         app.run_command(&format!("/settings {key} {value}")).await;
+        assert_eq!(
+            crate::settings::current(&app.config, setting),
+            expected,
+            "{key} did not apply; notice: {:?}",
+            app.notice
+        );
+        assert!(
+            Config::file_sets_key(&old.paths.config_file(), key),
+            "{key} did not persist; notice: {:?}",
+            app.notice
+        );
         let current = app.core().unwrap();
         assert_eq!(
             toml::Value::try_from(&current.config.omni).unwrap(),

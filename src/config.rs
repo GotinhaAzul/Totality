@@ -2000,10 +2000,21 @@ fn read_toml(path: &Path) -> Result<toml::Value> {
     Ok(value)
 }
 
+struct ConfigEditLock(std::fs::File);
+
+impl Drop for ConfigEditLock {
+    fn drop(&mut self) {
+        // A concurrent child spawn may still hold a duplicate until exec.
+        // On flock platforms dropping only our descriptor leaves the lock
+        // active until *all* copies close, rejecting the next local edit.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 /// Serialize cooperating read/modify/write operations across running instances.
 /// Never wait on an interactive path. The stable sidecar remains after unlock
 /// to avoid two processes acquiring different inodes.
-fn config_edit_lock(path: &Path) -> Result<std::fs::File> {
+fn config_edit_lock(path: &Path) -> Result<ConfigEditLock> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2029,7 +2040,7 @@ fn config_edit_lock(path: &Path) -> Result<std::fs::File> {
     anyhow::ensure!(lock.metadata()?.is_file(), "invalid config lock file");
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("another config transaction is active; retry")?;
-    Ok(lock)
+    Ok(ConfigEditLock(lock))
 }
 
 /// Read a config file for editing; a missing file is an empty table.
@@ -2147,6 +2158,28 @@ pub fn deep_merge(base: &mut toml::Value, overlay: toml::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // dup and fork share an open file description on flock platforms.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn finished_config_edit_releases_lock_with_a_lingering_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let transaction = config_edit_lock(&path).unwrap();
+        let inherited = transaction.0.try_clone().unwrap();
+        assert!(
+            config_edit_lock(&path).is_err(),
+            "protect the live transaction"
+        );
+        drop(transaction);
+        Config::save_key(&path, "omni.output_audio", Some(false.into()), false)
+            .expect("another open descriptor must not outlive the edit's lock");
+        assert_eq!(
+            read_config_value(&path).unwrap()["omni"]["output_audio"].as_bool(),
+            Some(false)
+        );
+        drop(inherited);
+    }
 
     #[test]
     fn project_config_cannot_authorize_native_media() {

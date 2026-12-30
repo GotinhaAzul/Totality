@@ -44,6 +44,14 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         None => false,
     };
+    // A loopback connection refusal may surface as an OS connect timeout or
+    // exhaust the overall retry deadline (notably on Windows). Keep the
+    // discovery-stage diagnostic actionable in all three cases.
+    let timeout_message = if loopback {
+        "gateway model-list request timed out; check the gateway or local SSH tunnel (no audio was sent)"
+    } else {
+        "gateway model-list request timed out; no audio was sent"
+    };
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -64,13 +72,11 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
             }
             match req.send().await {
                 Ok(response) => return Ok(response),
-                Err(e) if loopback && e.is_connect() && !e.is_timeout() && retries < 5 => {
+                Err(e) if loopback && e.is_connect() && retries < 5 => {
                     retries += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(e) if e.is_timeout() => return Err(Error::DiscoveryFailure(
-                    "gateway model-list request timed out; no audio was sent"
-                )),
+                Err(e) if e.is_timeout() => return Err(Error::DiscoveryFailure(timeout_message)),
                 Err(e) if e.is_connect() => return Err(Error::DiscoveryFailure(
                     "cannot reach the gateway; check its network connection or local SSH tunnel (no audio was sent)"
                 )),
@@ -79,9 +85,7 @@ pub(super) async fn verify_worker(cfg: &RealtimeConfig, mut url: Url) -> Result<
                 )),
             }
         }
-    }).await.map_err(|_| Error::DiscoveryFailure(
-        "gateway model-list request timed out; no audio was sent"
-    ))??;
+    }).await.map_err(|_| Error::DiscoveryFailure(timeout_message))??;
     if res.status() != reqwest::StatusCode::OK {
         return Err(Error::Protocol(
             "C++ worker model discovery failed; no session opened",
