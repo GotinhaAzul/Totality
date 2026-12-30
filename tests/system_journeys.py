@@ -183,6 +183,8 @@ class Terminal(Pane):
         self.hold_credit = hold_credit
         self.credits = 1 if hold_credit else 2
         self.defer_review_ack = self.defer_mode_ack = False
+        self.forbidden = None
+        self.guard_raw_tail = b""
         # Allowlist, don't inherit real provider tokens, hooks, proxies, or XDG paths.
         env = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(root),
                    TERM="xterm-256color", LANG="C.UTF-8", TERM_PROGRAM="tern",
@@ -206,6 +208,9 @@ class Terminal(Pane):
 
     def ev(self, data):
         if data.get("ev") == "ack":
+            # Pane invokes this once after *each* applied TSP frame, even when
+            # multiple frames arrived in a single PTY read.
+            self.reject_visible_marker()
             check(self.seq - self.last_ack <= self.credits,
                   "Tern sent more frames than the host granted")
             if self.hold_credit:
@@ -226,7 +231,22 @@ class Terminal(Pane):
                         raise
                     continue
                 if self.mode == "classic":
-                    self.vt.feed(chunk)
+                    if self.forbidden is None:
+                        self.vt.feed(chunk)
+                    else:
+                        # Detect an emitted marker split across PTY reads, even
+                        # if the application immediately redraws that row.
+                        data = self.guard_raw_tail + chunk
+                        token = self.forbidden.encode()
+                        check(token not in data, "late server suffix entered the VT stream")
+                        self.guard_raw_tail = data[-len(token):]
+                        # Independently inspect the emulated screen after each
+                        # synchronized update (and after the final fragment).
+                        end_sync = b"\x1b[?2026l"
+                        pieces = chunk.split(end_sync)
+                        for i, piece in enumerate(pieces):
+                            self.vt.feed(piece + (end_sync if i + 1 < len(pieces) else b""))
+                            self.reject_visible_marker()
                 else:
                     self.out = (self.out + chunk)[-4096:]
                     self.buf += chunk
@@ -238,6 +258,10 @@ class Terminal(Pane):
             return "\n".join(self.screen.display)
         return "\n".join(str(v) for _, props in self.nodes.values()
                          for k, v in props.items() if k in ("text", "label", "value", "placeholder"))
+
+    def reject_visible_marker(self):
+        if self.forbidden is not None:
+            check(self.forbidden not in self.text(), f"late server suffix rendered by {self.mode}")
 
     def see(self, text):
         self.wait(lambda: text in self.text(), f"visible: {text}")
@@ -312,11 +336,16 @@ def conversation(root, binary, peer, mode):
         ui.see("InFlightSegment")
         ui.tx(b"\x03")  # interrupt a turn, not the process
         ui.see("turn cancelled")
+        ui.forbidden = LATE
         ui.submit(RECOVER)
         ui.see(ACK)
         # Crucially the stale stream is still held while the next turn finishes.
         peer.gates[CANCEL].set()
         check(peer.tail_attempted.wait(WATCHDOG), "fixture did not attempt delivery of the stale suffix")
+        # A fresh, unique local result obliges us to keep consuming screen
+        # updates after the late write, not merely inspect a pre-release view.
+        ui.submit("/model " + SECOND)
+        ui.see("model: " + SECOND + " (unchanged)")
     check(all(len(peer.senders(label)) == 1 for label in (STREAM, CANCEL, RECOVER)),
           "an accepted prompt was dropped or replayed")
     check(all(r["model"] == SECOND for r in peer.turns()), "model switch did not affect actual inference")
@@ -457,7 +486,8 @@ def tern_credit(root, binary, peer, mode):
         ui.see(PREFIX + SUFFIX)
         ui.submit(RECOVER)
         ui.see(ACK)
-    check(len(peer.senders(RECOVER)) == 1, "releasing Tern frame credit replayed or lost a turn")
+    check([peer.label(req) for req in peer.turns()] == [STREAM, RECOVER],
+          "releasing Tern frame credit replayed or lost a turn")
 
 
 def run(binary, case, mode):
