@@ -338,6 +338,30 @@ impl App {
             };
         }
 
+        // Ordinary credentials are replaced above, but an optional vision
+        // key can inherit this endpoint independently of the chat key.
+        let environment_key = crate::settings::environment_key_is_set();
+        let binding = crate::settings::guard_environment_key_destination(
+            &self.config.model.endpoint,
+            &candidate.model.endpoint,
+            environment_key,
+        )
+        .and_then(|()| crate::settings::guard_vision_key_destination(&self.config, &candidate))
+        .and_then(|()| {
+            crate::settings::guard_saved_endpoint_change(
+                &core.paths.config_file(),
+                self.trusted_project_config().as_deref(),
+                "model.endpoint",
+                Some(&toml::Value::String(candidate.model.endpoint.clone())),
+                true,
+                environment_key,
+            )
+        });
+        if let Err(error) = binding {
+            self.set_notice(error.to_string(), Role::Error);
+            return;
+        }
+
         let models = match probe_endpoint_models(&candidate.model).await {
             Ok(models) => models,
             Err(error) => {

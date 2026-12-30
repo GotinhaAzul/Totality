@@ -149,7 +149,7 @@ impl App {
         notes
     }
 
-    fn trusted_project_config(&self) -> Option<PathBuf> {
+    pub(super) fn trusted_project_config(&self) -> Option<PathBuf> {
         let core = self.core()?;
         (self.config.trust || self.options.trust)
             .then(|| core.paths.project_dir().join("config.toml"))
@@ -214,6 +214,42 @@ impl App {
                 return false;
             }
         };
+        let environment_key = settings::environment_key_is_set();
+        if setting.key == "model.endpoint" {
+            let default = Config::builtin().model.endpoint;
+            let endpoint = value
+                .as_ref()
+                .and_then(toml::Value::as_str)
+                .unwrap_or(&default);
+            if let Err(error) = settings::guard_environment_key_destination(
+                &self.config.model.endpoint,
+                endpoint,
+                environment_key,
+            ) {
+                self.set_notice(error.to_string(), Role::Error);
+                return false;
+            }
+        }
+        if let Some(path) = self.core().map(|core| core.paths.config_file())
+            && let Err(error) = settings::guard_saved_endpoint_change(
+                &path,
+                self.trusted_project_config().as_deref(),
+                setting.key,
+                value.as_ref(),
+                false,
+                environment_key,
+            )
+        {
+            self.set_notice(error.to_string(), Role::Error);
+            return false;
+        }
+        let previous_connection =
+            matches!(setting.key, "model.endpoint" | "model.api_key").then(|| {
+                (
+                    self.config.model.endpoint.clone(),
+                    self.config.model.api_key.clone(),
+                )
+            });
         let next = match settings::with_value(&self.config, setting, value.clone()) {
             Ok(mut next) => {
                 // A profile picked this session outranks the default being
@@ -277,6 +313,14 @@ impl App {
                     return false;
                 }
             }
+        }
+        if previous_connection.is_some_and(|(endpoint, key)| {
+            endpoint != self.config.model.endpoint || key != self.config.model.api_key
+        }) {
+            // Credentials and endpoint identify the listing. Never offer a
+            // cached model ID discovered from a previous connection.
+            self.install_models(Vec::new());
+            self.spawn_models_refresh();
         }
         let Some(path) = self.core().map(|core| core.paths.config_file()) else {
             return false;

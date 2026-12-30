@@ -313,6 +313,13 @@ private DACL grants only the current user instead of a mode. A failed
 write leaves the change active for the session and shows a warning.
 `/permissions` remains session-only.
 
+Changing an ordinary or image-describer endpoint through settings does not
+forward a key saved for another API destination. Clear the old key first,
+or pin the original vision endpoint if its key is inherited. An environment
+or trusted-project key must be addressed at its source before changing its
+inherited endpoint. The `/login` command replaces the ordinary connection
+credentials but also protects a separately configured inherited vision key.
+
 ### `/settings`
 
 `/settings` opens a full-screen view of every scalar key in this file. Tabs

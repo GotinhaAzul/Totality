@@ -789,6 +789,157 @@ pub fn parse(setting: &Setting, raw: &str, config: &Config) -> Result<Option<tom
     Ok(Some(value))
 }
 
+fn api_endpoint(endpoint: &str) -> String {
+    crate::provider::endpoint_urls(endpoint).api
+}
+
+fn vision_endpoint(config: &Config) -> &str {
+    let endpoint = config.vision.endpoint.trim();
+    if endpoint.is_empty() {
+        &config.model.endpoint
+    } else {
+        endpoint
+    }
+}
+
+/// The fallback describer may use a dedicated key on the ordinary endpoint.
+/// Check its *effective* destination, including changes made by /login.
+pub(crate) fn guard_vision_key_destination(before: &Config, after: &Config) -> Result<()> {
+    if !before.vision.api_key.is_empty()
+        && api_endpoint(vision_endpoint(before)) != api_endpoint(vision_endpoint(after))
+    {
+        bail!(
+            "Clear vision.api_key before changing its effective endpoint; enter a key for the new endpoint separately, or pin vision.endpoint first."
+        );
+    }
+    Ok(())
+}
+
+fn guard_model_key_destination(before: &Config, after: &Config) -> Result<()> {
+    if !before.model.api_key.is_empty()
+        && api_endpoint(&before.model.endpoint) != api_endpoint(&after.model.endpoint)
+    {
+        bail!(
+            "Clear model.api_key before changing its endpoint; enter a key for the new endpoint separately."
+        );
+    }
+    Ok(())
+}
+
+fn saved_binding_values(path: &std::path::Path) -> Result<Option<toml::Value>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(path).ok().and_then(|text| toml::from_str::<toml::Value>(&text).ok()).map(Some)
+        .context("Cannot verify saved API key destination; inspect the config file before changing endpoints.")
+}
+
+fn apply_saved_binding_values(config: &mut Config, raw: &toml::Value) -> Result<()> {
+    for (key, slot) in [
+        ("model.endpoint", &mut config.model.endpoint),
+        ("model.api_key", &mut config.model.api_key),
+        ("vision.endpoint", &mut config.vision.endpoint),
+        ("vision.api_key", &mut config.vision.api_key),
+    ] {
+        if let Some(saved) = get(raw, key) {
+            *slot = saved
+                .as_str()
+                .context(
+                    "Cannot verify saved API key destination; check the endpoint and key types.",
+                )?
+                .to_owned();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn environment_key_is_set() -> bool {
+    crate::paths::env_var("API_KEY").is_ok_and(|key| !key.is_empty())
+}
+
+pub(crate) fn guard_environment_key_destination(
+    before: &str,
+    after: &str,
+    environment_key: bool,
+) -> Result<()> {
+    if environment_key && api_endpoint(before) != api_endpoint(after) {
+        bail!(
+            "Remove the TOT_API_KEY environment override before changing its endpoint; set the key for the new endpoint separately."
+        );
+    }
+    Ok(())
+}
+
+/// Settings persist a single global key. Even if overrides hide a saved
+/// key in the running config, changing its endpoint on disk must not pair
+/// that key with a different destination on the next launch. For a trusted
+/// project, check its merged view too. /login replaces the ordinary global
+/// connection atomically, but cannot replace an independent project key.
+pub(crate) fn guard_saved_endpoint_change(
+    path: &std::path::Path,
+    project: Option<&std::path::Path>,
+    key: &str,
+    value: Option<&toml::Value>,
+    model_key_replaced: bool,
+    environment_key: bool,
+) -> Result<()> {
+    if !matches!(key, "model.endpoint" | "vision.endpoint") {
+        return Ok(());
+    }
+    let mut before = Config::builtin();
+    if let Some(raw) = saved_binding_values(path)? {
+        apply_saved_binding_values(&mut before, &raw)?;
+    }
+    let mut after = before.clone();
+    let default = Config::builtin();
+    match key {
+        "model.endpoint" => {
+            after.model.endpoint = value
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default.model.endpoint);
+            guard_environment_key_destination(
+                &before.model.endpoint,
+                &after.model.endpoint,
+                environment_key,
+            )?;
+        }
+        "vision.endpoint" => {
+            after.vision.endpoint = value
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default.vision.endpoint);
+        }
+        _ => unreachable!(),
+    }
+    if !model_key_replaced {
+        guard_model_key_destination(&before, &after)?;
+    }
+    guard_vision_key_destination(&before, &after)?;
+    if let Some(path) = project
+        && let Some(raw) = saved_binding_values(path)?
+    {
+        apply_saved_binding_values(&mut before, &raw)?;
+        apply_saved_binding_values(&mut after, &raw)?;
+        let project_key_set = get(&raw, "model.api_key")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|key| !key.is_empty());
+        if (!model_key_replaced || project_key_set)
+            && guard_model_key_destination(&before, &after).is_err()
+        {
+            bail!(
+                "Clear the model.api_key override in the trusted project config before changing its inherited endpoint."
+            );
+        }
+        if guard_vision_key_destination(&before, &after).is_err() {
+            bail!(
+                "Clear vision.api_key or pin vision.endpoint in the trusted project config before changing its inherited endpoint."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `config` with `setting` changed to `value` (`None` restores the built-in
 /// default), validated. Runtime-only state (the selected profile, trust,
 /// sandbox, detected verify steps) is carried over unchanged.
@@ -825,6 +976,12 @@ pub fn with_value(
     let mut next: Config = tree
         .try_into()
         .with_context(|| format!("invalid value for {}", setting.key))?;
+    if setting.key == "model.endpoint" {
+        guard_model_key_destination(config, &next)?;
+    }
+    if matches!(setting.key, "model.endpoint" | "vision.endpoint") {
+        guard_vision_key_destination(config, &next)?;
+    }
     if setting.key == "omni.endpoint"
         && next.omni.endpoint.trim() != config.omni.endpoint.trim()
         && !config.omni.api_key.is_empty()
@@ -867,6 +1024,164 @@ mod tests {
         assert!(with_value(&conf, endpoint, None).is_err());
         let conf = with_value(&conf, key, None).unwrap();
         assert!(with_value(&conf, endpoint, text("http://localhost:8082")).is_ok());
+    }
+
+    #[test]
+    fn ordinary_and_inherited_vision_keys_never_follow_changed_endpoints() {
+        let mut conf = Config::builtin();
+        conf.model.endpoint = "http://localhost:8081/v1".into();
+        conf.model.api_key = "ordinary-fixture".into();
+        let key = find("model.endpoint").unwrap();
+        let set = |text: &str| Some(toml::Value::String(text.to_owned()));
+        assert!(with_value(&conf, key, set("http://localhost:8082")).is_err());
+        assert!(with_value(&conf, key, set("http://localhost:8081/v1/")).is_ok());
+        assert!(with_value(&conf, key, None).is_err());
+        conf.model.api_key.clear();
+        conf.vision.api_key = "vision-fixture".into();
+        assert!(with_value(&conf, key, set("http://localhost:8082")).is_err());
+        assert!(with_value(&conf, key, set("http://localhost:8081/v1/")).is_ok());
+        let visual = find("vision.endpoint").unwrap();
+        assert!(with_value(&conf, visual, set("http://localhost:8082")).is_err());
+        // Pin the same effective destination first, then the ordinary model
+        // can move independently without moving the vision credential.
+        conf = with_value(&conf, visual, set("http://localhost:8081")).unwrap();
+        let after = with_value(&conf, key, set("http://localhost:8082")).unwrap();
+        let mut inherited = conf.clone();
+        inherited.vision.endpoint.clear();
+        inherited.vision.model = "fixture-vision".into();
+        let mut moved = inherited.clone();
+        moved.model.endpoint = "http://localhost:8082".into();
+        let describer = crate::media::vision::VisionSettings::resolve(&moved, Some(false), None)
+            .describer
+            .unwrap();
+        assert_eq!(describer.config.endpoint, moved.model.endpoint);
+        assert_eq!(describer.config.api_key, inherited.vision.api_key);
+        assert!(guard_vision_key_destination(&inherited, &moved).is_err());
+        assert!(guard_vision_key_destination(&conf, &after).is_ok());
+    }
+
+    #[test]
+    fn saved_keys_hidden_by_session_overrides_cannot_follow_a_new_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[model]\nendpoint='http://localhost:8081/v1'\napi_key='saved-fixture'\n[vision]\napi_key='inherited-fixture'\n").unwrap();
+        let changed = toml::Value::String("http://localhost:8082/v1".into());
+        let same = toml::Value::String("http://localhost:8081/".into());
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&same), false, false)
+                .is_ok()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&changed), true, false)
+                .is_err(),
+            "login must also protect inherited vision key"
+        );
+        Config::save_key(&path, "vision.api_key", None, true).unwrap();
+        assert!(
+            guard_saved_endpoint_change(&path, None, "model.endpoint", Some(&changed), true, false)
+                .is_ok(),
+            "login replaces the ordinary key"
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_err()
+        );
+        Config::save_key(&path, "model.api_key", None, true).unwrap();
+        assert!(
+            guard_saved_endpoint_change(
+                &path,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn endpoint_guard_respects_environment_and_trusted_project_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(&global, "[model]\nendpoint='http://localhost:8081/v1'\n").unwrap();
+        std::fs::write(&project, "[model]\napi_key='project-fixture'\n").unwrap();
+        let changed = toml::Value::String("http://localhost:8082".into());
+        let same = toml::Value::String("http://localhost:8081/v1/".into());
+        assert!(
+            guard_saved_endpoint_change(&global, None, "model.endpoint", Some(&same), false, true)
+                .is_ok()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                Some(&project),
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                None,
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_ok(),
+            "untrusted project does not apply"
+        );
+        std::fs::write(
+            &project,
+            "[model]\nendpoint='http://localhost:8081/v1'\napi_key='project-fixture'\n",
+        )
+        .unwrap();
+        assert!(
+            guard_saved_endpoint_change(
+                &global,
+                Some(&project),
+                "model.endpoint",
+                Some(&changed),
+                true,
+                false
+            )
+            .is_ok(),
+            "explicit project endpoint stays pinned"
+        );
     }
 
     #[test]

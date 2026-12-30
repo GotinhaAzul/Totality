@@ -86,12 +86,13 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Pane:
-    def __init__(self, path, binary, port, mode, editor=None):
+    def __init__(self, path, binary, port, mode, editor=None, reuse=False):
         self.cwd = path / "workspace"
-        self.cwd.mkdir()
         cfg = path / "config"
-        cfg.mkdir()
-        (cfg / "config.toml").write_text('[[permissions.rules]]\nid = "fixture-write"\ntool = "write"\naction = "ask"\n')
+        if not reuse:
+            self.cwd.mkdir()
+            cfg.mkdir()
+            (cfg / "config.toml").write_text('[[permissions.rules]]\nid = "fixture-write"\ntool = "write"\naction = "ask"\n')
         self.master, slave = pty.openpty()
         self.slave = slave
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 100, 0, 0))
