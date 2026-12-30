@@ -34,6 +34,16 @@ impl App {
         }
         match complete::canonical_command(name) {
             "talk" if rest.is_empty() => self.command_talk(),
+            // The setup picker is read-only; neither opening it nor changing
+            // only the Omni transport changes command completion sources.
+            // Keep the explicit configuration rebuild/save in settings_set,
+            // but do not rescan skills/themes/workflows on the input thread.
+            "talk" if rest == "setup" => return self.command_talk_setup(),
+            "talk" if rest.starts_with("setup ") => {
+                return self
+                    .command_talk_protocol(rest["setup ".len()..].trim())
+                    .await;
+            }
             "talk" => self.command_talk_media(rest),
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),

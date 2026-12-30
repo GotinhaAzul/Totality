@@ -9,7 +9,15 @@ continues to work for text and native image input.
 ## Choose a supported backend
 
 Backend capabilities, not a model's name or marketing, determine the mode.
-Select the protocol explicitly in your **global** config; the default is off.
+Select the protocol explicitly with `/talk setup` (or **Alt+S** in the
+conversation view; Tern also has an Omni setup button). The picker shows the
+receiving server and the supported backend choices. Use `/settings omni`
+to open the full Realtime / Omni section (Model tab), including separate
+endpoint, output audio, reference WAV, devices and exact remote TLS approval.
+These controls apply to the current session and save the global settings. The
+default protocol is off; opening setup or selecting a protocol never starts
+capture or grants remote media access. The configuration examples below show
+the corresponding persisted settings.
 
 | Backend | Native text / audio | Native media input | Interaction | Tools |
 | --- | --- | --- | --- | --- |
@@ -116,6 +124,9 @@ reopened or replayed.
 ## Controls and media files
 
 - `/talk`: enter the conversation view, without opening devices.
+- `/talk setup` / **Alt+S**: choose the native protocol for the selected model.
+  Esc cancels; Enter saves only the selected protocol. Use `/settings omni`
+  to configure the endpoint and protocol-specific requirements.
 - `Alt+M`: explicitly start capture after backend preflight, or stop and
   commit it. The display shows setup/listening/speaking state. For a turn-based
   backend the model responds after commit; a full-duplex backend can speak and

@@ -5,7 +5,32 @@ All notable changes to Totality are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor
 release may change defaults when the change is called out below.
 
-## [Unreleased] (0.8.0 candidate)
+## [0.8.1]
+
+### Added
+
+- Configure native conversation mode with `/talk setup`, Alt+S, or the
+  Tern setup button. Choose the protocol explicitly, see the receiving
+  server and backend requirements, and use `/settings omni` for the ten
+  Omni options. Setup preserves the conversation and unsent draft.
+  Opening setup never starts capture or authorizes remote media. The
+  complete settings panel continues to use Tern's existing Classic handoff.
+
+### Fixed
+
+- Bare `/login` shows connection status without rediscovering unrelated
+  skills, themes or workflows. Native skill discovery skips special files
+  such as FIFOs rather than opening them as Markdown.
+- `/model` gives picker/selection feedback without synchronously rescanning
+  unrelated completion sources. After a model rebuild, the picker reuses
+  the skill index used for that model's actual prompt and tools. Required
+  model/endpoint probes and rebuilds are unchanged.
+- Typed `/talk setup` and explicit protocol selection skip the redundant
+  completion refresh; protocol selection still applies the normal
+  validated configuration rebuild and save. No new model/media capability
+  or device support is implied by these interface changes.
+
+## [0.8.0] - 2026-12-29
 
 ### Added: native omni sessions
 

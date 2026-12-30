@@ -331,6 +331,7 @@ and `/profile`. Secrets are never shown, only `(set)` or `(empty)`.
 
 ```text
 /settings                      the list
+/settings omni                 focus Realtime / Omni (Model tab)
 /settings review               a value picker (or the value and how to set it)
 /settings review auto          set and save
 /settings budgets.idle_budget -   restore the built-in default (removes the key)

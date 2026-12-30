@@ -465,6 +465,10 @@ fn complete_argument(
             .map(|command| Candidate::new(command.name, command.summary))
             .collect(),
         ("talk", []) => vec![
+            Candidate::new(
+                "setup",
+                "choose a native Omni protocol without starting capture",
+            ),
             Candidate::new("audio", "send a selected local WAV through realtime"),
             Candidate::new("video", "send a selected video through MiniCPM FC"),
             Candidate::new(
@@ -486,7 +490,10 @@ fn complete_argument(
             choices
         }
         ("settings", []) => {
-            let mut choices = vec![Candidate::new("where", "config files and collections")];
+            let mut choices = vec![
+                Candidate::new("omni", "open Realtime / Omni settings"),
+                Candidate::new("where", "config files and collections"),
+            ];
             choices.extend(
                 crate::settings::SETTINGS
                     .iter()

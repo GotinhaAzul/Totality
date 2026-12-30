@@ -244,6 +244,11 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "talk-chat", "talk-chat") if app.talk.enabled => {
             app.leave_talk();
         }
+        (Some("action"), "talk-setup", "talk-setup")
+            if app.talk_compact() && app.talk_setup_available() =>
+        {
+            app.command_talk_setup();
+        }
         (Some("action"), "model", "models") => app.run_command("/model").await,
         (Some("action"), "sessions", "sessions") => app.run_command("/sessions").await,
         (Some("action"), "history", "history") => app.open_history_search(),
