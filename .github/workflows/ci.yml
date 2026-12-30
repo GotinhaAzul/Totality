@@ -130,6 +130,13 @@ jobs:
       - run: "cargo test --locked --features omni-audio --lib media::"
       - run: "cargo test --locked --features omni-audio --lib provider::realtime::"
       - run: "cargo test --locked --features omni-audio --lib ui::talk::"
+      - name: Settings device picker on private ALSA null endpoints
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/totality-native-settings-test"
+          "$RUNNER_TEMP/totality-native-settings-test/bin/pip" install pyte==0.8.2
+          cargo build --locked --features omni-audio --bin tot
+          "$RUNNER_TEMP/totality-native-settings-test/bin/python" tests/manual/settings_device_pty.py target/debug/tot
       - name: Verify the microphone permission in the native CLI
         if: runner.os == 'macOS'
         run: |

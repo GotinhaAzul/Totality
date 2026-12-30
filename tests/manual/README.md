@@ -74,3 +74,13 @@ temporary config and a loopback fixture. It checks device Auto choices,
 click/keyboard, validation, cancel, save and restart; it does not open
 an audio device or require physical devices. The Ubuntu CI lane runs it
 against the text-only build.
+
+
+For native Linux device enumeration, build with
+`cargo build --locked --features omni-audio --bin tot` and run
+`python3 tests/manual/settings_device_pty.py target/debug/tot`.
+This lane uses a private ALSA configuration with null PCM endpoints: it
+selects the names actually enumerated by CPAL, saves both directions,
+removes those endpoints, and restarts to verify unavailable names are
+reported and preserved. It does not start capture or playback, use physical
+devices, or modify system ALSA settings. Linux native-audio CI runs it.
