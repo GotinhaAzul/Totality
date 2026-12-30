@@ -1360,6 +1360,8 @@ async fn rebuild_surface(
 pub(crate) struct PreparedRebuild {
     previous: Arc<Core>,
     core: Arc<Core>,
+    /// The already discovered/filtered index used to build this prompt.
+    skills: SkillIndex,
     permissions_changed: bool,
     previous_mode: crate::policy::PermissionMode,
     derived_notice: Option<String>,
@@ -1370,6 +1372,10 @@ pub(crate) struct PreparedRebuild {
 }
 
 impl PreparedRebuild {
+    pub(crate) fn skills(&self) -> &SkillIndex {
+        &self.skills
+    }
+
     /// Accept the candidate immediately before installation, with no await
     /// between recording its effects and installing it.
     pub(crate) fn commit(self, current: &Arc<Core>) -> Result<Arc<Core>> {
@@ -1562,6 +1568,7 @@ async fn prepare_rebuild_inner(old: &Arc<Core>, mut config: Config) -> Result<Pr
     Ok(PreparedRebuild {
         previous: old.clone(),
         core,
+        skills: planned.skills,
         permissions_changed,
         previous_mode,
         derived_notice,

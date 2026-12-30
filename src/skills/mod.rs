@@ -663,9 +663,13 @@ fn scan_root(discovery: &mut Discovery, root: &Path, origin: SkillOrigin, native
                     Err(invalid) => discovery.invalid.push(*invalid),
                 }
             }
-        } else if native && path.extension().is_some_and(|extension| extension == "md") {
+        } else if native
+            && metadata.is_file()
+            && path.extension().is_some_and(|extension| extension == "md")
+        {
             // Native installs historically accepted a loose `<name>.md` in the
-            // skills directory. Keep that shape working.
+            // skills directory. Do not open special files (e.g. FIFOs), which
+            // are not skill documents and can block discovery indefinitely.
             match parse_skill_file(&path, None, origin) {
                 Ok(skill) => discovery.skills.push(skill),
                 Err(invalid) => discovery.invalid.push(*invalid),
@@ -1523,6 +1527,80 @@ mod tests {
         .unwrap();
         let index = discover(&paths, false).index();
         assert!(index.get("legacy").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_discovery_ignores_a_loose_fifo_and_symlink_but_reads_regular_markdown() {
+        use std::io::Write as _;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let root = paths.skills_dir();
+        std::fs::create_dir_all(&root).unwrap();
+        let regular = root.join("regular.md");
+        std::fs::write(
+            &regular,
+            "---\nname: regular\ndescription: A regular file\n---\nBody\n",
+        )
+        .unwrap();
+        let external = dir.path().join("external.md");
+        std::fs::write(
+            &external,
+            "---\nname: external-target\ndescription: Must not be followed\n---\nBody\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&external, root.join("alias.md")).unwrap();
+        let fifo = root.join("blocked.md");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL-terminated and points to a new path in this
+        // test's temporary directory.
+        assert_eq!(unsafe { nix::libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        // If discovery accidentally opens the FIFO, release it and report
+        // the attempted read rather than hanging the test indefinitely.
+        struct FinishOnDrop<'a>(&'a AtomicBool);
+        impl Drop for FinishOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let finished = AtomicBool::new(false);
+        let (index, attempted) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                while !finished.load(Ordering::Acquire) {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(nix::libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        Ok(mut file) => {
+                            file.write_all(b"---\nname: blocked\ndescription: Not a regular skill\n---\nBody\n").unwrap();
+                            return true;
+                        }
+                        Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("cannot open test FIFO: {error}"),
+                    }
+                }
+                false
+            });
+            let index = {
+                // Also stop the writer if discovery panics before returning:
+                // the scoped thread must never wait forever during unwind.
+                let _finish = FinishOnDrop(&finished);
+                discover(&paths, false).index()
+            };
+            (index, writer.join().unwrap())
+        });
+        assert!(!attempted, "discovery opened a special file for reading");
+        assert!(index.get("blocked").is_none());
+        assert!(index.get("regular").is_some());
+        assert!(index.get("alias").is_none());
+        assert!(index.get("external-target").is_none());
     }
 
     #[test]
