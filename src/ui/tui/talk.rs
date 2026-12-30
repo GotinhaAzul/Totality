@@ -684,6 +684,27 @@ impl App {
         }
     }
 
+    /// Classic's previous successfully painted consent, if any. A timer
+    /// repaint of that exact decision is not a new authorization surface.
+    pub(super) fn visible_talk_picker_epoch(&self) -> Option<u64> {
+        self.guarded_talk_picker()
+            .filter(|view| view.consent_visible())
+            .and_then(PickerModal::consent_epoch)
+    }
+
+    pub(super) fn reject_unseen_talk_picker_typeahead(&self, visible_before: Option<u64>) {
+        if let Some(view) = self.guarded_talk_picker()
+            && view.consent_epoch() != visible_before
+        {
+            // A key queued during the FIRST paint of this decision was not
+            // necessarily entered with the selection visible. Require a
+            // later, clean paint. Do not revoke an identical decision already
+            // shown before a routine timer redraw. The renderer still denies
+            // clipped/hidden choices, and selection/resize get their own epoch.
+            view.mark_consent_visible(false);
+        }
+    }
+
     pub(super) fn revoke_talk_picker(&mut self) {
         if let Some(ModalData::Picker(view)) = &mut self.overlay.modal {
             view.revoke_consent();

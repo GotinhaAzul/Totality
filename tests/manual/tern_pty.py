@@ -5,6 +5,7 @@ Tern captures. Never contacts the network beyond the loopback interface.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import http.server
 import json
@@ -25,12 +26,22 @@ from terminal_restore import assert_tty_restored
 ST = b"\x1b\\"
 APC = b"\x1b_tsp;"
 SF = "totality"
+CLASSIC_SCREEN = b"\x1b[?1049h"
+SYNC_BEGIN = b"\x1b[?2026h"
+SYNC_END = b"\x1b[?2026l"
 KINDS = ["col", "row", "card", "text", "button", "editor", "tool", "spinner", "message", "md", "avatar",
          "section", "list", "item", "suggestions", "shimmer", "elapsed", "icon", "diff", "code", "rule", "overlay"]
 
 
 def msg(verb, data):
     return APC + verb.encode() + b";" + json.dumps(data).encode() + ST
+
+def classic_frame_ready(output):
+    """Entering the alternate screen is not the same as drawing its UI."""
+    _, entered, screen = output.partition(CLASSIC_SCREEN)
+    _, began, frame = screen.partition(SYNC_BEGIN)
+    return bool(entered and began and SYNC_END in frame)
+
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -215,6 +226,35 @@ class Pane:
                 self.parse()
         raise AssertionError(f"{title}: nodes={list(self.nodes)}, tail={self.out[-1500:]!r}")
 
+    def wait_for_exit(self, title, timeout=8):
+        # A PTY has a finite kernel output queue. The child may need to flush
+        # its last frame or restore sequences before its actual exit. Continue
+        # reading, but do NOT emit a new key or TSP ACK after Ctrl+D: that
+        # could end up in the restored shell.
+        until = time.monotonic() + timeout
+        while True:
+            exited = self.child.poll() is not None
+            if time.monotonic() >= until:
+                raise AssertionError(
+                    f"{title}: process exit/output drain did not finish; "
+                    f"exit={self.child.poll()}; tail={self.out[-1500:]!r}"
+                )
+            if select.select([self.master], [], [], 0 if exited else 0.04)[0]:
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                self.out += chunk
+                if chunk:
+                    continue
+            if exited:
+                return
+            # Poll again even when this read met a closed PTY.
+            if self.child.poll() is not None:
+                continue
+
     def hello(self):
         self.wait(lambda: b"tsp;q;" in self.out, "negotiation")
         data = msg("r", {"r": "hello", "v": 1, "term": "tern", "kinds": KINDS,
@@ -354,12 +394,12 @@ def main():
                             if mode == "no-dock":
                                 p.tx(msg("r", {"r":"hello","v":1,"term":"tern","kinds":KINDS,"features":[]}))
                             p.tx(b"\x1b[?62;c")
-                        p.wait(lambda: b"\x1b[?1049h" in p.out, "classic alternate screen")
+                        p.wait(lambda: classic_frame_ready(p.out), "first complete Classic frame")
                         assert APC + b"o;" not in p.out
                         if mode == "classic":
                             assert APC not in p.out
                     p.tx(b"\x04")
-                    p.child.wait(timeout=8)
+                    p.wait_for_exit(mode + ": graceful exit while draining the PTY")
                     assert p.child.returncode == 0
                     assert_tty_restored(p.slave, p.was, mode)
                     print(f"PASS {mode}: {p.frames} native frames; tty restored")

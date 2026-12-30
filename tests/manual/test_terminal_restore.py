@@ -1,18 +1,21 @@
 """Prove the tty oracle checks actual restoration and never repairs a leak."""
 import os
 import pty
+import subprocess
+import sys
 import termios
 import tty
 import unittest
 from unittest.mock import patch
 
 import terminal_restore
+from tern_pty import CLASSIC_SCREEN, SYNC_BEGIN, SYNC_END, Pane, classic_frame_ready
 
 
 class TerminalRestoreTest(unittest.TestCase):
     def setUp(self):
-        master, self.slave = pty.openpty()
-        self.addCleanup(os.close, master)
+        self.master, self.slave = pty.openpty()
+        self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
         self.before = termios.tcgetattr(self.slave)
 
@@ -71,3 +74,51 @@ class TerminalRestoreTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "terminal not restored"):
                 terminal_restore.assert_tty_restored(self.slave, self.before, "missing read API")
             ioctl.assert_not_called()
+
+    def test_classic_entry_is_not_a_rendered_frame(self):
+        self.assertFalse(classic_frame_ready(CLASSIC_SCREEN))
+        self.assertFalse(classic_frame_ready(CLASSIC_SCREEN + SYNC_BEGIN + b"partial"))
+        self.assertFalse(classic_frame_ready(SYNC_BEGIN + SYNC_END + CLASSIC_SCREEN))
+        self.assertTrue(classic_frame_ready(CLASSIC_SCREEN + SYNC_BEGIN + b"complete" + SYNC_END))
+
+    def test_exit_drains_real_pty_output_queue(self):
+        # A deterministic control using a real PTY: after reading the ONE
+        # quit key, the child writes far more than a PTY can buffer and only
+        # then restores its terminal. The former child.wait() without reads
+        # cannot complete. This is not a speed assertion; the parent has
+        # deliberately withheld all output consumption.
+        script = """
+import os, termios, tty
+before = termios.tcgetattr(0)
+try:
+    tty.setraw(0, termios.TCSANOW)
+    os.write(1, b"ready")
+    assert os.read(0, 1) == b"\\x04"
+    data = b"x" * 262144 + b"done"
+    while data:
+        data = data[os.write(1, data):]
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, before)
+"""
+        pane = Pane.__new__(Pane)
+        pane.master, pane.slave = self.master, self.slave
+        pane.buf = pane.out = b""
+        pane.child = subprocess.Popen(
+            [sys.executable, "-c", script], stdin=self.slave, stdout=self.slave,
+            stderr=self.slave, start_new_session=True,
+        )
+
+        def reap():
+            if pane.child.poll() is None:
+                pane.child.kill()
+            pane.child.wait(timeout=8)
+
+        self.addCleanup(reap)
+        pane.wait(lambda: b"ready" in pane.out, "raw child ready")
+        pane.tx(b"\x04")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            pane.child.wait(timeout=0.2)
+        pane.wait_for_exit("drained child")
+        self.assertEqual(pane.child.returncode, 0)
+        self.assertEqual(pane.out, b"ready" + b"x" * 262144 + b"done")
+        terminal_restore.assert_tty_restored(self.slave, self.before, "drain calibration")

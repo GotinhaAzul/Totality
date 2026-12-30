@@ -498,14 +498,10 @@ pub async fn run(runtime: Runtime, options: UiOptions) -> Result<()> {
     let mut last_draw = Instant::now();
     while !app.quit {
         if needs_draw && (urgent || last_draw.elapsed() >= FRAME_INTERVAL) {
+            let visible_picker_before = app.visible_talk_picker_epoch();
             app.draw(&mut terminal)?;
-            if !event_rx.is_empty()
-                && let Some(view) = app.guarded_talk_picker()
-            {
-                // Keys that entered the queue during paint must not use a
-                // just-painted consent as their authorization. Drain them
-                // normally (including Escape), then draw the current choice.
-                view.mark_consent_visible(false);
+            if !event_rx.is_empty() {
+                app.reject_unseen_talk_picker_typeahead(visible_picker_before);
             }
             last_draw = Instant::now();
             needs_draw = false;

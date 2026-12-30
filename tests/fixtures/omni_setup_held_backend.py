@@ -143,7 +143,30 @@ def check_case(binary, mode, dedicated_remote):
                 else:
                     pane.wait(lambda: MODEL in pane.text(), label + ": startup")
                 pane.tx(b"/talk\r")
-                pane.wait(lambda: "not configured" in pane.text(), label + ": conversation")
+                if mode == "tern":
+                    # The native conversation welcome exposes unconfigured
+                    # voice as an explicit setup action now, rather than the
+                    # old "not configured" subtitle. Assert the actual idle
+                    # surface and disabled live-media route, not stale bytes.
+                    def unconfigured_conversation():
+                        voice_kind, voice = pane.nodes.get("talk-voice-setup", (None, {}))
+                        setup_kind, setup = pane.nodes.get("talk-setup", (None, {}))
+                        _, route = pane.nodes.get("talk-destination", (None, {}))
+                        return (
+                            "talk-welcome" in pane.nodes
+                            and voice_kind == "button"
+                            and voice.get("text") == "Set up voice"
+                            and voice.get("actions", {}).get("click") == "talk-voice-setup"
+                            and setup_kind == "button"
+                            and setup.get("actions", {}).get("click") == "talk-setup"
+                            and "live media off" in route.get("text", "")
+                            and "ordinary chat" in route.get("text", "")
+                            and "talk-mic" not in pane.nodes
+                        )
+                    pane.wait(unconfigured_conversation, label + ": unconfigured native conversation")
+                else:
+                    pane.wait(lambda: "not configured" in pane.text(), label + ": conversation")
+                assert pane.config.read_text() == config
                 pane.paste(DRAFT)
                 pane.wait(lambda: DRAFT in pane.text(), label + ": unsent draft")
                 pane.tx(b"\x1bs")

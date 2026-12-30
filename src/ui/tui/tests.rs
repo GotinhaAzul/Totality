@@ -4952,6 +4952,57 @@ async fn talk_picker_requires_a_fresh_classic_frame_for_each_choice() {
 }
 
 #[tokio::test]
+async fn classic_consent_repaint_keeps_only_a_previously_visible_epoch() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.input.set_text("confirmed draft");
+    app.open_talk_actions();
+    let mut screen = EmulatedScreen::new(100, 27);
+
+    // Deterministically model an Enter enqueued during the first paint.
+    let before = app.visible_talk_picker_epoch();
+    assert_eq!(before, None);
+    screen.frame(&mut app, "first consent paint");
+    assert!(app.visible_talk_picker_epoch().is_some());
+    app.reject_unseen_talk_picker_typeahead(before);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.guarded_talk_picker().is_some());
+    assert!(!app.turn.turn_active);
+
+    // A clean frame earns consent. Another redraw of the SAME decision
+    // must not discard a fresh Enter arriving while that redraw occurs.
+    screen.frame(&mut app, "clean consent paint");
+    let before = app.visible_talk_picker_epoch();
+    assert!(before.is_some());
+    screen.frame(&mut app, "identical timer repaint");
+    app.reject_unseen_talk_picker_typeahead(before);
+    assert_eq!(app.visible_talk_picker_epoch(), before);
+
+    // A different choice is a new epoch even after a prior decision was
+    // visible. Typeahead must not borrow that previous authorization.
+    app.handle_key(key(KeyCode::Down)).await;
+    assert_eq!(app.visible_talk_picker_epoch(), None);
+    screen.frame(&mut app, "new choice paint");
+    app.reject_unseen_talk_picker_typeahead(before);
+    assert_eq!(app.visible_talk_picker_epoch(), None);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.guarded_talk_picker().is_some());
+    assert!(!app.turn.turn_active);
+
+    app.handle_key(key(KeyCode::Up)).await;
+    screen.frame(&mut app, "send explicitly highlighted");
+    let before = app.visible_talk_picker_epoch();
+    assert!(before.is_some());
+    screen.frame(&mut app, "same send still visible");
+    app.reject_unseen_talk_picker_typeahead(before);
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.turn.turn_active && !app.turn.omni_turn);
+    assert!(app.overlay.modal.is_none());
+    app.cancel_turn();
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn vision_picker_rejects_typeahead_and_allows_cancel_before_paint() {
     let (_dir, mut app) = test_app().await;
     app.run_command("/talk setup mini_cpm").await;

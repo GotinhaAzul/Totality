@@ -262,8 +262,15 @@ def lane(root, binary, ordinary, mode, expect_red):
                 p.wait(p.picker,"new consent for "+phase)
                 p.settle(.15)
                 p.tx(b"\r")
-                p.wait(lambda:len(server.sessions)==expected and p.pid() is not None,
-                       "fixture FFmpeg child "+phase)
+                try:
+                    p.wait(lambda:len(server.sessions)==expected and p.pid() is not None,
+                           "fixture FFmpeg child "+phase)
+                except AssertionError as error:
+                    screen = json.dumps(p.nodes) if p.native else "\n".join(p.screen.display)
+                    raise AssertionError(
+                        f"{phase}: sessions={server.sessions!r}, closed={server.closed}, "
+                        f"expected={expected}, pid={p.pid()}\n{screen}"
+                    ) from error
                 pid=p.pid()
                 if phase=="hold":
                     assert not any(m.get("type")=="input.append" for m in server.messages)
