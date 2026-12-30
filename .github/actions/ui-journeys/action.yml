@@ -18,6 +18,7 @@ runs:
         venv="$RUNNER_TEMP/tot-ui-journeys"
         python -m venv "$venv"
         "$venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r tests/requirements-ui.txt
+        "$venv/bin/python" -u -m unittest discover -s tests/manual -p test_terminal_restore.py -v
         "$venv/bin/python" -u tests/system_journeys.py "$TOT_UI_BINARY"
         # The existing protocol edge cases complement full user journeys:
         # partial handshakes, modal acknowledgements and live Tern/VT handoff.

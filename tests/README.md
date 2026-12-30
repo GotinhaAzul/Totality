@@ -30,6 +30,12 @@ python3 tests/manual/tern_pty.py target/debug/tot
 | Offline configuration and login (each frontend) | With no server listening, change a setting and reject an invalid value without altering the file. Connect to the fixture through `/login`, then restart with **no endpoint/model flags**. The saved connection works and unrelated settings survive. |
 | Tern backpressure | Hold the sole frame credit until a model turn has finished **and been journaled**. Tern must not overrun its window. Acknowledging the frame must yield the final visible answer and restore a usable editor. |
 
+Terminal exit is checked against the full original termios snapshot.
+On Darwin only, an otherwise exact match containing the kernel-added PENDIN
+flag triggers a non-consuming readiness query and a second full comparison.
+The oracle never resets terminal settings or flushes input. Its real-PTY
+roundtrip and deliberately leaked-raw-mode controls run before the journeys.
+
 Watchdogs detect hangs, not speed regressions; released stream events and
 on-disk completion separate phases without sleeps. The Tern test host is not a
 pixel test of a native compositor. The POSIX PTY driver does not claim Windows

@@ -30,6 +30,7 @@ import pyte
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "manual"))
 from tern_pty import KINDS, Pane, msg
+from terminal_restore import assert_tty_restored
 
 FIRST, SECOND = "journey-primary", "journey-secondary"
 STREAM, CANCEL = "Stream one receipt", "Cancel this response"
@@ -297,7 +298,7 @@ class Terminal(Pane):
         self.tx(b"\x04")
         self.child.wait(timeout=WATCHDOG)
         check(self.child.returncode == 0, f"{self.mode}: failed exit: {self.child.returncode}")
-        check(termios.tcgetattr(self.slave) == self.was, f"{self.mode}: terminal not restored")
+        assert_tty_restored(self.slave, self.was, self.mode)
 
 
 def messages(request, role):

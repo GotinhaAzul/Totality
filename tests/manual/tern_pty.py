@@ -20,6 +20,8 @@ import termios
 import threading
 import time
 
+from terminal_restore import assert_tty_restored
+
 ST = b"\x1b\\"
 APC = b"\x1b_tsp;"
 SF = "totality"
@@ -352,7 +354,7 @@ def main():
                     p.tx(b"\x04")
                     p.child.wait(timeout=8)
                     assert p.child.returncode == 0
-                    assert termios.tcgetattr(p.slave) == p.was, "tty settings not restored"
+                    assert_tty_restored(p.slave, p.was, mode)
                     print(f"PASS {mode}: {p.frames} native frames; tty restored")
 
 
