@@ -16,7 +16,10 @@ impl App {
             Event::Paste(text) => self.handle_paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             // Some terminals reflow the old contents on resize; start clean.
-            Event::Resize(_, _) => self.repaint = true,
+            Event::Resize(_, _) => {
+                self.talk.invalidate_buttons();
+                self.repaint = true;
+            }
             // The screen may have been redrawn by someone else meanwhile
             // (a multiplexer reattaching, a terminal restoring a tab).
             Event::FocusGained => self.repaint = true,
@@ -135,7 +138,27 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.overlay.modal.is_some() || self.transcript_search.is_some() || self.talk_compact() {
+        if self.talk.enabled {
+            use crossterm::event::MouseButton::Left;
+            if !self.talk_compact()
+                || self.queue.is_editing()
+                || self.transcript_search.is_some()
+                || self.current_completion().is_some()
+            {
+                self.talk.invalidate_buttons();
+                return;
+            }
+            let down = match mouse.kind {
+                MouseEventKind::Down(Left) => true,
+                MouseEventKind::Up(Left) => false,
+                _ => return,
+            };
+            if let Some(action) = self.talk.pointer(mouse.column, mouse.row, down) {
+                self.apply_talk_action(action);
+            }
+            return;
+        }
+        if self.overlay.modal.is_some() || self.transcript_search.is_some() {
             return;
         }
         match mouse.kind {
@@ -150,6 +173,7 @@ impl App {
             return;
         }
 
+        self.talk.invalidate_buttons();
         // Turn control comes before everything: Ctrl+C must always reach it.
         if self.handle_interrupt_key(&key) {
             return;

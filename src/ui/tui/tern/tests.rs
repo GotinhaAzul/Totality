@@ -907,6 +907,10 @@ async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation()
     app.input.set_text("retained draft");
     let caps = rich();
     let (before, _) = document(&app, &caps);
+    assert!(find(&before, "talk-welcome").is_some());
+    assert!(find(&before, "talk-harness").is_none());
+    assert!(find(&before, "talk-vision").is_some());
+    assert!(find(&before, "talk-voice-setup").is_some());
     let button = find(&before, "talk-setup").expect("setup action before configuration");
     assert_eq!(button["p"]["actions"]["click"], "talk-setup");
     host(

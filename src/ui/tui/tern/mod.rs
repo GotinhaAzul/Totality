@@ -253,6 +253,11 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "talk-actions", "talk-actions") if app.talk_compact() => {
             app.open_talk_actions()
         }
+        (Some("action"), "talk-voice-setup", "talk-voice-setup")
+            if app.talk_compact() && app.talk_setup_available() =>
+        {
+            app.apply_talk_action(crate::ui::widgets::TalkAction::SetupVoice)
+        }
         (Some("action"), "talk-chat", "talk-chat") if app.talk.enabled => {
             app.leave_talk();
         }

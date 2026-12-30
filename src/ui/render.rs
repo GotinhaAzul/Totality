@@ -2464,7 +2464,17 @@ pub(super) fn draw_with_fragments(
     let rects = split_with(area, scene.layout_spec(area.width));
 
     if let Some(talk) = talk {
-        crate::ui::talk::draw(frame, rects.transcript, talk, theme);
+        if talk.welcome() && scene.modal.is_some() {
+            // Keep the picker clear of welcome art and inactive click targets.
+            frame.render_widget(
+                Paragraph::new("CONVERSATION")
+                    .centered()
+                    .style(theme.bold(Role::Accent)),
+                rects.transcript,
+            );
+        } else {
+            crate::ui::talk::draw(frame, rects.transcript, talk, theme);
+        }
     } else if rects.transcript.height > 0 {
         // Hand the widget only the visible window: the transcript is already
         // wrapped, so cloning (and scrolling through) every line each frame

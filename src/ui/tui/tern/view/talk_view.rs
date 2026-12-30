@@ -369,53 +369,78 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     } else {
         p.state.to_owned()
     };
-    let mut voice = vec![
-        txt("talk-destination", &privacy, "tot.talk-destination", tone),
-        txt("talk-state", &state_text, "tot.talk-state", state_tone),
-        node(
-            "talk-controls",
-            kind(caps, "row", "col"),
-            json!({"role":"tot.talk-controls","gap":"sm"}),
-            vec![
-                if p.mic_on && !app.talk_compact() {
-                    txt("talk-mic", "Mic ON", "tot.talk-mic", "warning")
-                } else {
-                    mic.node()
-                },
-                txt("talk-speaker", speaker, "tot.talk-speaker", "muted"),
-            ],
-        ),
-    ];
-    if app.talk_setup_available() {
-        let mut setup = btn("talk-setup", "Omni settings", "talk-setup");
-        setup["p"]["role"] = json!("tot.control");
-        voice.push(setup);
-        voice.push(btn("talk-vision", "Vision + mic", "talk-vision"));
-    }
-    if p.playback_active || p.playback_buffering {
-        voice.push(btn("talk-mute", "Mute this reply", "talk-mute"));
-    }
-    let mut stage = meter_nodes_snapshots(
-        mic_snapshot,
-        model_snapshot,
-        p.mic_on,
-        p.playback_active,
-        width,
-        app.theme.no_color,
-    );
-    if mic_snapshot.level <= 0.0 && model_snapshot.level <= 0.0 {
-        stage.push(txt(
-            "talk-meter-idle",
-            p.meter_idle_text(),
+    let welcome = p.welcome();
+    let mut voice = Vec::new();
+    if welcome {
+        voice.push(txt(
+            "talk-welcome",
+            "How can I help?",
+            "tot.talk-title",
+            "neutral",
+        ));
+        voice.push(txt(
+            "talk-guide",
+            "Type a message, speak or share what you see.",
             "tot.talk-label",
             "muted",
         ));
     }
-    voice.push(wrap(
-        "talk-stage",
-        json!({"role":"tot.talk-stage","gap":"xs"}),
-        stage,
+    voice.push(txt(
+        "talk-destination",
+        &privacy,
+        "tot.talk-destination",
+        tone,
     ));
+    if !welcome || !p.setup_needed {
+        voice.push(txt("talk-state", &state_text, "tot.talk-state", state_tone));
+    }
+    let mut controls = Vec::new();
+    if app.talk_setup_available() && !p.mic_available {
+        controls.push(btn("talk-voice-setup", "Set up voice", "talk-voice-setup"));
+    } else if p.mic_on && !app.talk_compact() {
+        controls.push(txt("talk-mic", "Mic ON", "tot.talk-mic", "warning"));
+    } else {
+        controls.push(mic.node());
+    }
+    if app.talk_setup_available() {
+        controls.push(btn("talk-vision", "Share vision", "talk-vision"));
+        let mut setup = btn("talk-setup", "Omni settings", "talk-setup");
+        setup["p"]["role"] = json!("tot.control");
+        controls.push(setup);
+    }
+    if p.playback_active || p.playback_buffering {
+        controls.push(btn("talk-mute", "Mute reply", "talk-mute"));
+    }
+    voice.push(node(
+        "talk-controls",
+        kind(caps, "row", "col"),
+        json!({"role":"tot.talk-controls","gap":"sm"}),
+        controls,
+    ));
+    if !welcome {
+        voice.push(txt("talk-speaker", speaker, "tot.talk-speaker", "muted"));
+        let mut stage = meter_nodes_snapshots(
+            mic_snapshot,
+            model_snapshot,
+            p.mic_on,
+            p.playback_active,
+            width,
+            app.theme.no_color,
+        );
+        if mic_snapshot.level <= 0.0 && model_snapshot.level <= 0.0 {
+            stage.push(txt(
+                "talk-meter-idle",
+                p.meter_idle_text(),
+                "tot.talk-label",
+                "muted",
+            ));
+        }
+        voice.push(wrap(
+            "talk-stage",
+            json!({"role":"tot.talk-stage","gap":"xs"}),
+            stage,
+        ));
+    }
     if let Some(error) = p.audio_error.or(p.unavailable) {
         voice.push(txt("talk-error", error, "tot.talk-error", "warning"));
     }
@@ -438,7 +463,11 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     }
     voice.push(txt(
         "talk-keys",
-        "Tab actions · Esc stops active work",
+        if welcome {
+            "Enter on an empty prompt for actions"
+        } else {
+            "Tab actions · Esc stops active work"
+        },
         "tot.talk-label",
         "muted",
     ));
@@ -552,18 +581,21 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
                 "talk-body",
                 if wide { "row" } else { "col" },
                 json!({"role":"tot.talk-body","gap":"md","responsive":false}),
-                vec![
-                    wrap(
+                {
+                    let mut panels = vec![wrap(
                         "talk-conversation",
                         json!({"role":"tot.talk-conversation","gap":"sm"}),
                         voice,
-                    ),
-                    wrap(
-                        "talk-harness",
-                        json!({"role":"tot.talk-harness","gap":"sm"}),
-                        harness,
-                    ),
-                ],
+                    )];
+                    if !welcome {
+                        panels.push(wrap(
+                            "talk-harness",
+                            json!({"role":"tot.talk-harness","gap":"sm"}),
+                            harness,
+                        ));
+                    }
+                    panels
+                },
             ),
         ],
     )

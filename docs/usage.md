@@ -359,6 +359,7 @@ text goes to ordinary chat. With llama.cpp realtime, text goes to realtime.
 
 Press **Enter** on an empty prompt for actions. **Tab** also opens actions
 with a draft when no completion is pending. In Tern, click **Actions**.
+The [welcome screen](omni.md#first-conversation) also offers direct buttons.
 Choose voice, [vision](omni-media.md#live-vision), settings or the full
 transcript. If needed, choose a server type first. Saving leaves devices off.
 During a turn, choose **Finish recording** to submit audio or **Mute reply**

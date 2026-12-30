@@ -3287,7 +3287,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
         .and_then(transcript_search::Search::row)
         .unwrap();
     assert!(screen.parser.screen().contents().contains("[1/2]"));
-    capture_transcript_search(&screen, "find-command");
+    capture_terminal_cells(&screen, "find-command");
     app.handle_key(expand).await;
     screen.frame(&mut app, "expand the command whose heading matched");
     assert!(
@@ -3338,7 +3338,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
     let contents = screen.parser.screen().contents();
     assert!(contents.contains("[1/1 · folded]"), "{contents}");
     assert!(!contents.contains("expected u32"));
-    capture_transcript_search(&screen, "folded-match");
+    capture_terminal_cells(&screen, "folded-match");
     app.handle_key(expand).await;
     screen.frame(&mut app, "expand only the matched tool");
     let contents = screen.parser.screen().contents();
@@ -3353,7 +3353,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
             .flat_map(|line| line.spans.iter())
             .any(|span| span.content.contains("unrelated folded tail"))
     );
-    capture_transcript_search(&screen, "expanded-match");
+    capture_terminal_cells(&screen, "expanded-match");
     let target = app.transcript.scroll;
     app.handle_key(confirm).await;
     screen.frame(&mut app, "confirm retains the found viewport");
@@ -3377,7 +3377,7 @@ async fn transcript_search_keeps_drafts_and_expands_only_the_selected_tool() {
     );
 }
 
-fn capture_transcript_search(screen: &EmulatedScreen, name: &str) {
+fn capture_terminal_cells(screen: &EmulatedScreen, name: &str) {
     let Some(dir) = std::env::var_os("TOTALITY_TRANSCRIPT_CAPTURE") else {
         return;
     };
@@ -3895,8 +3895,8 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
     screen.frame(&mut app, "talk opened");
     let shown = screen.parser.screen().contents();
     assert!(shown.contains("CONVERSATION"), "{shown}");
-    assert!(shown.contains("HARNESS"), "{shown}");
-    assert!(shown.contains("No active audio"), "{shown}");
+    assert!(shown.contains("How can I help?"), "{shown}");
+    assert!(shown.contains("Share vision"), "{shown}");
     screen.resize(50, 22);
     app.handle_event(Event::Resize(50, 22)).await;
     screen.frame(&mut app, "talk narrow");
@@ -4090,9 +4090,12 @@ async fn direct_talk_file_names_approved_remote_before_decoding_without_connecti
 #[tokio::test]
 async fn talk_prompt_advertises_only_this_backends_inputs() {
     for (protocol, expected) in [
-        (crate::config::OmniProtocol::Disabled, "Type for chat"),
-        (crate::config::OmniProtocol::LlamaCpp, "Type for realtime"),
-        (crate::config::OmniProtocol::MiniCpm, "Type for chat"),
+        (crate::config::OmniProtocol::Disabled, "Write a message"),
+        (
+            crate::config::OmniProtocol::LlamaCpp,
+            "Write a realtime message",
+        ),
+        (crate::config::OmniProtocol::MiniCpm, "Write a message"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::builtin();
@@ -4371,4 +4374,76 @@ async fn mute_preserves_active_turn_and_chat_send_waits_for_idle() {
         assert!(app.turn.turn_active && !app.turn.cancelling && app.turn.omni_turn);
         assert_eq!(app.input.text(), "follow up");
     }
+}
+
+#[tokio::test]
+async fn conversation_buttons_follow_the_visible_frame_and_keep_devices_closed() {
+    use crossterm::event::MouseButton::Left;
+    let (_dir, mut app) = test_app().await;
+    app.header.cwd = "~/Projects/Totality".into();
+    app.header.model = "MiniCPM-o 5.5".into();
+    app.header.session = "demo".into();
+    app.theme = Theme::bundled("default");
+    app.command_talk();
+    let mut screen = EmulatedScreen::new(100, 27);
+    screen.frame(&mut app, "welcome");
+    capture_terminal_cells(&screen, "conversation");
+    let locate = |s: &EmulatedScreen, text: &str| {
+        let contents = s.parser.screen().contents();
+        contents
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(text).map(|pos| {
+                    (
+                        unicode_width::UnicodeWidthStr::width(&line[..pos]) as u16,
+                        row as u16,
+                    )
+                })
+            })
+            .unwrap_or_else(|| panic!("{text} missing: {contents}"))
+    };
+    let mouse = |(column, row), kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let voice = locate(&screen, "Set up voice");
+    let vision = locate(&screen, "Share vision");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)));
+    app.handle_mouse(mouse(vision, MouseEventKind::Up(Left)));
+    assert!(app.overlay.modal.is_none());
+    app.handle_mouse(mouse(vision, MouseEventKind::Down(Left)));
+    app.handle_mouse(mouse(vision, MouseEventKind::Up(Left)));
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("vision setup")
+    };
+    assert!(p.title.contains("Set up vision"));
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+    app.handle_key(key(KeyCode::Esc)).await;
+    screen.frame(&mut app, "back");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)));
+    app.handle_event(Event::Resize(48, 19)).await;
+    app.handle_mouse(mouse(voice, MouseEventKind::Up(Left)));
+    assert!(app.overlay.modal.is_none());
+    screen.resize(48, 19);
+    screen.frame(&mut app, "narrow");
+    let voice = locate(&screen, "Set up voice");
+    app.handle_mouse(mouse(voice, MouseEventKind::Down(Left)));
+    app.handle_mouse(mouse(voice, MouseEventKind::Up(Left)));
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("voice setup")
+    };
+    assert!(p.title.contains("Set up voice"));
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
+    app.handle_key(key(KeyCode::Esc)).await;
+    screen.resize(100, 27);
+    app.handle_event(Event::Resize(100, 27)).await;
+    app.run_command("/talk setup mini_cpm").await;
+    app.notice = None;
+    app.command_vision();
+    screen.frame(&mut app, "source picker");
+    capture_terminal_cells(&screen, "conversation-vision");
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
 }

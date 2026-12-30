@@ -248,7 +248,7 @@ impl App {
                     Role::Warning,
                 );
             } else {
-                self.set_notice("Type a message or press Enter for actions", Role::Muted);
+                self.notice = None;
             }
         }
         self.repaint = true;
@@ -640,6 +640,7 @@ impl App {
     }
 
     pub(super) fn leave_talk(&mut self) {
+        self.talk.invalidate_buttons();
         if !self.talk.enabled {
             return;
         }
@@ -774,6 +775,11 @@ impl App {
         }
         // Never interpret an expired Finish as Start, or the reverse.
         match action {
+            SetupVoice if !self.omni_disabled() && !AUDIO_FEATURE_ENABLED => self.set_notice(
+                "Microphone unavailable · build with --features omni-audio",
+                Role::Warning,
+            ),
+            SetupVoice => self.open_omni_setup(SetupIntent::Voice),
             Voice if self.talk_setup_available() => self.toggle_microphone(),
             Finish if self.talk_media.recording() => self.commit_capture(),
             Mute => self.silence_reply(),
@@ -917,7 +923,7 @@ impl App {
             .filter(|source| *source == Source::Screen || cfg!(target_os = "linux"))
             .map(|source| PickItem {
                 label: source.label().into(),
-                description: "With microphone · Enter to share".into(),
+                description: "With microphone".into(),
                 action: PickAction::Share(source),
             })
             .collect();
@@ -928,8 +934,8 @@ impl App {
                 items,
                 String::new(),
             )
-            .with_subtitle("Enter starts sharing + mic · Finish freezes last frame · Esc cancels")
-            .with_keys("Enter start sharing · Esc cancel"),
+            .with_subtitle("Finish freezes the last frame")
+            .with_keys("Enter share with mic · Esc cancel"),
             "No vision sources",
         );
     }
@@ -1595,9 +1601,9 @@ impl App {
         if self.talk_media.file_loading {
             "Loading media · Esc cancel"
         } else if self.text_via_chat() {
-            "Type for chat · Enter for actions when empty"
+            "Write a message…"
         } else {
-            "Type for realtime · Enter for actions when empty"
+            "Write a realtime message…"
         }
     }
 
@@ -1711,6 +1717,7 @@ impl App {
             } else {
                 protocol.as_ref().err().copied()
             },
+            setup_needed: self.omni_disabled(),
             mic_available: AUDIO_FEATURE_ENABLED
                 && !self.turn.turn_active
                 && self.jobs.switching.is_none()

@@ -623,6 +623,7 @@ pub struct ToolsModal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TalkAction {
+    SetupVoice,
     Voice,
     Finish,
     Mute,
@@ -974,6 +975,12 @@ impl ModalData {
             ),
             ModalData::Tools(_) => ("Tools".into(), "Esc close · ↑↓ move".into()),
             ModalData::Picker(view) => {
+                if view.command == "talk-vision" && view.filter.is_empty() {
+                    return (
+                        format!("{} · {}", view.title, view.subtitle),
+                        format!("{} · ↑↓ move", view.keys),
+                    );
+                }
                 let shown = picker_count.unwrap_or_else(|| view.filtered().len());
                 let filter = if view.filter.is_empty() {
                     "type to filter".to_string()

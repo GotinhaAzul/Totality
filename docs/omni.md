@@ -6,6 +6,26 @@ second agent. `/talk` opens a compact live audio meter, captions and work panel;
 or changes the active tool permissions. The normal HTTP/SSE chat provider
 continues to work for text and native image input.
 
+## First conversation
+
+Open `/talk` in a fresh session. Type a message or select **Set up voice**
+or **Share vision**. When your microphone is available, **Start microphone**
+replaces setup. During capture, **Finish recording** submits the last audio.
+**End turn** cancels current work. **Mute reply** silences local playback.
+
+![Classic conversation with voice setup, screen sharing and chat controls](assets/conversation.png)
+
+In Classic, click a button with mouse capture enabled, or press **Enter**
+on the empty prompt to choose an action. In Tern, use the buttons or
+**Actions**. Check the destination and press **Enter** on a source before
+sharing. Selection alone keeps the devices closed.
+
+![Choosing the entire X11 display or camera with a microphone](assets/conversation-vision.png)
+
+These captures use the Classic terminal emulator and a local test server.
+The model label and project path are sample data. The controls adapt to
+the terminal size, build features and active provider.
+
 ## Conversation routing
 
 ```mermaid

@@ -1117,7 +1117,11 @@ fn working(app: &App, c: &wire::Caps) -> Value {
             vec![],
         ));
     }
-    let mut stop = btn("stop", "Stop", "stop");
+    let mut stop = btn(
+        "stop",
+        if app.talk.enabled { "End turn" } else { "Stop" },
+        "stop",
+    );
     stop["p"]["variant"] = json!("quiet");
     stop["p"]["size"] = json!("sm");
     // While a question is open Esc answers it instead.

@@ -1659,6 +1659,9 @@ impl App {
                 }
             })
             .context("cannot draw the TUI")?;
+        if !self.talk_compact() || !completions.is_empty() || self.queue.is_editing() {
+            self.talk.invalidate_buttons();
+        }
         #[cfg(test)]
         {
             self.last_frame = Some(_completed.buffer.clone());
