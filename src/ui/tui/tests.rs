@@ -3711,6 +3711,140 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
 }
 
 #[tokio::test]
+async fn omni_setup_typed_command_does_not_refresh_filesystem_completions() {
+    let (_dir, mut app) = test_app().await;
+    let paths = app.core().unwrap().paths.clone();
+    let before = std::fs::read(paths.config_file()).ok();
+    let original = app.completion.completion_sources.skills.clone();
+    std::fs::create_dir_all(paths.skills_dir()).unwrap();
+    std::fs::write(
+        paths.skills_dir().join("omni-setup-refresh-fixture.md"),
+        "---\nname: omni-setup-refresh-fixture\ndescription: added after startup\n---\nBody\n",
+    )
+    .unwrap();
+    app.input.set_text("/talk setup");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.talk_setup_background());
+    assert_eq!(app.completion.completion_sources.skills, original);
+    assert_eq!(std::fs::read(paths.config_file()).ok(), before);
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.talk.enabled && app.overlay.modal.is_none());
+    // Saving the protocol uses the normal validated settings path, but the
+    // common slash-command footer still must not do another discovery scan.
+    app.run_command("/talk setup llama_cpp").await;
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::LlamaCpp
+    );
+    assert_eq!(app.completion.completion_sources.skills, original);
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+}
+
+#[tokio::test]
+async fn omni_setup_explicit_choice_cancel_keeps_draft_session_and_other_settings() {
+    let (_dir, mut app) = test_app().await;
+    let file = app.core().unwrap().paths.config_file();
+    let before = std::fs::read(&file).ok();
+    let prior = toml::Value::try_from(&app.config.omni).unwrap();
+    let session = session_of(&app).id.clone();
+    let entries = session_of(&app).tree.len();
+    let draft = "Preserve 🐾 this draft";
+    app.input.set_text(draft);
+    app.command_talk();
+    let setup = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+    app.handle_key(setup).await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("Omni setup picker");
+    };
+    assert_eq!(p.command, "talk-setup");
+    assert!(p.title.contains("127.0.0.1"));
+    assert!(p.subtitle.contains("/settings omni"));
+    assert_eq!(p.selected_label().as_deref(), Some("disabled"));
+    let mut screen = EmulatedScreen::new(110, 32);
+    screen.frame(&mut app, "Omni setup focused");
+    let shown = screen.parser.screen().contents();
+    assert!(shown.contains("Omni setup"), "{shown}");
+    assert!(shown.contains("CONVERSATION"), "{shown}");
+    assert!(shown.contains("llama_cpp"), "{shown}");
+    assert!(app.talk_setup_background());
+    assert!(!app.talk_compact(), "setup stays noninteractive");
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
+        .await;
+    assert!(!app.talk_media.active());
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert_eq!(std::fs::read(&file).ok(), before);
+    assert_eq!(app.input.text(), draft);
+    assert!(app.talk.enabled && app.overlay.modal.is_none());
+
+    app.handle_key(setup).await;
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(
+        app.core().unwrap().config.omni.protocol,
+        crate::config::OmniProtocol::LlamaCpp
+    );
+    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(persisted["omni"]["protocol"].as_str(), Some("llama_cpp"));
+    let mut expected = prior;
+    expected["protocol"] = toml::Value::String("llama_cpp".into());
+    assert_eq!(toml::Value::try_from(&app.config.omni).unwrap(), expected);
+    assert_eq!(app.input.text(), draft);
+    assert!(app.talk.enabled && app.overlay.modal.is_none());
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    assert_eq!(session_of(&app).id, session);
+    assert_eq!(session_of(&app).tree.len(), entries);
+
+    app.run_command("/talk setup disabled").await;
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::Disabled
+    );
+    app.run_command("/settings omni").await;
+    let Some(ModalData::Settings(view)) = &app.overlay.modal else {
+        panic!("Omni settings");
+    };
+    assert_eq!(view.selected_row().unwrap().key, "omni.protocol");
+    assert_eq!(
+        view.rows
+            .iter()
+            .filter(|row| row.key.starts_with("omni."))
+            .count(),
+        10
+    );
+    assert_eq!(app.input.text(), draft);
+}
+
+#[tokio::test]
+async fn omni_setup_does_not_disclose_or_authorize_an_invalid_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["m"]).await;
+    config.model.model = "m".into();
+    config.omni.endpoint =
+        "https://user:secret-fixture@remote.example.invalid/path?q=secret".into();
+    config.omni.allow_remote = false;
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    app.run_command("/talk setup").await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("Omni setup");
+    };
+    assert!(p.title.contains("invalid endpoint"));
+    assert!(!p.title.contains("secret"));
+    app.handle_key(key(KeyCode::Down)).await;
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.config.omni.allow_remote);
+    assert!(app.config.omni.remote_endpoint.is_empty());
+    assert!(crate::agent::omni::availability(app.core().unwrap()).is_err());
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.begin_ui_turn("fixture turn");
+    app.command_talk_setup();
+    assert!(app.overlay.modal.is_none());
+    assert!(app.turn.turn_active);
+}
+
+#[tokio::test]
 async fn direct_talk_file_names_approved_remote_before_decoding_without_connecting() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::builtin();

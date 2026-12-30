@@ -135,19 +135,21 @@ pub use crate::provider::realtime::live::{
 pub fn availability(core: &Core) -> Result<&'static str, String> {
     let label = match core.config.omni.protocol {
         OmniProtocol::Disabled => {
-            return Err("Native realtime is disabled; set [omni] protocol = \"llama_cpp\" in global settings.".into());
+            return Err(
+                "Native realtime is disabled. Alt+S or /talk setup to choose a protocol.".into(),
+            );
         }
         OmniProtocol::LlamaCpp => "llama.cpp realtime (turn-based)",
         OmniProtocol::MiniCpmCpp => {
             if core.config.omni.output_audio || !core.config.omni.reference_audio.trim().is_empty()
             {
-                return Err("MiniCPM C++ FC accepts native input with text output only; set output_audio=false and remove reference_audio.".into());
+                return Err("MiniCPM C++ FC uses text output. In /settings omni, turn output audio off and clear reference audio.".into());
             }
             "MiniCPM C++ FC (native audio/video input; text output; fresh model context)"
         }
         OmniProtocol::MiniCpm => {
             if core.config.omni.output_audio && core.config.omni.reference_audio.trim().is_empty() {
-                return Err("MiniCPM native speech requires an explicit reference WAV in global [omni] reference_audio, or output_audio=false.".into());
+                return Err("MiniCPM speech needs a reference WAV. In /settings omni, choose reference audio or turn output audio off.".into());
             }
             "MiniCPM FC realtime (full-duplex; fresh model context)"
         }
@@ -195,7 +197,10 @@ fn media_endpoint(endpoint: &str, allow_remote: bool, approved: &str) -> Result<
     {
         return Ok(());
     }
-    Err("Captured media may only go to loopback or an explicitly approved remote TLS endpoint in global [omni] settings.".into())
+    Err(
+        "Captured media requires loopback or an explicitly approved TLS endpoint (/settings omni)."
+            .into(),
+    )
 }
 
 /// Start one turn against a realtime backend without swapping the shared Core

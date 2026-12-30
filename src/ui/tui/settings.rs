@@ -17,6 +17,10 @@ impl App {
             self.open_settings_list("");
             return;
         }
+        if rest == "omni" {
+            self.open_settings_list("omni.protocol");
+            return;
+        }
         if matches!(rest, "where" | "paths" | "files") {
             self.settings_where();
             return;
@@ -202,7 +206,7 @@ impl App {
 
     /// Validate, apply to the running session, then save to the global
     /// config. Nothing is saved when the value cannot be applied.
-    async fn settings_set(&mut self, setting: &'static Setting, raw: &str) -> bool {
+    pub(super) async fn settings_set(&mut self, setting: &'static Setting, raw: &str) -> bool {
         let value = match settings::parse(setting, raw, &self.config) {
             Ok(value) => value,
             Err(error) => {

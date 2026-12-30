@@ -1229,7 +1229,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         let footer = if p.mic_on || p.playback_active || p.animating {
             "Alt+C chat · Esc stop · live screen unavailable"
         } else {
-            "Alt+C chat · live screen unavailable"
+            "Alt+S setup · Alt+C chat · live screen unavailable"
         };
         line(frame, at(area, cursor, 1), footer, Role::Muted, theme);
     }

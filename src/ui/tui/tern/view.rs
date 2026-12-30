@@ -671,7 +671,7 @@ pub(super) fn extended(app: &App) -> bool {
         || match app.overlay.modal.as_ref() {
             Some(ModalData::Picker(m)) => !matches!(
                 m.command.as_str(),
-                "model" | "history" | "permissions" | "profile" | "skill"
+                "model" | "history" | "permissions" | "profile" | "skill" | "talk-setup"
             ),
             Some(ModalData::Sessions(_)) | None => false,
             _ => true,
@@ -926,6 +926,15 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         Some(ModalData::Picker(p)) => p.current.as_str(),
         _ => "",
     };
+    let setup_context = match &app.overlay.modal {
+        Some(ModalData::Picker(p)) if p.command == "talk-setup" => Some(p.subtitle.as_str()),
+        _ => None,
+    };
+    let close_label = if setup_context.is_some() {
+        "Back to conversation"
+    } else {
+        "Back to chat"
+    };
     let native = has(c, "list") && has(c, "item") && has(c, "card");
     let mut items = vec![];
     for (i, id, label, note) in rows
@@ -960,6 +969,9 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         .map(|(_, id, ..)| id.clone());
     if !native {
         let mut children = vec![txt("picker.title", &title, "tot.review-title", "neutral")];
+        if let Some(context) = setup_context {
+            children.push(txt("picker.setup-context", context, "tot.scope", "muted"));
+        }
         if let Some(f) = &filter {
             children.push(txt(
                 "picker.filter",
@@ -972,7 +984,7 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
             children.push(txt("picker.empty", empty, "tot.scope", "muted"));
         }
         children.extend(items);
-        children.push(btn("picker-close", "Back to chat", "close"));
+        children.push(btn("picker-close", close_label, "close"));
         return Some(wrap(
             "picker",
             json!({"role":"tot.list","gap":"xs"}),
@@ -986,11 +998,15 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     if let Some(s) = selected {
         list["selected"] = json!(s);
     }
-    let mut close = btn("picker-close", "Back to chat", "close");
+    let mut close = btn("picker-close", close_label, "close");
     close["p"]["variant"] = json!("quiet");
     close["p"]["size"] = json!("sm");
     close["p"]["keys"] = json!(["esc"]);
-    let mut kids = vec![close, node("picker.rows", "list", list, items)];
+    let mut kids = vec![close];
+    if let Some(context) = setup_context {
+        kids.push(txt("picker.setup-context", context, "tot.scope", "muted"));
+    }
+    kids.push(node("picker.rows", "list", list, items));
     kids.push(spans(
         "picker.keys",
         "tot.keys",
@@ -1000,7 +1016,14 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
             ("↑ ↓", "key"),
             (" move  ", "muted"),
             ("enter", "key"),
-            (" open", "muted"),
+            (
+                if setup_context.is_some() {
+                    " save protocol"
+                } else {
+                    " open"
+                },
+                "muted",
+            ),
         ],
     ));
     let meta = match &filter {
@@ -1335,7 +1358,7 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     cache.refresh_mic(app);
     // For a pending approval or mode confirmation, restore the ordinary
     // transcript and its exact review card on the same native surface.
-    let in_talk = app.talk_compact() && simple(app);
+    let in_talk = (app.talk_compact() && simple(app)) || app.talk_setup_background();
     let (main, conversational) = if in_talk {
         (
             vec![Arc::new(talk_view::document(app, c, &cache.mic))],

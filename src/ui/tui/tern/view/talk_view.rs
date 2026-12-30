@@ -372,6 +372,11 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             ],
         ),
     ];
+    if app.talk_setup_available() {
+        let mut setup = btn("talk-setup", "Omni setup · Alt+S", "talk-setup");
+        setup["p"]["role"] = json!("tot.control");
+        voice.push(setup);
+    }
     let mut stage = meter_nodes_snapshots(
         mic_snapshot,
         model_snapshot,

@@ -90,8 +90,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new("quit", "exit Totality", ""),
     SlashCommand::new(
         "talk",
-        "conversation view, or send selected media file",
-        "/talk [audio <path-to-wav> | video <path-to-video>]",
+        "conversation view, Omni setup, or send selected media file",
+        "/talk [setup | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]",
     ),
     SlashCommand::new("chat", "return to the regular transcript view", ""),
     SlashCommand::new(
@@ -117,7 +117,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new(
         "settings",
         "see and change every setting, and where config lives",
-        "/settings [where | <key> [value|-]]   (no argument: pick; - restores the default)",
+        "/settings [omni | where | <key> [value|-]]   (no argument: pick; - restores the default)",
     ),
     SlashCommand::new(
         "tree",
@@ -236,6 +236,7 @@ Tab complete commands, arguments, and paths · Shift+Tab previous choice
 [Pasted text #1 +N lines] and is sent in full; Alt+E expands it for editing
 Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · Alt+P toggle the plan
 /talk conversation view · /talk audio|video <path> sends a selected media file
+Alt+S Omni setup (/talk setup) · /settings omni for all Omni settings
 Alt+M record/send (mic never starts automatically)
 Alt+C chat · Alt+V screen status · Esc stop the realtime turn
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
@@ -1460,7 +1461,7 @@ impl App {
         // evidence in the standard transcript. Temporarily show that full
         // context (not a compact tool summary) while retaining the talk-mode
         // state, device lifecycle and same session.
-        let talk_view = self.talk_compact();
+        let talk_view = self.talk_compact() || self.talk_setup_background();
         let protocol = talk_view.then(|| {
             self.core()
                 .ok_or_else(|| "no model selected".to_string())

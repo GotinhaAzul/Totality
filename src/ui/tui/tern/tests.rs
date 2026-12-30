@@ -899,3 +899,84 @@ fn guarded_native_handoff_preserves_cancellation_but_never_approval() {
     assert!(matches!(rx.try_recv().unwrap(), Event::Key(k) if k.code == KeyCode::Esc));
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.command_talk();
+    app.input.set_text("retained draft");
+    let caps = rich();
+    let (before, _) = document(&app, &caps);
+    let button = find(&before, "talk-setup").expect("setup action before configuration");
+    assert_eq!(button["p"]["actions"]["click"], "talk-setup");
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"talk-setup","act":"talk-setup"}),
+        None,
+    )
+    .await;
+    assert!(
+        !view::extended(&app),
+        "native picker, not permanent Classic handoff"
+    );
+    let (opened, focus) = document(&app, &caps);
+    assert!(
+        find(&opened, "talk").is_some(),
+        "retain conversation behind setup"
+    );
+    assert!(find(&opened, "picker.rows").is_some());
+    assert!(find(&opened, view::EDITOR).is_none());
+    assert!(focus.is_none());
+    assert!(app.talk_setup_background() && !app.talk_compact());
+    assert_eq!(find(&opened, "talk-mic").unwrap()["k"], "text");
+    assert!(
+        find(&opened, "picker.setup-context").unwrap()["p"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("/settings omni")
+    );
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"picker-close","act":"close"}),
+        None,
+    )
+    .await;
+    assert!(app.talk.enabled && app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "retained draft");
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::Disabled
+    );
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"talk-setup","act":"talk-setup"}),
+        None,
+    )
+    .await;
+    let (_, rows) = view::picker_rows(&app).unwrap();
+    let id = &rows
+        .iter()
+        .find(|(_, _, label, _)| label == "llama_cpp")
+        .unwrap()
+        .1;
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":id,"act":"choose"}),
+        None,
+    )
+    .await;
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::LlamaCpp
+    );
+    assert!(app.talk.enabled && app.overlay.modal.is_none());
+    assert_eq!(app.input.text(), "retained draft");
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    let (after, _) = document(&app, &caps);
+    assert!(
+        find(&after, "talk-title").unwrap()["p"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("llama.cpp")
+    );
+}

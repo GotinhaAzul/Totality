@@ -164,6 +164,21 @@ impl App {
             && self.overlay.modal.is_none()
     }
 
+    /// Setup is an idle, local modal. Keep the Conversation visible behind
+    /// it, without making that view interactive: mic tickets and hotkeys
+    /// still require talk_compact() and the normal modal/permission gates.
+    pub(super) fn talk_setup_background(&self) -> bool {
+        self.talk.enabled
+            && !self.turn.turn_active
+            && !self.talk_media.active()
+            && self.overlay.pending_ask.is_none()
+            && self.overlay.pending_mode_confirm.is_none()
+            && self.overlay.hunk_edit.is_none()
+            && self.transcript_search.is_none()
+            && !self.queue.is_editing()
+            && matches!(&self.overlay.modal, Some(ModalData::Picker(p)) if p.command == "talk-setup")
+    }
+
     pub(super) fn command_talk(&mut self) {
         if self.talk.enabled {
             self.leave_talk();
@@ -185,6 +200,113 @@ impl App {
                 self.set_notice("conversation view · Alt+C returns to chat", Role::Muted);
             }
         }
+        self.repaint = true;
+    }
+
+    /// A quick, local protocol selector. Its opening is not a model switch,
+    /// a permission grant or a media action. All other settings remain in
+    /// the existing registry (including explicit remote endpoint consent).
+    pub(super) fn talk_setup_available(&self) -> bool {
+        self.core().is_some()
+            && !self.turn.turn_active
+            && self.jobs.switching.is_none()
+            && !self.talk_media.active()
+            && self.overlay.pending_ask.is_none()
+            && self.overlay.pending_mode_confirm.is_none()
+            && self.overlay.hunk_edit.is_none()
+            && self.overlay.modal.is_none()
+    }
+
+    pub(super) fn command_talk_setup(&mut self) {
+        if !self.talk_setup_available() {
+            self.set_notice(
+                "Finish or cancel the current work before Omni setup.",
+                Role::Warning,
+            );
+            return;
+        }
+        if !self.talk.enabled {
+            self.command_talk();
+        }
+        let Some(core) = self.core() else {
+            return;
+        };
+        let endpoint = crate::agent::omni::effective_endpoint(core);
+        // Never echo embedded credentials or arbitrary input from an invalid
+        // endpoint. An origin is enough to identify the receiving server;
+        // endpoint paths are configured separately in the settings registry.
+        let destination = url::Url::parse(endpoint)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .map_or_else(
+                || "invalid endpoint".into(),
+                |url| url.origin().ascii_serialization(),
+            );
+        let inherited = core.config.omni.endpoint.trim().is_empty();
+        let title = format!("Omni setup · {destination}");
+        let setting = crate::settings::find("omni.protocol").expect("Omni protocol setting");
+        let current = crate::settings::display(
+            setting,
+            crate::settings::current(&self.config, setting).as_ref(),
+        );
+        let items = [
+            ("disabled", "Off · no native media"),
+            ("llama_cpp", "llama.cpp realtime (e.g. LFM Omni) · audio/text · turn-based"),
+            ("mini_cpm", "MiniCPM Python FC · audio/video · speech needs a reference WAV"),
+            ("mini_cpm_cpp", "MiniCPM C++ FC worker · audio/video in, text out · output_audio=false; no reference WAV"),
+        ]
+        .into_iter()
+        .map(|(choice, description)| PickItem::run("talk setup", choice, description))
+        .collect();
+        let subtitle = format!(
+            "{} · /settings omni for endpoint, audio and TLS",
+            if inherited {
+                "uses model endpoint"
+            } else {
+                "dedicated Omni endpoint"
+            }
+        );
+        self.open_picker(
+            PickerModal::new("talk-setup", title, items, current)
+                .with_subtitle(subtitle)
+                .with_keys("Esc cancel · Enter save · /settings omni"),
+            "no Omni protocols",
+        );
+        self.repaint = true;
+    }
+
+    /// Explicit selection, using the same validation and persistence as
+    /// /settings. Do not change the selected destination, speech reference,
+    /// output mode, permissions or microphone state as a side effect.
+    pub(super) async fn command_talk_protocol(&mut self, protocol: &str) {
+        if !self.talk_setup_available() {
+            self.set_notice(
+                "Finish or cancel the current work before Omni setup.",
+                Role::Warning,
+            );
+            return;
+        }
+        let setting = crate::settings::find("omni.protocol").expect("Omni protocol setting");
+        if !crate::settings::choices(setting, &self.config)
+            .iter()
+            .any(|choice| choice == protocol)
+        {
+            self.set_notice("Choose a backend with /talk setup.", Role::Warning);
+            return;
+        }
+        if !self.talk.enabled {
+            self.command_talk();
+        }
+        self.settings_set(setting, protocol).await;
+        // Show what the new configuration actually permits, not a claim
+        // that the selected model or server supports native media.
         self.repaint = true;
     }
 
@@ -476,6 +598,12 @@ impl App {
         }
         if alt_char(key, 'c') {
             self.leave_talk();
+            return true;
+        }
+        if alt_char(key, 's') {
+            if key.kind == KeyEventKind::Press {
+                self.command_talk_setup();
+            }
             return true;
         }
         if alt_char(key, 'm') {
@@ -1071,7 +1199,7 @@ impl App {
     /// can still submit selected media files without opening a device.
     pub(super) fn talk_input_hint(&self, available: bool) -> &'static str {
         if !available {
-            "Alt+C returns to chat"
+            "Alt+S setup · Alt+C returns to chat"
         } else if self.talk_media.file_loading {
             "loading media · Esc cancel"
         } else if self.core().is_some_and(|core| {

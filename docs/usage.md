@@ -354,6 +354,8 @@ Global config: `~/.config/totality/config.toml` (`%APPDATA%\totality\config.toml
 ## Native conversation view
 
 Use `/talk` to switch to the compact conversation view and `/chat` to return.
+If the view says setup is required, press **Alt+S** or run `/talk setup`
+to choose a protocol. Use `/settings omni` to edit the other Omni options.
 The live audio meter, captions, and harness panel reflect actual events.
 The fixed neutral pixel rail stays centered, while its active area grows horizontally and vertically with recent PCM energy and frequency bands (blue for you, orange for model
 output, neutral when silent). It is not a rolling audio history and never
