@@ -137,7 +137,7 @@ pub fn availability(core: &Core) -> Result<&'static str, String> {
     let label = match core.config.omni.protocol {
         OmniProtocol::Disabled => {
             return Err(
-                "Native realtime is disabled. Alt+S or /talk setup to choose a protocol.".into(),
+                "Native realtime is disabled. Use /talk setup to choose a protocol.".into(),
             );
         }
         OmniProtocol::LlamaCpp => "llama.cpp realtime (turn-based)",

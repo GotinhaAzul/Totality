@@ -86,9 +86,9 @@ impl MicControl {
             return txt("talk-mic", "Mic unavailable", "tot.talk-mic", "muted");
         };
         let (label, hot) = match action {
-            MicAction::Record => ("Mic off · Alt+M record", false),
-            MicAction::Commit => ("Mic ON · Alt+M send", true),
-            MicAction::Cancel => ("Mic opening · Alt+M cancel", false),
+            MicAction::Record => ("Start microphone", false),
+            MicAction::Commit => ("Mic ON · Finish recording", true),
+            MicAction::Cancel => ("Opening mic · Cancel", false),
         };
         let mut control = btn(id, label, "talk-mic");
         control["p"]["role"] = json!(if hot {
@@ -301,7 +301,15 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
         Role::Error => "error",
         _ => "muted",
     };
-    let (privacy, tone) = if let Some(origin) = p.destination {
+    let (privacy, tone) = if matches!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::Disabled
+    ) {
+        (
+            "Messages go to ordinary chat · live media off".to_owned(),
+            "muted",
+        )
+    } else if let Some(origin) = p.destination {
         (
             format!("Live media endpoint: {origin} · server may retain media"),
             "warning",
@@ -369,21 +377,23 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             kind(caps, "row", "col"),
             json!({"role":"tot.talk-controls","gap":"sm"}),
             vec![
-                mic.node(),
+                if p.mic_on && !app.talk_compact() {
+                    txt("talk-mic", "Mic ON", "tot.talk-mic", "warning")
+                } else {
+                    mic.node()
+                },
                 txt("talk-speaker", speaker, "tot.talk-speaker", "muted"),
             ],
         ),
     ];
     if app.talk_setup_available() {
-        let mut setup = btn("talk-setup", "Omni setup · Alt+S", "talk-setup");
+        let mut setup = btn("talk-setup", "Omni settings", "talk-setup");
         setup["p"]["role"] = json!("tot.control");
         voice.push(setup);
-        if app.config.omni.protocol.is_mini_fc() {
-            voice.push(btn("talk-vision", "Vision + mic · Alt+V", "talk-vision"));
-        }
+        voice.push(btn("talk-vision", "Vision + mic", "talk-vision"));
     }
     if p.playback_active || p.playback_buffering {
-        voice.push(btn("talk-mute", "Mute this reply · Alt+B", "talk-mute"));
+        voice.push(btn("talk-mute", "Mute this reply", "talk-mute"));
     }
     let mut stage = meter_nodes_snapshots(
         mic_snapshot,
@@ -428,7 +438,7 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     }
     voice.push(txt(
         "talk-keys",
-        "Esc stop · Alt+G send via chat · Alt+C chat",
+        "Tab actions · Esc stops active work",
         "tot.talk-label",
         "muted",
     ));
@@ -493,7 +503,7 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     if p.plan.len() > 12 {
         plans.push(txt(
             "talk-plan-more",
-            &format!("+{} steps · Alt+C for details", p.plan.len() - 12),
+            &format!("+{} steps · Chat for details", p.plan.len() - 12),
             "tot.talk-label",
             "muted",
         ));

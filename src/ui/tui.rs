@@ -236,9 +236,9 @@ Tab complete commands, arguments, and paths · Shift+Tab previous choice
 [Pasted text #1 +N lines] and is sent in full; Alt+E expands it for editing
 Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · Alt+P toggle the plan
 /talk conversation view · /talk audio|video <path> sends a selected media file
-Alt+S Omni setup (/talk setup) · /settings omni for all Omni settings
-Alt+M record/send (mic never starts automatically)
-Alt+C chat · Alt+V vision + mic · Alt+B silence reply · Alt+G send draft via chat · Esc stop the realtime turn
+In /talk, type and press Enter to send. Enter on an empty prompt or Tab opens actions.
+Choose voice, vision, mute, chat or settings. Esc dismisses the menu or stops work.
+Optional shortcuts: Alt+M mic · Alt+V vision · Alt+B mute · Alt+C chat · Alt+G send via chat · Alt+S setup
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
 Ctrl+U clear to line start · Ctrl+W/Ctrl+K kill word/to end · Ctrl+_ or Ctrl+Z undo · Alt+Z redo
 Ctrl+L redraw the screen (if it ever looks garbled)
@@ -1489,7 +1489,7 @@ impl App {
                 .ok_or_else(|| "no model selected".to_string())
                 .and_then(|core| crate::agent::omni::availability(core))
         });
-        let talk_hint = self.talk_input_hint(protocol.as_ref().is_some_and(Result::is_ok));
+        let talk_hint = self.talk_input_hint();
         let busy = self.turn.turn_active;
         let blocked = self.attention().is_some_and(|attention| attention.blocking);
         self.input
@@ -1502,7 +1502,7 @@ impl App {
             } else if self.queue.is_editing() {
                 "editing queue · Enter saves · Esc cancels"
             } else if busy && self.turn.omni_turn {
-                "realtime turn active · draft kept until ready"
+                "Draft kept · Tab actions · Esc stop"
             } else if busy {
                 "Enter: steer now · Alt+J: next turn · Alt+Q: queue"
             } else if talk_view {
@@ -1703,11 +1703,15 @@ impl App {
             hints: if self.queue.is_editing() {
                 "Enter save · Esc cancel edit".into()
             } else if self.turn.omni_turn {
-                "Esc stop · Alt+C chat".into()
+                "Esc stop · Tab actions".into()
             } else if self.turn.turn_active {
                 "Enter steer · Alt+J next turn · Alt+Q queue".into()
             } else if self.talk.enabled {
-                "Alt+C chat".into()
+                if self.text_via_chat() {
+                    "Enter → chat · Tab actions".into()
+                } else {
+                    "Enter → realtime · Tab actions".into()
+                }
             } else {
                 String::new()
             },

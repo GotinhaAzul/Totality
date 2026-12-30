@@ -31,10 +31,10 @@ device picker yet. Device choice does not start capture.
 
 - Enter `/talk` to switch to the compact conversation view. This does not
   activate the microphone.
-- Press **Alt+M** to explicitly begin recording, and again to stop and commit
-  the recording. An incompatible/unreachable backend is rejected before
+- Press **Enter** on an empty prompt and choose **Start microphone**.
+  Choose **Finish recording** to stop and commit. An incompatible/unreachable backend is rejected before
   microphone opening. Media is not recorded into the session log.
-- **Esc** cancels active audio/model work; **Alt+C** returns to the chat view.
+- **Esc** cancels active audio/model work; **Return to chat** returns to the chat view.
   Unsent local capture is discarded. Already transmitted native audio cannot
   be recalled; closing the socket stops further processing, not server-side
   rollback. Turn-based LFM does not request a reply before commit, while an FC
@@ -58,7 +58,7 @@ interpolation for upsampling; it is intended for speech, not studio music.
 
 ## Live vision
 
-Open **Alt+V** or `/talk vision` with MiniCPM FC. Check the recipient,
+Choose **Vision** or `/talk vision` with MiniCPM FC. Check the recipient,
 choose the entire display or camera and press **Enter** to share with
 your microphone. Opening the picker leaves both devices closed. Press
 **Esc** to go back. Clear any sensitive windows or notifications first.
@@ -77,7 +77,7 @@ second, keeps the newest validated PNG (up to 768 pixels per side), and
 pairs one frame with each second of 16 kHz speech. Images stay in memory.
 A stalled or invalid stream fails the turn instead of continuing audio alone.
 
-**Alt+M** ends capture and submits the final audio with silence padding.
+**Finish recording** ends capture and submits the final audio with silence padding.
 At the MiniCPM time or context limit the same stop happens automatically.
 The last submitted frame may repeat for up to five silent units to finish
 speech or consume tool results. **Esc** cancels the turn without requesting
@@ -94,7 +94,7 @@ attachment or automatic switch from a file to a live device.
 | `/talk audio "/path/spoken question.wav"` | Realtime endpoint accepting native audio; little-endian integer PCM16 RIFF/WAVE, 1–8 channels, 8–192 kHz, at most 64 MiB and the configured duration. Downmixed/resampled to 16 kHz mono when required. |
 | `/talk video "/path/clip.mp4"` | MiniCPM FC-compatible omni endpoint, local FFmpeg and FFprobe with seekable `fd:` protocol support; MP4/MOV with an `ftyp` box or WebM/Matroska, both audio and video streams. |
 | Ordinary chat's `@image` | Existing native image attachment support and vision-capable chat endpoint. |
-| Live camera or shared screen | **Alt+V** opens the MiniCPM FC source picker. See Live vision above. |
+| Live camera or shared screen | **Vision** opens the MiniCPM FC source picker. See Live vision above. |
 
 The prerecorded video decoder opens the chosen regular local file once, passes
 its inherited seekable file descriptor to FFmpeg/FFprobe (not a URL or shell

@@ -621,9 +621,22 @@ pub struct ToolsModal {
     pub scroll: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkAction {
+    Voice,
+    Finish,
+    Mute,
+    Stop,
+    Send,
+    Vision,
+    Settings,
+    Chat,
+}
+
 /// What choosing a picker row does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickAction {
+    Talk(TalkAction),
     Share(crate::media::live_vision::Source),
     /// Run this slash command line, for example `/model qwen3`.
     Run(String),

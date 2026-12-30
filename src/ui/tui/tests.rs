@@ -3890,6 +3890,7 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
     assert!(!app.talk_media.active());
     assert!(!app.turn.turn_active);
 
+    assert!(app.overlay.modal.is_none());
     let mut screen = EmulatedScreen::new(110, 30);
     screen.frame(&mut app, "talk opened");
     let shown = screen.parser.screen().contents();
@@ -3900,17 +3901,25 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
     app.handle_event(Event::Resize(50, 22)).await;
     screen.frame(&mut app, "talk narrow");
 
-    // On a text-only/default profile, explicit recording and typed realtime
-    // input fail closed instead of selecting another provider or opening mic.
-    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
-        .await;
-    assert!(!app.talk_media.active());
-    app.input.set_text("Keep this draft 🐾");
+    // No chord is needed to discover voice, skip setup and return to chat.
     app.handle_key(key(KeyCode::Enter)).await;
-    assert_eq!(app.input.text(), "Keep this draft 🐾");
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("actions")
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("Set up voice"));
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.talk_media.active());
+    assert!(app.talk_setup_background());
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.input.set_text("Keep this draft 🐾");
+    app.handle_key(key(KeyCode::Tab)).await;
+    app.handle_key(key(KeyCode::End)).await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("actions")
+    };
+    assert_eq!(p.selected_label().as_deref(), Some("Return to chat"));
+    app.handle_key(key(KeyCode::Enter)).await;
     assert!(!app.turn.turn_active);
-    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
-        .await;
     assert!(!app.talk.enabled);
     assert_eq!(app.input.text(), "Keep this draft 🐾");
     assert_eq!(session_of(&app).id, session_id);
@@ -4081,18 +4090,9 @@ async fn direct_talk_file_names_approved_remote_before_decoding_without_connecti
 #[tokio::test]
 async fn talk_prompt_advertises_only_this_backends_inputs() {
     for (protocol, expected) in [
-        (
-            crate::config::OmniProtocol::Disabled,
-            "Alt+C returns to chat",
-        ),
-        (
-            crate::config::OmniProtocol::LlamaCpp,
-            "type a message or /talk audio",
-        ),
-        (
-            crate::config::OmniProtocol::MiniCpm,
-            "/talk audio <wav> or /talk video",
-        ),
+        (crate::config::OmniProtocol::Disabled, "Type for chat"),
+        (crate::config::OmniProtocol::LlamaCpp, "Type for realtime"),
+        (crate::config::OmniProtocol::MiniCpm, "Type for chat"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::builtin();
@@ -4108,10 +4108,10 @@ async fn talk_prompt_advertises_only_this_backends_inputs() {
         let shown = screen.parser.screen().contents();
         assert!(shown.contains(expected), "{shown}");
         if protocol == crate::config::OmniProtocol::Disabled {
-            assert!(shown.contains("Setup required"), "{shown}");
+            assert!(shown.contains("Text chat"), "{shown}");
         }
         if !crate::media::audio::AUDIO_FEATURE_ENABLED {
-            assert!(!shown.contains("Alt+M record"), "{shown}");
+            assert!(!shown.contains("Start microphone"), "{shown}");
         }
         assert!(!app.turn.turn_active && !app.talk_media.active());
     }
@@ -4133,6 +4133,8 @@ async fn talk_mode_keeps_permission_modal_and_disallows_uncommitted_steering() {
     assert_eq!(app.input.text(), "Next instruction");
     assert!(app.core().unwrap().queued_steering().is_empty());
     app.input.set_text("");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.talk_setup_background());
 
     let (reply, answer) = tokio::sync::oneshot::channel();
     app.show_permission_request(permission::PendingAsk {
@@ -4320,8 +4322,16 @@ async fn vision_picker_is_local_cancelable_and_preserves_draft() {
     app.command_talk();
     let vision = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
     app.handle_key(vision).await;
+    let Some(ModalData::Picker(p)) = &app.overlay.modal else {
+        panic!("vision setup")
+    };
+    assert_eq!(
+        p.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+        ["mini_cpm", "mini_cpm_cpp"]
+    );
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.talk_media.active() && !app.turn.turn_active);
     assert!(app.overlay.modal.is_none());
-    app.run_command("/talk setup mini_cpm").await;
     app.input.set_text("draft");
     let mut screen = EmulatedScreen::new(106, 30);
     let mut timings = vec![];
@@ -4343,8 +4353,7 @@ async fn vision_picker_is_local_cancelable_and_preserves_draft() {
     app.run_command("/talk vision").await;
     assert!(app.talk_setup_background());
     app.handle_key(key(KeyCode::Esc)).await;
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT))
-        .await;
+    app.handle_key(key(KeyCode::Enter)).await;
     assert!(app.talk.enabled && app.turn.turn_active && !app.turn.omni_turn);
     app.cancel_turn();
 }

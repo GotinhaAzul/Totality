@@ -1039,13 +1039,13 @@ fn render_state_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme:
 fn render_controls_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
     let (mic_text, mic_style) = if p.mic_on {
         (
-            "Mic ON · Alt+M send",
+            "Mic ON · Finish recording",
             Style::default().fg(meter_color(theme, true)),
         )
     } else if p.mic_opening {
-        ("Mic opening · Alt+M cancel", theme.style(Role::Warning))
+        ("Opening mic · Cancel", theme.style(Role::Warning))
     } else if p.mic_available {
-        ("Mic off · Alt+M record", theme.style(Role::Fg))
+        ("Start microphone", theme.style(Role::Fg))
     } else {
         ("Mic unavailable", theme.style(Role::Muted))
     };
@@ -1172,9 +1172,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         if p.view.caption().1.is_empty() && p.view.user_caption.is_empty() {
             if caption_rows >= 2 && p.protocol.is_some() {
                 let hint = if p.mic_available {
-                    "Alt+M speak · Alt+G send text via chat"
+                    "Tab for voice, vision and settings"
                 } else {
-                    "Alt+G send via chat · /talk audio <wav>"
+                    "Type a message or choose an action"
                 };
                 line(
                     frame,
@@ -1230,9 +1230,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     if footer_rows > 0 {
         let footer = if p.mic_on || p.playback_active || p.animating {
-            "Esc stop · Alt+B mute reply · Alt+C chat"
+            "Tab actions · Esc stop"
         } else {
-            "Alt+S setup · Alt+V vision · Alt+G send via chat · Alt+C chat"
+            "Enter on empty prompt · Conversation actions"
         };
         line(frame, at(area, cursor, 1), footer, Role::Muted, theme);
     }
@@ -1333,7 +1333,7 @@ fn harness(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &Theme) {
         let hidden = lines.len() - limit + 1;
         lines.truncate(limit - 1);
         lines.push(Line::styled(
-            clip_end(&format!("+{hidden} · Alt+C details"), width),
+            clip_end(&format!("+{hidden} · Chat details"), width),
             theme.style(Role::Muted),
         ));
     }

@@ -1011,3 +1011,29 @@ async fn vision_click_only_selects_and_repeat_never_opens_devices() {
     app.handle_key(press(KeyCode::Esc)).await;
     assert_eq!(app.input.text(), "draft");
 }
+
+#[tokio::test]
+async fn conversation_actions_open_from_toolbar_without_consuming_draft() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.command_talk();
+    app.input.set_text("draft");
+    let (before, _) = document(&app, &rich());
+    assert!(find(&before, "talk-actions").is_some());
+    host(
+        &mut app,
+        &json!({"sf":"totality","ev":"action","id":"talk-actions","act":"talk-actions"}),
+        None,
+    )
+    .await;
+    assert!(!view::extended(&app));
+    assert!(app.talk_setup_background());
+    let (open, _) = document(&app, &rich());
+    assert!(find(&open, "picker.rows").is_some());
+    assert!(find(&open, view::EDITOR).is_none());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert_eq!(app.input.text(), "draft");
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(press(KeyCode::Enter)).await;
+    assert!(app.turn.turn_active && !app.turn.omni_turn && app.talk.enabled);
+    app.cancel_turn();
+}

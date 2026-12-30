@@ -354,18 +354,21 @@ Global config: `~/.config/totality/config.toml` (`%APPDATA%\totality\config.toml
 ## Native conversation view
 
 Use `/talk` to switch to the compact conversation view and `/chat` to return.
-If the view says setup is required, press **Alt+S** or run `/talk setup`
-to choose a protocol. Use `/settings omni` to edit the other Omni options.
+Type and press **Enter** to send. With realtime disabled or MiniCPM FC,
+text goes to ordinary chat. With llama.cpp realtime, text goes to realtime.
+
+Press **Enter** on an empty prompt for actions. **Tab** also opens actions
+with a draft when no completion is pending. In Tern, click **Actions**.
+Choose voice, [vision](omni-media.md#live-vision), settings or the full
+transcript. If needed, choose a server type first. Saving leaves devices off.
+During a turn, choose **Finish recording** to submit audio or **Mute reply**
+to silence playback while work continues. **Esc** closes the menu.
+
 The live audio meter, captions, and harness panel reflect actual events.
 The fixed neutral pixel rail stays centered, while its active area grows horizontally and vertically with recent PCM energy and frequency bands (blue for you, orange for model
 output, neutral when silent). It is not a rolling audio history and never
 animates in response to text alone. Source labels remain visible without
-color. Existing
-permission prompts remain in control. `Alt+M` explicitly opens capture after
-the realtime preflight or commits the captured input. **Alt+V** chooses
-a [live source](omni-media.md#live-vision) with a mic on MiniCPM FC.
-**Alt+B** silences the reply while tools continue. **Alt+G** sends an idle
-draft via ordinary chat without leaving this view. Use
+color. Existing permission prompts remain in control. Use
 `/talk audio <path>` or `/talk video <path>` for selected local media supported
 by the configured backend. For a static file on llama.cpp, use
 `/talk inspect "clip.mp4" -- What happens in the clip?` (one sanitized upload,

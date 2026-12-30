@@ -7,6 +7,14 @@ use crate::agent::omni::{OmniAudioInput, OmniInput, OmniOutput, availability, sp
 use crate::media::audio::{AUDIO_FEATURE_ENABLED, AudioError, Capture, PcmFrame, Playback};
 use crate::media::live_vision::{Source, Stream};
 use crate::media::realtime_files::{load_video_units, load_wav_pcm16};
+use crate::ui::widgets::TalkAction;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupIntent {
+    Settings,
+    Voice,
+    Vision,
+}
 
 const INPUT_CAPACITY: usize = 32;
 const OUTPUT_CAPACITY: usize = 16;
@@ -209,19 +217,17 @@ impl App {
             && self.overlay.modal.is_none()
     }
 
-    /// Setup is an idle, local modal. Keep the Conversation visible behind
-    /// it, without making that view interactive: mic tickets and hotkeys
+    /// Keep the conversation visible behind local controls, including during
+    /// playback. The underlying controls stay inert. Mic tickets and hotkeys
     /// still require talk_compact() and the normal modal/permission gates.
     pub(super) fn talk_setup_background(&self) -> bool {
         self.talk.enabled
-            && !self.turn.turn_active
-            && !self.talk_media.active()
             && self.overlay.pending_ask.is_none()
             && self.overlay.pending_mode_confirm.is_none()
             && self.overlay.hunk_edit.is_none()
             && self.transcript_search.is_none()
             && !self.queue.is_editing()
-            && matches!(&self.overlay.modal, Some(ModalData::Picker(p)) if matches!(p.command.as_str(),"talk-setup"|"talk-vision"))
+            && matches!(&self.overlay.modal, Some(ModalData::Picker(p)) if p.command=="talk-actions" || (!self.turn.turn_active && !self.talk_media.active() && matches!(p.command.as_str(),"talk-setup"|"talk-vision")))
     }
 
     pub(super) fn command_talk(&mut self) {
@@ -242,7 +248,7 @@ impl App {
                     Role::Warning,
                 );
             } else {
-                self.set_notice("conversation view · Alt+C returns to chat", Role::Muted);
+                self.set_notice("Type a message or press Enter for actions", Role::Muted);
             }
         }
         self.repaint = true;
@@ -262,7 +268,18 @@ impl App {
             && self.overlay.modal.is_none()
     }
 
+    fn omni_disabled(&self) -> bool {
+        matches!(
+            self.config.omni.protocol,
+            crate::config::OmniProtocol::Disabled
+        )
+    }
+
     pub(super) fn command_talk_setup(&mut self) {
+        self.open_omni_setup(SetupIntent::Settings);
+    }
+
+    fn open_omni_setup(&mut self, intent: SetupIntent) {
         if !self.talk_setup_available() {
             self.set_notice(
                 "Finish or cancel the current work before Omni setup.",
@@ -295,7 +312,12 @@ impl App {
                 |url| url.origin().ascii_serialization(),
             );
         let inherited = core.config.omni.endpoint.trim().is_empty();
-        let title = format!("Omni setup · {destination}");
+        let purpose = match intent {
+            SetupIntent::Settings => "Omni setup",
+            SetupIntent::Voice => "Set up voice",
+            SetupIntent::Vision => "Set up vision",
+        };
+        let title = format!("{purpose} · {destination}");
         let setting = crate::settings::find("omni.protocol").expect("Omni protocol setting");
         let current = crate::settings::display(
             setting,
@@ -308,6 +330,11 @@ impl App {
             ("mini_cpm_cpp", "MiniCPM C++ FC worker · audio/video in, text out · output_audio=false; no reference WAV"),
         ]
         .into_iter()
+        .filter(|(choice,_)| match intent {
+            SetupIntent::Settings => true,
+            SetupIntent::Vision => matches!(*choice, "mini_cpm" | "mini_cpm_cpp"),
+            SetupIntent::Voice => *choice != "disabled",
+        })
         .map(|(choice, description)| PickItem::run("talk setup", choice, description))
         .collect();
         let subtitle = format!(
@@ -318,6 +345,11 @@ impl App {
                 "dedicated Omni endpoint"
             }
         );
+        let subtitle = if intent == SetupIntent::Settings {
+            subtitle
+        } else {
+            "Enter saves the server type · devices stay off · Esc skip".into()
+        };
         self.open_picker(
             PickerModal::new("talk-setup", title, items, current)
                 .with_subtitle(subtitle)
@@ -611,7 +643,7 @@ impl App {
         if !self.talk.enabled {
             return;
         }
-        // Leaving the view cannot keep recording. Only Alt+M explicitly
+        // Leaving the view cannot keep recording. Only a finish gesture
         // commits a push-to-talk recording; don't send an unfinished voice
         // request just because the user wanted to look at the transcript.
         if self.talk_media.capture.is_some()
@@ -637,9 +669,136 @@ impl App {
         self.repaint = true;
     }
 
+    pub(super) fn text_via_chat(&self) -> bool {
+        self.omni_disabled() || self.config.omni.protocol.is_mini_fc()
+    }
+
+    pub(super) fn close_talk_actions(&mut self) {
+        if matches!(&self.overlay.modal,Some(ModalData::Picker(p)) if p.command=="talk-actions") {
+            self.overlay.modal = None;
+        }
+    }
+
+    pub(super) fn open_talk_actions(&mut self) {
+        use TalkAction::*;
+        let mut items = Vec::new();
+        let mut add = |action, label: &str, description: &str| {
+            items.push(PickItem {
+                label: label.into(),
+                description: description.into(),
+                action: PickAction::Talk(action),
+            })
+        };
+        let media = &self.talk_media;
+        if media.recording() {
+            add(
+                Finish,
+                "Finish recording",
+                if media.vision.is_some() {
+                    "Stop sharing and freeze the last frame"
+                } else {
+                    "Send the final audio"
+                },
+            );
+        }
+        if !media.playback_muted
+            && (media.playback.is_some()
+                || media.playback_opening.is_some()
+                || (media.output_open && self.config.omni.output_audio))
+        {
+            add(Mute, "Mute reply", "Keep captions and tools running");
+        }
+        if self.talk_setup_available() {
+            if !self.input.is_empty() && !self.input.text().trim_start().starts_with('/') {
+                add(
+                    Send,
+                    "Send via chat",
+                    "Send this draft to the ordinary chat provider",
+                );
+            }
+            if self.omni_disabled() {
+                add(
+                    Voice,
+                    "Set up voice",
+                    "Choose your server · microphone stays off",
+                );
+            } else if AUDIO_FEATURE_ENABLED {
+                add(
+                    Voice,
+                    "Start microphone",
+                    "Stream voice to the selected realtime server",
+                );
+            }
+            add(
+                Vision,
+                "Vision",
+                "Choose a source to share with the microphone",
+            );
+            add(Settings, "Omni settings", "Change the realtime protocol");
+        }
+        if self.turn.turn_active || media.active() {
+            add(
+                Stop,
+                "Cancel turn",
+                "Stop capture, playback and current work",
+            );
+        }
+        add(
+            Chat,
+            "Return to chat",
+            if media.recording() || media.mic_opening || media.mic_connecting {
+                "Cancels live capture and the turn"
+            } else {
+                "Show the full transcript"
+            },
+        );
+        let subtitle = self
+            .core()
+            .and_then(|c| crate::agent::omni::remote_recipient(c))
+            .map_or_else(
+                || "Choose an action · Esc back".to_owned(),
+                |origin| format!("Live media to {origin} · server may retain it"),
+            );
+        self.open_picker(
+            PickerModal::new("talk-actions", "Conversation", items, "")
+                .with_subtitle(subtitle)
+                .with_keys("↑↓ choose · Enter confirm · Esc back"),
+            "No actions",
+        );
+    }
+
+    pub(super) fn apply_talk_action(&mut self, action: TalkAction) {
+        use TalkAction::*;
+        if !self.talk_compact() {
+            return;
+        }
+        // Never interpret an expired Finish as Start, or the reverse.
+        match action {
+            Voice if self.talk_setup_available() => self.toggle_microphone(),
+            Finish if self.talk_media.recording() => self.commit_capture(),
+            Mute => self.silence_reply(),
+            Stop if self.turn.turn_active => self.cancel_turn(),
+            Stop if self.talk_media.active() => self.cancel_talk_media(),
+            Send => self.send_chat_draft(),
+            Vision => self.command_vision(),
+            Settings => self.command_talk_setup(),
+            Chat => self.leave_talk(),
+            _ => self.set_notice("Conversation changed · reopen actions", Role::Muted),
+        }
+    }
+
     pub(super) fn talk_hotkey(&mut self, key: &KeyEvent) -> bool {
         if !self.talk.enabled {
             return false;
+        }
+        if key.modifiers.is_empty()
+            && ((key.code == KeyCode::Enter && self.input.is_empty())
+                || (key.code == KeyCode::Tab && self.current_completion().is_none()))
+        {
+            if key.kind == KeyEventKind::Press {
+                self.open_talk_actions();
+            }
+            return true;
         }
         if alt_char(key, 'c') {
             self.leave_talk();
@@ -733,10 +892,7 @@ impl App {
         } else if let Some(text) = self.input.submit(true) {
             self.start_text_turn(text);
         } else {
-            self.set_notice(
-                "Type a draft first · Alt+G sends via ordinary chat",
-                Role::Muted,
-            );
+            self.set_notice("Type a draft first · Enter sends to chat", Role::Muted);
         }
     }
 
@@ -750,7 +906,7 @@ impl App {
         }
         let Some(core) = self.core() else { return };
         if !core.config.omni.protocol.is_mini_fc() {
-            self.set_notice("Vision requires MiniCPM FC · Alt+S setup", Role::Warning);
+            self.open_omni_setup(SetupIntent::Vision);
             return;
         }
         let origin = url::Url::parse(crate::agent::omni::effective_endpoint(core))
@@ -772,7 +928,7 @@ impl App {
                 items,
                 String::new(),
             )
-            .with_subtitle("Enter starts sharing + mic · Alt+M freezes last frame · Esc cancels")
+            .with_subtitle("Enter starts sharing + mic · Finish freezes last frame · Esc cancels")
             .with_keys("Enter start sharing · Esc cancel"),
             "No vision sources",
         );
@@ -801,6 +957,10 @@ impl App {
         }
         if self.talk_media.capture.is_some() {
             self.commit_capture();
+            return;
+        }
+        if self.omni_disabled() && self.talk_setup_available() {
+            self.open_omni_setup(SetupIntent::Voice);
             return;
         }
         self.start_microphone(None);
@@ -873,10 +1033,7 @@ impl App {
             self.talk_media.source = source;
             self.talk_media.mic_connecting = true;
             self.talk_media.input = Some(tx);
-            self.media_start_notice(
-                recipient,
-                "connecting · microphone still off · Alt+M cancel",
-            );
+            self.media_start_notice(recipient, "connecting · microphone still off · Esc cancel");
         }
     }
 
@@ -974,9 +1131,9 @@ impl App {
                 self.talk_media.recording_started = Some(Instant::now());
                 self.set_notice(
                     if self.talk_media.vision.is_some() {
-                        "Sharing + mic ON · Alt+M stop and freeze · Esc cancel"
+                        "Sharing + mic ON · Tab → Finish · Esc cancel"
                     } else {
-                        "microphone ON · Alt+M sends recording"
+                        "microphone ON · Tab → Finish recording"
                     },
                     Role::Success,
                 );
@@ -997,23 +1154,15 @@ impl App {
             );
             return true;
         }
-        // Realtime audio protocol doesn't advertise the normal text/image
-        // attachments contract. The dedicated chat route remains explicit.
+        // Choose the text destination before any network attempt. A failed
+        // realtime request must never be retried through ordinary chat.
+        if self.text_via_chat() {
+            return false;
+        }
         if !crate::agent::mentions::parse(&text).is_empty() {
             self.input.set_text(&text);
             self.set_notice(
-                "realtime attachment unsupported; Alt+G sends via ordinary chat",
-                Role::Warning,
-            );
-            return true;
-        }
-        if self
-            .core()
-            .is_some_and(|core| core.config.omni.protocol.is_mini_fc())
-        {
-            self.input.set_text(&text);
-            self.set_notice(
-                "MiniCPM FC uses native audio/video; Alt+G sends your draft via ordinary chat",
+                "Realtime cannot send attachments · Tab → Send via chat",
                 Role::Warning,
             );
             return true;
@@ -1140,6 +1289,7 @@ impl App {
                 }
             }
         }
+        self.close_talk_actions();
         self.talk_media.mic_finishing = true;
         let generation = self.talk_media.mic_generation;
         let bg = self.jobs.bg_tx.clone();
@@ -1416,6 +1566,7 @@ impl App {
     }
 
     pub(super) fn cancel_talk_media(&mut self) {
+        self.close_talk_actions();
         self.talk.mic.clear();
         self.talk.speaker.clear();
         self.talk_media.stop_input();
@@ -1423,6 +1574,7 @@ impl App {
     }
 
     pub(super) fn finish_talk_media(&mut self, completed: bool) {
+        self.close_talk_actions();
         self.talk.mic.clear();
         if !completed {
             self.talk.speaker.clear();
@@ -1439,22 +1591,13 @@ impl App {
         self.talk_media.reset();
     }
 
-    /// Only advertise inputs accepted by this protocol. A portable build
-    /// can still submit selected media files without opening a device.
-    pub(super) fn talk_input_hint(&self, available: bool) -> &'static str {
-        if !available {
-            "Alt+S setup · Alt+C returns to chat"
-        } else if self.talk_media.file_loading {
-            "loading media · Esc cancel"
-        } else if self.core().is_some_and(|core| {
-            matches!(
-                core.config.omni.protocol,
-                crate::config::OmniProtocol::LlamaCpp
-            )
-        }) {
-            "type a message or /talk audio <wav>"
+    pub(super) fn talk_input_hint(&self) -> &'static str {
+        if self.talk_media.file_loading {
+            "Loading media · Esc cancel"
+        } else if self.text_via_chat() {
+            "Type for chat · Enter for actions when empty"
         } else {
-            "/talk audio <wav> or /talk video <file> · Alt+G via chat"
+            "Type for realtime · Enter for actions when empty"
         }
     }
 
@@ -1520,6 +1663,8 @@ impl App {
                     StreamPhase::Writing => ("Writing · text", Role::Assistant),
                     _ => ("Waiting for response", Role::Muted),
                 }
+            } else if self.omni_disabled() {
+                ("Text chat · microphone off", Role::Muted)
             } else if protocol.is_err() {
                 ("Setup required · microphone off", Role::Warning)
             } else {
@@ -1555,9 +1700,17 @@ impl App {
             plan,
             state,
             state_role,
-            protocol: protocol.as_ref().ok().copied(),
+            protocol: if self.omni_disabled() {
+                Some("Text chat")
+            } else {
+                protocol.as_ref().ok().copied()
+            },
             destination,
-            unavailable: protocol.as_ref().err().copied(),
+            unavailable: if self.omni_disabled() {
+                None
+            } else {
+                protocol.as_ref().err().copied()
+            },
             mic_available: AUDIO_FEATURE_ENABLED
                 && !self.turn.turn_active
                 && self.jobs.switching.is_none()

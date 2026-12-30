@@ -820,7 +820,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if view.command == "talk-vision" && key.kind != KeyEventKind::Press {
+                if matches!(view.command.as_str(), "talk-vision" | "talk-actions")
+                    && key.kind != KeyEventKind::Press
+                {
                     return None;
                 }
                 let picked = view.selected_item().map(|item| item.action.clone());
@@ -859,6 +861,7 @@ impl App {
     /// Run a chosen picker or settings row.
     async fn apply_pick(&mut self, action: PickAction) {
         match action {
+            PickAction::Talk(action) => self.apply_talk_action(action),
             PickAction::Share(source) => self.start_vision(source),
             PickAction::Run(command) => {
                 // A confirmed theme keeps the preview's base for `save`.

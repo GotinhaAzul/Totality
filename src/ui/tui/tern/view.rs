@@ -678,6 +678,7 @@ pub(super) fn extended(app: &App) -> bool {
                     | "skill"
                     | "talk-setup"
                     | "talk-vision"
+                    | "talk-actions"
             ),
             Some(ModalData::Sessions(_)) | None => false,
             _ => true,
@@ -934,7 +935,10 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
     };
     let setup_context = match &app.overlay.modal {
         Some(ModalData::Picker(p))
-            if matches!(p.command.as_str(), "talk-setup" | "talk-vision") =>
+            if matches!(
+                p.command.as_str(),
+                "talk-setup" | "talk-vision" | "talk-actions"
+            ) =>
         {
             Some(p.subtitle.as_str())
         }
@@ -1467,16 +1471,12 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
     }
     let mut composer = vec![];
     if editable {
-        let protocol_ok = in_talk
-            && app
-                .core()
-                .is_some_and(|core| crate::agent::omni::availability(core).is_ok());
         let placeholder = if active && app.turn.omni_turn {
             "Realtime active · draft kept until ready"
         } else if active {
             "Steer this turn…"
         } else if in_talk {
-            app.talk_input_hint(protocol_ok)
+            app.talk_input_hint()
         } else if conversational {
             "Reply, or type / for commands"
         } else {
@@ -1545,7 +1545,8 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
         if in_talk {
             // A compact conversation keeps the draft and permissions;
             // model/session/history changes remain available from chat.
-            navigation.push(nav("talk-chat", "Chat · Alt+C", "talk-chat", "prompt"));
+            navigation.push(nav("talk-actions", "Actions", "talk-actions", "menu"));
+            navigation.push(nav("talk-chat", "Chat", "talk-chat", "prompt"));
         } else {
             navigation.extend([
                 nav("sessions", "Sessions", "sessions", "history"),
@@ -1563,6 +1564,10 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
                 "Draft"
             } else if active {
                 "Steer"
+            } else if in_talk && app.text_via_chat() {
+                "Send via chat"
+            } else if in_talk {
+                "Send realtime"
             } else {
                 "Send"
             },
