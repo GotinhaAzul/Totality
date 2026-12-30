@@ -624,6 +624,7 @@ pub struct ToolsModal {
 /// What choosing a picker row does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickAction {
+    Share(crate::media::live_vision::Source),
     /// Run this slash command line, for example `/model qwen3`.
     Run(String),
     /// Put this text in the prompt so the user can finish it, for example

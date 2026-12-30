@@ -91,7 +91,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new(
         "talk",
         "conversation view, Omni setup, or send selected media file",
-        "/talk [setup | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]",
+        "/talk [setup | vision | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]",
     ),
     SlashCommand::new("chat", "return to the regular transcript view", ""),
     SlashCommand::new(
@@ -238,7 +238,7 @@ Ctrl+T show thinking · Ctrl+O expand tool output · Alt+/ search transcript · 
 /talk conversation view · /talk audio|video <path> sends a selected media file
 Alt+S Omni setup (/talk setup) · /settings omni for all Omni settings
 Alt+M record/send (mic never starts automatically)
-Alt+C chat · Alt+V screen status · Esc stop the realtime turn
+Alt+C chat · Alt+V vision + mic · Alt+B silence reply · Alt+G send draft via chat · Esc stop the realtime turn
 Up/Down walk prompt history · Ctrl+R search it · Ctrl+G edit in $EDITOR
 Ctrl+U clear to line start · Ctrl+W/Ctrl+K kill word/to end · Ctrl+_ or Ctrl+Z undo · Alt+Z redo
 Ctrl+L redraw the screen (if it ever looks garbled)
@@ -308,6 +308,10 @@ enum BgEvent {
     OmniFileLoaded {
         generation: u64,
         result: std::result::Result<talk::PreparedFile, String>,
+    },
+    OmniVisionOpened {
+        generation: u64,
+        result: std::result::Result<crate::media::live_vision::Stream, String>,
     },
     OmniCaptureOpened {
         generation: u64,
@@ -1051,6 +1055,9 @@ impl App {
             BgEvent::OmniFileLoaded { generation, result } => {
                 self.talk_file_loaded(generation, result);
             }
+            BgEvent::OmniVisionOpened { generation, result } => {
+                self.vision_opened(generation, result)
+            }
             BgEvent::OmniCaptureOpened { generation, result } => {
                 self.capture_opened(generation, result);
             }
@@ -1666,11 +1673,15 @@ impl App {
             return FooterData {
                 hints: attention.keys,
                 hints_role: Role::Warning,
-                status: match (attention.blocking, self.talk_media.recording()) {
-                    (true, true) => " WAITING FOR YOU · MIC ON ".into(),
-                    (true, false) => " WAITING FOR YOU ".into(),
-                    (false, true) => " ACTION NEEDED · MIC ON ".into(),
-                    (false, false) => " ACTION NEEDED ".into(),
+                status: if let Some(source) = self.talk_media.vision_label() {
+                    format!(" {} + MIC ON · Ctrl+C cancel ", source)
+                } else {
+                    match (attention.blocking, self.talk_media.recording()) {
+                        (true, true) => " WAITING FOR YOU · MIC ON ".into(),
+                        (true, false) => " WAITING FOR YOU ".into(),
+                        (false, true) => " ACTION NEEDED · MIC ON ".into(),
+                        (false, false) => " ACTION NEEDED ".into(),
+                    }
                 },
                 status_role: Role::Warning,
                 status_badge: true,

@@ -5,7 +5,7 @@
 //! Explicit commit stops reading microphone input. The final partial audio-only
 //! unit is zero-padded to the server's required size. Up to five additional
 //! silence units let the model consume tool results and end its speech; video
-//! sessions cannot drain without real images unless an explicit prerecorded
+//! sessions cannot drain without real images unless an explicit frozen frame or prerecorded
 //! CommitFile authorizes holding the last actual frame (the upstream file
 //! evaluation protocol does this). Never invent a new/live image or a
 //! response.done event.
@@ -43,9 +43,12 @@ pub enum MiniLiveInput {
     /// Explicit prerecorded AV file EOF: permit a held last real frame during
     /// the bounded, silent drain. Never use for a live camera/screen.
     CommitFile,
+    /// User stopped live AV and explicitly freezes the last frame for drain.
+    CommitFrozen,
 }
 
 pub enum MiniLiveOutput {
+    CaptureLimit(u32),
     ReadyForAudio,
     Audio { pcm: Vec<i16>, sample_rate: u32 },
     InputTranscript(String),
@@ -402,12 +405,12 @@ impl Actor {
 
     fn on_input(&mut self, input: MiniLiveInput) -> Result<(), Error> {
         match input {
-            item @ (MiniLiveInput::Commit | MiniLiveInput::CommitFile) => {
-                if matches!(item, MiniLiveInput::CommitFile) {
+            item @ (MiniLiveInput::Commit
+            | MiniLiveInput::CommitFile
+            | MiniLiveInput::CommitFrozen) => {
+                if !matches!(item, MiniLiveInput::Commit) {
                     if !self.video {
-                        return Err(Error::Unsupported(
-                            "CommitFile requires prerecorded AV units",
-                        ));
+                        return Err(Error::Unsupported("holding a frame requires AV units"));
                     }
                     self.hold_last_frame = true;
                 }

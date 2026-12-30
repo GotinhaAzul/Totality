@@ -44,6 +44,7 @@ impl App {
                     .command_talk_protocol(rest["setup ".len()..].trim())
                     .await;
             }
+            "talk" if rest == "vision" => return self.command_vision(),
             "talk" => self.command_talk_media(rest),
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),

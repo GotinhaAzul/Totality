@@ -5,6 +5,7 @@
 use super::*;
 use crate::agent::omni::{OmniAudioInput, OmniInput, OmniOutput, availability, spawn_omni_turn};
 use crate::media::audio::{AUDIO_FEATURE_ENABLED, AudioError, Capture, PcmFrame, Playback};
+use crate::media::live_vision::{Source, Stream};
 use crate::media::realtime_files::{load_video_units, load_wav_pcm16};
 
 const INPUT_CAPACITY: usize = 32;
@@ -12,6 +13,37 @@ const OUTPUT_CAPACITY: usize = 16;
 const MAX_CAPTURE_PER_POLL: usize = 12;
 const MAX_BUFFER_SECONDS: usize = 4;
 pub(super) const MEDIA_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct AvBuffer {
+    pcm: Vec<i16>,
+    frozen: Option<Vec<u8>>,
+}
+
+impl AvBuffer {
+    fn push(
+        &mut self,
+        samples: Vec<i16>,
+        stream: Option<&Stream>,
+    ) -> Result<Option<OmniAudioInput>, String> {
+        if stream.is_none() && self.frozen.is_none() {
+            return Ok(Some(OmniAudioInput::Frame(samples)));
+        }
+        self.pcm.extend(samples);
+        if self.pcm.len() < 16_000 {
+            return Ok(None);
+        }
+        let image_png = match stream {
+            Some(s) => s.snapshot()?,
+            None => self.frozen.clone().ok_or("Missing final frame")?,
+        };
+        let pcm = self.pcm.drain(..16_000).collect();
+        Ok(Some(OmniAudioInput::Unit {
+            pcm,
+            image_png: Some(image_png),
+        }))
+    }
+}
 
 pub(super) struct PreparedFile {
     frames: Vec<OmniAudioInput>,
@@ -44,6 +76,11 @@ fn selected_file_path(raw: &str, cwd: &Path) -> Option<PathBuf> {
 // device-open completion inert after a cancellation, model change or exit.
 #[derive(Default)]
 pub(super) struct TalkMedia {
+    source: Option<Source>,
+    vision: Option<Stream>,
+    av: AvBuffer,
+    limit: Option<u32>,
+    samples: usize,
     capture: Option<Capture>,
     input: Option<mpsc::Sender<OmniAudioInput>>,
     pub(super) output: Option<mpsc::Receiver<OmniOutput>>,
@@ -71,7 +108,15 @@ pub(super) struct TalkMedia {
 }
 
 impl TalkMedia {
+    pub(super) fn vision_label(&self) -> Option<&'static str> {
+        self.source.filter(|_| self.recording()).map(Source::label)
+    }
     fn stop_input(&mut self) {
+        self.source = None;
+        self.vision = None;
+        self.av = AvBuffer::default();
+        self.limit = None;
+        self.samples = 0;
         self.mic_generation = self.mic_generation.wrapping_add(1);
         self.recording_started = None;
         self.mic_connecting = false;
@@ -176,7 +221,7 @@ impl App {
             && self.overlay.hunk_edit.is_none()
             && self.transcript_search.is_none()
             && !self.queue.is_editing()
-            && matches!(&self.overlay.modal, Some(ModalData::Picker(p)) if p.command == "talk-setup")
+            && matches!(&self.overlay.modal, Some(ModalData::Picker(p)) if matches!(p.command.as_str(),"talk-setup"|"talk-vision"))
     }
 
     pub(super) fn command_talk(&mut self) {
@@ -623,10 +668,21 @@ impl App {
             return true;
         }
         if alt_char(key, 'v') {
-            self.set_notice(
-                "screen capture is not supported by this realtime frontend; use @image in chat",
-                Role::Warning,
-            );
+            if key.kind == KeyEventKind::Press {
+                self.command_vision();
+            }
+            return true;
+        }
+        if alt_char(key, 'b') {
+            if key.kind == KeyEventKind::Press {
+                self.silence_reply();
+            }
+            return true;
+        }
+        if alt_char(key, 'g') {
+            if key.kind == KeyEventKind::Press {
+                self.send_chat_draft();
+            }
             return true;
         }
         if key.code == KeyCode::Esc
@@ -644,6 +700,99 @@ impl App {
         false
     }
 
+    pub(super) fn silence_reply(&mut self) {
+        if self.talk_media.output_open
+            || self.talk_media.playback.is_some()
+            || self.talk_media.playback_opening.is_some()
+        {
+            self.talk_media.mute_output();
+            self.talk.speaker.clear();
+            self.set_notice(
+                "Speaker muted for this turn · captions and tools continue",
+                Role::Muted,
+            );
+        } else {
+            self.set_notice("No realtime reply to mute", Role::Muted);
+        }
+    }
+
+    fn send_chat_draft(&mut self) {
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.active()
+            || self.core().is_none_or(|c| !c.logged_in())
+        {
+            self.set_notice(
+                "Chat unavailable · finish current work and check login · draft kept",
+                Role::Warning,
+            );
+        } else if self.input.has_broken_paste()
+            || self.input.expanded_text().trim_start().starts_with('/')
+        {
+            self.set_notice("Use Enter for commands or to repair a paste", Role::Warning);
+        } else if let Some(text) = self.input.submit(true) {
+            self.start_text_turn(text);
+        } else {
+            self.set_notice(
+                "Type a draft first · Alt+G sends via ordinary chat",
+                Role::Muted,
+            );
+        }
+    }
+
+    pub(super) fn command_vision(&mut self) {
+        if !self.talk_setup_available() {
+            self.set_notice("Finish current work before sharing", Role::Warning);
+            return;
+        }
+        if !self.talk.enabled {
+            self.command_talk();
+        }
+        let Some(core) = self.core() else { return };
+        if !core.config.omni.protocol.is_mini_fc() {
+            self.set_notice("Vision requires MiniCPM FC · Alt+S setup", Role::Warning);
+            return;
+        }
+        let origin = url::Url::parse(crate::agent::omni::effective_endpoint(core))
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let items = [Source::Screen, Source::Camera]
+            .into_iter()
+            .filter(|source| *source == Source::Screen || cfg!(target_os = "linux"))
+            .map(|source| PickItem {
+                label: source.label().into(),
+                description: "With microphone · Enter to share".into(),
+                action: PickAction::Share(source),
+            })
+            .collect();
+        self.open_picker(
+            PickerModal::new(
+                "talk-vision",
+                format!("Share with {origin}"),
+                items,
+                String::new(),
+            )
+            .with_subtitle("Enter starts sharing + mic · Alt+M freezes last frame · Esc cancels")
+            .with_keys("Enter start sharing · Esc cancel"),
+            "No vision sources",
+        );
+    }
+
+    pub(super) fn start_vision(&mut self, source: Source) {
+        if !self.talk_setup_available()
+            || !self.talk.enabled
+            || !self.config.omni.protocol.is_mini_fc()
+        {
+            self.set_notice("Open /talk vision with idle MiniCPM FC", Role::Warning);
+            return;
+        }
+        if let Err(error) = source.command() {
+            self.set_notice(error, Role::Warning);
+            return;
+        }
+        self.start_microphone(Some(source));
+    }
+
     fn toggle_microphone(&mut self) {
         if self.talk_media.mic_connecting || self.talk_media.mic_opening {
             self.cancel_turn();
@@ -654,6 +803,10 @@ impl App {
             self.commit_capture();
             return;
         }
+        self.start_microphone(None);
+    }
+
+    fn start_microphone(&mut self, source: Option<Source>) {
         if self.talk_media.mic_finishing || self.talk_media.file_loading {
             self.set_notice(
                 "media preparation or commit is still in progress",
@@ -704,11 +857,20 @@ impl App {
         // microphone remains physically closed until ReadyForAudio, so setup
         // latency cannot overrun a small capture/transport buffer.
         self.talk_media.reset();
-        let (tx, rx) = mpsc::channel(INPUT_CAPACITY);
-        if self.start_omni_turn(
-            OmniInput::Audio(rx),
-            crate::agent::omni::VOICE_INPUT_LABEL.into(),
-        ) {
+        let (tx, rx) = mpsc::channel(if source.is_some() { 2 } else { INPUT_CAPACITY });
+        let (input, label) = if let Some(source) = source {
+            (
+                OmniInput::LiveVision(rx),
+                format!("[Live {} + microphone]", source.label()),
+            )
+        } else {
+            (
+                OmniInput::Audio(rx),
+                crate::agent::omni::VOICE_INPUT_LABEL.into(),
+            )
+        };
+        if self.start_omni_turn(input, label) {
+            self.talk_media.source = source;
             self.talk_media.mic_connecting = true;
             self.talk_media.input = Some(tx);
             self.media_start_notice(
@@ -738,6 +900,39 @@ impl App {
         }
         self.talk_media.mic_connecting = false;
         self.talk_media.mic_opening = true;
+        if let Some(source) = self.talk_media.source {
+            let generation = self.talk_media.mic_generation;
+            let bg = self.jobs.bg_tx.clone();
+            let cancel = self.turn.turn_cancel.clone();
+            tokio::spawn(async move {
+                let result = match source.command() {
+                    Ok(cmd) => Stream::open(cmd, cancel).await,
+                    Err(e) => Err(e),
+                };
+                let _ = bg.send(BgEvent::OmniVisionOpened { generation, result });
+            });
+        } else {
+            self.open_microphone();
+        }
+    }
+
+    pub(super) fn vision_opened(&mut self, generation: u64, result: Result<Stream, String>) {
+        if generation != self.talk_media.mic_generation
+            || !self.talk_media.mic_opening
+            || self.turn.cancelling
+            || !self.talk.enabled
+        {
+            return;
+        }
+        match result {
+            Ok(stream) => {
+                self.talk_media.vision = Some(stream);
+                self.open_microphone();
+            }
+            Err(e) => self.fail_capture(e),
+        }
+    }
+    fn open_microphone(&mut self) {
         let generation = self.talk_media.mic_generation;
         let bg = self.jobs.bg_tx.clone();
         let cancel = self.turn.turn_cancel.clone();
@@ -777,7 +972,14 @@ impl App {
             Ok(capture) => {
                 self.talk_media.capture = Some(capture);
                 self.talk_media.recording_started = Some(Instant::now());
-                self.set_notice("microphone ON · Alt+M sends recording", Role::Success);
+                self.set_notice(
+                    if self.talk_media.vision.is_some() {
+                        "Sharing + mic ON · Alt+M stop and freeze · Esc cancel"
+                    } else {
+                        "microphone ON · Alt+M sends recording"
+                    },
+                    Role::Success,
+                );
             }
             Err(error) => self.fail_capture(format!("microphone: {error}")),
         }
@@ -800,7 +1002,7 @@ impl App {
         if !crate::agent::mentions::parse(&text).is_empty() {
             self.input.set_text(&text);
             self.set_notice(
-                "realtime attachment unsupported; Alt+C returns to chat with the draft",
+                "realtime attachment unsupported; Alt+G sends via ordinary chat",
                 Role::Warning,
             );
             return true;
@@ -811,7 +1013,7 @@ impl App {
         {
             self.input.set_text(&text);
             self.set_notice(
-                "MiniCPM FC uses native audio/video; Alt+C returns to chat with your text draft",
+                "MiniCPM FC uses native audio/video; Alt+G sends your draft via ordinary chat",
                 Role::Warning,
             );
             return true;
@@ -893,16 +1095,31 @@ impl App {
             }
             let level = frame.level();
             changed |= self.talk.mic.observe_level(level);
-            let sent = self
-                .talk_media
-                .input
-                .as_ref()
-                .is_some_and(|tx| tx.try_send(OmniAudioInput::Frame(frame.samples)).is_ok());
-            if !sent {
-                self.fail_capture(
-                    "audio input queue is full or closed; voice turn cancelled".into(),
-                );
-                break;
+            let media = &mut self.talk_media;
+            let bound = media.limit.map_or(usize::MAX, |n| n as usize * 16_000);
+            let mut samples = frame.samples;
+            samples.truncate(bound.saturating_sub(media.samples));
+            media.samples += samples.len();
+            match media.av.push(samples, media.vision.as_ref()) {
+                Ok(Some(item)) => {
+                    if !media
+                        .input
+                        .as_ref()
+                        .is_some_and(|tx| tx.try_send(item).is_ok())
+                    {
+                        self.fail_capture("Media queue full or closed · turn cancelled".into());
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.fail_capture(e);
+                    return true;
+                }
+            }
+            if media.samples == bound && media.limit.is_some() {
+                self.commit_capture();
+                return true;
             }
         }
         changed
@@ -914,6 +1131,15 @@ impl App {
         let Some(capture) = self.talk_media.capture.take() else {
             return;
         };
+        if let Some(stream) = self.talk_media.vision.take() {
+            match stream.snapshot() {
+                Ok(png) => self.talk_media.av.frozen = Some(png),
+                Err(e) => {
+                    self.fail_capture(e);
+                    return;
+                }
+            }
+        }
         self.talk_media.mic_finishing = true;
         let generation = self.talk_media.mic_generation;
         let bg = self.jobs.bg_tx.clone();
@@ -953,14 +1179,30 @@ impl App {
         }
         let cancel = self.turn.turn_cancel.clone();
         let bg = self.jobs.bg_tx.clone();
+        let mut av = std::mem::take(&mut self.talk_media.av);
+        let mut remaining = self.talk_media.limit.map_or(usize::MAX, |n| {
+            (n as usize * 16_000).saturating_sub(self.talk_media.samples)
+        });
         tokio::spawn(async move {
             let result = tokio::select! {
                 _ = cancel.cancelled() => Err("voice commit cancelled".into()),
                 finish = tokio::time::timeout(Duration::from_secs(5), async move {
-                    for frame in frames {
-                        tx.send(OmniAudioInput::Frame(frame.samples)).await.map_err(|_| "audio input closed before commit".to_string())?;
+                    for mut frame in frames {
+                        if remaining==0 {break;}
+                        frame.samples.truncate(remaining);
+                        remaining-=frame.samples.len();
+                        if let Some(item)=av.push(frame.samples,None)? {
+                            tx.send(item).await.map_err(|_| "audio input closed before commit".to_string())?;
+                        }
                     }
-                    tx.send(OmniAudioInput::Commit).await.map_err(|_| "audio input closed before commit".to_string())
+                    let commit=if let Some(image)=av.frozen{
+                        if !av.pcm.is_empty(){
+                            av.pcm.resize(16_000,0);
+                            tx.send(OmniAudioInput::Unit{pcm:av.pcm,image_png:Some(image)}).await.map_err(|_|"Vision input closed".to_string())?;
+                        }
+                        OmniAudioInput::CommitFrozen
+                    }else{OmniAudioInput::Commit};
+                    tx.send(commit).await.map_err(|_| "audio input closed before commit".to_string())
                 }) => finish.unwrap_or_else(|_| Err("audio commit stalled".into())),
             };
             let _ = bg.send(BgEvent::OmniCommitSent { generation, result });
@@ -974,6 +1216,7 @@ impl App {
             return;
         }
         self.talk_media.mic_finishing = false;
+        self.talk_media.source = None;
         let file = std::mem::take(&mut self.talk_media.file_sending);
         match result {
             Ok(()) => self.set_notice(
@@ -1101,6 +1344,7 @@ impl App {
 
     pub(super) fn handle_omni_output(&mut self, event: Option<OmniOutput>) {
         match event {
+            Some(OmniOutput::CaptureLimit(limit)) => self.talk_media.limit = Some(limit),
             Some(OmniOutput::ReadyForAudio) => self.ready_for_audio(),
             Some(OmniOutput::Audio { pcm, sample_rate }) => {
                 if self
@@ -1210,7 +1454,7 @@ impl App {
         }) {
             "type a message or /talk audio <wav>"
         } else {
-            "/talk audio <wav> or /talk video <file>"
+            "/talk audio <wav> or /talk video <file> · Alt+G via chat"
         }
     }
 
@@ -1222,41 +1466,65 @@ impl App {
         destination: Option<&'a str>,
     ) -> crate::ui::talk::Presentation<'a> {
         let mic_on = self.talk_media.capture.is_some();
-        let (state, state_role) = if mic_on && self.talk_media.playback_speaking {
-            ("Listening + speaking", Role::Success)
-        } else if mic_on {
-            ("Listening · mic live", Role::Success)
-        } else if self.talk_media.playback_speaking {
-            ("Speaking · audio output", Role::Sun)
-        } else if self.talk_media.playback_active {
-            ("Playing audio", Role::Sun)
-        } else if self.turn.cancelling {
-            ("Interrupting", Role::Warning)
-        } else if self.talk_media.file_loading {
-            ("Loading selected media file · microphone off", Role::Muted)
-        } else if self.talk_media.file_waiting.is_some() {
-            ("Connecting for selected file · microphone off", Role::Muted)
-        } else if self.talk_media.file_sending {
-            ("Sending selected media · microphone off", Role::Muted)
-        } else if self.talk_media.mic_finishing {
-            ("Finishing voice input", Role::Muted)
-        } else if self.talk_media.mic_connecting {
-            ("Connecting · microphone off", Role::Muted)
-        } else if self.talk_media.mic_opening {
-            ("Opening microphone", Role::Muted)
-        } else if self.turn.turn_active && !self.turn.running_tools.is_empty() {
-            ("Working · tools", Role::Moon)
-        } else if self.turn.turn_active {
-            match self.turn.stream_phase {
-                StreamPhase::Thinking => ("Thinking", Role::Reasoning),
-                StreamPhase::Writing => ("Writing · text", Role::Assistant),
-                _ => ("Waiting for response", Role::Muted),
-            }
-        } else if protocol.is_err() {
-            ("Setup required · microphone off", Role::Warning)
-        } else {
-            ("Ready · microphone off", Role::Muted)
-        };
+        let (state, state_role) =
+            if self.talk_media.source.is_some() && self.talk_media.mic_finishing {
+                ("Sharing stopped · finishing input", Role::Muted)
+            } else if let Some(source) = self
+                .talk_media
+                .source
+                .filter(|_| !self.talk_media.mic_connecting)
+            {
+                let label = match (source, mic_on, self.talk_media.vision.is_some()) {
+                    (Source::Screen, true, _) => "Screen + mic LIVE",
+                    (Source::Camera, true, _) => "Camera + mic LIVE",
+                    (Source::Screen, false, true) => "Screen ON · opening mic",
+                    (Source::Camera, false, true) => "Camera ON · opening mic",
+                    (Source::Screen, false, false) => "Opening screen · mic off",
+                    (Source::Camera, false, false) => "Opening camera · mic off",
+                };
+                (label, Role::Warning)
+            } else if mic_on && self.talk_media.playback_speaking {
+                ("Listening + speaking", Role::Success)
+            } else if mic_on {
+                (
+                    if self.turn.running_tools.is_empty() {
+                        "Listening · mic live"
+                    } else {
+                        "Listening · tools running"
+                    },
+                    Role::Success,
+                )
+            } else if self.talk_media.playback_speaking {
+                ("Speaking · audio output", Role::Sun)
+            } else if self.talk_media.playback_active {
+                ("Playing audio", Role::Sun)
+            } else if self.turn.cancelling {
+                ("Interrupting", Role::Warning)
+            } else if self.talk_media.file_loading {
+                ("Loading selected media file · microphone off", Role::Muted)
+            } else if self.talk_media.file_waiting.is_some() {
+                ("Connecting for selected file · microphone off", Role::Muted)
+            } else if self.talk_media.file_sending {
+                ("Sending selected media · microphone off", Role::Muted)
+            } else if self.talk_media.mic_finishing {
+                ("Finishing voice input", Role::Muted)
+            } else if self.talk_media.mic_connecting {
+                ("Connecting · microphone off", Role::Muted)
+            } else if self.talk_media.mic_opening {
+                ("Opening microphone", Role::Muted)
+            } else if self.turn.turn_active && !self.turn.running_tools.is_empty() {
+                ("Working · tools", Role::Moon)
+            } else if self.turn.turn_active {
+                match self.turn.stream_phase {
+                    StreamPhase::Thinking => ("Thinking", Role::Reasoning),
+                    StreamPhase::Writing => ("Writing · text", Role::Assistant),
+                    _ => ("Waiting for response", Role::Muted),
+                }
+            } else if protocol.is_err() {
+                ("Setup required · microphone off", Role::Warning)
+            } else {
+                ("Ready · microphone off", Role::Muted)
+            };
         let animating = self.turn.turn_active
             || self.talk_media.mic_connecting
             || self.talk_media.mic_opening
@@ -1268,9 +1536,10 @@ impl App {
         let streaming = self.turn.turn_active
             && (self.talk.caption().0 == "Live"
                 || matches!(self.turn.stream_phase, StreamPhase::Writing));
-        let max_audio_seconds = self
-            .core()
-            .map_or(0, |core| core.config.omni.max_audio_seconds);
+        let max_audio_seconds = self.talk_media.limit.unwrap_or_else(|| {
+            self.core()
+                .map_or(0, |core| core.config.omni.max_audio_seconds)
+        });
         let recording_elapsed = if mic_on {
             self.talk_media.recording_started.map(|s| s.elapsed())
         } else {
@@ -1305,6 +1574,9 @@ impl App {
                 }),
             mic_opening: self.talk_media.mic_connecting || self.talk_media.mic_opening,
             mic_on,
+            speaker_muted: self.talk_media.playback_muted
+                && self.turn.omni_turn
+                && !self.turn.cancelling,
             speaker_available: AUDIO_FEATURE_ENABLED
                 && self
                     .core()
@@ -1328,6 +1600,60 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn final_capture_crosses_unit_boundary_and_freezes_without_reopening() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        let (tx, mut rx) = mpsc::channel(3);
+        let media = &mut app.talk_media;
+        media.input = Some(tx);
+        media.mic_finishing = true;
+        media.av.frozen = Some(vec![42]);
+        media.av.pcm = vec![1; 15_900];
+        let generation = media.mic_generation;
+        app.capture_finished(
+            generation,
+            Ok(vec![PcmFrame {
+                sample_rate: 16_000,
+                samples: vec![2; 320],
+            }]),
+        );
+        let Some(OmniAudioInput::Unit { pcm, image_png }) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(image_png, Some(vec![42]));
+        assert_eq!(pcm.len(), 16_000);
+        assert_eq!(&pcm[15_899..15_901], &[1, 2]);
+        let Some(OmniAudioInput::Unit { pcm, image_png }) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(image_png, Some(vec![42]));
+        assert_eq!(&pcm[..220], &[2; 220]);
+        assert!(pcm[220..].iter().all(|&s| s == 0));
+        assert!(matches!(
+            rx.recv().await,
+            Some(OmniAudioInput::CommitFrozen)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mute_drops_pending_audio_and_preserves_captions() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.command_talk();
+        app.begin_ui_turn("voice");
+        app.turn.omni_turn = true;
+        app.talk_media.output_open = true;
+        app.talk_media.pending.push_back(PcmFrame {
+            sample_rate: 24000,
+            samples: vec![1; 100],
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT))
+            .await;
+        assert!(app.talk_media.playback_muted && app.talk_media.pending.is_empty());
+        app.handle_omni_output(Some(OmniOutput::LiveCaption("still here".into())));
+        assert_eq!(app.talk.caption().1, "still here");
+        assert!(!app.turn.cancelling);
+    }
 
     #[test]
     fn explicitly_selected_paths_preserve_spaces_without_a_shell() {

@@ -422,6 +422,7 @@ pub(crate) struct Presentation<'a> {
     pub mic_available: bool,
     pub mic_opening: bool,
     pub mic_on: bool,
+    pub speaker_muted: bool,
     pub speaker_available: bool,
     pub speaker_on: bool,
     pub playback_buffering: bool,
@@ -1055,6 +1056,8 @@ fn render_controls_line(frame: &mut Frame, area: Rect, p: &Presentation<'_>, the
         )
     } else if p.playback_buffering {
         ("Speaker starting", theme.style(Role::Sun))
+    } else if p.speaker_muted {
+        ("Speaker muted", theme.style(Role::Muted))
     } else if !p.speaker_available {
         ("Speaker unavailable/off", theme.style(Role::Muted))
     } else if p.speaker_on {
@@ -1101,7 +1104,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
                 line(
                     frame,
                     at(area, 2, 1),
-                    &format!("Audio to {destination}"),
+                    &format!("Media to {destination}"),
                     Role::Warning,
                     theme,
                 );
@@ -1134,7 +1137,7 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         line(
             frame,
             at(area, cursor, 1),
-            &format!("Audio to {destination}"),
+            &format!("Media to {destination}"),
             Role::Warning,
             theme,
         );
@@ -1169,9 +1172,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
         if p.view.caption().1.is_empty() && p.view.user_caption.is_empty() {
             if caption_rows >= 2 && p.protocol.is_some() {
                 let hint = if p.mic_available {
-                    "Press Alt+M to speak, or type a message below"
+                    "Alt+M speak · Alt+G send text via chat"
                 } else {
-                    "Type a message below, or send a file with /talk audio <wav>"
+                    "Alt+G send via chat · /talk audio <wav>"
                 };
                 line(
                     frame,
@@ -1227,9 +1230,9 @@ fn conversation(frame: &mut Frame, area: Rect, p: &Presentation<'_>, theme: &The
     }
     if footer_rows > 0 {
         let footer = if p.mic_on || p.playback_active || p.animating {
-            "Alt+C chat · Esc stop · live screen unavailable"
+            "Esc stop · Alt+B mute reply · Alt+C chat"
         } else {
-            "Alt+S setup · Alt+C chat · live screen unavailable"
+            "Alt+S setup · Alt+V vision · Alt+G send via chat · Alt+C chat"
         };
         line(frame, at(area, cursor, 1), footer, Role::Muted, theme);
     }
@@ -1485,6 +1488,7 @@ mod tests {
             mic_available: true,
             mic_opening: false,
             mic_on: false,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: false,
             playback_buffering: false,
@@ -1595,6 +1599,7 @@ mod tests {
             mic_available: true,
             mic_opening: false,
             mic_on: true,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: true,
             playback_buffering: false,
@@ -1865,6 +1870,7 @@ mod tests {
             mic_available: true,
             mic_opening: false,
             mic_on: true,
+            speaker_muted: false,
             speaker_available: true,
             speaker_on: true,
             playback_buffering: false,

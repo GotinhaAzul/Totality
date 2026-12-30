@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod image;
+pub mod live_vision;
 pub mod realtime_files;
 pub mod vision;
 

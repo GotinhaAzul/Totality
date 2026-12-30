@@ -194,6 +194,13 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         {
             match &mut app.overlay.modal {
                 Some(ModalData::Sessions(v)) => v.selected = *i,
+                // A queued host click must never acquire a camera, desktop or mic.
+                // Only a separate Enter confirms the highlighted vision source.
+                Some(ModalData::Picker(v)) if v.command == "talk-vision" => {
+                    v.selected = *i;
+                    app.repaint = true;
+                    return;
+                }
                 Some(ModalData::Picker(v)) => v.selected = *i,
                 _ => return,
             }
@@ -244,6 +251,12 @@ async fn host(app: &mut App, e: &Value, shown: Option<u64>) {
         (Some("action"), "talk-chat", "talk-chat") if app.talk.enabled => {
             app.leave_talk();
         }
+        (Some("action"), "talk-vision", "talk-vision")
+            if app.talk_compact() && app.talk_setup_available() =>
+        {
+            app.command_vision()
+        }
+        (Some("action"), "talk-mute", "talk-mute") if app.talk_compact() => app.silence_reply(),
         (Some("action"), "talk-setup", "talk-setup")
             if app.talk_compact() && app.talk_setup_available() =>
         {

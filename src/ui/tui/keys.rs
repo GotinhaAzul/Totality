@@ -820,6 +820,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if view.command == "talk-vision" && key.kind != KeyEventKind::Press {
+                    return None;
+                }
                 let picked = view.selected_item().map(|item| item.action.clone());
                 self.overlay.settings_return = view.command.starts_with("settings")
                     && matches!(picked, Some(PickAction::Run(_)));
@@ -856,6 +859,7 @@ impl App {
     /// Run a chosen picker or settings row.
     async fn apply_pick(&mut self, action: PickAction) {
         match action {
+            PickAction::Share(source) => self.start_vision(source),
             PickAction::Run(command) => {
                 // A confirmed theme keeps the preview's base for `save`.
                 self.overlay.theme_before_preview = None;

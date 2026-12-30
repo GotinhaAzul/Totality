@@ -4313,3 +4313,53 @@ async fn unexpected_native_leftover_is_restored_without_a_text_provider_send() {
     assert_eq!(app.input.text(), "unsent instruction");
     assert!(app.talk.enabled);
 }
+
+#[tokio::test]
+async fn vision_picker_is_local_cancelable_and_preserves_draft() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    let vision = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    app.handle_key(vision).await;
+    assert!(app.overlay.modal.is_none());
+    app.run_command("/talk setup mini_cpm").await;
+    app.input.set_text("draft");
+    let mut screen = EmulatedScreen::new(106, 30);
+    let mut timings = vec![];
+    for _ in 0..30 {
+        let start = Instant::now();
+        app.handle_key(vision).await;
+        screen.frame(&mut app, "vision picker");
+        timings.push(start.elapsed().as_micros());
+        assert!(screen.parser.screen().contents().contains("Share with"));
+        assert!(app.talk_setup_background());
+        assert!(!app.turn.turn_active && !app.talk_media.active());
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(app.overlay.modal.is_none());
+        assert_eq!(app.input.text(), "draft");
+        screen.frame(&mut app, "back");
+    }
+    timings.sort();
+    eprintln!("vision key to emulated screen us {timings:?}");
+    app.run_command("/talk vision").await;
+    assert!(app.talk_setup_background());
+    app.handle_key(key(KeyCode::Esc)).await;
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT))
+        .await;
+    assert!(app.talk.enabled && app.turn.turn_active && !app.turn.omni_turn);
+    app.cancel_turn();
+}
+
+#[tokio::test]
+async fn mute_preserves_active_turn_and_chat_send_waits_for_idle() {
+    let (_dir, mut app) = test_app().await;
+    app.command_talk();
+    app.begin_ui_turn("voice");
+    app.turn.omni_turn = true;
+    app.input.set_text("follow up");
+    for action in ['b', 'g'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(action), KeyModifiers::ALT))
+            .await;
+        assert!(app.turn.turn_active && !app.turn.cancelling && app.turn.omni_turn);
+        assert_eq!(app.input.text(), "follow up");
+    }
+}

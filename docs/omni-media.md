@@ -56,17 +56,45 @@ device rate, with backpressure to the TUI/model stream. Rate conversion uses a
 streaming rational clock, a weighted box filter for downsampling, and linear
 interpolation for upsampling; it is intended for speech, not studio music.
 
+## Live vision
+
+Open **Alt+V** or `/talk vision` with MiniCPM FC. Check the recipient,
+choose the entire display or camera and press **Enter** to share with
+your microphone. Opening the picker leaves both devices closed. Press
+**Esc** to go back. Clear any sensitive windows or notifications first.
+The server may retain everything it receives. Screen input gives the
+model visual context only. Tool permissions still apply independently.
+
+Use an `omni-audio` build with a trusted FFmpeg on PATH. Linux uses a
+local X11 display (`x11grab`) or `/dev/video0` (`v4l2`). Native Wayland
+capture is unsupported. Windows uses `gdigrab` for the entire desktop.
+macOS requests `Capture screen 0` via AVFoundation and may require Screen
+Recording access. There is no automatic fallback to another source.
+
+After backend preflight, FFmpeg must deliver a valid frame within ten
+seconds before microphone startup. The client samples at four frames per
+second, keeps the newest validated PNG (up to 768 pixels per side), and
+pairs one frame with each second of 16 kHz speech. Images stay in memory.
+A stalled or invalid stream fails the turn instead of continuing audio alone.
+
+**Alt+M** ends capture and submits the final audio with silence padding.
+At the MiniCPM time or context limit the same stop happens automatically.
+The last submitted frame may repeat for up to five silent units to finish
+speech or consume tool results. **Esc** cancels the turn without requesting
+that final processing. Returning to chat during capture cancels it too.
+Previously transmitted media and approved tool effects cannot be recalled.
+
 ## Selected local media
 
 File input is explicit. There is no model-initiated path selection, automatic
-attachment, camera recording, or live screen sharing.
+attachment or automatic switch from a file to a live device.
 
 | Command | Requirements |
 | --- | --- |
 | `/talk audio "/path/spoken question.wav"` | Realtime endpoint accepting native audio; little-endian integer PCM16 RIFF/WAVE, 1–8 channels, 8–192 kHz, at most 64 MiB and the configured duration. Downmixed/resampled to 16 kHz mono when required. |
 | `/talk video "/path/clip.mp4"` | MiniCPM FC-compatible omni endpoint, local FFmpeg and FFprobe with seekable `fd:` protocol support; MP4/MOV with an `ftyp` box or WebM/Matroska, both audio and video streams. |
 | Ordinary chat's `@image` | Existing native image attachment support and vision-capable chat endpoint. |
-| Live camera or shared screen | Not implemented in this frontend. **Alt+V** reports this explicitly. |
+| Live camera or shared screen | **Alt+V** opens the MiniCPM FC source picker. See Live vision above. |
 
 The prerecorded video decoder opens the chosen regular local file once, passes
 its inherited seekable file descriptor to FFmpeg/FFprobe (not a URL or shell

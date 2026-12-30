@@ -339,6 +339,8 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
         "Speaker playing"
     } else if p.playback_buffering {
         "Speaker starting"
+    } else if p.speaker_muted {
+        "Speaker muted"
     } else if !p.speaker_available || p.protocol.is_none() {
         "Speaker unavailable/off"
     } else if p.speaker_on {
@@ -376,6 +378,12 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
         let mut setup = btn("talk-setup", "Omni setup · Alt+S", "talk-setup");
         setup["p"]["role"] = json!("tot.control");
         voice.push(setup);
+        if app.config.omni.protocol.is_mini_fc() {
+            voice.push(btn("talk-vision", "Vision + mic · Alt+V", "talk-vision"));
+        }
+    }
+    if p.playback_active || p.playback_buffering {
+        voice.push(btn("talk-mute", "Mute this reply · Alt+B", "talk-mute"));
     }
     let mut stage = meter_nodes_snapshots(
         mic_snapshot,
@@ -420,7 +428,7 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
     }
     voice.push(txt(
         "talk-keys",
-        "Alt+C chat · Esc stop · live screen unavailable",
+        "Esc stop · Alt+G send via chat · Alt+C chat",
         "tot.talk-label",
         "muted",
     ));

@@ -120,7 +120,7 @@ impl OmniTurnProvider {
                 OmniInput::InspectFile { .. } => {
                     return Err(failure("Static files require the HTTP inspection route."));
                 }
-                OmniInput::Video { .. } => {
+                OmniInput::Video { .. } | OmniInput::LiveVision(_) => {
                     return Err(failure("Video requires the MiniCPM transport."));
                 }
             };
@@ -183,7 +183,11 @@ impl OmniTurnProvider {
                         Some(OmniAudioInput::Commit) => {
                             return Err(failure("No microphone audio was captured."));
                         }
-                        Some(OmniAudioInput::Unit { .. } | OmniAudioInput::CommitFile) => {
+                        Some(
+                            OmniAudioInput::Unit { .. }
+                            | OmniAudioInput::CommitFile
+                            | OmniAudioInput::CommitFrozen,
+                        ) => {
                             return Err(failure(
                                 "Video units require the MiniCPM full-duplex transport.",
                             ));

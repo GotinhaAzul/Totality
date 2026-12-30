@@ -671,7 +671,13 @@ pub(super) fn extended(app: &App) -> bool {
         || match app.overlay.modal.as_ref() {
             Some(ModalData::Picker(m)) => !matches!(
                 m.command.as_str(),
-                "model" | "history" | "permissions" | "profile" | "skill" | "talk-setup"
+                "model"
+                    | "history"
+                    | "permissions"
+                    | "profile"
+                    | "skill"
+                    | "talk-setup"
+                    | "talk-vision"
             ),
             Some(ModalData::Sessions(_)) | None => false,
             _ => true,
@@ -927,7 +933,11 @@ fn picker(app: &App, c: &wire::Caps) -> Option<Value> {
         _ => "",
     };
     let setup_context = match &app.overlay.modal {
-        Some(ModalData::Picker(p)) if p.command == "talk-setup" => Some(p.subtitle.as_str()),
+        Some(ModalData::Picker(p))
+            if matches!(p.command.as_str(), "talk-setup" | "talk-vision") =>
+        {
+            Some(p.subtitle.as_str())
+        }
         _ => None,
     };
     let close_label = if setup_context.is_some() {
@@ -1379,6 +1389,11 @@ pub(super) fn document(app: &App, c: &wire::Caps, cache: &mut Cache) -> Doc {
             format!("MIC ON · audio to {origin} (server may retain it) · Ctrl+C cancels the turn")
         } else {
             "MIC ON · local audio input · Ctrl+C cancels the turn".to_owned()
+        };
+        let warning = if let Some(source) = app.talk_media.vision_label() {
+            format!("Sharing {source} · {warning}")
+        } else {
+            warning
         };
         dock.push(txt(
             "talk-review-mic",

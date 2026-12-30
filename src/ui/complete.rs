@@ -469,6 +469,10 @@ fn complete_argument(
                 "setup",
                 "choose a native Omni protocol without starting capture",
             ),
+            Candidate::new(
+                "vision",
+                "choose screen or camera with microphone for MiniCPM FC",
+            ),
             Candidate::new("audio", "send a selected local WAV through realtime"),
             Candidate::new("video", "send a selected video through MiniCPM FC"),
             Candidate::new(

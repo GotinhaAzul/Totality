@@ -6,7 +6,7 @@
   usage: /quit
 /talk
   summary: conversation view, Omni setup, or send selected media file
-  usage: /talk [setup | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]
+  usage: /talk [setup | vision | audio <path-to-wav> | video <path-to-video> | inspect <path> -- <question>]
 /chat
   summary: return to the regular transcript view
   usage: /chat

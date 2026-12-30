@@ -980,3 +980,34 @@ async fn omni_setup_native_action_uses_same_picker_and_returns_to_conversation()
             .contains("llama.cpp")
     );
 }
+
+#[tokio::test]
+async fn vision_click_only_selects_and_repeat_never_opens_devices() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    app.run_command("/talk setup mini_cpm").await;
+    app.input.set_text("draft");
+    let (doc, _) = document(&app, &rich());
+    assert!(find(&doc, "talk-vision").is_some());
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":"talk-vision","act":"talk-vision"}),
+        None,
+    )
+    .await;
+    let (_, rows) = view::picker_rows(&app).unwrap();
+    let (i, id, ..) = rows.last().unwrap();
+    host(
+        &mut app,
+        &json!({"ev":"action","sf":"totality","id":id,"act":"choose"}),
+        None,
+    )
+    .await;
+    assert_eq!(view::picker_index(&app), *i);
+    let mut repeat = press(KeyCode::Enter);
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    app.handle_key(repeat).await;
+    assert!(app.talk_setup_background());
+    assert!(!app.turn.turn_active && !app.talk_media.active());
+    app.handle_key(press(KeyCode::Esc)).await;
+    assert_eq!(app.input.text(), "draft");
+}

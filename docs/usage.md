@@ -362,7 +362,10 @@ output, neutral when silent). It is not a rolling audio history and never
 animates in response to text alone. Source labels remain visible without
 color. Existing
 permission prompts remain in control. `Alt+M` explicitly opens capture after
-the realtime preflight or commits the captured input. Use
+the realtime preflight or commits the captured input. **Alt+V** chooses
+a [live source](omni-media.md#live-vision) with a mic on MiniCPM FC.
+**Alt+B** silences the reply while tools continue. **Alt+G** sends an idle
+draft via ordinary chat without leaving this view. Use
 `/talk audio <path>` or `/talk video <path>` for selected local media supported
 by the configured backend. For a static file on llama.cpp, use
 `/talk inspect "clip.mp4" -- What happens in the clip?` (one sanitized upload,

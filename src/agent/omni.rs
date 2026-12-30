@@ -112,6 +112,7 @@ pub enum OmniInput {
         path: std::path::PathBuf,
         question: String,
     },
+    LiveVision(mpsc::Receiver<OmniAudioInput>),
     Audio(mpsc::Receiver<OmniAudioInput>),
     /// A predecoded local audio file with its known sample count.
     AudioFile {
@@ -231,7 +232,7 @@ pub fn spawn_omni_turn(
                     return Ok("Native llama.cpp HTTP file inspection (one upload; text output)");
                 },
                 (_, OmniInput::InspectFile { .. }) => return Err("File inspection requires [omni] protocol=llama_cpp.".into()),
-                (OmniProtocol::LlamaCpp, OmniInput::Video { .. }) =>
+                (OmniProtocol::LlamaCpp, OmniInput::Video { .. } | OmniInput::LiveVision(_)) =>
                     return Err("llama.cpp realtime does not accept video; use native image/video support of a compatible non-realtime engine.".into()),
                 (OmniProtocol::MiniCpm | OmniProtocol::MiniCpmCpp, OmniInput::Text(_)) =>
                     return Err("MiniCPM FC requires live audio or audio/video input; use ordinary chat for typed requests.".into()),
@@ -264,7 +265,7 @@ pub fn spawn_omni_turn(
                 format!("[Selected local media; not retained in this session]\n{question}")
             }
             OmniInput::Audio(_) | OmniInput::AudioFile { .. } => VOICE_INPUT_LABEL.into(),
-            OmniInput::Video { .. } => {
+            OmniInput::Video { .. } | OmniInput::LiveVision(_) => {
                 "[Video/audio input; media is not saved in this session]".into()
             }
         };
@@ -366,6 +367,7 @@ impl OmniTurnProvider {
             OmniInput::Audio(_) => "microphone",
             OmniInput::AudioFile { .. } => "audio_file",
             OmniInput::Video { .. } => "video_file",
+            OmniInput::LiveVision(_) => "live_vision",
         };
         Ok(Self {
             endpoint: effective_endpoint(core).to_owned(),
