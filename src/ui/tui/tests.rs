@@ -1166,6 +1166,162 @@ async fn cold_model_picker_filters_while_joining_the_startup_probe() {
 }
 
 #[tokio::test]
+async fn model_picker_and_selection_acknowledge_before_rediscovering_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["alpha", "beta"]).await;
+    config.model.model = "alpha".into();
+    config.model.api_key = "fixture-model-key".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    app.install_models(vec!["alpha".into(), "beta".into()]);
+    let paths = app.core().unwrap().paths.clone();
+    let session = app.core().unwrap().session.clone();
+    let endpoint = app.config.model.endpoint.clone();
+    let saved = std::fs::read(paths.config_file()).ok();
+    std::fs::create_dir_all(paths.skills_dir()).unwrap();
+    std::fs::write(
+        paths.skills_dir().join("model-switch-fixture.md"),
+        "---\nname: model-switch-fixture\ndescription: added after startup\n---\nBody\n",
+    )
+    .unwrap();
+    let has_skill = |app: &App| {
+        app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "model-switch-fixture")
+    };
+    assert!(!has_skill(&app));
+
+    app.input.set_text("/model");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(matches!(&app.overlay.modal, Some(ModalData::Picker(_))));
+    assert!(
+        !has_skill(&app),
+        "opening the model picker rediscovered unrelated skills"
+    );
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.overlay.modal.is_none() && app.jobs.switching.is_none());
+    assert_eq!(app.header.model, "alpha");
+
+    app.input.set_text("/model");
+    app.handle_key(key(KeyCode::Enter)).await;
+    for ch in "beta".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).await;
+    }
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.overlay.modal.is_none());
+    assert!(app.jobs.switching.is_some());
+    assert!(app.activity().is_some_and(|a| a.label.contains("beta")));
+    assert_eq!(
+        app.header.model, "alpha",
+        "candidate may not be advertised before commit"
+    );
+    assert!(
+        !has_skill(&app),
+        "selection ran a synchronous duplicate discovery"
+    );
+    // The existing switch gate still rejects a competing selection until
+    // this accepted candidate settles; it never sends the draft early.
+    app.run_command("/model alpha").await;
+    assert!(matches!(&app.jobs.switching, Some(Switch::Model(name)) if name == "beta"));
+    assert_eq!(app.header.model, "alpha");
+    app.input.set_text("pending draft");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(!app.turn.turn_active);
+    assert_eq!(app.input.text(), "pending draft");
+
+    app.settle().await;
+    assert_eq!(app.header.model, "beta");
+    assert!(
+        has_skill(&app),
+        "completed switch must install candidate's skill completions"
+    );
+    assert!(Arc::ptr_eq(&app.core().unwrap().session, &session));
+    assert_eq!(app.config.model.endpoint, endpoint);
+    assert_eq!(app.config.model.api_key, "fixture-model-key");
+    assert_eq!(std::fs::read(paths.config_file()).ok(), saved);
+    assert_eq!(app.input.text(), "pending draft");
+
+    // A candidate prepared for this session can't install after its durable
+    // active path moved. It leaves the model, completions and draft intact.
+    let current = app.core().unwrap().clone();
+    let mut stale_config = app.config.clone();
+    stale_config.model.model = "alpha".into();
+    let stale = app::prepare_rebuild(&current, stale_config).await.unwrap();
+    session
+        .lock()
+        .unwrap()
+        .append(EntryKind::User(UserData {
+            content: "session changed during preparation".into(),
+            attachments: Vec::new(),
+        }))
+        .unwrap();
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Model("alpha".into()),
+        result: Ok(stale),
+    })
+    .await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &current));
+    assert_eq!(app.header.model, "beta");
+    assert!(has_skill(&app));
+    assert_eq!(app.input.text(), "pending draft");
+    assert_eq!(std::fs::read(paths.config_file()).ok(), saved);
+}
+
+#[tokio::test]
+async fn model_commit_uses_the_prepared_prompt_skill_snapshot_not_a_second_scan() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let skills = old.paths.skills_dir();
+    std::fs::create_dir_all(&skills).unwrap();
+    let path = skills.join("candidate-snapshot.md");
+    std::fs::write(
+        &path,
+        "---\nname: candidate-snapshot\ndescription: Model-visible snapshot\n---\nBody\n",
+    )
+    .unwrap();
+    let prepared = app::prepare_rebuild(&old, app.config.clone())
+        .await
+        .unwrap();
+    assert!(prepared.skills().get("candidate-snapshot").is_some());
+    // A disk edit after prepare may not make the completion disagree with
+    // the already prepared prompt; the next explicit refresh can see it.
+    std::fs::write(
+        &path,
+        "---\nname: later-disk-edit\ndescription: Changed after prepare\n---\nBody\n",
+    )
+    .unwrap();
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Model("m".into()),
+        result: Ok(prepared),
+    })
+    .await;
+    assert!(
+        app.core()
+            .unwrap()
+            .system_prompt
+            .contains("candidate-snapshot")
+    );
+    let choices = &app.completion.completion_sources.skills;
+    assert!(choices.iter().any(|(name, _)| name == "candidate-snapshot"));
+    assert!(
+        !choices.iter().any(|(name, _)| name == "later-disk-edit"),
+        "commit redundantly rediscovered skills instead of using the candidate's index"
+    );
+    // Other commands still refresh completions when appropriate.
+    app.run_command("/theme light").await;
+    assert!(
+        app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "later-disk-edit")
+    );
+}
+
+#[tokio::test]
 async fn fresh_runtime_supersedes_pending_model_scan_without_startup_listing() {
     let (_dir, mut app) = test_app().await;
     app.install_models(vec!["old-model".into()]);
@@ -1214,6 +1370,59 @@ async fn cold_model_picker_reports_failures_only_while_open() {
         assert!(app.overlay.modal.is_none());
         assert_eq!(app.transcript_text().contains(message), !dismiss);
     }
+}
+
+#[tokio::test]
+async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshes_them() {
+    let (_dir, mut app) = test_app().await;
+    let paths = app.core().unwrap().paths.clone();
+    let before = std::fs::read(paths.config_file()).ok();
+    std::fs::create_dir_all(paths.skills_dir()).unwrap();
+    std::fs::write(
+        paths.skills_dir().join("login-refresh-fixture.md"),
+        "---\nname: login-refresh-fixture\ndescription: added after startup\n---\nBody\n",
+    )
+    .unwrap();
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture")
+    );
+
+    // Submit exactly as the shared Classic/Tern keyboard handler does.
+    app.input.set_text("/login");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(app.transcript_text().contains("status: logged in"));
+    assert!(app.input.is_empty());
+    assert!(app.jobs.switching.is_none());
+    assert_eq!(std::fs::read(paths.config_file()).ok(), before);
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture"),
+        "read-only login unexpectedly rediscovered filesystem completions"
+    );
+
+    app.handle_key(key(KeyCode::Char('x'))).await;
+    assert_eq!(app.input.text(), "x");
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .await;
+    assert!(app.input.is_empty() && !app.quit);
+    app.input.set_text("/theme light");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.theme.name, "light");
+    assert!(
+        app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture"),
+        "mutating command did not refresh the newly available skill"
+    );
 }
 
 #[tokio::test]
