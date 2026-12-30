@@ -3920,6 +3920,101 @@ async fn talk_mode_is_the_same_session_and_never_opens_a_microphone_on_entry() {
 }
 
 #[tokio::test]
+async fn omni_settings_update_only_transport_and_keep_shared_core_state() {
+    let (_dir, mut app) = test_app().await;
+    // Force the immutable snapshot path by retaining a reference to the
+    // original core, as a background holder may do. No real device is open.
+    let old = app.core().unwrap().clone();
+    let old_omni = toml::Value::try_from(&old.config.omni).unwrap();
+    let session_id = session_of(&app).id.clone();
+    let entries = session_of(&app).tree.len();
+    let old_mode = old.permissions.mode();
+    old.window.window_notice_sent.call_once(|| {});
+    old.window
+        .server_window
+        .store(12345, std::sync::atomic::Ordering::Relaxed);
+    let original_prompt = old.system_prompt.clone();
+    let original_specs = old.surface.tool_specs_json.clone();
+    let original_skills = app.completion.completion_sources.skills.clone();
+    // UI-only working state is not overwritten by an Omni-only update.
+    app.config.ui.bell = !old.config.ui.bell;
+    let ui_bell = app.config.ui.bell;
+    let fields = [
+        ("omni.protocol", "llama_cpp"),
+        ("omni.endpoint", "https://voice.example.invalid/v1"),
+        ("omni.api_key", "private-fixture-key"),
+        ("omni.reference_audio", "fixture.wav"),
+        ("omni.input_device", "Fixture microphone"),
+        ("omni.output_device", "Fixture speaker"),
+        ("omni.output_audio", "false"),
+        ("omni.remote_endpoint", "https://voice.example.invalid/v1"),
+        ("omni.allow_remote", "true"),
+        ("omni.max_audio_seconds", "41"),
+    ];
+    for (key, value) in fields {
+        let setting = crate::settings::find(key).unwrap();
+        assert_eq!(setting.apply, crate::settings::Apply::Omni);
+        app.run_command(&format!("/settings {key} {value}")).await;
+        let current = app.core().unwrap();
+        assert_eq!(
+            toml::Value::try_from(&current.config.omni).unwrap(),
+            toml::Value::try_from(&app.config.omni).unwrap()
+        );
+        assert!(Arc::ptr_eq(&current.model.provider, &old.model.provider));
+        assert!(Arc::ptr_eq(&current.session, &old.session));
+        assert!(Arc::ptr_eq(&current.permissions, &old.permissions));
+        assert!(Arc::ptr_eq(&current.mcp, &old.mcp));
+        assert!(Arc::ptr_eq(&current.provenance, &old.provenance));
+        assert!(Arc::ptr_eq(&current.artifacts, &old.artifacts));
+        assert!(Arc::ptr_eq(
+            &current.window.window_cache,
+            &old.window.window_cache
+        ));
+        assert!(Arc::ptr_eq(
+            &current.window.usage_check,
+            &old.window.usage_check
+        ));
+        assert!(Arc::ptr_eq(
+            &current.window.server_window,
+            &old.window.server_window
+        ));
+        assert!(Arc::ptr_eq(&current.gate_errors, &old.gate_errors));
+        assert!(Arc::ptr_eq(&current.steering, &old.steering));
+        assert!(current.window.window_notice_sent.is_completed());
+        assert_eq!(current.permissions.mode(), old_mode);
+        assert_eq!(current.system_prompt, original_prompt);
+        assert_eq!(current.surface.tool_specs_json, original_specs);
+        assert_eq!(app.config.ui.bell, ui_bell);
+        assert_eq!(app.completion.completion_sources.skills, original_skills);
+        assert_eq!(session_of(&app).id, session_id);
+        assert_eq!(session_of(&app).tree.len(), entries);
+        assert!(!app.turn.turn_active && !app.talk_media.active());
+    }
+    assert_eq!(toml::Value::try_from(&old.config.omni).unwrap(), old_omni);
+    let file = app.core().unwrap().paths.config_file();
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved["omni"],
+        toml::Value::try_from(&app.config.omni).unwrap()
+    );
+    assert!(crate::agent::omni::availability(app.core().unwrap()).is_ok());
+    // Existing key binding forbids sending that key to an altered endpoint.
+    let before = std::fs::read(&file).unwrap();
+    app.run_command("/settings omni.endpoint https://other.example.invalid/v1")
+        .await;
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(app.config.omni.endpoint, "https://voice.example.invalid/v1");
+    // Do not accept Omni edits while an ordinary asynchronous switch is pending.
+    app.jobs.switching = Some(Switch::Model("another".into()));
+    app.run_command("/settings omni.protocol disabled").await;
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(
+        app.config.omni.protocol,
+        crate::config::OmniProtocol::LlamaCpp
+    );
+}
+
+#[tokio::test]
 async fn omni_setup_typed_command_does_not_refresh_filesystem_completions() {
     let (_dir, mut app) = test_app().await;
     let paths = app.core().unwrap().paths.clone();

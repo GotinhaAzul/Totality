@@ -63,6 +63,20 @@ because of the runner. Think twice before you weaken or delete one.
 | `tools::bash`: `an_unchanged_redirection_target_gets_no_undo_entry` | An identical overwrite was recorded as a change (agent run, 2026-11-29). |
 | `serve`: `a_non_loopback_bind_requires_the_flag_and_warns` | Looked like a flake: the server said it was listening before it handled SIGTERM, so an early stop killed it uncleanly. |
 
+## Native conversation setup E2E
+
+Linux `cargo test --locked --test omni_setup_e2e` uses the real compiled CLI
+in a Classic PTY and the repository's acknowledged Tern/TSP test host. Its
+Python 3.11+ fixture uses only the standard library, transient settings and
+a loopback HTTP server with responses intentionally held until after the
+assertions. On both inherited and dedicated (unapproved HTTPS) destinations,
+Alt+S and an explicit protocol choice must persist only that setting and
+process the next input without any request to the held ordinary backend.
+No wall-clock speed threshold, physical microphone or real model is required.
+The fixture's watchdog and cleanup release the server and terminate the
+terminal even on a regression. Linux CI includes this via the full
+`cargo test --locked` invocation.
+
 ## Keeping the suite honest
 
 - A test must be able to fail because of a change in our code. Benchmarks that

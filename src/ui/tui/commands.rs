@@ -66,7 +66,21 @@ impl App {
             }
             "profile" => self.command_profile(rest).await,
             "theme" => self.command_theme(rest),
-            "settings" => self.command_settings(rest).await,
+            "settings" => {
+                self.command_settings(rest).await;
+                // The Omni options and focused list are local settings.
+                // They do not change unrelated completion sources, and
+                // refreshing those could block while reading skills.
+                if rest == "omni"
+                    || rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(crate::settings::find)
+                        .is_some_and(|setting| setting.apply == crate::settings::Apply::Omni)
+                {
+                    return;
+                }
+            }
             "tree" => self.command_tree(),
             "bonk" => self.command_bonk(rest),
             "rewind" => self.command_rewind(rest),

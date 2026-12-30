@@ -54,6 +54,9 @@ pub enum Apply {
     Ui,
     /// The runtime is rebuilt with the new config (tools, prompt, provider).
     Rebuild,
+    /// Native media transport settings are consumed from Core.config on
+    /// the next explicit Omni action; no ordinary provider rebuild.
+    Omni,
     /// The session's permission level changes too.
     Permission,
     /// Read only at startup: saved now, used from the next launch.
@@ -63,7 +66,7 @@ pub enum Apply {
 impl Apply {
     pub fn label(self) -> &'static str {
         match self {
-            Apply::Ui | Apply::Permission | Apply::Rebuild => "applied now",
+            Apply::Ui | Apply::Permission | Apply::Rebuild | Apply::Omni => "applied now",
             Apply::Restart => "next launch",
         }
     }
@@ -136,7 +139,7 @@ pub const ENGINES: &[&str] = &[
     "generic",
 ];
 
-use Apply::{Permission, Rebuild, Restart, Ui};
+use Apply::{Omni, Permission, Rebuild, Restart, Ui};
 
 /// Every setting, in display order.
 pub const SETTINGS: &[Setting] = &[
@@ -144,61 +147,61 @@ pub const SETTINGS: &[Setting] = &[
     s(
         "omni.protocol",
         Kind::Choice(&["disabled", "llama_cpp", "mini_cpm", "mini_cpm_cpp"]),
-        Rebuild,
+        Omni,
         "native realtime conversation protocol; disabled by default",
     ),
     s(
         "omni.endpoint",
         Kind::Text,
-        Rebuild,
+        Omni,
         "optional realtime gateway endpoint; empty uses model.endpoint",
     ),
     s(
         "omni.api_key",
         Kind::Secret,
-        Rebuild,
+        Omni,
         "realtime gateway API key; never displayed or copied across endpoints",
     ),
     s(
         "omni.reference_audio",
         Kind::Text,
-        Rebuild,
+        Omni,
         "explicit local MiniCPM speech reference WAV",
     ),
     s(
         "omni.input_device",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact input audio device name; empty uses the OS default",
     ),
     s(
         "omni.output_device",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact output audio device name; empty uses the OS default",
     ),
     s(
         "omni.output_audio",
         Kind::Bool,
-        Rebuild,
+        Omni,
         "request native speech alongside text in talk mode",
     ),
     s(
         "omni.allow_remote",
         Kind::Bool,
-        Rebuild,
+        Omni,
         "allow captured media only to the approved TLS endpoint",
     ),
     s(
         "omni.remote_endpoint",
         Kind::Text,
-        Rebuild,
+        Omni,
         "exact TLS endpoint permitted for native realtime media",
     ),
     s(
         "omni.max_audio_seconds",
         Kind::Int { min: 1 },
-        Rebuild,
+        Omni,
         "maximum spoken turn length (1 to 120 seconds)",
     ),
     s(
