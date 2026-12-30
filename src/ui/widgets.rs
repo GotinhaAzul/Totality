@@ -854,7 +854,7 @@ pub enum ModalData {
     HunkReview(HunkReviewModal),
     Init(InitReview),
     /// `/settings`, drawn by [`crate::ui::settings_view`].
-    Settings(crate::ui::settings_view::SettingsModal),
+    Settings(Box<crate::ui::settings_view::SettingsModal>),
 }
 
 /// The `/init` proposal, one row per file to accept or reject. The content

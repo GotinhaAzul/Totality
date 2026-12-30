@@ -853,8 +853,7 @@ fn limit_error() -> ToolResult {
     ToolResult::err(
         "bg_limit",
         format!(
-            "{} background processes are already running; stop one with bg {{\"action\":\"stop\",\"id\":\"bg-1\"}} or wait for one to exit",
-            MAX_LIVE
+            "{MAX_LIVE} background processes are already running; stop one with bg {{\"action\":\"stop\",\"id\":\"bg-1\"}} or wait for one to exit"
         ),
     )
 }

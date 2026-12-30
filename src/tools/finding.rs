@@ -505,8 +505,7 @@ impl FindingTool {
         }
         let (open, high, medium) = engagement.counts();
         content.push_str(&format!(
-            "\n{open} open ({} high/critical, {medium} medium/low)\nnext: `finding update` changes status; `finding report` renders Markdown.",
-            high
+            "\n{open} open ({high} high/critical, {medium} medium/low)\nnext: `finding update` changes status; `finding report` renders Markdown."
         ));
 
         Ok(ToolResult::ok(content).with_details(json!({

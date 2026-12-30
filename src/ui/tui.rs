@@ -1780,7 +1780,7 @@ impl App {
                 hints: attention.keys,
                 hints_role: Role::Warning,
                 status: if let Some(source) = self.talk_media.vision_label() {
-                    format!(" {} + MIC ON · Ctrl+C cancel ", source)
+                    format!(" {source} + MIC ON · Ctrl+C cancel ")
                 } else {
                     match (attention.blocking, self.talk_media.recording()) {
                         (true, true) => " WAITING FOR YOU · MIC ON ".into(),

@@ -1298,10 +1298,10 @@ impl App {
             media.samples += samples.len();
             match media.av.push(samples, media.vision.as_ref()) {
                 Ok(Some(item)) => {
-                    if !media
+                    if media
                         .input
                         .as_ref()
-                        .is_some_and(|tx| tx.try_send(item).is_ok())
+                        .is_none_or(|tx| tx.try_send(item).is_err())
                     {
                         self.fail_capture("Media queue full or closed · turn cancelled".into());
                         return true;

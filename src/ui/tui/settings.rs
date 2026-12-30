@@ -169,7 +169,7 @@ impl App {
         if !current.is_empty() {
             view.select_key(current);
         }
-        self.overlay.modal = Some(ModalData::Settings(view));
+        self.overlay.modal = Some(ModalData::Settings(Box::new(view)));
     }
 
     fn selected_setting_text(&self, setting: &'static Setting) -> SettingText {

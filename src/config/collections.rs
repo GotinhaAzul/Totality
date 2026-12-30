@@ -164,9 +164,10 @@ impl Group {
             .context("Unknown form field.")
     }
     pub fn valid_name(self, n: &str) -> bool {
-        identifier(n)
-            && (!matches!(self, Hook | Mcp) || !n.contains('.'))
-            && !(self == Hook && matches!(n, "timeout_secs" | "max_output_bytes"))
+        if !identifier(n) || (matches!(self, Hook | Mcp) && n.contains('.')) {
+            return false;
+        }
+        !(self == Hook && matches!(n, "timeout_secs" | "max_output_bytes"))
     }
     pub fn may_clear(self, k: &str) -> bool {
         self != Mcp || !matches!(k, "enabled" | "instructions")
