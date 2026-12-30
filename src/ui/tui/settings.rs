@@ -248,6 +248,39 @@ impl App {
                 }
             }
             Apply::Restart => self.config = next,
+            Apply::Omni => {
+                // Do not invalidate an in-flight provider/permission switch,
+                // or apply different media settings to an open audio turn.
+                if self.turn.turn_active
+                    || self.jobs.switching.is_some()
+                    || self.talk_media.active()
+                    || self.talk_media.is_output_open()
+                    || self.overlay.pending_ask.is_some()
+                    || self.overlay.pending_mode_confirm.is_some()
+                    || self.overlay.hunk_edit.is_some()
+                {
+                    self.set_notice(
+                        "Finish or cancel current work before changing Omni settings.",
+                        Role::Warning,
+                    );
+                    return false;
+                }
+                let Some(runtime) = self.runtime.as_mut() else {
+                    return false;
+                };
+                // The same validated Omni configuration must reach both
+                // App and Core, without rebuilding the unrelated provider,
+                // skills, MCP and metadata. Existing readers of an old
+                // shared core keep that immutable snapshot.
+                let omni = next.omni;
+                if let Some(core) = Arc::get_mut(&mut runtime.core) {
+                    core.config.omni = omni.clone();
+                } else {
+                    runtime.core = Arc::new(runtime.core.with_omni_config(omni.clone()));
+                }
+                self.config.omni = omni;
+                self.reset_talk_media();
+            }
             Apply::Rebuild => {
                 if let Err(error) = self.rebuild_core_with(next).await {
                     self.set_notice(
