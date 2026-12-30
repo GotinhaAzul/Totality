@@ -37,6 +37,11 @@ jobs:
       - name: Functional contracts (no skipped fixtures)
         run: sh tests/contracts.sh --tests-only
       - run: cargo test --locked
+      - name: Interactive system journeys (Classic and Tern)
+        timeout-minutes: 5
+        uses: ./.github/actions/ui-journeys
+        with:
+          binary: target/debug/tot
       - run: umask 077 && cargo test --locked --lib tools::write::tests
       - run: cargo run --locked --quiet -- skill lint --all
 
@@ -66,6 +71,14 @@ jobs:
       - if: matrix.os == 'macos-15'
         run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
       - run: cargo test --locked --target ${{ matrix.target }}
+      - name: Interactive system journeys (Classic and Tern)
+        # Both macOS jobs compile/test the application; the terminal journey
+        # also runs on Linux and needs only one native macOS host.
+        if: matrix.os == 'macos-15-intel'
+        timeout-minutes: 5
+        uses: ./.github/actions/ui-journeys
+        with:
+          binary: target/${{ matrix.target }}/debug/tot
       - name: Files follow a restrictive umask
         run: |
           umask 077
@@ -92,8 +105,9 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run library unit tests
         run: cargo test --locked --lib
-      - name: Smoke-test the Windows CLI edit and verify flow
-        run: cargo test --locked --test headless native_cli_edits_and_verifies_a_crlf_file
+      - name: Verify portable CLI edits, streaming and session recovery (required fixtures)
+        shell: bash
+        run: sh tests/contracts.sh --portable-cli
       - name: Smoke-test graceful Windows console shutdown
         run: cargo test --locked --test serve_shutdown -- --exact windows_console_ctrl_c_stops_the_server_cleanly
 

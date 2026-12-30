@@ -3,6 +3,40 @@
 The suite runs on Linux, macOS, and Windows. Tests isolate their state in
 temporary directories and never touch the runner's real profile.
 
+## Interactive system journeys
+
+Build the same `tot` executable a person launches, then drive it through a real
+PTY. Linux and macOS (Intel) CI run both **Classic** (a VT screen, not a byte
+grep) and **Tern** (a protocol host that applies and acknowledges frames).
+The only server is a scripted loopback HTTP/SSE peer. Sessions, app config
+and projects live in disposable directories. No credentials, model, GPU,
+sound device, or external provider is needed.
+
+```sh
+cargo build --locked --bin tot
+python3.12 -m venv /tmp/tot-ui-venv
+/tmp/tot-ui-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/requirements-ui.txt
+/tmp/tot-ui-venv/bin/python tests/system_journeys.py target/debug/tot
+# Optional: isolate one path, or rerun the complementary wire-level checks.
+# --ui chooses the *starting* frontend in the cross-frontend resume journey.
+/tmp/tot-ui-venv/bin/python tests/system_journeys.py target/debug/tot --case conversation --ui classic
+python3 tests/manual/tern_pty.py target/debug/tot
+```
+
+| Journey | What must agree |
+|---|---|
+| Chat and restart (both directions) | `/model` changes the ID on real inference requests. A partial answer is visible before the server can finish. After interruption a new turn completes **while the old stream is still held**. The live screen, on-disk journal, and a second process's `--continue` request agree on completed turns, with no stale tail or duplicates. |
+| Tool approval and provider failure (each frontend) | A fragmented tool request prompts before writing. Denial leaves the file absent; allow-once creates the exact bytes. The matching result is sent back to the model and the journal distinguishes success and denial. A visible provider error does not stop the next prompt. |
+| Offline configuration and login (each frontend) | With no server listening, change a setting and reject an invalid value without altering the file. Connect to the fixture through `/login`, then restart with **no endpoint/model flags**. The saved connection works and unrelated settings survive. |
+| Tern backpressure | Hold the sole frame credit until a model turn has finished **and been journaled**. Tern must not overrun its window. Acknowledging the frame must yield the final visible answer and restore a usable editor. |
+
+Watchdogs detect hangs, not speed regressions; released stream events and
+on-disk completion separate phases without sleeps. The Tern test host is not a
+pixel test of a native compositor. The POSIX PTY driver does not claim Windows
+ConPTY coverage. Windows CI runs `sh tests/contracts.sh --portable-cli` with its
+native executable instead: verified edit, truncated SSE retry, and recovery of
+a partially written session. A missing or skipped named case fails that gate.
+
 ## Fast functional contracts
 
 From the repository root on Linux or macOS:
