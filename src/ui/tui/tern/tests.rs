@@ -1061,12 +1061,17 @@ async fn settings_unchanged_auto_click_survives_device_discovery() {
     let (before, _) = document(&app, &caps);
     let id = find_button(&before, "Auto · system default · in use");
     assert!(!id.is_empty());
+    app.repaint = false;
     app.finish_settings_devices(
         DeviceDirection::Input,
         Ok(vec![AudioDevice {
             name: "fixture-device".into(),
             is_default: true,
         }]),
+    );
+    assert!(
+        app.repaint,
+        "Classic must repaint after backend diagnostics"
     );
     let (after, _) = document(&app, &caps);
     assert_eq!(find_button(&after, "Auto · system default · in use"), id);

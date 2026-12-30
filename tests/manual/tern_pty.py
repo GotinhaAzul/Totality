@@ -86,7 +86,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Pane:
-    def __init__(self, path, binary, port, mode, editor=None, reuse=False):
+    def __init__(self, path, binary, port, mode, editor=None, reuse=False, color=False):
         self.cwd = path / "workspace"
         cfg = path / "config"
         if not reuse:
@@ -99,6 +99,9 @@ class Pane:
         self.was = termios.tcgetattr(slave)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TOT_", "LH_", "XDG_")) and k not in ("TMUX", "ZELLIJ", "STY", "TERN_TSP")}
         env.update(HOME=str(path), TERM="xterm-256color", TERM_PROGRAM="tern", TOTALITY_UI=mode, TOT_CONFIG_DIR=str(cfg), TOT_DATA_DIR=str(path / "data"), NO_COLOR="1")
+        if color:
+            env.pop("NO_COLOR", None)
+            env["COLORTERM"] = "truecolor"
         if editor is not None:
             env.update(EDITOR=str(editor), VISUAL=str(editor))
         self.child = subprocess.Popen([binary, "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "local-fixture", "--no-session", "--no-agents-md"],

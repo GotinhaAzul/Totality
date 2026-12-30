@@ -43,23 +43,12 @@ impl App {
                     Some(SettingsPanel::Choices {
                         filter, selected, ..
                     }) => {
-                        filter.extend(
-                            clean
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .chars(),
-                        );
+                        filter.push_str(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
                         *selected = 0;
                     }
                     None => {
-                        view.filter.extend(
-                            clean
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .chars(),
-                        );
+                        view.filter
+                            .push_str(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
                         view.selected = 0;
                     }
                     _ => {}

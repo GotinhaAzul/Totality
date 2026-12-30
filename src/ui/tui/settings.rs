@@ -173,14 +173,13 @@ impl App {
                 loading: true,
             });
             if let Some(active) = self.overlay.settings_device_scan {
-                if active != direction {
-                    if let Some(SettingsPanel::Choices {
+                if active != direction
+                    && let Some(SettingsPanel::Choices {
                         loading, detail, ..
                     }) = &mut view.panel
-                    {
-                        *loading = false;
-                        *detail = "Another device scan is running; Esc and reopen to retry.".into();
-                    }
+                {
+                    *loading = false;
+                    *detail = "Another device scan is running; Esc and reopen to retry.".into();
                 }
                 return;
             }
@@ -273,6 +272,12 @@ impl App {
             return;
         }
         self.overlay.settings_device_scan = None;
+        // ALSA and other host backends can emit diagnostics to stderr while
+        // probing device capabilities. A terminal shares that output surface
+        // with the Classic UI; repaint after the worker (and its handles)
+        // finish so those writes cannot leave stale cells behind. This also
+        // repairs the screen if the user already dismissed the popup.
+        self.repaint = true;
         let current = self.device_selection(direction).to_owned();
         if let Some(ModalData::Settings(view)) = &mut self.overlay.modal
             && let Some(panel @ SettingsPanel::Choices { .. }) = &mut view.panel

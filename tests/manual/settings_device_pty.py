@@ -31,7 +31,7 @@ def alsa_config(path, available=True):
 
 
 def launch(root, binary, mode, port, reuse):
-    pane = SettingsPane(root, binary, port, mode, reuse=reuse)
+    pane = SettingsPane(root, binary, port, mode, reuse=reuse, color=(mode == "classic"))
     pane.ready()
     return pane
 
@@ -47,8 +47,10 @@ def run_lane(root, binary, mode, port):
         for direction, device in (("input", "pulse"), ("output", "pipewire")):
             key = f"omni.{direction}_device"
             p.tx(f"/settings {key}\r".encode())
-            p.wait(lambda: p.shown("Settings · " + key) and p.shown(device),
-                   f"CPAL enumerated {direction} {device}")
+            p.wait(lambda: p.shown("Settings · " + key) and p.shown(device)
+                   and not p.shown("ALSA lib") and not p.shown("Unknown PCM")
+                   and not p.shown("Max audio seconds"),
+                   f"CPAL enumerated {direction} {device} and repainted terminal diagnostics")
             assert p.shown("Auto")
             p.click_label(device)
             p.wait(lambda: tomllib.loads(cfg.read_text()).get("omni", {}).get(f"{direction}_device") == device,
@@ -66,8 +68,9 @@ def run_lane(root, binary, mode, port):
         for direction, device in (("input", "pulse"), ("output", "pipewire")):
             key = f"omni.{direction}_device"
             p.tx(f"/settings {key}\r".encode())
-            p.wait(lambda: p.shown("Saved device is unavailable") and p.shown("Auto"),
-                   f"missing {direction} is reported")
+            p.wait(lambda: p.shown("Saved device is unavailable") and p.shown("Auto")
+                   and not p.shown("ALSA lib") and not p.shown("Unknown PCM"),
+                   f"missing {direction} is reported on repainted terminal")
             assert tomllib.loads(cfg.read_text())["omni"][f"{direction}_device"] == device
             p.tx(b"\x1b")
             p.wait(lambda: not p.shown("Settings · " + key), "cancel device picker")
