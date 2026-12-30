@@ -1068,12 +1068,15 @@ impl App {
                     let current = self
                         .core()
                         .ok_or_else(|| "no running configuration".to_string())?;
+                    let skills = matches!(&switch, Switch::Model(_))
+                        .then(|| indexed_skill_choices(prepared.skills()));
                     prepared
                         .commit(current)
+                        .map(|core| (core, skills))
                         .map_err(|error| format!("{error:#}"))
                 });
-                let core = match result {
-                    Ok(core) => core,
+                let (core, skills) = match result {
+                    Ok(result) => result,
                     Err(error) => {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
@@ -1084,7 +1087,19 @@ impl App {
                     }
                 };
                 self.apply_core(core);
-                self.refresh_completion_sources(false, false);
+                if let Some(skills) = skills {
+                    // The model's actual tool surface and prompt already
+                    // used this index. Reuse it, rather than re-reading
+                    // every skill on the UI thread before showing success.
+                    // A model switch does not change other completion
+                    // sources such as themes, workflows or session paths.
+                    self.completion.completion_sources.skills = skills;
+                    self.completion.completion_sources.endpoint =
+                        self.config.model.endpoint.clone();
+                    self.completion.completion_cache.replace(None);
+                } else {
+                    self.refresh_completion_sources(false, false);
+                }
                 match switch {
                     Switch::Model(name) => {
                         let window = self

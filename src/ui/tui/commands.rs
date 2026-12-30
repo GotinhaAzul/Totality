@@ -38,7 +38,13 @@ impl App {
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),
             "quit" => self.quit = true,
-            "model" => self.command_model(rest).await,
+            "model" => {
+                // Opening the picker is read-only; choosing a model starts
+                // an async rebuild. Neither should scan unrelated completion
+                // sources on the key path before displaying its feedback.
+                self.command_model(rest).await;
+                return;
+            }
             "login" => {
                 self.command_login(rest).await;
                 if rest.is_empty() {
