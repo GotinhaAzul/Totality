@@ -2054,6 +2054,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_switch_preserves_media_even_after_turn_and_from_picker() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.run_command("/workflow").await;
+        assert!(matches!(app.overlay.modal, Some(ModalData::Picker(_))));
+        let core = app.core().unwrap().clone();
+        app.talk.enabled = true;
+        // Realtime output can still drain after the turn flag is cleared.
+        app.talk_media.output_open = true;
+        assert!(!app.turn.turn_active);
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.output_open);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(s, ..)| s.contains("Finish current work"))
+        );
+        app.run_command("/trust confirm").await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.output_open);
+        app.talk_media.output_open = false;
+        app.talk_media.mic_opening = true;
+        app.run_command("/workflow coding").await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.mic_opening);
+        assert!(!app.header.trust && !app.options.trust && !app.config.trust);
+        assert!(Arc::ptr_eq(&core, app.core().unwrap()));
+    }
+
+    #[tokio::test]
     async fn final_capture_crosses_unit_boundary_and_freezes_without_reopening() {
         let (_dir, mut app) = super::super::tests::test_app().await;
         let (tx, mut rx) = mpsc::channel(3);

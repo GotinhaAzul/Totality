@@ -1818,6 +1818,92 @@ async fn plan_switch_keys_do_not_wait_for_held_provider() {
 }
 
 #[tokio::test]
+async fn project_switch_status_rejection_and_errors_never_grant_trust() {
+    let (_dir, mut app) = test_app().await;
+    let current = app.core().unwrap().clone();
+    let project = current.paths.project_dir();
+    let workflows = project.join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("mine.toml"),
+        "name = 'mine'\nprompt = 'play.md'\n",
+    )
+    .unwrap();
+    std::fs::write(workflows.join("play.md"), "project-only marker").unwrap();
+    std::fs::write(project.join("config.toml"), "[").unwrap();
+    let mode = current.permissions.mode();
+    let leaf = session_of(&app).active_leaf_id();
+    for command in ["/trust", "/trust maybe", "/workflow mine", "/trust confirm"] {
+        app.run_command(command).await;
+        if matches!(command, "/trust" | "/trust maybe") {
+            assert!(app.jobs.switching.is_none());
+        }
+        app.settle().await;
+        assert!(Arc::ptr_eq(app.core().unwrap(), &current), "{command}");
+        assert!(!app.config.trust && !app.options.trust && !app.header.trust);
+        assert_eq!(session_of(&app).active_leaf_id(), leaf);
+        assert_eq!(current.permissions.mode(), mode);
+    }
+    std::fs::write(project.join("config.toml"), "").unwrap();
+    app.run_command("/trust confirm").await;
+    assert!(!app.config.trust && !app.options.trust && !app.header.trust);
+    app.settle().await;
+    assert!(app.config.trust && app.options.trust && app.header.trust);
+    assert!(
+        app.completion
+            .completion_sources
+            .workflows
+            .iter()
+            .any(|(name, _)| name == "mine")
+    );
+    app.run_command("/workflow mine").await;
+    app.settle().await;
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(msg, ..)| msg == "workflow mine started"),
+        "{:?}",
+        app.notice
+    );
+    assert!(session_of(&app).branch_entries().iter().any(
+        |entry| matches!(&entry.kind, EntryKind::User(u) if u.content == "project-only marker")
+    ));
+}
+
+#[tokio::test]
+async fn project_switch_rejects_a_leaf_changed_after_the_initial_gesture() {
+    let (_dir, mut app) = test_app().await;
+    let current = app.core().unwrap().clone();
+    let mode = current.permissions.mode();
+    for command in ["/workflow coding", "/trust confirm"] {
+        app.run_command(command).await;
+        assert!(app.jobs.switching.is_some());
+        let changed = session_of(&app)
+            .append(EntryKind::User(UserData {
+                content: "concurrent fixture edit".into(),
+                attachments: Vec::new(),
+            }))
+            .unwrap()
+            .id;
+        app.settle().await;
+        assert!(Arc::ptr_eq(app.core().unwrap(), &current));
+        assert_eq!(
+            session_of(&app).active_leaf_id().as_deref(),
+            Some(changed.as_str())
+        );
+        assert_eq!(current.permissions.mode(), mode);
+        assert!(!app.options.trust && !app.header.trust && !app.config.trust);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(msg, ..)| msg.contains("session changed")),
+            "{:?}",
+            app.notice
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_plan_approval_preserves_mode_tools_and_pending_plan() {
     use crate::policy::PermissionMode;
     let (_dir, mut app) = test_app().await;

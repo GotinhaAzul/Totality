@@ -55,6 +55,8 @@ mod decisions;
 mod git_commands;
 mod keys;
 mod permission;
+mod project_switch;
+use project_switch::{PreparedProject, ProjectChange};
 mod provider_setup;
 mod queue;
 mod review;
@@ -318,6 +320,10 @@ enum BgEvent {
         switch: Switch,
         result: std::result::Result<app::PreparedRebuild, String>,
     },
+    ProjectPrepared {
+        switch: Switch,
+        result: std::result::Result<Box<PreparedProject>, String>,
+    },
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
@@ -357,6 +363,7 @@ enum Switch {
     Profile(String),
     Credential(&'static str, u64),
     Permission(ModeChange),
+    Project(ProjectChange, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,6 +381,10 @@ impl Switch {
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
             Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
+            Switch::Project(ProjectChange::Workflow(name), _) => {
+                format!("Preparing workflow {name}…")
+            }
+            Switch::Project(ProjectChange::Trust, _) => "Loading trusted project…".into(),
             Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
@@ -708,6 +719,7 @@ struct Jobs {
     credential_edit: Option<settings::PendingCredential>,
     credential_task: Option<tokio::task::AbortHandle>,
     credential_generation: u64,
+    project_generation: u64,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
@@ -886,6 +898,7 @@ impl App {
                 credential_edit: None,
                 credential_task: None,
                 credential_generation: 0,
+                project_generation: 0,
                 settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
@@ -1122,6 +1135,9 @@ impl App {
             BgEvent::OmniPlaybackOpened { generation, result } => {
                 self.playback_opened(generation, result);
             }
+            BgEvent::ProjectPrepared { switch, result } => {
+                self.finish_project_switch(switch, result);
+            }
             BgEvent::Rebuilt { switch, result } => {
                 if let Switch::Credential(key, _) = &switch {
                     if self.jobs.switching.as_ref() != Some(&switch) {
@@ -1159,7 +1175,9 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) | Switch::Permission(..) => {
+                            Switch::Credential(..)
+                            | Switch::Permission(..)
+                            | Switch::Project(..) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1196,7 +1214,7 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) | Switch::Permission(..) => {
+                    Switch::Credential(..) | Switch::Permission(..) | Switch::Project(..) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
