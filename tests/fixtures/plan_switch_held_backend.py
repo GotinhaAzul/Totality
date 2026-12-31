@@ -57,13 +57,20 @@ def check(binary, frontend):
                     server.hold.clear()
                     pane.out = b""
                     server.release.set()
-                    if frontend == "classic":
-                        # Ratatui emits deltas; force a full redraw after the
-                        # composer changes back from DRAFT to MESSAGE.
-                        pane.wait(lambda: "Enter sends to model" in pane.text(), command + ": composer ready")
-                        pane.out = b""
-                        pane.tx(b"\x0c")
-                    pane.wait(lambda: notice in pane.text(), command + ": transition completed")
+                    # Ratatui sends sparse diffs; a raw PTY observer cannot
+                    # assume a complete phrase appears in any one delta.
+                    # Redraw the unchanged view while awaiting the actual
+                    # committed notice. No interaction with the model.
+                    repaint_at = 0.0
+                    def committed():
+                        nonlocal repaint_at
+                        if notice in pane.text():
+                            return True
+                        if frontend == "classic" and time.monotonic() >= repaint_at:
+                            repaint_at = time.monotonic() + .15
+                            pane.tx(b"\x0c")
+                        return False
+                    pane.wait(committed, command + ": transition completed")
                     pane.tx(b"\x15")
                     pane.drain(.1)
                     pane.wait(settled, command + ": backend settled")
