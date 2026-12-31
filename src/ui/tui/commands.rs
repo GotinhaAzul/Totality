@@ -644,6 +644,13 @@ impl App {
     }
 
     pub(super) fn spawn_permission_switch(&mut self, change: ModeChange) {
+        if self.turn.turn_active || self.jobs.switching.is_some() {
+            self.set_notice(
+                "Finish current work before changing permission mode.",
+                Role::Warning,
+            );
+            return;
+        }
         let mut config = self.config.clone();
         config.permissions.mode = change.mode;
         self.spawn_rebuild(Switch::Permission(change), config);
@@ -868,6 +875,15 @@ impl App {
     /// touched, and `skip-ask` / `yolo` are recorded in the session like
     /// their flags.
     pub(super) async fn set_permission_mode(&mut self, mode: crate::policy::PermissionMode) {
+        // Direct confirmation keys cannot bypass the same fence as commands,
+        // even if a stale frontend event survives a switch.
+        if self.turn.turn_active || self.jobs.switching.is_some() {
+            self.set_notice(
+                "Finish current work before changing permission mode.",
+                Role::Warning,
+            );
+            return;
+        }
         let Some(core) = self.core().cloned() else {
             return;
         };

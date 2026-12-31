@@ -702,6 +702,13 @@ impl App {
     /// Validate, apply to the running session, then save to the global
     /// config. Nothing is saved when the value cannot be applied.
     pub(super) async fn settings_set(&mut self, setting: &'static Setting, raw: &str) -> bool {
+        if self.jobs.switching.is_some() {
+            self.set_notice(
+                "A configuration change is still loading; retry when it finishes.",
+                Role::Warning,
+            );
+            return false;
+        }
         let value = match settings::parse(setting, raw, &self.config) {
             Ok(value) => value,
             Err(error) => {

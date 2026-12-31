@@ -1784,6 +1784,17 @@ async fn plan_switch_keys_do_not_wait_for_held_provider() {
         .expect("key processing awaited the held provider");
         assert_eq!(app.core().unwrap().permissions.mode(), old);
         assert!(app.jobs.switching.is_some());
+        assert!(!app.open_decision().await);
+        // Even a stale direct y-confirm cannot change permissions during
+        // preparation, and a native talk setup cannot open a device.
+        app.overlay.pending_mode_confirm = Some(PermissionMode::Yolo);
+        app.handle_key(key(KeyCode::Char('y'))).await;
+        assert_eq!(app.core().unwrap().permissions.mode(), old);
+        assert!(!app.talk_setup_available());
+        app.command_talk_setup();
+        assert!(app.overlay.modal.is_none());
+        app.run_command("/talk").await;
+        assert!(!app.talk.enabled);
         assert_eq!(
             tool_names(&app).contains(&"write"),
             old != PermissionMode::Plan
@@ -1841,6 +1852,34 @@ async fn failed_plan_approval_preserves_mode_tools_and_pending_plan() {
             .0
             .contains("fixture preparation failed")
     );
+    // A real prepared candidate also has to reject a stale session leaf
+    // before it can restore the old permission level or record approval.
+    let prepared =
+        app::prepare_permission_rebuild(&old, app.config.clone(), PermissionMode::AcceptEdits)
+            .await
+            .unwrap();
+    assert_eq!(old.permissions.mode(), PermissionMode::Plan);
+    session_of(&app)
+        .append(EntryKind::Custom(crate::session::CustomData::new(
+            "fixture-stale-leaf",
+        )))
+        .unwrap();
+    let entries = session_of(&app).tree.len();
+    let change = ModeChange {
+        mode: PermissionMode::AcceptEdits,
+        plan: Some("approved"),
+        persist: None,
+    };
+    app.jobs.switching = Some(Switch::Permission(change.clone()));
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Permission(change),
+        result: Ok(prepared),
+    })
+    .await;
+    assert_eq!(old.permissions.mode(), PermissionMode::Plan);
+    assert_eq!(tool_names(&app), tools);
+    assert_eq!(session_of(&app).tree.len(), entries);
+    assert!(app.notice.as_ref().unwrap().0.contains("session changed"));
     app.run_command("/plan approve").await;
     app.settle().await;
     assert_eq!(
@@ -4220,6 +4259,48 @@ async fn the_permission_setting_switches_plan_mode_now() {
     app.settle().await;
     assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Ask);
     assert!(writes(&app));
+}
+
+#[tokio::test]
+async fn permission_setting_failed_save_reports_session_only_and_keeps_disk() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    let path = app.core().unwrap().paths.config_file();
+    Config::save_key(
+        &path,
+        "permissions.mode",
+        Some("normal".to_owned().into()),
+        false,
+    )
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    app.run_command("/settings permissions.mode plan").await;
+    assert!(app.jobs.switching.is_some());
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    app.settle().await;
+    assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Plan);
+    assert_eq!(app.config.permissions.mode, PermissionMode::Plan);
+    assert!(!tool_names(&app).contains(&"write"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (notice, role, _) = app.notice.as_ref().unwrap();
+    assert!(notice.contains("for this session; not saved"), "{notice}");
+    assert_eq!(*role, Role::Warning);
+    fs2::FileExt::unlock(&lock).unwrap();
+    app.run_command("/settings permissions.mode accept-edits")
+        .await;
+    app.settle().await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        PermissionMode::AcceptEdits
+    );
+    assert!(tool_names(&app).contains(&"write"));
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["permissions"]["mode"].as_str(), Some("accept-edits"));
 }
 
 #[tokio::test]

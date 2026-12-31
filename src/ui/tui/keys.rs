@@ -445,6 +445,13 @@ impl App {
     /// View toggles: Ctrl+T reasoning, Ctrl+O tool output, Alt+P plan.
     fn handle_toggle_key(&mut self, key: &KeyEvent) -> bool {
         if ctrl_char(key, 't') {
+            if self.jobs.switching.is_some() {
+                self.set_notice(
+                    "Finish the pending configuration change before saving display settings.",
+                    Role::Muted,
+                );
+                return true;
+            }
             let show = !self.config.ui.show_reasoning;
             self.config.ui.show_reasoning = show;
             self.transcript.set_show_reasoning(show);
