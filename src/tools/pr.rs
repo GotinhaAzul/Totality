@@ -569,6 +569,16 @@ fn indent(text: &str) -> String {
 
 /// Carry out an approved draft or comment.
 pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, String> {
+    execute_approved(cwd, payload, || Ok(()))
+}
+
+/// The callback is the boundary between read-only preparation and the first
+/// external effect. A draft may push before gh creates it; never replay it.
+pub(crate) fn execute_approved(
+    cwd: &Path,
+    payload: &Map<String, Value>,
+    claim: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
     let text = |key: &str| {
         payload
             .get(key)
@@ -579,6 +589,7 @@ pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, Strin
     match text("op").as_str() {
         "comment" => {
             let args = comment_args(payload)?;
+            claim()?;
             let run = gh(cwd, &args, Some(&text("body")));
             if run.ok {
                 Ok(run.transcript())
@@ -606,6 +617,7 @@ pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, Strin
                 push_args.push("-u");
             }
             push_args.extend([remote.as_str(), refspec.as_str()]);
+            claim()?;
             let push = git::git(cwd, &push_args);
             if !push.ok {
                 return Err(push.error());

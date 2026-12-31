@@ -3911,6 +3911,21 @@ fn seed_decision_repo(app: &App) -> std::path::PathBuf {
     cwd
 }
 
+async fn complete_confirmed_git(app: &mut App) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        assert!(
+            app.jobs.confirmed_git.is_some(),
+            "an explicit confirmation was dispatched"
+        );
+        while app.jobs.confirmed_git.is_some() {
+            let event = app.jobs.bg_rx.as_mut().unwrap().recv().await.unwrap();
+            app.handle_bg(event).await;
+        }
+    })
+    .await
+    .expect("confirmed Git worker returned to the UI");
+}
+
 #[tokio::test]
 async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     if !crate::platform::testkit::git_available() {
@@ -3965,6 +3980,7 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     assert!(crate::tools::git::git(&cwd, &["add", "src-note.txt"]).ok);
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(app.transcript_text().contains("staged changes differ"));
 
@@ -3979,6 +3995,7 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     capture_decision(&mut app, "03-commit-review");
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_ne!(
         crate::tools::git::head(&cwd),
         before,
@@ -4011,13 +4028,16 @@ async fn commit_decision_stays_bound_to_its_branch_even_when_heads_match() {
     );
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(app.transcript_text().contains("branch differs"));
     assert!(crate::tools::git::git(&cwd, &["checkout", "--detach", "HEAD"]).ok);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(crate::tools::git::git(&cwd, &["checkout", "main"]).ok);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     assert_ne!(crate::tools::git::head(&cwd), before);
 }
 
@@ -4075,6 +4095,7 @@ async fn reopened_commit_decision_never_substitutes_the_live_index_for_its_stat(
         .unwrap();
     let before = crate::tools::git::head(&cwd);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     app.run_command("/commit edit Borrow current files").await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert_eq!(

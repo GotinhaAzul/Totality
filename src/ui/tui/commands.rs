@@ -18,6 +18,9 @@ impl App {
             return;
         }
 
+        if self.cancel_git_command(name, rest).await {
+            return;
+        }
         if self.jobs.switching.is_some() && command_waits_for_switch(text) {
             self.set_notice(
                 "a switch is still loading; try again when it finishes",
@@ -48,7 +51,7 @@ impl App {
             "talk" => self.command_talk_media(rest),
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),
-            "quit" => self.quit = true,
+            "quit" => self.request_git_safe_quit(),
             "model" => {
                 // Opening the picker is read-only; choosing a model starts
                 // an async rebuild. Neither should scan unrelated completion

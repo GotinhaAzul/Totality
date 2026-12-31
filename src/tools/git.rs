@@ -1419,17 +1419,34 @@ pub fn confirm_commit(
     let Some(open) = pending(session, "commit") else {
         return Err("no commit is waiting for approval; run /commit to draft one".into());
     };
+    let committed = commit_approved_payload(cwd, &open, subject_max, || Ok(()))?;
+    resolve(session, "commit", "committed").map_err(|e| e.to_string())?;
+    record_committed(session, committed.entry)?;
+    Ok(committed.transcript)
+}
+
+pub(crate) fn record_committed(session: &mut Session, entry: Value) -> Result<(), String> {
+    append(session, COMMIT_KIND, entry).map_err(|error| error.to_string())
+}
+
+/// Claim the exact confirmation only after read-only checks, before git commit.
+/// No caller needs to hold a session lock while hooks or Git are running.
+pub(crate) fn commit_approved_payload(
+    cwd: &Path,
+    open: &Map<String, Value>,
+    subject_max: usize,
+    claim: impl FnOnce() -> Result<(), String>,
+) -> Result<Committed, String> {
+    refuse_outside_root(cwd)?;
     let message = open
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    check_commit_snapshot(cwd, &open)?;
     prepare_commit(cwd, &message, subject_max).map_err(|err| err.content)?;
-    let committed = make_commit(cwd, &message)?;
-    resolve(session, "commit", "committed").map_err(|e| e.to_string())?;
-    append(session, COMMIT_KIND, committed.entry).map_err(|e| e.to_string())?;
-    Ok(committed.transcript)
+    check_commit_snapshot(cwd, open)?;
+    claim()?;
+    make_commit(cwd, &message)
 }
 
 // ---------------------------------------------------------------------------

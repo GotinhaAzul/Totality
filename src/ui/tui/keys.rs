@@ -255,6 +255,9 @@ impl App {
         self.talk.invalidate_buttons();
         // Cancel the outstanding credential check before the idle modal
         // consumes either gesture as a generic Back/Reset action.
+        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.interrupt_confirmed_git() {
+            return;
+        }
         if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_credential_edit() {
             return;
         }
@@ -360,7 +363,7 @@ impl App {
         }
         if self.turn.turn_active {
             if self.turn.cancelling {
-                self.quit = true;
+                self.request_git_safe_quit();
             } else {
                 self.cancel_turn();
             }
@@ -379,7 +382,7 @@ impl App {
             .quit_armed
             .is_some_and(|at| at.elapsed() <= QUIT_CONFIRM_WINDOW)
         {
-            self.quit = true;
+            self.request_git_safe_quit();
         } else {
             self.quit_armed = Some(Instant::now());
             self.set_notice("press Ctrl+C again to exit", Role::Warning);
@@ -391,7 +394,7 @@ impl App {
     fn handle_quit_key(&mut self, key: &KeyEvent) -> bool {
         if ctrl_char(key, 'd') {
             if self.input.is_empty() && !self.turn.turn_active {
-                self.quit = true;
+                self.request_git_safe_quit();
             }
             true
         } else if ctrl_char(key, 'l') {
@@ -665,7 +668,10 @@ impl App {
         }
         if self.turn.turn_active && (text.contains('\n') || !runs_during_turn(&text)) {
             Some(render::ComposerContact::BlockedTurn)
-        } else if self.jobs.switching.is_some() && command_waits_for_switch(&text) {
+        } else if self.jobs.switching.is_some()
+            && command_waits_for_switch(&text)
+            && !self.git_cancel_matches(&text)
+        {
             Some(render::ComposerContact::BlockedSwitch)
         } else {
             None

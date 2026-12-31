@@ -51,6 +51,7 @@ use crate::workflows::{self, WorkflowSpec};
 mod attention;
 mod clipboard;
 mod commands;
+mod confirmed_git;
 mod decisions;
 mod git_commands;
 mod keys;
@@ -306,6 +307,7 @@ enum BgEvent {
         direction: crate::media::audio::DeviceDirection,
         result: std::result::Result<crate::media::audio_devices::DeviceScan, String>,
     },
+    ConfirmedGit(confirmed_git::Completion),
     /// A project file index built off the event loop.
     Files {
         root: PathBuf,
@@ -357,6 +359,7 @@ enum Switch {
     Profile(String),
     Credential(&'static str, u64),
     Permission(ModeChange),
+    Git(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +374,7 @@ struct ModeChange {
 impl Switch {
     fn label(&self) -> String {
         match self {
+            Switch::Git(action) => format!("Running /{action} confirmation…"),
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
             Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
@@ -708,6 +712,7 @@ struct Jobs {
     credential_edit: Option<settings::PendingCredential>,
     credential_task: Option<tokio::task::AbortHandle>,
     credential_generation: u64,
+    confirmed_git: Option<confirmed_git::Job>,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
@@ -886,6 +891,7 @@ impl App {
                 credential_edit: None,
                 credential_task: None,
                 credential_generation: 0,
+                confirmed_git: None,
                 settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
@@ -1067,6 +1073,7 @@ impl App {
 
     async fn handle_bg(&mut self, event: BgEvent) {
         match event {
+            BgEvent::ConfirmedGit(event) => self.finish_confirmed_git(event),
             BgEvent::Provider(event) => self.provider_event(event),
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
@@ -1159,7 +1166,7 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) | Switch::Permission(..) => {
+                            Switch::Credential(..) | Switch::Permission(..) | Switch::Git(..) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1196,7 +1203,7 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) | Switch::Permission(..) => {
+                    Switch::Credential(..) | Switch::Permission(..) | Switch::Git(..) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
