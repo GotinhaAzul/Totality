@@ -137,6 +137,12 @@ impl SessionStore {
             })
     }
 
+    /// Duplicate the open data file (not its advisory lock). The caller can
+    /// synchronize this exact file without holding the application mutex.
+    pub(super) fn sync_handle(&self) -> std::io::Result<File> {
+        self.file.try_clone()
+    }
+
     pub fn sync(&mut self) -> Result<(), StoreError> {
         self.file.sync_data().map_err(|source| StoreError::Io {
             path: self.path.clone(),

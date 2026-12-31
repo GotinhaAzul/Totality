@@ -58,6 +58,7 @@ mod permission;
 mod provider_setup;
 mod queue;
 mod review;
+mod sessions;
 mod settings;
 mod support;
 mod talk;
@@ -318,6 +319,7 @@ enum BgEvent {
         switch: Switch,
         result: std::result::Result<app::PreparedRebuild, String>,
     },
+    Session(sessions::Completion),
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
@@ -357,6 +359,7 @@ enum Switch {
     Profile(String),
     Credential(&'static str, u64),
     Permission(ModeChange),
+    Session(sessions::Action),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,6 +377,7 @@ impl Switch {
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
             Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
+            Switch::Session(action) => action.label().into(),
             Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
@@ -704,6 +708,8 @@ struct Jobs {
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
     /// A model or profile switch in flight.
     switching: Option<Switch>,
+    /// Stop preparing an unpublished runtime when the user quits.
+    session_task: Option<tokio_util::sync::CancellationToken>,
     /// Credential destination and exact field pending an off-thread rebuild.
     credential_edit: Option<settings::PendingCredential>,
     credential_task: Option<tokio::task::AbortHandle>,
@@ -883,6 +889,7 @@ impl App {
                 bg_tx,
                 bg_rx: Some(bg_rx),
                 switching: None,
+                session_task: None,
                 credential_edit: None,
                 credential_task: None,
                 credential_generation: 0,
@@ -1068,6 +1075,7 @@ impl App {
     async fn handle_bg(&mut self, event: BgEvent) {
         match event {
             BgEvent::Provider(event) => self.provider_event(event),
+            BgEvent::Session(done) => self.finish_session_job(done),
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
                 if scan != self.completion.files_scan || current.as_deref() != Some(root.as_path())
@@ -1159,7 +1167,9 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) | Switch::Permission(..) => {
+                            Switch::Credential(..)
+                            | Switch::Permission(..)
+                            | Switch::Session(_) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1196,7 +1206,7 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) | Switch::Permission(..) => {
+                    Switch::Credential(..) | Switch::Permission(..) | Switch::Session(_) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
@@ -1456,7 +1466,7 @@ impl App {
         }));
     }
 
-    fn update_from_core(&mut self) {
+    fn update_from_core(&mut self, used_tokens: u32) {
         if self.guarded_talk_picker().is_some() {
             self.overlay.modal = None;
         }
@@ -1478,7 +1488,7 @@ impl App {
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }
-        self.telemetry.used_tokens = estimate_used(&runtime.core);
+        self.telemetry.used_tokens = used_tokens;
         self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
         self.install_asker();
@@ -2527,6 +2537,9 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        if let Some(cancel) = self.jobs.session_task.take() {
+            cancel.cancel();
+        }
         if let Some((cancel, mut job)) = self.jobs.settings_device_job.take() {
             cancel.cancel();
             if tokio::time::timeout(Duration::from_secs(2), &mut job)

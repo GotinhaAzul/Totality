@@ -1054,7 +1054,7 @@ impl App {
             && let Some(item) = view.items.get(view.selected)
         {
             let path = item.path.clone();
-            self.switch_session(path).await;
+            self.start_session_job(sessions::Action::Pick(path));
             return Some(ModalFlow::Consumed);
         }
         None
