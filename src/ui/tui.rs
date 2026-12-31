@@ -320,6 +320,11 @@ enum BgEvent {
         switch: Switch,
         result: std::result::Result<app::PreparedRebuild, String>,
     },
+    /// Both explicit-login probes finished; no session or disk changes yet.
+    LoginPrepared {
+        generation: u64,
+        result: std::result::Result<Box<commands::PreparedLogin>, String>,
+    },
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
@@ -358,6 +363,8 @@ enum Switch {
     Model(String),
     Profile(String),
     Credential(&'static str, u64),
+    Setting(&'static str, u64),
+    Login(u64),
     Permission(ModeChange),
     Git(&'static str),
 }
@@ -377,7 +384,10 @@ impl Switch {
             Switch::Git(action) => format!("Running /{action} confirmation…"),
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
-            Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
+            Switch::Credential(key, _) | Switch::Setting(key, _) => {
+                format!("Checking {key} · not saved yet…")
+            }
+            Switch::Login(_) => "Checking provider · not saved yet…".into(),
             Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
@@ -706,12 +716,14 @@ struct Jobs {
     /// Background work reports here; the event loop takes the receiver.
     bg_tx: UnboundedSender<BgEvent>,
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
-    /// A model or profile switch in flight.
+    /// A configuration switch in flight.
     switching: Option<Switch>,
     /// Credential destination and exact field pending an off-thread rebuild.
     credential_edit: Option<settings::PendingCredential>,
-    credential_task: Option<tokio::task::AbortHandle>,
-    credential_generation: u64,
+    setting_edit: Option<settings::PendingSetting>,
+    /// Latest cancellable connection or scalar-setting preparation.
+    config_edit_task: Option<tokio::task::AbortHandle>,
+    config_edit_generation: u64,
     confirmed_git: Option<confirmed_git::Job>,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
@@ -889,8 +901,9 @@ impl App {
                 bg_rx: Some(bg_rx),
                 switching: None,
                 credential_edit: None,
-                credential_task: None,
-                credential_generation: 0,
+                setting_edit: None,
+                config_edit_task: None,
+                config_edit_generation: 0,
                 confirmed_git: None,
                 settings_device_job: None,
                 init_job: None,
@@ -1129,13 +1142,21 @@ impl App {
             BgEvent::OmniPlaybackOpened { generation, result } => {
                 self.playback_opened(generation, result);
             }
+            BgEvent::LoginPrepared { generation, result } => {
+                if self.jobs.switching != Some(Switch::Login(generation)) {
+                    return;
+                }
+                self.jobs.switching = None;
+                self.jobs.config_edit_task = None;
+                self.finish_explicit_login(result);
+            }
             BgEvent::Rebuilt { switch, result } => {
                 if let Switch::Credential(key, _) = &switch {
                     if self.jobs.switching.as_ref() != Some(&switch) {
                         return;
                     }
                     self.jobs.switching = None;
-                    self.jobs.credential_task = None;
+                    self.jobs.config_edit_task = None;
                     if let Some(edit) = self.jobs.credential_edit.take() {
                         self.finish_credential_edit(key, edit, result);
                     }
@@ -1145,6 +1166,13 @@ impl App {
                     return;
                 }
                 self.jobs.switching = None;
+                if let Switch::Setting(key, _) = switch {
+                    self.jobs.config_edit_task = None;
+                    if let Some(edit) = self.jobs.setting_edit.take() {
+                        self.finish_setting_edit(key, edit, result);
+                    }
+                    return;
+                }
                 if let Switch::Permission(change) = switch {
                     self.finish_permission_switch(change, result);
                     return;
@@ -1166,7 +1194,10 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) | Switch::Permission(..) | Switch::Git(..) => {
+                            Switch::Credential(..)
+                            | Switch::Setting(..)
+                            | Switch::Login(..)
+                            | Switch::Permission(..) | Switch::Git(..) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1203,7 +1234,10 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) | Switch::Permission(..) | Switch::Git(..) => {
+                    Switch::Credential(..)
+                    | Switch::Setting(..)
+                    | Switch::Login(..)
+                    | Switch::Permission(..) | Switch::Git(..) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
@@ -1232,7 +1266,7 @@ impl App {
         let tx = self.jobs.bg_tx.clone();
         self.set_notice(switch.label(), Role::Muted);
         self.jobs.switching = Some(switch.clone());
-        let credential = matches!(&switch, Switch::Credential(..));
+        let cancellable = matches!(&switch, Switch::Credential(..) | Switch::Setting(..));
         let task = tokio::spawn(async move {
             let prepared = match &switch {
                 Switch::Permission(change) => {
@@ -1249,8 +1283,8 @@ impl App {
             });
             let _ = tx.send(BgEvent::Rebuilt { switch, result });
         });
-        if credential {
-            self.jobs.credential_task = Some(task.abort_handle());
+        if cancellable {
+            self.jobs.config_edit_task = Some(task.abort_handle());
         }
     }
 

@@ -5,15 +5,6 @@ use super::*;
 
 pub(super) const LOGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(super) fn normalize_endpoint(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
-}
-
 pub(super) async fn probe_endpoint_models(
     config: &crate::config::ModelConfig,
 ) -> Result<Vec<String>> {

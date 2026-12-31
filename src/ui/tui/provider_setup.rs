@@ -78,7 +78,7 @@ fn candidate(current: &Config, v: &ProviderSetup) -> Result<Config> {
     Ok(cfg)
 }
 
-fn valid_model(id: &str, key: &str) -> bool {
+pub(super) fn valid_model(id: &str, key: &str) -> bool {
     !id.is_empty()
         && id.len() <= 4096
         && id.trim() == id

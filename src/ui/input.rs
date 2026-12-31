@@ -31,7 +31,15 @@ fn history_eligible(text: &str) -> bool {
             let key = words.next().and_then(crate::settings::find);
             !(key.is_some_and(crate::settings::Setting::is_secret) && words.next().is_some())
         }
-        Some("login") => words.nth(2).is_none(),
+        Some("login") => match words.next() {
+            None => true,
+            Some("setup") => words.next().is_none(),
+            Some(endpoint) => {
+                // Malformed URLs can themselves contain credentials. Reject
+                // those from recall even if no explicit key was entered.
+                crate::ui::provider_setup::endpoint(endpoint).is_ok() && words.nth(1).is_none()
+            }
+        },
         _ => true,
     }
 }
@@ -938,6 +946,9 @@ mod tests {
             "/settings model.api_key other-fixture",
             "/settings vision.api_key another-fixture",
             "/login http://localhost model login-fixture",
+            "/login https://user:fixture@localhost model",
+            "/login https://localhost/v1?key=fixture",
+            "/login https://localhost/v1#fixture",
         ] {
             input.set_text(text);
             input.stash_in_history_keep_draft(text);

@@ -1606,6 +1606,284 @@ async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshe
     );
 }
 
+async fn held_settings_endpoint() -> (
+    String,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hold = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let observed = requested.clone();
+    let lock = hold.clone();
+    let wake = release.clone();
+    let router = axum::Router::new().fallback(move || {
+        let lock = lock.clone();
+        let wake = wake.clone();
+        let observed = observed.clone();
+        async move {
+            if lock.load(Ordering::SeqCst) {
+                observed.notify_one();
+                wake.notified().await;
+            }
+            axum::Json(
+                serde_json::json!({"object":"list", "data":[{"id":"m","max_model_len":32768}]}),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (endpoint, hold, release, requested)
+}
+
+#[tokio::test]
+async fn explicit_login_key_does_not_wait_for_held_provider() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let old = app.core().unwrap().clone();
+    hold.store(true, Ordering::SeqCst);
+    app.input
+        .set_text(&format!("/login {endpoint} m fixture-login-secret"));
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        app.handle_key(key(KeyCode::Enter)),
+    )
+    .await
+    .expect("login key processing awaited the held provider");
+    assert!(app.jobs.switching.is_some());
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "model.endpoint"
+    ));
+    app.input.set_text("unsent draft");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "unsent draft");
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), app.settle())
+        .await
+        .unwrap();
+    assert_eq!(app.config.model.endpoint, endpoint);
+    assert_eq!(app.config.model.api_key, "fixture-login-secret");
+    assert_eq!(app.input.text(), "unsent draft");
+    assert!(!app.transcript_text().contains("fixture-login-secret"));
+    assert!(!format!("{:?}", app.input.history()).contains("fixture-login-secret"));
+}
+
+#[tokio::test]
+async fn scalar_rebuild_key_does_not_wait_for_held_provider() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let old = app.core().unwrap().clone();
+    hold.store(true, Ordering::SeqCst);
+    app.input.set_text("/settings budgets.idle_budget 13");
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        app.handle_key(key(KeyCode::Enter)),
+    )
+    .await
+    .expect("setting key processing awaited the held provider");
+    assert!(app.jobs.switching.is_some());
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "budgets.idle_budget"
+    ));
+    app.input.set_text("unsent draft");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "unsent draft");
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), app.settle())
+        .await
+        .unwrap();
+    assert_eq!(app.config.budgets.idle_budget, 13);
+    assert_eq!(app.core().unwrap().config.budgets.idle_budget, 13);
+    assert!(Config::file_sets_key(
+        &old.paths.config_file(),
+        "budgets.idle_budget"
+    ));
+    assert_eq!(app.input.text(), "unsent draft");
+}
+
+#[tokio::test]
+async fn explicit_login_rejects_changed_saved_binding_during_probe() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let path = old.paths.config_file();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    Config::save_key(
+        &path,
+        "model.endpoint",
+        Some(old.config.model.endpoint.clone().into()),
+        false,
+    )
+    .unwrap();
+    Config::save_key(
+        &path,
+        "model.api_key",
+        Some("old-fixture".to_owned().into()),
+        true,
+    )
+    .unwrap();
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m new-fixture"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    Config::save_key(
+        &path,
+        "model.api_key",
+        Some("other-instance-key".to_owned().into()),
+        true,
+    )
+    .unwrap();
+    let edited = std::fs::read(&path).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+    let log = app.transcript_text();
+    assert!(log.contains("Credential destination changed"), "{log}");
+    assert!(!log.contains("new-fixture") && !log.contains("other-instance-key"));
+}
+
+#[tokio::test]
+async fn explicit_login_save_failure_keeps_original_connection_and_cancel_invalidates_result() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let path = old.paths.config_file();
+    Config::save_key(&path, "ui.bell", Some(false.into()), false).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m fixture-key"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(app.transcript_text().contains("not applied, not saved"));
+    fs2::FileExt::unlock(&lock).unwrap();
+
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m fixture-key"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.jobs.switching.is_none());
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    // The next valid setting change must not see the cancelled login land.
+    app.run_command("/settings budgets.idle_budget 14").await;
+    app.settle().await;
+    assert_eq!(app.config.model.endpoint, old.config.model.endpoint);
+    assert!(app.config.model.api_key.is_empty());
+    assert_eq!(app.config.budgets.idle_budget, 14);
+    assert!(!Config::file_sets_key(&path, "model.api_key"));
+}
+
+#[tokio::test]
+async fn ordinary_setting_save_failure_reports_session_only_and_keeps_disk() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let path = app.core().unwrap().paths.config_file();
+    Config::save_key(&path, "budgets.idle_budget", Some(8.into()), false).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    hold.store(true, Ordering::SeqCst);
+    app.run_command("/settings budgets.idle_budget 13").await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert_eq!(app.config.budgets.idle_budget, 13);
+    assert_eq!(app.core().unwrap().config.budgets.idle_budget, 13);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("for this session; not saved")
+    );
+    fs2::FileExt::unlock(&lock).unwrap();
+    app.run_command("/settings budgets.idle_budget 14").await;
+    app.settle().await;
+    assert_eq!(app.config.budgets.idle_budget, 14);
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["budgets"]["idle_budget"].as_integer(), Some(14));
+}
+
+#[tokio::test]
+async fn explicit_login_rejects_server_reflected_key_as_model_id() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let endpoint = model_endpoint(&["fixture-reflected-key"]).await;
+    app.run_command(&format!("/login {endpoint} m fixture-reflected-key"))
+        .await;
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!app.transcript_text().contains("fixture-reflected-key"));
+    assert!(
+        !app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("fixture-reflected-key")
+    );
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "model.api_key"
+    ));
+}
+
 #[tokio::test]
 async fn same_endpoint_login_supersedes_old_model_probe() {
     let (_dir, mut app) = test_app().await;
@@ -1614,6 +1892,7 @@ async fn same_endpoint_login_supersedes_old_model_probe() {
     let old_scan = app.completion.models_scan;
     app.command_login(&format!("{endpoint} m replacement-key"))
         .await;
+    app.settle().await;
     assert_eq!(app.config.model.api_key, "replacement-key");
     app.command_model("").await;
     app.handle_bg(BgEvent::Models {
@@ -1641,6 +1920,7 @@ async fn failed_login_keeps_startup_model_choices() {
     assert!(!app.completion.models_pending);
     let candidate = model_endpoint(&["beta"]).await;
     app.command_login(&format!("{candidate} missing")).await;
+    app.settle().await;
     app.command_model("").await;
     let Some(ModalData::Picker(p)) = &app.overlay.modal else {
         panic!("expected cached model choices");
@@ -1672,6 +1952,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     // /login validates the endpoint, selects the named model, and saves.
     let base = model_endpoint(&["alpha", "beta"]).await;
     app.command_login(&format!("{base} beta")).await;
+    app.settle().await;
     assert!(app.header.logged_in);
     assert_eq!(app.header.model, "beta");
     assert_eq!(app.config.model.endpoint, base);
@@ -1717,6 +1998,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     // replaces the previous endpoint's selection.
     let single = model_endpoint(&["only-model"]).await;
     app.command_login(&single).await;
+    app.settle().await;
     assert_eq!(app.header.model, "only-model");
     let saved = std::fs::read_to_string(&config_path).unwrap();
     let parsed: toml::Value = toml::from_str(&saved).unwrap();
@@ -3196,6 +3478,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.overlay.modal = None;
 
     app.run_command("/settings review always").await;
+    app.settle().await;
     assert_eq!(app.config.review, crate::config::ReviewMode::Always);
     assert_eq!(
         app.core().unwrap().config.review,
@@ -3205,6 +3488,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.run_command("/settings ui.bell false").await;
     assert!(!app.config.ui.bell);
     app.run_command("/settings budgets.idle_budget 12").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().config.budgets.idle_budget, 12);
 
     let path = dir.path().join("config").join("config.toml");
@@ -3215,6 +3499,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     // `-` restores the default and drops the key from the file.
     app.run_command("/settings budgets.idle_budget -").await;
+    app.settle().await;
     assert_eq!(app.config.budgets.idle_budget, 8);
     assert!(!Config::file_sets_key(&path, "budgets.idle_budget"));
 
@@ -3230,6 +3515,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.run_command("/settings gates.todo_plan").await;
     app.handle_modal_key(key(KeyCode::Down)).await;
     app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert_eq!(
         app.config.gates.todo_plan,
         crate::config::TodoPlanMode::Require
@@ -3249,6 +3535,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     };
     assert_eq!(list.selected_row().unwrap().key, "format.on_edit");
     app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert!(!app.config.format.on_edit);
     assert!(
         matches!(&app.overlay.modal, Some(ModalData::Settings(list)) if list.selected_row().unwrap().key == "format.on_edit")
@@ -4337,12 +4624,14 @@ async fn a_dash_restores_settings_that_have_their_own_command() {
     app.settle().await;
     assert_eq!(app.config.profile_name(), "strict");
     app.run_command("/settings default_profile -").await;
+    app.settle().await;
     assert_eq!(app.config.profile_name(), default.profile_name());
     // The running model stays until the next launch; the saved choice goes.
     let file = app.core().unwrap().paths.config_file();
     let value = Some(toml::Value::String("pinned".into()));
     Config::save_key(&file, "model.model", value, false).unwrap();
     app.run_command("/settings model.model -").await;
+    app.settle().await;
     assert!(!std::fs::read_to_string(&file).unwrap().contains("pinned"));
     assert_eq!(app.config.model.model, "m");
 }
