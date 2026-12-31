@@ -5359,7 +5359,7 @@ async fn session_switch_failure_keeps_previous_writer_history_and_unsent_draft()
     app.refresh_session_blocks();
     let before = std::fs::read(&original).unwrap();
     let invalid = paths.session_file("malformed");
-    std::fs::write(&invalid, b"invalid complete line\n").unwrap();
+    std::fs::write(&invalid, b"invalid UTF-8: \xff\n").unwrap();
     app.input.set_text("unsent draft\nkept verbatim");
     app.start_session_job(sessions::Action::Pick(invalid.clone()));
     assert!(Arc::ptr_eq(app.core().unwrap(), &live));
@@ -5367,7 +5367,7 @@ async fn session_switch_failure_keeps_previous_writer_history_and_unsent_draft()
     assert!(Arc::ptr_eq(app.core().unwrap(), &live));
     assert_eq!(session_of(&app).path.as_ref(), Some(&original));
     assert_eq!(std::fs::read(&original).unwrap(), before);
-    assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid complete line\n");
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid UTF-8: \xff\n");
     assert_eq!(app.input.text(), "unsent draft\nkept verbatim");
     assert!(
         app.notice
