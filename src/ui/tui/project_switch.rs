@@ -515,12 +515,18 @@ mod tests {
         ))));
         // A blocked sync must not hold the session mutex or UI. Fail it on
         // the worker, never by damaging a real session or invoking a model.
+        let (started, sync_running) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         ui.finish_project_switch_with_sync(switch, result, move |file| {
             assert!(file.is_some());
+            started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             bail!("injected fsync failure")
         });
+        tokio::time::timeout(Duration::from_secs(5), sync_running)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(ui.jobs.switching.is_some());
         assert_eq!(ui.config.profile_name(), "workflow-sync-fixture");
         let active = ui.core().unwrap().clone();
