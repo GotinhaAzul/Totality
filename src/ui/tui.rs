@@ -59,6 +59,7 @@ mod permission;
 mod provider_setup;
 mod queue;
 mod review;
+mod sessions;
 mod settings;
 mod support;
 mod talk;
@@ -325,6 +326,7 @@ enum BgEvent {
         generation: u64,
         result: std::result::Result<Box<commands::PreparedLogin>, String>,
     },
+    Session(sessions::Completion),
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
@@ -367,6 +369,7 @@ enum Switch {
     Login(u64),
     Permission(ModeChange),
     Git(&'static str),
+    Session(sessions::Action),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +391,7 @@ impl Switch {
                 format!("Checking {key} · not saved yet…")
             }
             Switch::Login(_) => "Checking provider · not saved yet…".into(),
+            Switch::Session(action) => action.label().into(),
             Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
@@ -718,6 +722,8 @@ struct Jobs {
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
     /// A configuration switch in flight.
     switching: Option<Switch>,
+    /// Stop preparing an unpublished runtime when the user quits.
+    session_task: Option<tokio_util::sync::CancellationToken>,
     /// Credential destination and exact field pending an off-thread rebuild.
     credential_edit: Option<settings::PendingCredential>,
     setting_edit: Option<settings::PendingSetting>,
@@ -900,6 +906,7 @@ impl App {
                 bg_tx,
                 bg_rx: Some(bg_rx),
                 switching: None,
+                session_task: None,
                 credential_edit: None,
                 setting_edit: None,
                 config_edit_task: None,
@@ -1088,6 +1095,7 @@ impl App {
         match event {
             BgEvent::ConfirmedGit(event) => self.finish_confirmed_git(event),
             BgEvent::Provider(event) => self.provider_event(event),
+            BgEvent::Session(done) => self.finish_session_job(done),
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
                 if scan != self.completion.files_scan || current.as_deref() != Some(root.as_path())
@@ -1197,7 +1205,7 @@ impl App {
                             Switch::Credential(..)
                             | Switch::Setting(..)
                             | Switch::Login(..)
-                            | Switch::Permission(..) | Switch::Git(..) => {
+                            | Switch::Permission(..) | Switch::Git(..) | Switch::Session(_) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1237,7 +1245,7 @@ impl App {
                     Switch::Credential(..)
                     | Switch::Setting(..)
                     | Switch::Login(..)
-                    | Switch::Permission(..) | Switch::Git(..) => {
+                    | Switch::Permission(..) | Switch::Git(..) | Switch::Session(_) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
@@ -1497,7 +1505,7 @@ impl App {
         }));
     }
 
-    fn update_from_core(&mut self) {
+    fn update_from_core(&mut self, used_tokens: u32) {
         if self.guarded_talk_picker().is_some() {
             self.overlay.modal = None;
         }
@@ -1519,7 +1527,7 @@ impl App {
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }
-        self.telemetry.used_tokens = estimate_used(&runtime.core);
+        self.telemetry.used_tokens = used_tokens;
         self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
         self.install_asker();
@@ -2568,6 +2576,9 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        if let Some(cancel) = self.jobs.session_task.take() {
+            cancel.cancel();
+        }
         if let Some((cancel, mut job)) = self.jobs.settings_device_job.take() {
             cancel.cancel();
             if tokio::time::timeout(Duration::from_secs(2), &mut job)

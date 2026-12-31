@@ -421,6 +421,13 @@ impl Session {
         payload.get("targeted").and_then(|value| value.as_bool()) != Some(true)
     }
 
+    pub(crate) fn sync_handle(&self) -> std::io::Result<Option<std::fs::File>> {
+        self.store
+            .as_ref()
+            .map(SessionStore::sync_handle)
+            .transpose()
+    }
+
     pub fn fsync(&mut self) -> Result<()> {
         if let Some(store) = &mut self.store {
             store.sync().context("fsync session")?;

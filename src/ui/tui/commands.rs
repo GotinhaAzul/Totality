@@ -108,9 +108,9 @@ impl App {
             "rewind" => self.command_rewind(rest),
             "fork" => self.command_fork(),
             "init" => self.command_init(),
-            "new" => self.command_new().await,
-            "resume" => self.command_resume(rest).await,
-            "sessions" => self.command_sessions(),
+            "new" => return self.start_session_job(sessions::Action::New),
+            "resume" => return self.start_session_job(sessions::Action::Resume(rest.into())),
+            "sessions" => return self.start_session_job(sessions::Action::List),
             "compact" => self.command_compact(),
             "commit" => self.command_commit(rest).await,
             "pr" => self.command_pr(rest).await,
@@ -146,10 +146,7 @@ impl App {
         if self.jobs.switching.is_none()
             && matches!(
                 complete::canonical_command(name),
-                "new"
-                    | "resume"
-                    | "sessions"
-                    | "trust"
+                "trust"
                     | "workflow"
                     | "profile"
                     | "settings"
@@ -159,7 +156,7 @@ impl App {
                     | "skill"
             )
         {
-            self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"), false);
+            self.refresh_completion_sources(false, false);
         }
     }
 
@@ -1579,88 +1576,6 @@ impl App {
         }
     }
 
-    pub(super) async fn command_new(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let untouched = match runtime.session.lock() {
-            Ok(session) => session.is_untouched(),
-            Err(poison) => poison.into_inner().is_untouched(),
-        };
-        if untouched {
-            self.set_notice("already in a fresh session", Role::Muted);
-            return;
-        }
-        self.open_session(None).await;
-    }
-
-    pub(super) async fn command_resume(&mut self, argument: &str) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let current = match runtime.session.lock() {
-            Ok(session) => session.path.clone(),
-            Err(poison) => poison.into_inner().path.clone(),
-        };
-        let Some(current) = current else {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        };
-        let items: Vec<SessionItem> = scan_sessions(&runtime.core.paths)
-            .into_iter()
-            .filter(|item| item.path != current)
-            .collect();
-        if items.is_empty() {
-            self.set_notice("no other sessions to resume for this project", Role::Muted);
-            return;
-        }
-        let argument = argument.trim();
-        if argument.is_empty() {
-            self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
-                items,
-                selected: 0,
-                scroll: 0,
-            }));
-            return;
-        }
-        let path = if argument == "last" {
-            Ok(items[0].path.clone())
-        } else {
-            match_session(&items, argument)
-        };
-        match path {
-            Ok(path) => self.switch_session(path).await,
-            Err(message) => {
-                self.transcript.push_note("resume", message, true);
-                self.set_notice(format!("no session matches {argument:?}"), Role::Error);
-            }
-        }
-    }
-
-    pub(super) fn command_sessions(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let ephemeral = match runtime.session.lock() {
-            Ok(session) => session.path.is_none(),
-            Err(poison) => poison.into_inner().path.is_none(),
-        };
-        if ephemeral {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        }
-        let items = scan_sessions(&runtime.core.paths);
-        if items.is_empty() {
-            self.set_notice("no sessions for this project", Role::Muted);
-            return;
-        }
-        self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
-            items,
-            selected: 0,
-            scroll: 0,
-        }));
-    }
-
     pub(super) fn command_compact(&mut self) {
         let Some(runtime) = &self.runtime else {
             return;
@@ -2422,126 +2337,6 @@ impl App {
             self.refresh_session_blocks();
         }
         result
-    }
-
-    pub(super) async fn switch_session(&mut self, path: PathBuf) {
-        self.open_session(Some(path)).await;
-    }
-
-    /// Replace the runtime with one on `target`, or on a fresh session when
-    /// `target` is `None`. On failure the previous session is reopened.
-    pub(super) async fn open_session(&mut self, target: Option<PathBuf>) {
-        if self.turn.turn_active {
-            self.set_notice(
-                "cancel the running turn before switching sessions",
-                Role::Warning,
-            );
-            return;
-        }
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let config = self.config.clone();
-        let paths = runtime.core.paths.clone();
-        let path_jail = runtime.core.path_jail;
-        let engagement = match runtime.core.services.security.lock() {
-            Ok(security) => Some(security.engagement_name.clone()),
-            Err(poison) => Some(poison.into_inner().engagement_name.clone()),
-        };
-        let old_resume = match runtime.session.lock() {
-            Ok(session) => session.path.clone(),
-            Err(poison) => poison.into_inner().path.clone(),
-        };
-        // An ephemeral (--no-session) run can start a new ephemeral session,
-        // but cannot resume one from disk.
-        let ephemeral = old_resume.is_none();
-        if ephemeral && target.is_some() {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        }
-        if let Some(runtime) = &self.runtime
-            && let Ok(mut session) = runtime.session.lock()
-        {
-            let _ = session.fsync();
-        }
-        let old = self.runtime.take();
-        drop(old);
-
-        let options = RuntimeOptions {
-            path_jail,
-            engagement: engagement.clone(),
-            no_session: ephemeral,
-            no_redact: !config.session.redact,
-            resume: target.clone(),
-            continue_last: false,
-            approver: None,
-        };
-        match app::create_runtime(config.clone(), paths.clone(), options).await {
-            Ok(runtime) => {
-                self.runtime = Some(runtime);
-                self.after_session_switch();
-                let notice = match &target {
-                    Some(path) => format!("session: {}", path.display()),
-                    None => format!("new session {}", self.header.session),
-                };
-                self.set_notice(notice, Role::Success);
-            }
-            Err(error) => {
-                self.set_notice(
-                    format!("cannot switch session: {error}; reopening the previous session"),
-                    Role::Error,
-                );
-                let options = RuntimeOptions {
-                    path_jail,
-                    engagement,
-                    no_session: ephemeral,
-                    no_redact: !config.session.redact,
-                    resume: old_resume,
-                    continue_last: false,
-                    approver: None,
-                };
-                match app::create_runtime(config, paths, options).await {
-                    Ok(runtime) => {
-                        self.runtime = Some(runtime);
-                        self.after_session_switch();
-                    }
-                    Err(recover_error) => {
-                        self.runtime = None;
-                        self.quit = true;
-                        self.fatal = Some(format!(
-                            "cannot switch session ({error}) and cannot reopen the previous session ({recover_error})"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn after_session_switch(&mut self) {
-        self.config = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.core.config.clone())
-            .unwrap_or_else(|| self.config.clone());
-        self.turn.floor_seq = 0;
-        self.transcript = Transcript::new(self.config.ui.show_reasoning);
-        self.update_from_core();
-        self.warm_models();
-        self.refresh_session_blocks();
-        let warnings = self
-            .runtime
-            .as_ref()
-            .and_then(|runtime| {
-                runtime
-                    .session
-                    .lock()
-                    .ok()
-                    .map(|session| session.warnings.clone())
-            })
-            .unwrap_or_default();
-        for warning in warnings {
-            self.transcript.push_note("session warning", warning, false);
-        }
     }
 }
 

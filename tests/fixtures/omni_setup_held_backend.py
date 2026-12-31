@@ -73,7 +73,7 @@ class HeldModel(http.server.BaseHTTPRequestHandler):
 
 class SetupPane(Pane):
     """Same actual TSP codec as the repository's native-terminal test."""
-    def __init__(self, root, binary, port, mode, config):
+    def __init__(self, root, binary, port, mode, config, *, persist_session=False):
         self.cwd = root / "workspace"
         self.cwd.mkdir()
         cfg = root / "config"
@@ -94,7 +94,7 @@ class SetupPane(Pane):
         }
         self.child = subprocess.Popen(
             [binary, "--endpoint", f"http://127.0.0.1:{port}/v1",
-             "--model", MODEL, "--no-session", "--no-agents-md"],
+             "--model", MODEL, *([] if persist_session else ["--no-session"]), "--no-agents-md"],
             cwd=self.cwd, env=env, stdin=self.slave, stdout=self.slave,
             stderr=self.slave, start_new_session=True,
         )

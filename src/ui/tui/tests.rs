@@ -1264,7 +1264,8 @@ async fn new_and_resume_switch_sessions() {
                 .with("source", "--yolo"),
         ))
         .unwrap();
-    app.command_new().await;
+    app.run_command("/new").await;
+    app.settle().await;
     assert_eq!(session_path(&app), first);
 
     // State the user set up counts as use even before the first message,
@@ -1284,12 +1285,14 @@ async fn new_and_resume_switch_sessions() {
             content: "first session message".into(),
         }))
         .unwrap();
-    app.command_new().await;
+    app.run_command("/new").await;
+    app.settle().await;
     let second = session_path(&app);
     assert_ne!(second, first);
 
     // /resume lists only the other sessions; /resume last reopens the first.
-    app.command_resume("").await;
+    app.run_command("/resume").await;
+    app.settle().await;
     match &app.overlay.modal {
         Some(ModalData::Sessions(view)) => {
             assert_eq!(view.items.len(), 1);
@@ -1299,7 +1302,8 @@ async fn new_and_resume_switch_sessions() {
         _ => panic!("expected the sessions picker"),
     }
     app.overlay.modal = None;
-    app.command_resume("last").await;
+    app.run_command("/resume last").await;
+    app.settle().await;
     assert_eq!(session_path(&app), first);
 }
 
@@ -1494,7 +1498,7 @@ async fn fresh_runtime_supersedes_pending_model_scan_without_startup_listing() {
     // A replacement runtime can lack a listing (e.g. a transient startup
     // failure). Its background scan must not join the previous runtime's.
     app.runtime.as_mut().unwrap().startup_models = None;
-    app.after_session_switch();
+    app.warm_models();
     assert!(app.completion.models_pending);
     assert_ne!(app.completion.models_scan, old_scan);
     assert!(app.completion.completion_sources.models.is_empty());
@@ -5641,4 +5645,54 @@ async fn voice_captions_default_hidden_then_saved_and_chat_retains_words() {
             .contents()
             .contains("Typed response fixture")
     );
+}
+
+#[tokio::test]
+async fn session_switch_failure_keeps_previous_writer_history_and_unsent_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = project_paths(dir.path());
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["m"]).await;
+    config.model.model = "m".into();
+    let runtime = app::create_runtime(config, paths.clone(), RuntimeOptions::default())
+        .await
+        .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let live = app.core().unwrap().clone();
+    let original = session_of(&app).path.clone().unwrap();
+    session_of(&app)
+        .append(EntryKind::User(UserData {
+            content: "synthetic original history".into(),
+            attachments: Vec::new(),
+        }))
+        .unwrap();
+    app.refresh_session_blocks();
+    let before = std::fs::read(&original).unwrap();
+    let invalid = paths.session_file("malformed");
+    std::fs::write(&invalid, b"invalid UTF-8: \xff\n").unwrap();
+    app.input.set_text("unsent draft\nkept verbatim");
+    app.start_session_job(sessions::Action::Pick(invalid.clone()));
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    assert_eq!(session_of(&app).path.as_ref(), Some(&original));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid UTF-8: \xff\n");
+    assert_eq!(app.input.text(), "unsent draft\nkept verbatim");
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("current session kept")
+    );
+    assert!(!app.quit && app.fatal.is_none());
+    assert!(crate::session::SessionStore::open(&original).is_err());
+
+    // Selecting the already active row must not try to take its lock again.
+    app.start_session_job(sessions::Action::Pick(original.clone()));
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    assert_eq!(app.notice.as_ref().unwrap().0, "already in this session");
+    assert_eq!(std::fs::read(&original).unwrap(), before);
 }
