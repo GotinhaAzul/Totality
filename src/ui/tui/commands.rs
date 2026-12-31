@@ -39,6 +39,20 @@ impl App {
             return;
         }
 
+        // Check before leave_talk(): an explicitly confirmed project switch
+        // must not mute or stop in-flight media, even after the model turn
+        // finished. Picker Run actions share this dispatch path.
+        if (complete::canonical_command(name) == "workflow"
+            || (complete::canonical_command(name) == "trust" && rest == "confirm"))
+            && self.project_switch_busy()
+        {
+            self.set_notice(
+                "Finish current work before changing the project.",
+                Role::Warning,
+            );
+            return;
+        }
+
         // Commands other than view switches operate on the ordinary chat
         // transcript (notes, pickers, settings). Do not hide the command's
         // output or leave a microphone running when invoking them.
@@ -119,9 +133,9 @@ impl App {
             "tools" => self.command_tools(),
             "mcp" => self.command_mcp(),
             "skill" => self.command_skill(rest),
-            "workflow" => self.command_workflow(rest).await,
+            "workflow" => self.command_workflow(rest),
             "sec" => self.command_sec(rest),
-            "trust" => self.command_trust(rest).await,
+            "trust" => self.command_trust(rest),
             "verify" => self.command_verify(rest).await,
             "export" => self.command_export(rest),
             "clear" => self.command_clear(),
@@ -146,14 +160,7 @@ impl App {
         if self.jobs.switching.is_none()
             && matches!(
                 complete::canonical_command(name),
-                "trust"
-                    | "workflow"
-                    | "profile"
-                    | "settings"
-                    | "login"
-                    | "init"
-                    | "theme"
-                    | "skill"
+                "profile" | "settings" | "login" | "init" | "theme" | "skill"
             )
         {
             self.refresh_completion_sources(false, false);
@@ -1710,7 +1717,7 @@ impl App {
         }
     }
 
-    pub(super) async fn command_workflow(&mut self, name: &str) {
+    pub(super) fn command_workflow(&mut self, name: &str) {
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -1729,164 +1736,7 @@ impl App {
             self.open_picker(picker, &empty);
             return;
         }
-        let global = paths.workflows_dir().join(format!("{name}.toml"));
-        let project = paths
-            .project_dir()
-            .join("workflows")
-            .join(format!("{name}.toml"));
-        let workflow: WorkflowSpec = if global.is_file() {
-            match load_workflow_file(&global) {
-                Ok(workflow) => workflow,
-                Err(message) => {
-                    self.set_notice(message, Role::Error);
-                    return;
-                }
-            }
-        } else if project.is_file() {
-            if !trust {
-                self.set_notice(
-                    "project workflows require --trust; restart with --trust to load them",
-                    Role::Error,
-                );
-                return;
-            }
-            match load_workflow_file(&project) {
-                Ok(workflow) => workflow,
-                Err(message) => {
-                    self.set_notice(message, Role::Error);
-                    return;
-                }
-            }
-        } else if let Some(bundled) = workflows::get(name) {
-            bundled.clone()
-        } else {
-            let names = available_workflows(&paths, trust);
-            self.set_notice(
-                format!(
-                    "unknown workflow {name:?}; available: {}",
-                    if names.is_empty() {
-                        "none".to_string()
-                    } else {
-                        names.join(", ")
-                    }
-                ),
-                Role::Error,
-            );
-            return;
-        };
-        let skills = SkillIndex::load(&paths, trust);
-        if !workflow.steps.is_empty() {
-            self.set_notice(
-                format!(
-                    "workflow {name} has deterministic steps; run it from the shell with `tot workflow run {name}`"
-                ),
-                Role::Error,
-            );
-            return;
-        }
-        for skill in &workflow.skills {
-            if skills.get(skill).is_none() {
-                self.set_notice(
-                    format!(
-                        "workflow {name} uses unknown skill {skill:?}; available: {}",
-                        skills.names().join(", ")
-                    ),
-                    Role::Error,
-                );
-                return;
-            }
-        }
-        let mut config = self.config.clone();
-        if let Some(profile) = &workflow.profile {
-            if !config.profiles.contains_key(profile) {
-                let available: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
-                self.set_notice(
-                    format!(
-                        "workflow {name} uses unknown profile {profile:?}; available: {}",
-                        available.join(", ")
-                    ),
-                    Role::Error,
-                );
-                return;
-            }
-            config.profile_name = profile.clone();
-        }
-        if !workflow.tools.is_empty() {
-            let base = config.profile().clone();
-            let derived_name = format!("workflow-{}", crate::text::slug(name, '-'));
-            let mut derived = base;
-            // A workflow's tool list is an allowlist: drop the base profile's
-            // packs so unlisted tools in those packs are not silently enabled.
-            derived.packs.clear();
-            derived.tools = workflow.tools.clone();
-            derived.description = workflow
-                .description
-                .clone()
-                .or_else(|| Some(workflow.name.clone()));
-            config.profiles.insert(derived_name.clone(), derived);
-            config.profile_name = derived_name;
-        }
-        let previous = self.config.clone();
-        if let Err(error) = self.rebuild_core_with(config).await {
-            self.config = previous;
-            self.set_notice(format!("workflow profile failed: {error}"), Role::Error);
-            return;
-        }
-        let result = {
-            let Some(runtime) = &self.runtime else {
-                return;
-            };
-            let mut session = match runtime.session.lock() {
-                Ok(session) => session,
-                Err(poison) => poison.into_inner(),
-            };
-            let mut result = Ok(());
-            if let Some(leaf) = session.active_leaf_id() {
-                match session.tree.resolve_checkout(&leaf) {
-                    Ok(target) => {
-                        if let Err(error) = session.checkout(&target, &format!("workflow {name}")) {
-                            result = Err(error);
-                        }
-                    }
-                    Err(error) => result = Err(anyhow!("{error}")),
-                }
-            }
-            if result.is_ok()
-                && let Err(error) = session.append(EntryKind::User(UserData {
-                    attachments: Vec::new(),
-                    content: workflow.prompt.clone(),
-                }))
-            {
-                result = Err(error);
-            }
-            if result.is_ok() {
-                for skill_name in &workflow.skills {
-                    if let Some(skill) = skills.get(skill_name) {
-                        let content = format!(
-                            "{}\n\n{}",
-                            crate::tools::skill::skill_marker(&skill.name),
-                            skill.full_text()
-                        );
-                        if let Err(error) = session.append(EntryKind::User(UserData {
-                            attachments: Vec::new(),
-                            content,
-                        })) {
-                            result = Err(error);
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = session.fsync();
-            result
-        };
-        match result {
-            Ok(()) => {
-                self.refresh_session_blocks();
-                self.set_notice(format!("workflow {name} started"), Role::Success);
-            }
-            Err(error) => self.set_notice(format!("workflow failed: {error}"), Role::Error),
-        }
+        self.spawn_project_switch(ProjectChange::Workflow(name.to_owned()));
     }
 
     pub(super) fn command_sec(&mut self, rest: &str) {
@@ -2151,20 +2001,10 @@ impl App {
         self.transcript.push_note("verify", text, false);
     }
 
-    pub(super) async fn command_trust(&mut self, rest: &str) {
+    pub(super) fn command_trust(&mut self, rest: &str) {
         let trust = self.config.trust || self.options.trust;
         if !trust && rest.trim() == "confirm" {
-            match self.accept_trust().await {
-                Ok(()) => {
-                    self.set_notice(
-                        "trusted for this session: project config is loaded",
-                        Role::Success,
-                    );
-                }
-                Err(error) => {
-                    self.set_notice(format!("cannot trust project: {error}"), Role::Error);
-                }
-            }
+            self.spawn_project_switch(ProjectChange::Trust);
             return;
         }
         let text = if trust {
@@ -2192,54 +2032,6 @@ impl App {
             .as_ref()
             .map(|runtime| runtime.core.paths.project_dir().display().to_string())
             .unwrap_or_else(|| ".harness".into())
-    }
-
-    pub(super) async fn accept_trust(&mut self) -> Result<()> {
-        let Some(old) = self.core().cloned() else {
-            bail!("no runtime");
-        };
-        let paths = old.paths.clone();
-        let global = paths.config_file();
-        let project = paths.project_dir().join("config.toml");
-        let mut fresh = Config::load(&global, Some(&project))?;
-        fresh.load_profile_dirs(
-            &paths.global_profiles_dir(),
-            Some(&paths.project_dir().join("profiles")),
-        )?;
-        let verify_path = paths.project_dir().join("verify.toml");
-        if verify_path.exists() {
-            fresh.verify = crate::config::VerifyConfig::load(&verify_path)?;
-        }
-        crate::verify_setup::fill_unconfigured(&mut fresh, &paths);
-        // Keep the runtime selections the user already made on the command line
-        // or in this session.
-        fresh.model.endpoint = self.config.model.endpoint.clone();
-        fresh.model.model = self.config.model.model.clone();
-        fresh.model.api_key = self.config.model.api_key.clone();
-        fresh.model.context_window = self.config.model.context_window;
-        fresh.profile_name = self.config.profile_name.clone();
-        fresh.model_profile_override = self.config.model_profile_override.clone();
-        fresh.ui.theme = self.config.ui.theme.clone();
-        fresh.session = self.config.session.clone();
-        fresh.trust = true;
-        let core = app::rebuild_core(&old, fresh.clone()).await?;
-        if let Some(runtime) = &mut self.runtime {
-            runtime.core = core.clone();
-        }
-        self.config = core.config.clone();
-        self.options.trust = true;
-        self.options.skills = SkillIndex::load(&paths, true)
-            .advertised_for(&crate::tools::active_packs(&core.surface.tools));
-        self.header.trust = true;
-        // A trusted project may bring its own .harness/verify.toml.
-        self.header.profile = self.config.profile_name().to_string();
-        self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
-        self.telemetry.window = core.effective_window().0;
-        self.header.window = self.telemetry.window;
-        self.telemetry.used_tokens = estimate_used(&core);
-        self.header.used = self.telemetry.used_tokens;
-        self.sync_banner();
-        Ok(())
     }
 
     pub(super) fn command_export(&mut self, argument: &str) {

@@ -11,7 +11,18 @@ from pathlib import Path
 from omni_setup_held_backend import HeldModel, MODEL, SetupPane, timeout
 
 
-def check(binary, frontend):
+def plan_cases(pane):
+    pane.tx(b"/approve\r")
+    pane.wait(lambda: "unknown command /approve" in pane.text(), "retired alias")
+    return [
+        ("/plan", "plan mode: read-only tools"),
+        ("/plan approve", "plan approved: the previous mode"),
+        ("/plan", "plan mode: read-only tools"),
+        ("/plan exit", "plan discarded: the previous mode"),
+    ]
+
+
+def check(binary, frontend, scenarios=plan_cases):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeldModel)
     server.lock = threading.Lock()
     server.hold, server.release, server.requested = (threading.Event() for _ in range(3))
@@ -30,14 +41,7 @@ def check(binary, frontend):
                     with server.lock:
                         return server.active == 0 and time.monotonic() - server.last >= .2
                 pane.wait(settled, "startup settled")
-                pane.tx(b"/approve\r")
-                pane.wait(lambda: "unknown command /approve" in pane.text(), "retired alias")
-                for i, (command, notice) in enumerate([
-                    ("/plan", "plan mode: read-only tools"),
-                    ("/plan approve", "plan approved: the previous mode"),
-                    ("/plan", "plan mode: read-only tools"),
-                    ("/plan exit", "plan discarded: the previous mode"),
-                ]):
+                for i, (command, notice) in enumerate(scenarios(pane)):
                     pane.out = b""
                     marker = f"HELD-PROVIDER-DRAFT-{i}"
                     server.requested.clear()
@@ -74,7 +78,7 @@ def check(binary, frontend):
                     pane.tx(b"\x15")
                     pane.drain(.1)
                     pane.wait(settled, command + ": backend settled")
-                    assert pane.config.read_text() == "", "session-only plan must not persist config"
+                    assert pane.config.read_text() == "", "session-only transition must not persist config"
                     print(f"{frontend}: {command}: next key rendered before HTTP; transition committed", flush=True)
             finally:
                 server.hold.clear()

@@ -56,6 +56,8 @@ mod decisions;
 mod git_commands;
 mod keys;
 mod permission;
+mod project_switch;
+use project_switch::{PreparedProject, ProjectChange};
 mod provider_setup;
 mod queue;
 mod review;
@@ -327,6 +329,10 @@ enum BgEvent {
         result: std::result::Result<Box<commands::PreparedLogin>, String>,
     },
     Session(sessions::Completion),
+    ProjectPrepared {
+        switch: Switch,
+        result: std::result::Result<Box<PreparedProject>, String>,
+    },
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
     /// An `/init` draft finished.
@@ -370,6 +376,7 @@ enum Switch {
     Permission(ModeChange),
     Git(&'static str),
     Session(sessions::Action),
+    Project(ProjectChange, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +399,10 @@ impl Switch {
             }
             Switch::Login(_) => "Checking provider · not saved yet…".into(),
             Switch::Session(action) => action.label().into(),
+            Switch::Project(ProjectChange::Workflow(name), _) => {
+                format!("Preparing workflow {name}…")
+            }
+            Switch::Project(ProjectChange::Trust, _) => "Loading trusted project…".into(),
             Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
@@ -731,6 +742,7 @@ struct Jobs {
     config_edit_task: Option<tokio::task::AbortHandle>,
     config_edit_generation: u64,
     confirmed_git: Option<confirmed_git::Job>,
+    project_generation: u64,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
@@ -912,6 +924,7 @@ impl App {
                 config_edit_task: None,
                 config_edit_generation: 0,
                 confirmed_git: None,
+                project_generation: 0,
                 settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
@@ -1158,6 +1171,9 @@ impl App {
                 self.jobs.config_edit_task = None;
                 self.finish_explicit_login(result);
             }
+            BgEvent::ProjectPrepared { switch, result } => {
+                self.finish_project_switch(switch, result);
+            }
             BgEvent::Rebuilt { switch, result } => {
                 if let Switch::Credential(key, _) = &switch {
                     if self.jobs.switching.as_ref() != Some(&switch) {
@@ -1205,7 +1221,10 @@ impl App {
                             Switch::Credential(..)
                             | Switch::Setting(..)
                             | Switch::Login(..)
-                            | Switch::Permission(..) | Switch::Git(..) | Switch::Session(_) => {
+                            | Switch::Permission(..)
+                            | Switch::Git(..)
+                            | Switch::Session(_)
+                            | Switch::Project(..) => {
                                 unreachable!("handled above")
                             }
                         };
@@ -1245,7 +1264,10 @@ impl App {
                     Switch::Credential(..)
                     | Switch::Setting(..)
                     | Switch::Login(..)
-                    | Switch::Permission(..) | Switch::Git(..) | Switch::Session(_) => {
+                    | Switch::Permission(..)
+                    | Switch::Git(..)
+                    | Switch::Session(_)
+                    | Switch::Project(..) => {
                         unreachable!("handled above")
                     }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
