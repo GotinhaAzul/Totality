@@ -996,6 +996,8 @@ impl App {
         );
     }
 
+    // Production transitions always prepare asynchronously. Only fixtures force a rebuild.
+    #[cfg(test)]
     pub(super) async fn rebuild_core_with(&mut self, config: Config) -> Result<()> {
         let Some(old) = self.core().cloned() else {
             bail!("no runtime");
