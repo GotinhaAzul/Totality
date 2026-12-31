@@ -759,6 +759,7 @@ struct Jobs {
     config_edit_generation: u64,
     confirmed_git: Option<confirmed_git::Job>,
     project_generation: u64,
+    workflow_retry: Option<project_switch::WorkflowRetry>,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
@@ -941,6 +942,7 @@ impl App {
                 config_edit_generation: 0,
                 confirmed_git: None,
                 project_generation: 0,
+                workflow_retry: None,
                 settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
