@@ -17,6 +17,10 @@ enum SetupIntent {
 }
 
 const INPUT_CAPACITY: usize = 32;
+// Bounded local jitter reserve for MiniCPM's one-second PCM units. The
+// ninth retained item closes the microphone and drains rather than aborting.
+// AV images are expensive; don't spool them beyond the existing wire inbox.
+const AUDIO_JITTER_UNITS: usize = 8;
 const OUTPUT_CAPACITY: usize = 16;
 const MAX_CAPTURE_PER_POLL: usize = 12;
 const MAX_BUFFER_SECONDS: usize = 4;
@@ -25,6 +29,7 @@ pub(super) const MEDIA_POLL: Duration = Duration::from_millis(20);
 #[derive(Default)]
 struct AvBuffer {
     pcm: Vec<i16>,
+    batch_audio: bool,
     frozen: Option<Vec<u8>>,
 }
 
@@ -34,7 +39,7 @@ impl AvBuffer {
         samples: Vec<i16>,
         stream: Option<&Stream>,
     ) -> Result<Option<OmniAudioInput>, String> {
-        if stream.is_none() && self.frozen.is_none() {
+        if !self.batch_audio && stream.is_none() && self.frozen.is_none() {
             return Ok(Some(OmniAudioInput::Frame(samples)));
         }
         self.pcm.extend(samples);
@@ -42,14 +47,11 @@ impl AvBuffer {
             return Ok(None);
         }
         let image_png = match stream {
-            Some(s) => s.snapshot()?,
-            None => self.frozen.clone().ok_or("Missing final frame")?,
+            Some(s) => Some(s.snapshot()?),
+            None => self.frozen.clone(),
         };
         let pcm = self.pcm.drain(..16_000).collect();
-        Ok(Some(OmniAudioInput::Unit {
-            pcm,
-            image_png: Some(image_png),
-        }))
+        Ok(Some(OmniAudioInput::Unit { pcm, image_png }))
     }
 }
 
@@ -92,6 +94,8 @@ pub(super) struct TalkMedia {
     capture: Option<Capture>,
     input: Option<mpsc::Sender<OmniAudioInput>>,
     pub(super) output: Option<mpsc::Receiver<OmniOutput>>,
+    capture_backlog: VecDeque<OmniAudioInput>,
+    draining_pressure: bool,
     mic_generation: u64,
     mic_hotkey_at: Option<Instant>,
     recording_started: Option<Instant>,
@@ -113,6 +117,7 @@ pub(super) struct TalkMedia {
     playback_speaking: bool,
     output_open: bool,
     error: Option<String>,
+    capture_failed: bool,
 }
 
 impl TalkMedia {
@@ -138,6 +143,8 @@ impl TalkMedia {
         self.file_sending = false;
         self.capture.take();
         self.input = None;
+        self.capture_backlog.clear();
+        self.draining_pressure = false;
     }
 
     fn mute_output(&mut self) {
@@ -165,6 +172,11 @@ impl TalkMedia {
         self.stop_input();
         self.reset_output();
         self.error = None;
+        self.capture_failed = false;
+    }
+
+    pub(super) fn capture_failure_notice(&self) -> Option<&str> {
+        self.error.as_deref().filter(|_| self.capture_failed)
     }
 
     pub(super) fn recording(&self) -> bool {
@@ -327,7 +339,7 @@ impl App {
             ("disabled", "Off · no native media"),
             ("llama_cpp", "llama.cpp realtime (e.g. LFM Omni) · audio/text · turn-based"),
             ("mini_cpm", "MiniCPM Python FC · audio/video · speech needs a reference WAV"),
-            ("mini_cpm_cpp", "MiniCPM C++ FC worker · audio/video in, text out · output_audio=false; no reference WAV"),
+            ("mini_cpm_cpp", "MiniCPM C++ FC · audio/video in, native speech out · backend voice; no reference WAV"),
         ]
         .into_iter()
         .filter(|(choice,_)| match intent {
@@ -744,7 +756,7 @@ impl App {
         if media.recording() {
             add(
                 Finish,
-                "Finish recording",
+                "End live input",
                 if media.vision.is_some() {
                     "Stop sharing and freeze the last frame"
                 } else {
@@ -758,6 +770,21 @@ impl App {
                 || (media.output_open && self.config.omni.output_audio))
         {
             add(Mute, "Mute reply", "Keep captions and tools running");
+        }
+        if self.talk.is_voice_input() || (!self.omni_disabled() && self.config.omni.output_audio) {
+            if self.config.ui.voice_captions {
+                add(
+                    HideCaptions,
+                    "Hide speech captions",
+                    "Keep voice, tools and chat history",
+                );
+            } else {
+                add(
+                    ShowCaptions,
+                    "Show speech captions",
+                    "Keep voice and tools; display model words",
+                );
+            }
         }
         if self.talk_setup_available() {
             if !self.input.is_empty() && !self.input.text().trim_start().starts_with('/') {
@@ -829,6 +856,27 @@ impl App {
             Voice if self.talk_setup_available() => self.toggle_microphone(),
             Finish if self.talk_media.recording() => self.commit_capture(),
             Mute => self.silence_reply(),
+            ShowCaptions | HideCaptions => {
+                let show = action == ShowCaptions;
+                match self.persist_ui_setting("voice_captions", toml::Value::Boolean(show)) {
+                    Ok(_) => {
+                        self.config.ui.voice_captions = show;
+                        self.repaint = true;
+                        self.set_notice(
+                            if show {
+                                "Speech captions on"
+                            } else {
+                                "Speech captions off"
+                            },
+                            Role::Muted,
+                        );
+                    }
+                    Err(error) => self.set_notice(
+                        format!("Captions unchanged; not saved: {error}"),
+                        Role::Warning,
+                    ),
+                }
+            }
             Stop if self.turn.turn_active => self.cancel_turn(),
             Stop if self.talk_media.active() => self.cancel_talk_media(),
             Send => self.send_chat_draft(),
@@ -1068,11 +1116,19 @@ impl App {
             return;
         }
         let recipient = crate::agent::omni::remote_recipient(core);
+        let mini_fc = core.config.omni.protocol.is_mini_fc();
         // Prepare the authenticated native stream and context first. The
         // microphone remains physically closed until ReadyForAudio, so setup
         // latency cannot overrun a small capture/transport buffer.
         self.talk_media.reset();
-        let (tx, rx) = mpsc::channel(if source.is_some() { 2 } else { INPUT_CAPACITY });
+        self.talk_media.av.batch_audio = mini_fc;
+        let (tx, rx) = mpsc::channel(if source.is_some() {
+            2
+        } else if mini_fc {
+            8
+        } else {
+            INPUT_CAPACITY
+        });
         let (input, label) = if let Some(source) = source {
             (
                 OmniInput::LiveVision(rx),
@@ -1199,9 +1255,9 @@ impl App {
                 self.talk_media.recording_started = Some(Instant::now());
                 self.set_notice(
                     if self.talk_media.vision.is_some() {
-                        "Sharing + mic ON · Tab → Finish · Esc cancel"
+                        "Sharing + mic LIVE · Alt+M end · Tab actions"
                     } else {
-                        "microphone ON · Tab → Finish recording"
+                        "microphone LIVE · Alt+M end · Tab actions"
                     },
                     Role::Success,
                 );
@@ -1262,7 +1318,16 @@ impl App {
         }
         self.talk_media.reset_output();
         self.talk_media.error = None;
+        self.talk_media.capture_failed = false;
+        let voice = matches!(
+            &input,
+            OmniInput::Audio(_)
+                | OmniInput::AudioFile { .. }
+                | OmniInput::LiveVision(_)
+                | OmniInput::Video { .. }
+        );
         self.begin_ui_turn(&display_text);
+        self.talk.set_voice_input(voice);
         self.turn.omni_turn = true;
         let (tx, rx) = mpsc::unbounded_channel();
         self.reviewer.attach(&tx);
@@ -1285,6 +1350,20 @@ impl App {
     }
 
     fn fail_capture(&mut self, error: String) {
+        self.fail_capture_with_reason("media_input", error);
+    }
+
+    fn fail_capture_with_reason(&mut self, reason: &'static str, error: String) {
+        self.talk_media.capture_failed = true;
+        // Structured diagnostics contain no paths, audio, device names, or transcript.
+        if let Some(core) = self.core()
+            && let Ok(mut session) = core.session.lock()
+            && let Err(err) = session.append(crate::session::EntryKind::Custom(
+                crate::session::CustomData::new("omni-capture-fault").with("reason", reason),
+            ))
+        {
+            tracing::warn!(%err, "could not persist input fault");
+        }
         // Sending an incomplete or overrun recording would misrepresent the
         // user's speech. Cancel the whole unsent/incomplete turn explicitly.
         self.talk_media.stop_input();
@@ -1292,8 +1371,82 @@ impl App {
         self.cancel_turn();
     }
 
+    fn flush_capture_backlog(&mut self) -> bool {
+        let mut advanced = false;
+        while let Some(item) = self.talk_media.capture_backlog.pop_front() {
+            let Some(tx) = self.talk_media.input.as_ref() else {
+                self.talk_media.stop_input();
+                return true;
+            };
+            match tx.try_send(item) {
+                Ok(()) => advanced = true,
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.talk_media.capture_backlog.push_front(item);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.talk_media.stop_input();
+                    return true;
+                }
+            }
+        }
+        advanced
+    }
+
+    fn queue_slow_capture(&mut self, item: OmniAudioInput) -> bool {
+        let reserve = if matches!(
+            &item,
+            OmniAudioInput::Unit {
+                image_png: None,
+                ..
+            }
+        ) {
+            AUDIO_JITTER_UNITS
+        } else {
+            0
+        };
+        self.talk_media.capture_backlog.push_back(item);
+        if self.talk_media.capture_backlog.len() > reserve {
+            // Stop the producer, not the conversation. Preserve the item that
+            // hit the high-water mark, device tail, tool results and playback.
+            self.talk_media.draining_pressure = true;
+            self.commit_capture();
+            self.set_notice(
+                "Microphone off · backend is catching up · finishing captured speech",
+                Role::Warning,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn offer_capture_input(&mut self, item: OmniAudioInput) -> bool {
+        if !self.talk_media.capture_backlog.is_empty() {
+            return self.queue_slow_capture(item);
+        }
+        match self.talk_media.input.as_ref().map(|tx| tx.try_send(item)) {
+            Some(Ok(())) => true,
+            Some(Err(mpsc::error::TrySendError::Full(item))) if self.talk_media.av.batch_audio => {
+                self.queue_slow_capture(item)
+            }
+            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                self.fail_capture_with_reason(
+                    "backend_backpressure",
+                    "Media input buffer full · backend cannot keep up; conversation stopped".into(),
+                );
+                false
+            }
+            // The backend owns the terminal outcome once it drops its inbox.
+            // Stop the producer without masking that outcome as a user cancel.
+            Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
+                self.talk_media.stop_input();
+                false
+            }
+        }
+    }
+
     fn pump_capture(&mut self, max: usize) -> bool {
-        let mut changed = false;
+        let mut changed = self.flush_capture_backlog();
         for _ in 0..max {
             let Some(capture) = self.talk_media.capture.as_mut() else {
                 break;
@@ -1302,7 +1455,12 @@ impl App {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(error) => {
-                    self.fail_capture(format!("microphone: {error}"));
+                    let reason = if matches!(error, AudioError::CaptureOverflow) {
+                        "capture_overrun"
+                    } else {
+                        "capture_device"
+                    };
+                    self.fail_capture_with_reason(reason, format!("microphone: {error}"));
                     return true;
                 }
             };
@@ -1316,15 +1474,14 @@ impl App {
             let bound = media.limit.map_or(usize::MAX, |n| n as usize * 16_000);
             let mut samples = frame.samples;
             samples.truncate(bound.saturating_sub(media.samples));
+            let previous_samples = media.samples;
             media.samples += samples.len();
+            let near = media.limit.is_some()
+                && previous_samples < bound.saturating_sub(5 * 16_000)
+                && media.samples >= bound.saturating_sub(5 * 16_000);
             match media.av.push(samples, media.vision.as_ref()) {
                 Ok(Some(item)) => {
-                    if media
-                        .input
-                        .as_ref()
-                        .is_none_or(|tx| tx.try_send(item).is_err())
-                    {
-                        self.fail_capture("Media queue full or closed · turn cancelled".into());
+                    if !self.offer_capture_input(item) {
                         return true;
                     }
                 }
@@ -1334,8 +1491,18 @@ impl App {
                     return true;
                 }
             }
-            if media.samples == bound && media.limit.is_some() {
+            if near {
+                self.set_notice(
+                    "Approaching the live context/time budget · finish your thought",
+                    Role::Warning,
+                );
+            }
+            if self.talk_media.samples == bound && self.talk_media.limit.is_some() {
                 self.commit_capture();
+                self.set_notice(
+                    "Live input reached its configured/context budget · finishing",
+                    Role::Warning,
+                );
                 return true;
             }
         }
@@ -1397,6 +1564,9 @@ impl App {
         }
         let cancel = self.turn.turn_cancel.clone();
         let bg = self.jobs.bg_tx.clone();
+        let backlog = std::mem::take(&mut self.talk_media.capture_backlog);
+        let slow = self.talk_media.av.batch_audio;
+        let deadline = if slow { 90 } else { 5 };
         let mut av = std::mem::take(&mut self.talk_media.av);
         let mut remaining = self.talk_media.limit.map_or(usize::MAX, |n| {
             (n as usize * 16_000).saturating_sub(self.talk_media.samples)
@@ -1404,7 +1574,10 @@ impl App {
         tokio::spawn(async move {
             let result = tokio::select! {
                 _ = cancel.cancelled() => Err("voice commit cancelled".into()),
-                finish = tokio::time::timeout(Duration::from_secs(5), async move {
+                finish = tokio::time::timeout(Duration::from_secs(deadline), async move {
+                    for item in backlog {
+                        tx.send(item).await.map_err(|_| "audio input closed while draining queued speech".to_string())?;
+                    }
                     for mut frame in frames {
                         if remaining==0 {break;}
                         frame.samples.truncate(remaining);
@@ -1419,7 +1592,12 @@ impl App {
                             tx.send(OmniAudioInput::Unit{pcm:av.pcm,image_png:Some(image)}).await.map_err(|_|"Vision input closed".to_string())?;
                         }
                         OmniAudioInput::CommitFrozen
-                    }else{OmniAudioInput::Commit};
+                    }else{
+                        if !av.pcm.is_empty() {
+                            tx.send(OmniAudioInput::Frame(av.pcm)).await.map_err(|_|"Audio input closed".to_string())?;
+                        }
+                        OmniAudioInput::Commit
+                    };
                     tx.send(commit).await.map_err(|_| "audio input closed before commit".to_string())
                 }) => finish.unwrap_or_else(|_| Err("audio commit stalled".into())),
             };
@@ -1704,6 +1882,10 @@ impl App {
                     (Source::Camera, false, false) => "Opening camera · mic off",
                 };
                 (label, Role::Warning)
+            } else if self.talk_media.draining_pressure && self.turn.turn_active {
+                ("Mic off · finishing captured speech", Role::Warning)
+            } else if mic_on && !self.talk_media.capture_backlog.is_empty() {
+                ("Mic live · buffering for backend", Role::Warning)
             } else if mic_on && self.talk_media.playback_speaking {
                 ("Listening + speaking", Role::Success)
             } else if mic_on {
@@ -1759,10 +1941,17 @@ impl App {
         let streaming = self.turn.turn_active
             && (self.talk.caption().0 == "Live"
                 || matches!(self.turn.stream_phase, StreamPhase::Writing));
-        let max_audio_seconds = self.talk_media.limit.unwrap_or_else(|| {
-            self.core()
-                .map_or(0, |core| core.config.omni.max_audio_seconds)
+        let context_only = self.core().is_some_and(|core| {
+            core.config.omni.protocol.is_mini_fc() && !core.config.omni.limit_live_duration
         });
+        let max_audio_seconds = if context_only {
+            0
+        } else {
+            self.talk_media.limit.unwrap_or_else(|| {
+                self.core()
+                    .map_or(0, |core| core.config.omni.max_audio_seconds)
+            })
+        };
         let recording_elapsed = if mic_on {
             self.talk_media.recording_started.map(|s| s.elapsed())
         } else {
@@ -1775,6 +1964,7 @@ impl App {
         };
         crate::ui::talk::Presentation {
             view: &self.talk,
+            voice_captions: self.config.ui.voice_captions,
             plan,
             state,
             state_role,
@@ -1832,6 +2022,36 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_fc_batches_microphone_frames_and_preserves_final_partial() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let media = &mut app.talk_media;
+        media.av.batch_audio = true;
+        for _ in 0..49 {
+            assert!(media.av.push(vec![1; 320], None).unwrap().is_none());
+        }
+        let Some(OmniAudioInput::Unit { pcm, image_png }) =
+            media.av.push(vec![2; 320], None).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(pcm.len(), 16_000);
+        assert_eq!(pcm[15_679], 1);
+        assert_eq!(pcm[15_680], 2);
+        assert!(image_png.is_none());
+        assert!(media.av.push(vec![3; 320], None).unwrap().is_none());
+        media.input = Some(tx);
+        media.mic_finishing = true;
+        let generation = media.mic_generation;
+        app.capture_finished(generation, Ok(vec![]));
+        let Some(OmniAudioInput::Frame(pcm)) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(pcm, vec![3; 320]);
+        assert!(matches!(rx.recv().await, Some(OmniAudioInput::Commit)));
+    }
 
     #[tokio::test]
     async fn final_capture_crosses_unit_boundary_and_freezes_without_reopening() {
@@ -1917,5 +2137,55 @@ mod tests {
         assert!(state.can_read_output());
         assert!(state.pending.is_empty());
         assert_eq!(state.pending_samples, 0);
+    }
+    #[tokio::test]
+    async fn capture_failure_notice_is_not_overwritten_as_user_cancellation() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.command_talk();
+        app.begin_ui_turn("voice");
+        app.turn.omni_turn = true;
+        app.fail_capture("microphone: input buffer exhausted".into());
+        app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Cancelled)));
+        assert_eq!(
+            app.notice.as_ref().unwrap().0,
+            "microphone: input buffer exhausted"
+        );
+        assert_eq!(app.notice.as_ref().unwrap().1, Role::Error);
+    }
+
+    #[tokio::test]
+    async fn backend_terminal_outcome_is_not_replaced_by_capture_cancel() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.command_talk();
+        app.begin_ui_turn("voice");
+        app.turn.omni_turn = true;
+        let (tx, rx) = mpsc::channel(1);
+        app.talk_media.input = Some(tx);
+        drop(rx);
+        assert!(!app.offer_capture_input(OmniAudioInput::Frame(vec![1])));
+        assert!(!app.turn.turn_cancel.is_cancelled() && !app.talk_media.playback_muted);
+        assert!(app.talk_media.capture_failure_notice().is_none());
+        assert!(app.talk_media.input.is_none());
+    }
+
+    #[tokio::test]
+    async fn backlog_error_is_specific_but_explicit_cancel_remains_a_cancel() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.command_talk();
+        app.begin_ui_turn("voice");
+        app.turn.omni_turn = true;
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(OmniAudioInput::Frame(vec![1])).unwrap();
+        app.talk_media.input = Some(tx);
+        assert!(!app.offer_capture_input(OmniAudioInput::Frame(vec![1])));
+        assert!(app.turn.turn_cancel.is_cancelled());
+        app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Cancelled)));
+        assert!(app.notice.as_ref().unwrap().0.contains("buffer full"));
+        app.reset_talk_media();
+        app.begin_ui_turn("voice");
+        app.turn.omni_turn = true;
+        app.cancel_turn();
+        app.finish_turn(Some(TurnOutcome::ok(TurnStatus::Cancelled)));
+        assert_eq!(app.notice.as_ref().unwrap().0, "turn cancelled");
     }
 }

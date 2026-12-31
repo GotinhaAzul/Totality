@@ -629,6 +629,8 @@ pub enum TalkAction {
     Voice,
     Finish,
     Mute,
+    ShowCaptions,
+    HideCaptions,
     Stop,
     Send,
     Vision,

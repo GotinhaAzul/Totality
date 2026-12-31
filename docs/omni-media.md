@@ -21,7 +21,9 @@ still be required. Native macOS builds embed the microphone usage description;
 hardened Developer ID builds sign with the audio-input entitlement only.
 Neither replaces macOS consent or starts a device. A default text-only build has no CPAL device dependency.
 File-based input can still be sent to a compatible realtime endpoint in a
-text-only build; set `[omni] output_audio = false` to request text output.
+text-only build. With native audio enabled, MiniCPM C++ can use the backend
+voice, or set `[omni] output_audio = false` for text only. A per-request
+reference WAV is not supported for C++.
 
 The TUI uses the system's default microphone and speaker unless exact names
 are set in global `[omni] input_device` and `output_device`. The native
@@ -85,7 +87,7 @@ A stalled or invalid stream fails the turn instead of continuing audio alone.
 
 **Finish recording** ends capture and submits the final audio with silence padding.
 At the MiniCPM time or context limit the same stop happens automatically.
-The last submitted frame may repeat for up to five silent units to finish
+The last submitted frame may repeat for up to five silent AV units to finish
 speech or consume tool results. **Esc** cancels the turn without requesting
 that final processing. Returning to chat during capture cancels it too.
 Previously transmitted media and approved tool effects cannot be recalled.

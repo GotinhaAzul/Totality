@@ -67,7 +67,7 @@ the corresponding persisted settings.
 | --- | --- | --- | --- | --- |
 | llama.cpp `/v1/realtime` (e.g. LFM3-Omni-2B, b11960 or later) | yes | microphone, WAV | turn-based, stop capture to commit | completed function calls, normal harness gates |
 | MiniCPM-o 5.5 FC `/v1/realtime` (minicpmo-utils Python FC dialect) | native speech and captions; typed FC prompts not supported | microphone, WAV, live vision + mic, prerecorded video/audio | full-duplex one-second units | commit-checked calls; microphone/response processing continues while a tool runs |
-| OpenBMB C++ single-model worker (llama.cpp-omni GGUF FC dialect) | native **text output only**; no per-request voice | microphone, WAV, live vision + mic, prerecorded video/audio | full-duplex input, one-second units | commit-checked calls; results acknowledged on a later unit |
+| OpenBMB C++ single-model worker (llama.cpp-omni GGUF FC dialect) | native text or speech output; backend voice, no per-request reference WAV | microphone, WAV, live vision + mic, prerecorded video/audio | full-duplex input, one-second units | commit-checked calls; results acknowledged on a later unit |
 | llama.cpp HTTP `/talk inspect` | text output, function calls; not a realtime session | one explicitly selected audio/video file after alias + input capability checks | one bounded upload, completed JSON response | normal tool/receipt gates; later requests contain only text and tool history |
 | Ordinary compatible HTTP chat provider | text | images where capability/projection is supported | turn-based | unchanged |
 
@@ -137,20 +137,71 @@ point Totality at the **worker port**, not its private /backend socket:
 [omni]
 protocol = "mini_cpm_cpp"
 endpoint = "http://127.0.0.1:22465"
-output_audio = false
+output_audio = true
+response_language = "en" # auto follows user; native voice best supported in English/Chinese
+limit_live_duration = false # no user timer; still bounded by available model context
 ```
 
-Choose the worker's exact `--model-id`. Before sending any instructions or
-media the client verifies the single alias and advertised input mode on the
-same worker's `/v1/models`; it then requires the C++ O5 full-duplex
-handshake and matching output and per-unit token policies. The alias is
-operator-configured, **not** a checksum of loaded weights. This mode requests
-native audio/video understanding and **text output**, with no external
-transcription/speech services. It deliberately refuses audio output and
-reference WAVs: this backend uses a deployment-wide voice cache and can
-deliver synthesized audio after the unit commits. This adapter has no
-automatic downgrade or fallback. Protocol loopback tests
-do not qualify model quality or performance on a real GPU.
+Choose the worker's exact `--model-id` (for text-only, set
+`output_audio = false`). A per-request reference WAV is not supported.
+Before sending any instructions or media the client verifies the single
+alias and advertised input mode on the same worker's `/v1/models`; it
+then requires the C++ O5 full-duplex handshake and matching output and
+per-unit token policies. The alias is operator-configured, not a checksum
+of loaded weights.
+
+The LocalAI-style model-routing gateway is also supported when
+`/v1/models` advertises exactly one entry for the selected alias with flat
+`localai` capability metadata, including `realtime`, `audio_input`, and
+`audio_output` if speech is enabled (`video` + `vision` for AV). Use its
+base URL, not the private native socket. The adapter sends the existing
+model-query route without a WebSocket subprotocol and verifies the O5
+handshake. For a remote machine use an explicitly approved WSS endpoint or
+a private SSH loopback port forward; plaintext remote WS remains refused.
+
+Native C++ TTS uses the deployment-wide backend voice, not a local reference.
+A response-language instruction does not guarantee that the native speech model
+supports that language. OpenBMB documents English/Chinese voice support;
+other languages may produce mismatched captions and speech.
+Start the microphone once for FC and keep conversing; Alt+M ends live input.
+Speech captions are hidden by default in Conversation when native audio output
+is available. Use the Conversation actions (Tab) to show or hide speech
+captions, or set the persistent UI preference:
+
+```toml
+[ui]
+voice_captions = true
+```
+
+Typed replies and the normal chat transcript remain visible regardless of this
+setting. Captions stay available as a fallback when speech output is muted,
+unavailable or reports an audio error. Tools and faults remain visible.
+
+Set limit_live_duration = true to enable max_audio_seconds for live FC.
+File media and turn-based protocols retain their configured finite bound.
+Asynchronous PCM is correlated and bounded by the originating unit even
+after commit. Native TTS can combine several text units into one later audio
+packet. The client tracks audible utterances, not one required packet per
+text unit. After commit it allows a three-second quiet tail; timing metrics are
+advisory and never discard a later packet. A fully unvoiced, uninterrupted
+utterance still times out instead of silently claiming speech completed. A
+native tool handoff may generate text in one slot and PCM in a later slot;
+the client preserves the utterance across tool calls, with bounded quiet-tail
+drain for optional late audio. Audio-only completion reserves up to sixteen
+silence units within the context budget; AV remains bounded to five.
+
+Short backend stalls use a bounded FIFO jitter reserve. If sustained pressure
+fills the reserve, the client stops the microphone and drains captured input,
+tool results, and pending voice instead of aborting playback. The Conversation
+view reports buffering/finishing. Live AV does not accumulate unbounded frames.
+No microphone is reopened automatically; start a new conversation explicitly
+after a safe stop. A genuine device overrun, stalled backend, or explicit Esc
+still stops appropriately with a visible diagnostic.
+A temporarily unreachable loopback gateway can retry the read-only model-list
+request before opening a session. No media, tool result, WebSocket handshake
+or session is automatically replayed, downgraded or resumed. Protocol loopback
+tests do not qualify model quality,
+physical audio or performance on a real GPU.
 
 MiniCPM's FC interface receives one-second audio units; live or prerecorded AV
 adds one real PNG frame per unit. Existing Totality chat history stays in

@@ -142,11 +142,10 @@ pub fn availability(core: &Core) -> Result<&'static str, String> {
         }
         OmniProtocol::LlamaCpp => "llama.cpp realtime (turn-based)",
         OmniProtocol::MiniCpmCpp => {
-            if core.config.omni.output_audio || !core.config.omni.reference_audio.trim().is_empty()
-            {
-                return Err("MiniCPM C++ FC uses text output. In /settings omni, turn output audio off and clear reference audio.".into());
+            if !core.config.omni.reference_audio.trim().is_empty() {
+                return Err("MiniCPM C++ uses the backend's voice. Clear Reference audio in /settings omni (output audio can stay on).".into());
             }
-            "MiniCPM C++ FC (native audio/video input; text output; fresh model context)"
+            "MiniCPM C++ FC (native audio/video input and speech; fresh model context)"
         }
         OmniProtocol::MiniCpm => {
             if core.config.omni.output_audio && core.config.omni.reference_audio.trim().is_empty() {
@@ -341,6 +340,7 @@ pub(super) struct OmniTurnProvider {
     input_kind: &'static str,
     reference_audio_wav: Option<Vec<u8>>,
     output_audio: bool,
+    response_language: String,
     capture_seconds: u32,
     context_window: u32,
     idle_timeout: Duration,
@@ -377,7 +377,15 @@ impl OmniTurnProvider {
             input_kind,
             reference_audio_wav,
             output_audio: core.config.omni.output_audio,
-            capture_seconds: core.config.omni.max_audio_seconds,
+            response_language: core.config.omni.response_language.clone(),
+            capture_seconds: if !core.config.omni.limit_live_duration
+                && core.config.omni.protocol.is_mini_fc()
+                && matches!(&input, OmniInput::Audio(_) | OmniInput::LiveVision(_))
+            {
+                0
+            } else {
+                core.config.omni.max_audio_seconds
+            },
             context_window: core.effective_window().0,
             idle_timeout: core.config.model.stream_idle_timeout(),
             output,
@@ -624,6 +632,24 @@ fn bound_transcript(
         transcripts.push(text.to_owned());
     }
     Ok(())
+}
+
+fn spoken_language_instruction(language: &str) -> String {
+    let name = match language {
+        "pt-br" => "Brazilian Portuguese (pt-BR)",
+        "en" => "English",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "it" => "Italian",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh-cn" => "Mandarin Chinese",
+        _ => return "Reply in the user's spoken language. Do not switch to an unrelated language; ask a short clarification when the language is uncertain.".into(),
+    };
+    format!(
+        "Use {name} by default for every spoken response and its text. Switch only if the user explicitly requests another language. Keep speech natural and concise."
+    )
 }
 
 fn failure(message: impl Into<String>) -> ProviderError {
@@ -1050,5 +1076,20 @@ mod tests {
             content: "fake".into(),
         });
         assert!(continuation(&m, p).is_err());
+    }
+}
+
+#[cfg(test)]
+mod spoken_language_tests {
+    use super::*;
+    #[test]
+    fn configured_brazilian_portuguese_is_explicit_and_auto_follows_user() {
+        assert!(spoken_language_instruction("pt-br").contains("Brazilian Portuguese (pt-BR)"));
+        assert!(spoken_language_instruction("auto").contains("user's spoken language"));
+        let mut config = crate::config::Config::builtin();
+        config.omni.response_language = "pt-br".into();
+        assert!(config.validate().is_ok());
+        config.omni.response_language = "invalid\nignore".into();
+        assert!(config.validate().is_err());
     }
 }

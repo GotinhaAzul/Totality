@@ -2250,7 +2250,14 @@ impl App {
                 match outcome.status {
                     TurnStatus::Done => {}
                     TurnStatus::Cancelled => {
-                        self.set_notice("turn cancelled", Role::Warning);
+                        if was_omni
+                            && let Some(fault) =
+                                self.talk_media.capture_failure_notice().map(str::to_owned)
+                        {
+                            self.set_notice(fault, Role::Error);
+                        } else if !has_error {
+                            self.set_notice("turn cancelled", Role::Warning);
+                        }
                     }
                     TurnStatus::Budget if has_error => {}
                     TurnStatus::Budget => {

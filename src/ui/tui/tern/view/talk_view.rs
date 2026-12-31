@@ -452,7 +452,7 @@ pub(super) fn document(app: &App, caps: &wire::Caps, mic: &MicControl) -> Value 
             "user",
         ));
     }
-    let (caption_label, response) = p.view.caption();
+    let (caption_label, response) = p.visible_caption();
     if !response.is_empty() {
         voice.push(caption(
             "talk-caption-model",
