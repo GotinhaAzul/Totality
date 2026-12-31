@@ -12,13 +12,28 @@ from pathlib import Path
 from omni_setup_held_backend import HeldModel, MODEL, SetupPane, timeout
 
 SECRET = "fixture-only-key"
+ROTATE = "fixture-rotation-key"
+PEER = "fixture-other-instance-key"
+
+
+class HeldAuthModel(HeldModel):
+    def handle_request(self):
+        # Store only classifications of the disposable fixture keys.
+        self.server.auth.append(
+            {f"Bearer {SECRET}": "initial", f"Bearer {ROTATE}": "rotation",
+             f"Bearer {PEER}": "other"}.get(self.headers.get("Authorization"), "none")
+        )
+        super().handle_request()
+
+    do_GET = do_POST = handle_request
 
 
 def server_fixture():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeldModel)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeldAuthModel)
     server.lock = threading.Lock()
     server.hold, server.release, server.requested = (threading.Event() for _ in range(3))
     server.requests, server.active, server.last = [], 0, time.monotonic()
+    server.auth = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -90,6 +105,41 @@ def check(binary, frontend):
                     pane.drain(.1)
                     pane.wait(lambda: settled(target), "target settled")
                     print(f"{frontend}: {'setting' if i else 'explicit login'}: draft live before HTTP release, saved only after", flush=True)
+
+                # An independently saved connection can change both host and
+                # key while this other candidate is checking its destination.
+                # Preserve that newer binding, and keep the active runtime old.
+                target.requested.clear()
+                target.release.clear()
+                target.hold.set()
+                auth_start = len(target.auth)
+                pane.tx(f"/login {endpoint} {MODEL} {ROTATE}\r".encode())
+                pane.wait(target.requested.is_set, "rotation actually reached the original host")
+                external = pane.config.read_text().replace(
+                    endpoint, f"http://127.0.0.1:{original.server_port}/v1"
+                ).replace(SECRET, PEER)
+                pane.config.write_text(external)
+                pane.out = b""
+                target.hold.clear()
+                target.release.set()
+                repaint_at = 0.0
+                def rejected():
+                    nonlocal repaint_at
+                    if "not applied, not saved" in pane.text():
+                        return True
+                    if frontend == "classic" and time.monotonic() >= repaint_at:
+                        repaint_at = time.monotonic() + .15
+                        pane.tx(b"\x0c")
+                    return False
+                pane.wait(rejected, f"{frontend} stale destination refused")
+                assert pane.config.read_text() == external
+                assert target.auth[auth_start:] and set(target.auth[auth_start:]) == {"rotation"}
+                assert ROTATE not in pane.text() and PEER not in pane.text()
+                pane.out = b""
+                pane.tx(b"/login\r")
+                pane.wait(lambda: endpoint in pane.text(), f"{frontend} active runtime remains at prior host")
+                assert pane.config.read_text() == external
+                print(f"{frontend}: login host/key CAS preserved different-instance change", flush=True)
             finally:
                 target.hold.clear()
                 target.release.set()
