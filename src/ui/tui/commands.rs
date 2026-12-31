@@ -39,6 +39,16 @@ impl App {
             return;
         }
 
+        // Check before a change can close the conversation and discard queued PCM.
+        // Keyboard preview, direct commands and picker actions use the same classifier.
+        if self.talk_media.busy_for_switch() && command_needs_quiet_media(text) {
+            self.set_notice(
+                "Finish current work before changing the active session.",
+                Role::Warning,
+            );
+            return;
+        }
+
         // Check before leave_talk(): an explicitly confirmed project switch
         // must not mute or stop in-flight media, even after the model turn
         // finished. Picker Run actions share this dispatch path.
@@ -380,7 +390,10 @@ impl App {
             );
             return;
         }
-        if self.jobs.switching.is_some() || self.turn.turn_active || self.talk_media.active() {
+        if self.jobs.switching.is_some()
+            || self.turn.turn_active
+            || self.talk_media.busy_for_switch()
+        {
             self.set_notice(
                 "Finish current work before changing the connection.",
                 Role::Warning,
@@ -689,7 +702,10 @@ impl App {
     }
 
     pub(super) fn spawn_permission_switch(&mut self, change: ModeChange) {
-        if self.turn.turn_active || self.jobs.switching.is_some() {
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.busy_for_switch()
+        {
             self.set_notice(
                 "Finish current work before changing permission mode.",
                 Role::Warning,
@@ -922,7 +938,10 @@ impl App {
     pub(super) async fn set_permission_mode(&mut self, mode: crate::policy::PermissionMode) {
         // Direct confirmation keys cannot bypass the same fence as commands,
         // even if a stale frontend event survives a switch.
-        if self.turn.turn_active || self.jobs.switching.is_some() {
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.busy_for_switch()
+        {
             self.set_notice(
                 "Finish current work before changing permission mode.",
                 Role::Warning,

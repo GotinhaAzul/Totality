@@ -11,6 +11,7 @@ pub(crate) enum ComposerContact {
     Steering,
     BlockedTurn,
     BlockedSwitch,
+    BlockedMedia,
     RevealCommand,
     Blank,
     Switching,
@@ -69,7 +70,7 @@ impl ComposerContact {
             Self::Message => "MESSAGE",
             Self::Command | Self::OpenModels | Self::OpenSettings => "COMMAND",
             Self::Steering => "THIS TURN",
-            Self::BlockedTurn | Self::BlockedSwitch => "COMMAND",
+            Self::BlockedTurn | Self::BlockedSwitch | Self::BlockedMedia => "COMMAND",
             Self::RevealCommand => "REVIEW",
             Self::NoModel => "NO MODEL",
             Self::Blank | Self::Switching | Self::Realtime => "DRAFT",
@@ -91,6 +92,7 @@ impl ComposerContact {
                 "Enter reveals pasted command · no action yet",
                 "Enter reveals paste",
             ),
+            Self::BlockedMedia => ("Finish audio first · command stays here", "Audio active"),
             Self::BlockedSwitch => ("Switch in progress · command stays here", "Switching"),
             Self::Switching => ("Change pending · draft stays here", "Switching"),
             Self::Realtime => ("Realtime active · draft stays here", "Realtime active"),
@@ -106,7 +108,8 @@ impl ComposerContact {
             | Self::Realtime
             | Self::NoModel
             | Self::BlockedTurn
-            | Self::BlockedSwitch => Role::Warning,
+            | Self::BlockedSwitch
+            | Self::BlockedMedia => Role::Warning,
             _ => Role::Moon,
         }
     }
@@ -131,7 +134,8 @@ impl ComposerContact {
             | Self::Realtime
             | Self::NoModel
             | Self::BlockedTurn
-            | Self::BlockedSwitch => "Draft",
+            | Self::BlockedSwitch
+            | Self::BlockedMedia => "Draft",
         }
     }
     #[cfg(unix)]
@@ -144,6 +148,7 @@ impl ComposerContact {
                 | Self::NoModel
                 | Self::BlockedTurn
                 | Self::BlockedSwitch
+                | Self::BlockedMedia
         )
     }
 }

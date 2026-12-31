@@ -230,6 +230,22 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     }
 }
 
+fn command_needs_quiet_media(line: &str) -> bool {
+    let body = line.trim().trim_start_matches('/');
+    let (name, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    let rest = rest.trim();
+    match complete::canonical_command(name) {
+        "new" | "sessions" | "resume" | "workflow" => true,
+        "trust" | "commit" | "pr" => rest == "confirm",
+        "login" => !rest.is_empty() && rest != "setup",
+        "profile" | "model" => !rest.is_empty(),
+        "settings" => rest.split_whitespace().nth(1).is_some(),
+        "plan" => matches!(rest, "" | "approve" | "exit"),
+        "permissions" => crate::policy::PermissionMode::parse(rest).is_some(),
+        _ => false,
+    }
+}
+
 fn command_waits_for_switch(line: &str) -> bool {
     // A candidate uses the current config/session leaf. Allow only commands
     // with no state-changing effects to pass a pending switch.
@@ -1438,9 +1454,10 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        let warnings = match runtime.session.lock() {
+        let warnings = match runtime.session.try_lock() {
             Ok(session) => session.warnings.clone(),
-            Err(poison) => poison.into_inner().warnings.clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return, // retry on the next tick
+            Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner().warnings.clone(),
         };
         if warnings.len() <= self.warnings_seen {
             return;
@@ -1458,15 +1475,23 @@ impl App {
     }
 
     fn refresh_session_blocks(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            let mut session = runtime.session.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = session.fsync();
+        }
+        self.refresh_synced_session_blocks();
+    }
+
+    /// The caller that just synchronized a receipt does not sync it twice.
+    fn refresh_synced_session_blocks(&mut self) {
         let Some(runtime) = &self.runtime else {
             return;
         };
         let blocks = {
-            let mut session = match runtime.session.lock() {
+            let session = match runtime.session.lock() {
                 Ok(session) => session,
                 Err(poison) => poison.into_inner(),
             };
-            let _ = session.fsync();
             self.plan = plan_snapshot(&session);
             render::blocks_from_session_after(&session, self.turn.floor_seq)
         };
@@ -1629,7 +1654,9 @@ impl App {
             self.input.completion_selected,
         );
         if raw == render::ComposerContact::Command
-            && (self.turn.turn_active || self.jobs.switching.is_some())
+            && (self.turn.turn_active
+                || self.jobs.switching.is_some()
+                || self.talk_media.busy_for_switch())
             && let Some(held) = self.held_command(self.enter_completion().as_ref())
         {
             return held;
@@ -2069,7 +2096,7 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return Vec::new();
         };
-        let (session_path, session_id) = match runtime.session.lock() {
+        let (session_path, session_id) = match runtime.session.try_lock() {
             Ok(session) => (
                 session
                     .path
@@ -2078,7 +2105,10 @@ impl App {
                     .unwrap_or_else(|| "(ephemeral)".into()),
                 session.id.clone(),
             ),
-            Err(poison) => {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                ("busy".into(), self.header.session.clone())
+            }
+            Err(std::sync::TryLockError::Poisoned(poison)) => {
                 let session = poison.into_inner();
                 (
                     session

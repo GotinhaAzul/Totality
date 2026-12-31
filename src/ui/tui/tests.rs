@@ -2,6 +2,35 @@ use super::*;
 use ratatui::backend::TestBackend;
 use ratatui_textarea::TextArea;
 
+/// Keep a disposable writer held until a frame has been drawn. The timeout
+/// only unwinds a regression instead of leaving the test runner deadlocked.
+pub(super) fn held_writer(app: &App) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let session = app.core().unwrap().session.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (ready, held) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = session.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    });
+    held.recv().unwrap();
+    (release, writer)
+}
+
+#[tokio::test]
+async fn classic_repaints_and_edits_while_the_session_writer_is_held() {
+    let (_dir, mut app) = test_app().await;
+    app.debug = true;
+    let (release, writer) = held_writer(&app);
+    app.tick_timers(false);
+    app.handle_key(key(KeyCode::Char('z'))).await;
+    let mut screen = EmulatedScreen::new(100, 32);
+    screen.frame(&mut app, "busy session");
+    assert_eq!(app.input.text(), "z");
+    release.send(()).expect("Classic blocked on the writer");
+    writer.join().unwrap();
+}
+
 #[tokio::test]
 async fn disconnected_enter_keeps_a_multiline_draft_out_of_the_transcript() {
     let dir = tempfile::tempdir().unwrap();

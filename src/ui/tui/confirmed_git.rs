@@ -52,13 +52,15 @@ fn claim_preview(
     // gh can succeed remotely and still return an error. Never retry such
     // a result on the same approval, even after restarting a saved session.
     git::resolve(session, action, "dispatched").map_err(|e| e.to_string())?;
-    session.fsync().map_err(|e| e.to_string())?;
     Ok(session.active_leaf_id())
 }
 
 impl App {
     pub(super) fn start_confirmed_git(&mut self, action: &'static str) {
-        if self.jobs.switching.is_some() || self.turn.turn_active || self.talk_media.active() {
+        if self.jobs.switching.is_some()
+            || self.turn.turn_active
+            || self.talk_media.busy_for_switch()
+        {
             self.set_notice(
                 "finish the active operation before confirming",
                 Role::Warning,
@@ -109,6 +111,11 @@ impl App {
                 let claim = || {
                     let mut s = session.lock().map_err(|_| "session lock unavailable")?;
                     claimed_leaf = claim_preview(&mut s, action, leaf.as_deref(), &open, &ticket)?;
+                    // Clone this exact file under lock, then release the UI's
+                    // mutex before the potentially slow durability barrier.
+                    let file = s.sync_handle().map_err(|e| e.to_string())?;
+                    drop(s);
+                    if let Some(file) = file { file.sync_data().map_err(|e| e.to_string())?; }
                     Ok(())
                 };
                 let (text, undo, outcome) = if action == "commit" {
@@ -125,7 +132,9 @@ impl App {
                 if let Some(entry) = undo {
                     git::record_committed(&mut s, entry).map_err(|e| format!("committed, but could not record undo: {e}"))?;
                 }
-                s.fsync().map_err(|e| format!("action succeeded, but could not sync its receipt: {e}"))?;
+                let file = s.sync_handle().map_err(|e| format!("action succeeded, but could not duplicate its receipt file: {e}"))?;
+                drop(s);
+                if let Some(file) = file { file.sync_data().map_err(|e| format!("action succeeded, but could not sync its receipt: {e}"))?; }
                 Ok(text)
             })
             .await
@@ -169,7 +178,7 @@ impl App {
                 self.set_notice(error, Role::Error);
             }
         }
-        self.refresh_session_blocks();
+        self.refresh_synced_session_blocks();
     }
 
     pub(super) fn git_cancel_matches(&self, text: &str) -> bool {

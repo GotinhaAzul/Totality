@@ -108,7 +108,9 @@ impl App {
         // While a turn streams, workflow decisions wait. Once idle, their
         // concrete review takes precedence over an advisory provenance notice.
         if !self.turn.turn_active {
-            if let Ok(session) = core.session.lock() {
+            // Advisory rendering never authorizes an effect; decisions are
+            // still validated at dispatch. A busy writer cannot stall a frame.
+            if let Ok(session) = core.session.try_lock() {
                 if crate::tools::git::pending(&session, "commit").is_some() {
                     return Some(Attention::new(
                         "Confirm commit",

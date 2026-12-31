@@ -655,7 +655,10 @@ impl App {
         &self,
         completion: Option<&(usize, String)>,
     ) -> Option<render::ComposerContact> {
-        if !self.turn.turn_active && self.jobs.switching.is_none() {
+        if !self.turn.turn_active
+            && self.jobs.switching.is_none()
+            && !self.talk_media.busy_for_switch()
+        {
             return None;
         }
         let mut text = self.input.text();
@@ -673,6 +676,8 @@ impl App {
             && !self.git_cancel_matches(&text)
         {
             Some(render::ComposerContact::BlockedSwitch)
+        } else if self.talk_media.busy_for_switch() && command_needs_quiet_media(&text) {
+            Some(render::ComposerContact::BlockedMedia)
         } else {
             None
         }

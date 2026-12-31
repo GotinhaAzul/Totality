@@ -46,7 +46,10 @@ pub(super) struct Completion {
 
 impl App {
     pub(super) fn start_session_job(&mut self, action: Action) {
-        if self.turn.turn_active || self.jobs.switching.is_some() || self.talk_media.active() {
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.busy_for_switch()
+        {
             self.set_notice(
                 "finish current work before switching sessions",
                 Role::Warning,

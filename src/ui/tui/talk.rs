@@ -207,6 +207,11 @@ impl TalkMedia {
         self.capture.is_some() || self.playback.is_some()
     }
 
+    /// A backend may finish before its last PCM frame has been played.
+    pub(super) fn busy_for_switch(&self) -> bool {
+        self.active() || self.is_output_open()
+    }
+
     pub(super) fn active(&self) -> bool {
         self.capture.is_some()
             || self.mic_connecting
@@ -2079,6 +2084,44 @@ mod tests {
         assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.mic_opening);
         assert!(!app.header.trust && !app.options.trust && !app.config.trust);
         assert!(Arc::ptr_eq(&core, app.core().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn command_switches_preserve_draining_audio_and_the_submitted_draft() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        let core = app.core().unwrap().clone();
+        let mode = core.permissions.mode();
+        app.talk.enabled = true;
+        app.talk_media.output_open = true;
+        app.talk_media.pending.push_back(PcmFrame {
+            sample_rate: 24000,
+            samples: vec![1, 2, 3],
+        });
+        for cmd in [
+            "/new",
+            "/resume other",
+            "/sessions",
+            "/commit confirm",
+            "/pr confirm",
+            "/plan approve",
+            "/permissions accept-edits",
+            "/login http://127.0.0.1:9",
+            "/settings omni.output_audio false",
+            "/workflow coding",
+            "/trust confirm",
+        ] {
+            app.input.set_text(cmd);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .await;
+            assert_eq!(app.input.text(), cmd, "draft after Enter for {cmd}");
+            // Picker and direct dispatch cannot rely on the composer guard alone.
+            app.run_command(cmd).await;
+            assert!(app.talk.enabled && !app.talk_media.playback_muted, "{cmd}");
+            assert_eq!(app.talk_media.pending.len(), 1, "{cmd}");
+            assert!(app.jobs.switching.is_none(), "{cmd}");
+            assert!(Arc::ptr_eq(&core, app.core().unwrap()), "{cmd}");
+            assert_eq!(core.permissions.mode(), mode);
+        }
     }
 
     #[tokio::test]
