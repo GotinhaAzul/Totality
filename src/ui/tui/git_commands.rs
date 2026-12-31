@@ -20,6 +20,14 @@ impl App {
     }
 
     async fn command_commit_action(&mut self, verb: &str, argument: &str) {
+        if verb == "confirm" {
+            if argument.is_empty() {
+                self.start_confirmed_git("commit");
+            } else {
+                self.set_notice("use /commit confirm without arguments", Role::Warning);
+            }
+            return;
+        }
         let Some(runtime) = &self.runtime else {
             self.set_notice("not connected", Role::Warning);
             return;
@@ -37,7 +45,6 @@ impl App {
             use crate::tools::git;
             let result = match verb.as_str() {
                 "" => git::show_or_draft_commit(&cwd, &mut session, subject_max),
-                "confirm" => git::confirm_commit(&cwd, &mut session, subject_max),
                 "edit" if argument.is_empty() => Err("/commit edit needs the new message".into()),
                 "edit" => git::record_commit_preview(&cwd, &mut session, &argument, subject_max),
                 "cancel" => match git::pending(&session, "commit") {
@@ -75,11 +82,14 @@ impl App {
 
     /// `/pr`: show, approve, or drop the pending draft PR or comment.
     pub(super) async fn command_pr(&mut self, rest: &str) {
+        if rest.trim() == "confirm" {
+            self.start_confirmed_git("pr");
+            return;
+        }
         let Some(runtime) = &self.runtime else {
             self.set_notice("not connected", Role::Warning);
             return;
         };
-        let cwd = runtime.core.paths.cwd.clone();
         let session = runtime.session.clone();
         let verb = rest.trim().to_string();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -95,7 +105,6 @@ impl App {
                     "{}\n\n/pr confirm carries it out; /pr cancel drops it.",
                     pr::preview(&open)
                 )),
-                ("confirm", Some(_)) => pr::confirm(&cwd, &mut session),
                 ("cancel", Some(_)) => git::resolve(&mut session, pr::ACTION, "cancelled")
                     .map(|()| "pull request action dropped".to_string())
                     .map_err(|error| error.to_string()),

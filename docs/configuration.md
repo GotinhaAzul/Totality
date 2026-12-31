@@ -643,6 +643,14 @@ once and suits unattended runs; headless `--print` has no way to approve, so
 a larger git work tree instead of at its root, `/commit` and the `git` tool's
 mutating actions refuse and change nothing.
 
+Confirmation keeps the editor live while Git hooks, a push, or GitHub CLI
+run. During the initial checks, Esc stops the confirmation and keeps the
+preview; `/commit cancel` or `/pr cancel` drops it. Once dispatch starts the
+operation cannot be recalled. A saved session consumes the approval *before*
+the first side effect: if the connection drops or the process exits, inspect
+Git or the PR before creating a fresh preview. Retrying the same confirmation
+does not publish twice.
+
 `git` action `rewrite_history` (removing files from all history) has no
 `[git]` switch: it is a permission subject, `git rewrite_history -- <paths>`.
 `normal` asks, `deny-all` denies, `--skip-ask` and `--yolo` run it, and

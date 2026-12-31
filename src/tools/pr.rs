@@ -360,6 +360,9 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
             "HEAD is detached; create a branch for this work with git branch op create",
         );
     };
+    let Some(head) = git::head(cwd) else {
+        return ToolResult::err("PR_NO_COMMITS", "cannot read the current branch tip");
+    };
     let Some(remote) = push_remote(cwd, &branch) else {
         return ToolResult::err(
             "PR_NO_REMOTE",
@@ -452,7 +455,7 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
             "log",
             "--reverse",
             "--format=%s",
-            &format!("{base_ref}..HEAD"),
+            &format!("{base_ref}..{head}"),
         ],
     )
     .stdout
@@ -465,7 +468,7 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
             "diff",
             "--stat",
             "--no-color",
-            &format!("{base_ref}...HEAD"),
+            &format!("{base_ref}...{head}"),
         ],
     )
     .stdout;
@@ -481,6 +484,14 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
         },
         cwd,
     );
+    if git::current_branch(cwd).as_deref() != Some(branch.as_str())
+        || git::head(cwd).as_deref() != Some(head.as_str())
+    {
+        return ToolResult::err(
+            "PR_STALE",
+            "branch changed while preparing the draft; try again",
+        );
+    }
     let title = sanitize(title.trim(), cwd);
     let payload = json!({
         "action": ACTION,
@@ -490,7 +501,7 @@ fn draft(ctx: &ToolContext, config: &GitConfig, args: &Value) -> ToolResult {
         "base": base,
         "branch": branch,
         "remote": remote,
-        "head": git::head(cwd).unwrap_or_default(),
+        "head": head,
     });
     match config.pr {
         GitApproval::Allow => match execute(cwd, payload.as_object().expect("object")) {
@@ -569,6 +580,16 @@ fn indent(text: &str) -> String {
 
 /// Carry out an approved draft or comment.
 pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, String> {
+    execute_approved(cwd, payload, || Ok(()))
+}
+
+/// The callback is the boundary between read-only preparation and the first
+/// external effect. A draft may push before gh creates it; never replay it.
+pub(crate) fn execute_approved(
+    cwd: &Path,
+    payload: &Map<String, Value>,
+    claim: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
     let text = |key: &str| {
         payload
             .get(key)
@@ -579,6 +600,7 @@ pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, Strin
     match text("op").as_str() {
         "comment" => {
             let args = comment_args(payload)?;
+            claim()?;
             let run = gh(cwd, &args, Some(&text("body")));
             if run.ok {
                 Ok(run.transcript())
@@ -589,26 +611,44 @@ pub fn execute(cwd: &Path, payload: &Map<String, Value>) -> Result<String, Strin
         "draft" => {
             git::refuse_outside_root(cwd)?;
             let branch = text("branch");
-            if git::current_branch(cwd).as_deref() != Some(branch.as_str())
-                || git::head(cwd).unwrap_or_default() != text("head")
-            {
-                return Err(
-                    "the branch moved since the preview; ask the agent for a new draft".into(),
-                );
-            }
-            // Always name the remote and the one branch: a bare `git push`
-            // follows push.default, which can publish other branches too.
+            let head = text("head");
+            let check_head = || {
+                if git::current_branch(cwd).as_deref() != Some(branch.as_str())
+                    || git::head(cwd).as_deref() != Some(head.as_str())
+                {
+                    return Err(
+                        "the branch moved since the preview; ask the agent for a new draft"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            };
+            check_head()?;
             let upstream = git::git(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).ok;
             let remote = text("remote");
-            let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-            let mut push_args = vec!["push"];
-            if !upstream {
-                push_args.push("-u");
-            }
-            push_args.extend([remote.as_str(), refspec.as_str()]);
+            // Even if the local branch moves a moment later, never send an
+            // unapproved object. No force push; normal fast-forward checks apply.
+            let refspec = format!("{head}:refs/heads/{branch}");
+            let push_args = ["push", "--", remote.as_str(), refspec.as_str()];
+            claim()?;
+            check_head()?;
             let push = git::git(cwd, &push_args);
             if !push.ok {
                 return Err(push.error());
+            }
+            // An OID source is not a local branch, so git push -u would
+            // not establish tracking. Configure only the approved named branch.
+            if !upstream {
+                let tracking = format!("{remote}/{branch}");
+                let tracked = git::git(
+                    cwd,
+                    &["branch", "--set-upstream-to", &tracking, "--", &branch],
+                );
+                if !tracked.ok {
+                    // A remote with nonstandard fetch refspecs may not have
+                    // a local tracking ref. The approved push already succeeded.
+                    tracing::warn!("approved branch pushed; upstream tracking was not set");
+                }
             }
             let base = text("base");
             let title = text("title");
@@ -1162,6 +1202,47 @@ mod tests {
         std::fs::write(cwd.join("a.txt"), "edited by sed\n").unwrap();
         assert!(git::git(cwd, &["commit", "-qam", "Edit"]).ok);
         assert_eq!(verification(&session, cwd), Verification::Stale);
+    }
+
+    #[test]
+    fn approved_draft_does_not_publish_a_tip_changed_during_claim() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        repo(cwd);
+        assert!(git::git(cwd, &["switch", "-qc", "topic"]).ok);
+        let origin = tempfile::tempdir().unwrap();
+        assert!(git::git(origin.path(), &["init", "-q", "--bare"]).ok);
+        assert!(
+            git::git(
+                cwd,
+                &["remote", "add", "origin", origin.path().to_str().unwrap()]
+            )
+            .ok
+        );
+        let payload = json!({
+            "op": "draft", "title": "topic", "body": "notes", "base": "main",
+            "branch": "topic", "remote": "origin", "head": git::head(cwd).unwrap(),
+        });
+        let err = execute_approved(cwd, payload.as_object().unwrap(), || {
+            assert!(
+                git::git(
+                    cwd,
+                    &["commit", "-q", "--allow-empty", "-m", "Later revision"]
+                )
+                .ok
+            );
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("branch moved"));
+        assert!(
+            !git::git(
+                origin.path(),
+                &["show-ref", "--verify", "--quiet", "refs/heads/topic"]
+            )
+            .ok
+        );
     }
 
     #[test]

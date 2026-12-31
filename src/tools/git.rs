@@ -1419,17 +1419,39 @@ pub fn confirm_commit(
     let Some(open) = pending(session, "commit") else {
         return Err("no commit is waiting for approval; run /commit to draft one".into());
     };
+    let committed = commit_approved_payload(cwd, &open, subject_max, || Ok(()))?;
+    resolve(session, "commit", "committed").map_err(|e| e.to_string())?;
+    record_committed(session, committed.entry)?;
+    Ok(committed.transcript)
+}
+
+pub(crate) fn record_committed(session: &mut Session, entry: Value) -> Result<(), String> {
+    append(session, COMMIT_KIND, entry).map_err(|error| error.to_string())
+}
+
+/// Claim the exact confirmation only after read-only checks, before git commit.
+/// No caller needs to hold a session lock while hooks or Git are running.
+pub(crate) fn commit_approved_payload(
+    cwd: &Path,
+    open: &Map<String, Value>,
+    subject_max: usize,
+    claim: impl FnOnce() -> Result<(), String>,
+) -> Result<Committed, String> {
+    refuse_outside_root(cwd)?;
     let message = open
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    check_commit_snapshot(cwd, &open)?;
     prepare_commit(cwd, &message, subject_max).map_err(|err| err.content)?;
-    let committed = make_commit(cwd, &message)?;
-    resolve(session, "commit", "committed").map_err(|e| e.to_string())?;
-    append(session, COMMIT_KIND, committed.entry).map_err(|e| e.to_string())?;
-    Ok(committed.transcript)
+    check_commit_snapshot(cwd, open)?;
+    claim()?;
+    // Claiming an approval may block on the session writer and durable I/O.
+    // A change during that interval is not covered by the user's preview.
+    // Keep normal git commit semantics (including hooks), and fail closed
+    // before invoking Git if either the branch or the staged patch changed.
+    check_commit_snapshot(cwd, open)?;
+    make_commit(cwd, &message)
 }
 
 // ---------------------------------------------------------------------------
@@ -2072,6 +2094,35 @@ mod tests {
     fn commit_all(dir: &Path, subject: &str) {
         assert!(git(dir, &["add", "-A"]).ok);
         assert!(git(dir, &["commit", "-q", "--allow-empty", "-m", subject]).ok);
+    }
+
+    #[test]
+    fn approved_commit_rechecks_staging_after_the_durable_claim() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        repo(cwd);
+        commit_all(cwd, "Initial");
+        let base = head(cwd);
+        let file = cwd.join("notes.txt");
+        std::fs::write(&file, "approved content\n").unwrap();
+        assert!(git(cwd, &["add", "notes.txt"]).ok);
+        let preview = commit_payload(cwd, "Update notes").unwrap();
+        let result = commit_approved_payload(cwd, &preview, 72, || {
+            std::fs::write(&file, "later edit\n").unwrap();
+            assert!(git(cwd, &["add", "notes.txt"]).ok);
+            Ok(())
+        });
+        assert!(
+            result
+                .err()
+                .is_some_and(|why| why.contains("staged changes differ"))
+        );
+        assert_eq!(head(cwd), base, "nothing should have been committed");
+        assert_eq!(
+            git(cwd, &["show", ":notes.txt"]).stdout.trim_end(),
+            "later edit"
+        );
     }
 
     fn call(ctx: &ToolContext, config: &GitConfig, args: Value) -> ToolResult {

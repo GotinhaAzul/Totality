@@ -3,6 +3,16 @@
 
 use super::*;
 
+// Never Debug this value: the proposed connection and the CAS snapshot
+// contain credentials. It travels only through the private background event.
+pub(super) struct PreparedLogin {
+    prepared: app::PreparedRebuild,
+    models: Vec<String>,
+    connection: crate::config::ModelConfig,
+    binding: crate::settings::credential_binding::Snapshot,
+    write_key: bool,
+}
+
 impl App {
     pub(super) async fn run_command(&mut self, text: &str) {
         let body = text.trim().trim_start_matches('/');
@@ -18,9 +28,36 @@ impl App {
             return;
         }
 
+        if self.cancel_git_command(name, rest).await {
+            return;
+        }
         if self.jobs.switching.is_some() && command_waits_for_switch(text) {
             self.set_notice(
                 "a switch is still loading; try again when it finishes",
+                Role::Warning,
+            );
+            return;
+        }
+
+        // Check before a change can close the conversation and discard queued PCM.
+        // Keyboard preview, direct commands and picker actions use the same classifier.
+        if self.talk_media.busy_for_switch() && command_needs_quiet_media(text) {
+            self.set_notice(
+                "Finish current work before changing the active session.",
+                Role::Warning,
+            );
+            return;
+        }
+
+        // Check before leave_talk(): an explicitly confirmed project switch
+        // must not mute or stop in-flight media, even after the model turn
+        // finished. Picker Run actions share this dispatch path.
+        if (complete::canonical_command(name) == "workflow"
+            || (complete::canonical_command(name) == "trust" && rest == "confirm"))
+            && self.project_switch_busy()
+        {
+            self.set_notice(
+                "Finish current work before changing the project.",
                 Role::Warning,
             );
             return;
@@ -48,7 +85,7 @@ impl App {
             "talk" => self.command_talk_media(rest),
             "chat" => self.leave_talk(),
             "help" => self.command_help(rest),
-            "quit" => self.quit = true,
+            "quit" => self.request_git_safe_quit(),
             "model" => {
                 // Opening the picker is read-only; choosing a model starts
                 // an async rebuild. Neither should scan unrelated completion
@@ -95,9 +132,9 @@ impl App {
             "rewind" => self.command_rewind(rest),
             "fork" => self.command_fork(),
             "init" => self.command_init(),
-            "new" => self.command_new().await,
-            "resume" => self.command_resume(rest).await,
-            "sessions" => self.command_sessions(),
+            "new" => return self.start_session_job(sessions::Action::New),
+            "resume" => return self.start_session_job(sessions::Action::Resume(rest.into())),
+            "sessions" => return self.start_session_job(sessions::Action::List),
             "compact" => self.command_compact(),
             "commit" => self.command_commit(rest).await,
             "pr" => self.command_pr(rest).await,
@@ -106,9 +143,9 @@ impl App {
             "tools" => self.command_tools(),
             "mcp" => self.command_mcp(),
             "skill" => self.command_skill(rest),
-            "workflow" => self.command_workflow(rest).await,
+            "workflow" => self.command_workflow(rest),
             "sec" => self.command_sec(rest),
-            "trust" => self.command_trust(rest).await,
+            "trust" => self.command_trust(rest),
             "verify" => self.command_verify(rest).await,
             "export" => self.command_export(rest),
             "clear" => self.command_clear(),
@@ -127,7 +164,17 @@ impl App {
             }
             other => self.unknown_command(other),
         }
-        self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"), false);
+        // Read-only commands, unknown commands and permission decisions do
+        // not discover new themes/workflows/skills. A successful background
+        // rebuild installs the skill index it actually used.
+        if self.jobs.switching.is_none()
+            && matches!(
+                complete::canonical_command(name),
+                "profile" | "settings" | "login" | "init" | "theme" | "skill"
+            )
+        {
+            self.refresh_completion_sources(false, false);
+        }
     }
 
     pub(super) fn command_help(&mut self, topic: &str) {
@@ -343,7 +390,25 @@ impl App {
             );
             return;
         }
-        let endpoint = normalize_endpoint(endpoint);
+        if self.jobs.switching.is_some()
+            || self.turn.turn_active
+            || self.talk_media.busy_for_switch()
+        {
+            self.set_notice(
+                "Finish current work before changing the connection.",
+                Role::Warning,
+            );
+            return;
+        }
+        // Same credential-free URL validation as the provider wizard. Do not
+        // include an invalid URL (which may itself contain a key) in notices.
+        let endpoint = match crate::ui::provider_setup::endpoint(endpoint) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.set_notice(error, Role::Error);
+                return;
+            }
+        };
         let mut candidate = self.config.clone();
         let endpoint_changed = crate::provider::endpoint_urls(&candidate.model.endpoint).api
             != crate::provider::endpoint_urls(&endpoint).api;
@@ -394,88 +459,101 @@ impl App {
             }
         };
 
-        let models = match probe_endpoint_models(&candidate.model).await {
-            Ok(models) => models,
-            Err(error) => {
-                self.transcript.push_note(
-                    "login",
-                    format!(
-                        "cannot log in to {endpoint}: {error}\n\nStart the inference server and retry, or check the endpoint URL."
-                    ),
-                    true,
-                );
-                self.set_notice(format!("login failed: {error}"), Role::Error);
-                return;
-            }
-        };
-
-        if candidate.model.model.trim().is_empty() {
-            match models.as_slice() {
-                [only] => candidate.model.model = only.clone(),
-                [] => {
-                    self.transcript.push_note(
-                        "login",
-                        format!(
-                            "{endpoint} reports no models.\nLoad a model, or pass its id: /login <endpoint> <model>"
-                        ),
-                        true,
-                    );
-                    self.set_notice("login failed: endpoint reports no models", Role::Error);
-                    return;
-                }
-                _ => {
-                    self.transcript.push_note(
-                        "login",
-                        format!(
-                            "{endpoint} exposes multiple models:\n{}\n\nChoose one: /login <endpoint> <model>",
-                            models.join("\n")
-                        ),
-                        true,
-                    );
-                    self.set_notice("login failed: choose a model", Role::Error);
-                    return;
-                }
-            }
-        } else if !models.is_empty()
-            && !models
-                .iter()
-                .any(|available| available == candidate.model.model.trim())
+        if !candidate.model.model.is_empty()
+            && !super::provider_setup::valid_model(&candidate.model.model, &candidate.model.api_key)
         {
-            self.transcript.push_note(
-                "login",
-                format!(
-                    "{endpoint} has no model {:?}. Available:\n{}\n\nRetry with: /login <endpoint> <model>",
-                    candidate.model.model,
-                    models.join("\n")
-                ),
-                true,
+            self.set_notice(
+                "Invalid model ID. Nothing was saved or applied.",
+                Role::Error,
             );
-            self.set_notice("login failed: model not found", Role::Error);
             return;
         }
 
-        let connection = candidate.model.clone();
-        let result = app::prepare_rebuild(&core, candidate)
-            .await
-            .and_then(|prepared| {
-                let current = self.core().context("No running configuration")?;
-                prepared.commit_with(current, || binding.save_connection(&connection, write_key))
-            });
-        let rebuilt = match result {
-            Ok(rebuilt) => rebuilt,
+        // The endpoint probe and rebuild are deliberately both off the UI
+        // thread. Candidate listing, config, and session receipts are never
+        // published until the original destination snapshot commits.
+        self.jobs.config_edit_generation = self.jobs.config_edit_generation.wrapping_add(1);
+        let generation = self.jobs.config_edit_generation;
+        let switch = Switch::Login(generation);
+        self.set_notice(switch.label(), Role::Muted);
+        self.jobs.switching = Some(switch);
+        let tx = self.jobs.bg_tx.clone();
+        let task = tokio::spawn(async move {
+            let result = async {
+                // Do not surface arbitrary server-controlled error text.
+                binding.check_current().map_err(|error| format!("{error:#}"))?;
+                let models = probe_endpoint_models(&candidate.model).await
+                    .map_err(|_| "Cannot list models. Check the server URL, credential and connectivity.".to_owned())?;
+                if models.iter().any(|id| !super::provider_setup::valid_model(id, &candidate.model.api_key)) {
+                    return Err("The server returned an invalid model listing. Nothing changed.".into());
+                }
+                if candidate.model.model.trim().is_empty() {
+                    match models.as_slice() {
+                        [only] => candidate.model.model = only.clone(),
+                        [] => return Err("Endpoint reports no models. Load a model or pass its ID.".into()),
+                        _ => return Err(format!("Endpoint exposes multiple models:\n{}\nChoose one with /login <endpoint> <model>.", models.join("\n"))),
+                    }
+                } else if !models.is_empty() && !models.iter().any(|id| id == candidate.model.model.trim()) {
+                    return Err(format!("Model not found. Available models:\n{}", models.join("\n")));
+                }
+                let connection = candidate.model.clone();
+                let prepared = app::prepare_rebuild(&core, candidate).await
+                    .map_err(|_| "Could not prepare the connection. Nothing was saved or applied.".to_owned())?;
+                Ok(Box::new(PreparedLogin { prepared, models, connection, binding, write_key }))
+            }.await;
+            let _ = tx.send(BgEvent::LoginPrepared { generation, result });
+        });
+        self.jobs.config_edit_task = Some(task.abort_handle());
+    }
+
+    pub(super) fn finish_explicit_login(
+        &mut self,
+        result: std::result::Result<Box<PreparedLogin>, String>,
+    ) {
+        let result = result.and_then(|candidate| {
+            let current = self.core().ok_or("No running configuration")?;
+            let PreparedLogin {
+                prepared,
+                models,
+                connection,
+                binding,
+                write_key,
+            } = *candidate;
+            let skills = indexed_skill_choices(prepared.skills());
+            let rebuilt = prepared
+                .commit_with(current, || binding.save_connection(&connection, write_key))
+                .map_err(|error| format!("{error:#}"))?;
+            Ok((rebuilt, models, skills))
+        });
+        let (rebuilt, models, skills) = match result {
+            Ok(result) => result,
             Err(error) => {
-                self.set_notice(
+                self.transcript.push_note(
+                    "login",
                     format!("login failed · not applied, not saved: {error}"),
+                    true,
+                );
+                self.set_notice(
+                    "Login failed · not applied, not saved; see login details",
                     Role::Error,
                 );
                 return;
             }
         };
         self.apply_core(rebuilt);
-        // Only publish the candidate listing after the connection commits.
         self.install_models(models);
         self.completion.completion_sources.endpoint = self.config.model.endpoint.clone();
+        self.completion.completion_sources.skills = skills;
+        self.completion.completion_sources.profiles = self
+            .config
+            .profiles
+            .iter()
+            .map(|(name, data)| (name.clone(), data.description.clone().unwrap_or_default()))
+            .collect();
+        self.completion.completion_cache.replace(None);
+        let endpoint = &self.config.model.endpoint;
         let model = self.config.model.model.clone();
+        let path = self.core().unwrap().paths.config_file();
         let key_state = if self.config.model.api_key.is_empty() {
             "not set"
         } else {
@@ -578,7 +656,7 @@ impl App {
         };
         let permissions = core.permissions.clone();
         let in_plan = permissions.mode() == crate::policy::PermissionMode::Plan;
-        let (status, notice) = match rest.trim() {
+        let (mode, plan) = match rest.trim() {
             "" if in_plan => {
                 let plan = core
                     .session
@@ -599,31 +677,13 @@ impl App {
                 self.transcript.push_note("plan", text, false);
                 return;
             }
-            "" => {
-                permissions.enter_plan();
-                (
-                    None,
-                    "plan mode: read-only tools; the next turn must produce a todo plan",
-                )
-            }
+            "" => (crate::policy::PermissionMode::Plan, Some("entered")),
             "approve" | "exit" if !in_plan => {
                 self.set_notice("plan mode is not active; /plan enters it", Role::Muted);
                 return;
             }
-            "approve" => {
-                permissions.leave_plan();
-                (
-                    Some("approved"),
-                    "plan approved: the previous mode and tools are back",
-                )
-            }
-            "exit" => {
-                permissions.leave_plan();
-                (
-                    Some("discarded"),
-                    "plan discarded: the previous mode and tools are back",
-                )
-            }
+            "approve" => (permissions.mode_after_plan(), Some("approved")),
+            "exit" => (permissions.mode_after_plan(), Some("discarded")),
             _ => {
                 self.set_notice(
                     find_command("plan")
@@ -634,30 +694,134 @@ impl App {
                 return;
             }
         };
-        let mut config = self.config.clone();
-        config.permissions.mode = permissions.mode();
-        if let Err(error) = self.rebuild_core_with(config).await {
-            // Keep the mode and tool set consistent: undo the switch.
-            if status.is_some() {
-                permissions.enter_plan();
-            } else {
-                permissions.leave_plan();
-            }
-            self.set_notice(format!("/plan failed: {error}"), Role::Error);
+        self.spawn_permission_switch(ModeChange {
+            mode,
+            plan,
+            persist: None,
+        });
+    }
+
+    pub(super) fn spawn_permission_switch(&mut self, change: ModeChange) {
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.busy_for_switch()
+        {
+            self.set_notice(
+                "Finish current work before changing permission mode.",
+                Role::Warning,
+            );
             return;
         }
+        let mut config = self.config.clone();
+        config.permissions.mode = change.mode;
+        self.spawn_rebuild(Switch::Permission(change), config);
+    }
+
+    pub(super) fn finish_permission_switch(
+        &mut self,
+        change: ModeChange,
+        result: std::result::Result<app::PreparedRebuild, String>,
+    ) {
+        use crate::policy::PermissionMode;
+        let result = result.and_then(|prepared| {
+            let current = self.core().ok_or("no running configuration")?;
+            let skills = indexed_skill_choices(prepared.skills());
+            prepared
+                .commit(current)
+                .map(|core| (core, skills))
+                .map_err(|e| format!("{e:#}"))
+        });
+        let (core, skills) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.set_notice(format!("permission change failed: {error}"), Role::Error);
+                self.finish_permission_settings_switch(false);
+                return;
+            }
+        };
+        // Candidate and session were validated. Mode and tool surface become
+        // visible together, with no await or event processing between them.
+        let permissions = &core.permissions;
+        if change.mode == PermissionMode::Plan {
+            permissions.enter_plan();
+        } else {
+            if permissions.mode() == PermissionMode::Plan {
+                permissions.leave_plan();
+            }
+            permissions.set_mode(change.mode);
+        }
         if let Ok(mut session) = core.session.lock() {
-            let entry = match status {
-                Some(status) => crate::tools::todo::plan_entry(&session, status),
-                None => crate::session::CustomData::new("permission-mode")
-                    .with("mode", "plan")
-                    .with("source", "/plan"),
+            let entry = match change.plan {
+                Some("approved" | "discarded") => {
+                    crate::tools::todo::plan_entry(&session, change.plan.unwrap())
+                }
+                _ => crate::session::CustomData::new("permission-mode")
+                    .with("mode", change.mode.label())
+                    .with(
+                        "source",
+                        if change.plan.is_some() {
+                            "/plan"
+                        } else {
+                            "/permissions"
+                        },
+                    ),
             };
             if let Err(error) = session.append(EntryKind::Custom(entry)) {
-                tracing::warn!(%error, "cannot record the plan-mode change");
+                tracing::warn!(%error, "cannot record the permission-mode change");
             }
         }
-        self.set_notice(notice, Role::Success);
+        self.apply_core(core);
+        self.completion.completion_sources.skills = skills;
+        self.completion.completion_cache.replace(None);
+        if change.mode.explicit_only() && change.plan.is_none() {
+            self.transcript.push_note(
+                "session warning",
+                format!("{}: {}", change.mode.label(), change.mode.description()),
+                false,
+            );
+        }
+        let notice = match change.plan {
+            Some("entered") => {
+                "plan mode: read-only tools; the next turn must produce a todo plan".to_owned()
+            }
+            Some("approved") => "plan approved: the previous mode and tools are back".to_owned(),
+            Some("discarded") => "plan discarded: the previous mode and tools are back".to_owned(),
+            _ => format!(
+                "permissions: {} — {}",
+                change.mode.label(),
+                change.mode.description()
+            ),
+        };
+        self.set_notice(
+            notice,
+            if change.mode.explicit_only() && change.plan.is_none() {
+                Role::Warning
+            } else {
+                Role::Success
+            },
+        );
+        let mut saved = true;
+        if let Some(reset) = change.persist {
+            let path = self.core().unwrap().paths.config_file();
+            let value = (!reset).then(|| toml::Value::String(change.mode.label().to_owned()));
+            match Config::save_key(&path, "permissions.mode", value, false) {
+                Ok(()) => self.set_notice(
+                    format!("permissions.mode = {} (saved)", change.mode.label()),
+                    Role::Success,
+                ),
+                Err(error) => {
+                    saved = false;
+                    self.set_notice(
+                        format!(
+                            "permissions.mode = {} for this session; not saved: {error:#}",
+                            change.mode.label()
+                        ),
+                        Role::Warning,
+                    );
+                }
+            }
+        }
+        self.finish_permission_settings_switch(saved);
     }
 
     /// `/permissions`: pick or set what runs without asking. Levels are
@@ -772,6 +936,18 @@ impl App {
     /// touched, and `skip-ask` / `yolo` are recorded in the session like
     /// their flags.
     pub(super) async fn set_permission_mode(&mut self, mode: crate::policy::PermissionMode) {
+        // Direct confirmation keys cannot bypass the same fence as commands,
+        // even if a stale frontend event survives a switch.
+        if self.turn.turn_active
+            || self.jobs.switching.is_some()
+            || self.talk_media.busy_for_switch()
+        {
+            self.set_notice(
+                "Finish current work before changing permission mode.",
+                Role::Warning,
+            );
+            return;
+        }
         let Some(core) = self.core().cloned() else {
             return;
         };
@@ -784,22 +960,17 @@ impl App {
             );
             return;
         }
-        let left_plan = previous == crate::policy::PermissionMode::Plan;
-        let plan_fallback = if left_plan {
-            permissions.leave_plan()
-        } else {
-            None
-        };
-        permissions.set_mode(mode);
-        if left_plan {
-            // Plan mode filtered the tool set at rebuild; bring it back.
-            if let Err(error) = self.rebuild_core_with(self.config.clone()).await {
-                permissions.set_mode(plan_fallback.unwrap_or_default());
-                permissions.enter_plan();
-                self.set_notice(format!("/permissions failed: {error}"), Role::Error);
-                return;
-            }
+        if previous == crate::policy::PermissionMode::Plan
+            || mode == crate::policy::PermissionMode::Plan
+        {
+            self.spawn_permission_switch(ModeChange {
+                mode,
+                plan: None,
+                persist: None,
+            });
+            return;
         }
+        permissions.set_mode(mode);
         if let Ok(mut session) = core.session.lock() {
             let entry = crate::session::CustomData::new("permission-mode")
                 .with("mode", mode.label())
@@ -825,6 +996,8 @@ impl App {
         );
     }
 
+    // Production transitions always prepare asynchronously. Only fixtures force a rebuild.
+    #[cfg(test)]
     pub(super) async fn rebuild_core_with(&mut self, config: Config) -> Result<()> {
         let Some(old) = self.core().cloned() else {
             bail!("no runtime");
@@ -1431,88 +1604,6 @@ impl App {
         }
     }
 
-    pub(super) async fn command_new(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let untouched = match runtime.session.lock() {
-            Ok(session) => session.is_untouched(),
-            Err(poison) => poison.into_inner().is_untouched(),
-        };
-        if untouched {
-            self.set_notice("already in a fresh session", Role::Muted);
-            return;
-        }
-        self.open_session(None).await;
-    }
-
-    pub(super) async fn command_resume(&mut self, argument: &str) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let current = match runtime.session.lock() {
-            Ok(session) => session.path.clone(),
-            Err(poison) => poison.into_inner().path.clone(),
-        };
-        let Some(current) = current else {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        };
-        let items: Vec<SessionItem> = scan_sessions(&runtime.core.paths)
-            .into_iter()
-            .filter(|item| item.path != current)
-            .collect();
-        if items.is_empty() {
-            self.set_notice("no other sessions to resume for this project", Role::Muted);
-            return;
-        }
-        let argument = argument.trim();
-        if argument.is_empty() {
-            self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
-                items,
-                selected: 0,
-                scroll: 0,
-            }));
-            return;
-        }
-        let path = if argument == "last" {
-            Ok(items[0].path.clone())
-        } else {
-            match_session(&items, argument)
-        };
-        match path {
-            Ok(path) => self.switch_session(path).await,
-            Err(message) => {
-                self.transcript.push_note("resume", message, true);
-                self.set_notice(format!("no session matches {argument:?}"), Role::Error);
-            }
-        }
-    }
-
-    pub(super) fn command_sessions(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let ephemeral = match runtime.session.lock() {
-            Ok(session) => session.path.is_none(),
-            Err(poison) => poison.into_inner().path.is_none(),
-        };
-        if ephemeral {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        }
-        let items = scan_sessions(&runtime.core.paths);
-        if items.is_empty() {
-            self.set_notice("no sessions for this project", Role::Muted);
-            return;
-        }
-        self.overlay.modal = Some(ModalData::Sessions(SessionsModal {
-            items,
-            selected: 0,
-            scroll: 0,
-        }));
-    }
-
     pub(super) fn command_compact(&mut self) {
         let Some(runtime) = &self.runtime else {
             return;
@@ -1647,7 +1738,7 @@ impl App {
         }
     }
 
-    pub(super) async fn command_workflow(&mut self, name: &str) {
+    pub(super) fn command_workflow(&mut self, name: &str) {
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -1666,164 +1757,7 @@ impl App {
             self.open_picker(picker, &empty);
             return;
         }
-        let global = paths.workflows_dir().join(format!("{name}.toml"));
-        let project = paths
-            .project_dir()
-            .join("workflows")
-            .join(format!("{name}.toml"));
-        let workflow: WorkflowSpec = if global.is_file() {
-            match load_workflow_file(&global) {
-                Ok(workflow) => workflow,
-                Err(message) => {
-                    self.set_notice(message, Role::Error);
-                    return;
-                }
-            }
-        } else if project.is_file() {
-            if !trust {
-                self.set_notice(
-                    "project workflows require --trust; restart with --trust to load them",
-                    Role::Error,
-                );
-                return;
-            }
-            match load_workflow_file(&project) {
-                Ok(workflow) => workflow,
-                Err(message) => {
-                    self.set_notice(message, Role::Error);
-                    return;
-                }
-            }
-        } else if let Some(bundled) = workflows::get(name) {
-            bundled.clone()
-        } else {
-            let names = available_workflows(&paths, trust);
-            self.set_notice(
-                format!(
-                    "unknown workflow {name:?}; available: {}",
-                    if names.is_empty() {
-                        "none".to_string()
-                    } else {
-                        names.join(", ")
-                    }
-                ),
-                Role::Error,
-            );
-            return;
-        };
-        let skills = SkillIndex::load(&paths, trust);
-        if !workflow.steps.is_empty() {
-            self.set_notice(
-                format!(
-                    "workflow {name} has deterministic steps; run it from the shell with `tot workflow run {name}`"
-                ),
-                Role::Error,
-            );
-            return;
-        }
-        for skill in &workflow.skills {
-            if skills.get(skill).is_none() {
-                self.set_notice(
-                    format!(
-                        "workflow {name} uses unknown skill {skill:?}; available: {}",
-                        skills.names().join(", ")
-                    ),
-                    Role::Error,
-                );
-                return;
-            }
-        }
-        let mut config = self.config.clone();
-        if let Some(profile) = &workflow.profile {
-            if !config.profiles.contains_key(profile) {
-                let available: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
-                self.set_notice(
-                    format!(
-                        "workflow {name} uses unknown profile {profile:?}; available: {}",
-                        available.join(", ")
-                    ),
-                    Role::Error,
-                );
-                return;
-            }
-            config.profile_name = profile.clone();
-        }
-        if !workflow.tools.is_empty() {
-            let base = config.profile().clone();
-            let derived_name = format!("workflow-{}", crate::text::slug(name, '-'));
-            let mut derived = base;
-            // A workflow's tool list is an allowlist: drop the base profile's
-            // packs so unlisted tools in those packs are not silently enabled.
-            derived.packs.clear();
-            derived.tools = workflow.tools.clone();
-            derived.description = workflow
-                .description
-                .clone()
-                .or_else(|| Some(workflow.name.clone()));
-            config.profiles.insert(derived_name.clone(), derived);
-            config.profile_name = derived_name;
-        }
-        let previous = self.config.clone();
-        if let Err(error) = self.rebuild_core_with(config).await {
-            self.config = previous;
-            self.set_notice(format!("workflow profile failed: {error}"), Role::Error);
-            return;
-        }
-        let result = {
-            let Some(runtime) = &self.runtime else {
-                return;
-            };
-            let mut session = match runtime.session.lock() {
-                Ok(session) => session,
-                Err(poison) => poison.into_inner(),
-            };
-            let mut result = Ok(());
-            if let Some(leaf) = session.active_leaf_id() {
-                match session.tree.resolve_checkout(&leaf) {
-                    Ok(target) => {
-                        if let Err(error) = session.checkout(&target, &format!("workflow {name}")) {
-                            result = Err(error);
-                        }
-                    }
-                    Err(error) => result = Err(anyhow!("{error}")),
-                }
-            }
-            if result.is_ok()
-                && let Err(error) = session.append(EntryKind::User(UserData {
-                    attachments: Vec::new(),
-                    content: workflow.prompt.clone(),
-                }))
-            {
-                result = Err(error);
-            }
-            if result.is_ok() {
-                for skill_name in &workflow.skills {
-                    if let Some(skill) = skills.get(skill_name) {
-                        let content = format!(
-                            "{}\n\n{}",
-                            crate::tools::skill::skill_marker(&skill.name),
-                            skill.full_text()
-                        );
-                        if let Err(error) = session.append(EntryKind::User(UserData {
-                            attachments: Vec::new(),
-                            content,
-                        })) {
-                            result = Err(error);
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = session.fsync();
-            result
-        };
-        match result {
-            Ok(()) => {
-                self.refresh_session_blocks();
-                self.set_notice(format!("workflow {name} started"), Role::Success);
-            }
-            Err(error) => self.set_notice(format!("workflow failed: {error}"), Role::Error),
-        }
+        self.spawn_project_switch(ProjectChange::Workflow(name.to_owned()));
     }
 
     pub(super) fn command_sec(&mut self, rest: &str) {
@@ -2088,20 +2022,10 @@ impl App {
         self.transcript.push_note("verify", text, false);
     }
 
-    pub(super) async fn command_trust(&mut self, rest: &str) {
+    pub(super) fn command_trust(&mut self, rest: &str) {
         let trust = self.config.trust || self.options.trust;
         if !trust && rest.trim() == "confirm" {
-            match self.accept_trust().await {
-                Ok(()) => {
-                    self.set_notice(
-                        "trusted for this session: project config is loaded",
-                        Role::Success,
-                    );
-                }
-                Err(error) => {
-                    self.set_notice(format!("cannot trust project: {error}"), Role::Error);
-                }
-            }
+            self.spawn_project_switch(ProjectChange::Trust);
             return;
         }
         let text = if trust {
@@ -2129,54 +2053,6 @@ impl App {
             .as_ref()
             .map(|runtime| runtime.core.paths.project_dir().display().to_string())
             .unwrap_or_else(|| ".harness".into())
-    }
-
-    pub(super) async fn accept_trust(&mut self) -> Result<()> {
-        let Some(old) = self.core().cloned() else {
-            bail!("no runtime");
-        };
-        let paths = old.paths.clone();
-        let global = paths.config_file();
-        let project = paths.project_dir().join("config.toml");
-        let mut fresh = Config::load(&global, Some(&project))?;
-        fresh.load_profile_dirs(
-            &paths.global_profiles_dir(),
-            Some(&paths.project_dir().join("profiles")),
-        )?;
-        let verify_path = paths.project_dir().join("verify.toml");
-        if verify_path.exists() {
-            fresh.verify = crate::config::VerifyConfig::load(&verify_path)?;
-        }
-        crate::verify_setup::fill_unconfigured(&mut fresh, &paths);
-        // Keep the runtime selections the user already made on the command line
-        // or in this session.
-        fresh.model.endpoint = self.config.model.endpoint.clone();
-        fresh.model.model = self.config.model.model.clone();
-        fresh.model.api_key = self.config.model.api_key.clone();
-        fresh.model.context_window = self.config.model.context_window;
-        fresh.profile_name = self.config.profile_name.clone();
-        fresh.model_profile_override = self.config.model_profile_override.clone();
-        fresh.ui.theme = self.config.ui.theme.clone();
-        fresh.session = self.config.session.clone();
-        fresh.trust = true;
-        let core = app::rebuild_core(&old, fresh.clone()).await?;
-        if let Some(runtime) = &mut self.runtime {
-            runtime.core = core.clone();
-        }
-        self.config = core.config.clone();
-        self.options.trust = true;
-        self.options.skills = SkillIndex::load(&paths, true)
-            .advertised_for(&crate::tools::active_packs(&core.surface.tools));
-        self.header.trust = true;
-        // A trusted project may bring its own .harness/verify.toml.
-        self.header.profile = self.config.profile_name().to_string();
-        self.header.tool_mode = core.tool_mode_label().unwrap_or_default();
-        self.telemetry.window = core.effective_window().0;
-        self.header.window = self.telemetry.window;
-        self.telemetry.used_tokens = estimate_used(&core);
-        self.header.used = self.telemetry.used_tokens;
-        self.sync_banner();
-        Ok(())
     }
 
     pub(super) fn command_export(&mut self, argument: &str) {
@@ -2274,126 +2150,6 @@ impl App {
             self.refresh_session_blocks();
         }
         result
-    }
-
-    pub(super) async fn switch_session(&mut self, path: PathBuf) {
-        self.open_session(Some(path)).await;
-    }
-
-    /// Replace the runtime with one on `target`, or on a fresh session when
-    /// `target` is `None`. On failure the previous session is reopened.
-    pub(super) async fn open_session(&mut self, target: Option<PathBuf>) {
-        if self.turn.turn_active {
-            self.set_notice(
-                "cancel the running turn before switching sessions",
-                Role::Warning,
-            );
-            return;
-        }
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let config = self.config.clone();
-        let paths = runtime.core.paths.clone();
-        let path_jail = runtime.core.path_jail;
-        let engagement = match runtime.core.services.security.lock() {
-            Ok(security) => Some(security.engagement_name.clone()),
-            Err(poison) => Some(poison.into_inner().engagement_name.clone()),
-        };
-        let old_resume = match runtime.session.lock() {
-            Ok(session) => session.path.clone(),
-            Err(poison) => poison.into_inner().path.clone(),
-        };
-        // An ephemeral (--no-session) run can start a new ephemeral session,
-        // but cannot resume one from disk.
-        let ephemeral = old_resume.is_none();
-        if ephemeral && target.is_some() {
-            self.set_notice("sessions are disabled (--no-session)", Role::Warning);
-            return;
-        }
-        if let Some(runtime) = &self.runtime
-            && let Ok(mut session) = runtime.session.lock()
-        {
-            let _ = session.fsync();
-        }
-        let old = self.runtime.take();
-        drop(old);
-
-        let options = RuntimeOptions {
-            path_jail,
-            engagement: engagement.clone(),
-            no_session: ephemeral,
-            no_redact: !config.session.redact,
-            resume: target.clone(),
-            continue_last: false,
-            approver: None,
-        };
-        match app::create_runtime(config.clone(), paths.clone(), options).await {
-            Ok(runtime) => {
-                self.runtime = Some(runtime);
-                self.after_session_switch();
-                let notice = match &target {
-                    Some(path) => format!("session: {}", path.display()),
-                    None => format!("new session {}", self.header.session),
-                };
-                self.set_notice(notice, Role::Success);
-            }
-            Err(error) => {
-                self.set_notice(
-                    format!("cannot switch session: {error}; reopening the previous session"),
-                    Role::Error,
-                );
-                let options = RuntimeOptions {
-                    path_jail,
-                    engagement,
-                    no_session: ephemeral,
-                    no_redact: !config.session.redact,
-                    resume: old_resume,
-                    continue_last: false,
-                    approver: None,
-                };
-                match app::create_runtime(config, paths, options).await {
-                    Ok(runtime) => {
-                        self.runtime = Some(runtime);
-                        self.after_session_switch();
-                    }
-                    Err(recover_error) => {
-                        self.runtime = None;
-                        self.quit = true;
-                        self.fatal = Some(format!(
-                            "cannot switch session ({error}) and cannot reopen the previous session ({recover_error})"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn after_session_switch(&mut self) {
-        self.config = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.core.config.clone())
-            .unwrap_or_else(|| self.config.clone());
-        self.turn.floor_seq = 0;
-        self.transcript = Transcript::new(self.config.ui.show_reasoning);
-        self.update_from_core();
-        self.warm_models();
-        self.refresh_session_blocks();
-        let warnings = self
-            .runtime
-            .as_ref()
-            .and_then(|runtime| {
-                runtime
-                    .session
-                    .lock()
-                    .ok()
-                    .map(|session| session.warnings.clone())
-            })
-            .unwrap_or_default();
-        for warning in warnings {
-            self.transcript.push_note("session warning", warning, false);
-        }
     }
 }
 

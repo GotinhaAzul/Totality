@@ -1230,7 +1230,7 @@ async fn rebuild_surface(
     config: &mut Config,
     provider: &dyn Provider,
     registry: &ToolRegistry,
-    permissions: &Permissions,
+    permission_mode: crate::policy::PermissionMode,
     target: RebuildModel,
 ) -> Result<RebuiltSurface> {
     let RebuildModel {
@@ -1280,7 +1280,7 @@ async fn rebuild_surface(
     let (mcp, (tools, mcp_warnings)) = selection?;
     // Plan mode filters every rebuild, so a workflow or profile switch cannot
     // bring a mutating tool back while it is active.
-    let tools = permissions.filter_tools(tools, registry);
+    let tools = Permissions::filter_tools_for_mode(permission_mode, tools, registry);
     let (_, mut model_profile) = config.model_profile();
     let output = output_reservation_for(config, &model_profile, context_window);
     let mut tool_specs = ToolRegistry::specs_with(&tools, model_profile.short_tool_schemas());
@@ -1451,10 +1451,24 @@ pub async fn rebuild_core(old: &Arc<Core>, config: Config) -> Result<Arc<Core>> 
 
 /// Prepare a model or profile switch without modifying running session state.
 pub(crate) async fn prepare_rebuild(old: &Arc<Core>, config: Config) -> Result<PreparedRebuild> {
-    probe::metadata_cycle(prepare_rebuild_inner(old, config)).await
+    probe::metadata_cycle(prepare_rebuild_inner(old, config, None)).await
 }
 
-async fn prepare_rebuild_inner(old: &Arc<Core>, mut config: Config) -> Result<PreparedRebuild> {
+/// Stage tools for a different mode without changing the active permissions.
+/// The caller must install the new mode together with the candidate core.
+pub(crate) async fn prepare_permission_rebuild(
+    old: &Arc<Core>,
+    config: Config,
+    mode: crate::policy::PermissionMode,
+) -> Result<PreparedRebuild> {
+    probe::metadata_cycle(prepare_rebuild_inner(old, config, Some(mode))).await
+}
+
+async fn prepare_rebuild_inner(
+    old: &Arc<Core>,
+    mut config: Config,
+    mode: Option<crate::policy::PermissionMode>,
+) -> Result<PreparedRebuild> {
     let previous_mode = old.permissions.mode();
     let model = if config.model.model.trim().is_empty() {
         old.model.provider.model().to_string()
@@ -1513,7 +1527,7 @@ async fn prepare_rebuild_inner(old: &Arc<Core>, mut config: Config) -> Result<Pr
         &mut config,
         provider.as_ref(),
         &registry,
-        &permissions,
+        mode.unwrap_or_else(|| permissions.mode()),
         RebuildModel {
             same_target,
             compatible_backend,

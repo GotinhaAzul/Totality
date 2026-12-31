@@ -51,13 +51,17 @@ use crate::workflows::{self, WorkflowSpec};
 mod attention;
 mod clipboard;
 mod commands;
+mod confirmed_git;
 mod decisions;
 mod git_commands;
 mod keys;
 mod permission;
+mod project_switch;
+use project_switch::{PreparedProject, ProjectChange};
 mod provider_setup;
 mod queue;
 mod review;
+mod sessions;
 mod settings;
 mod support;
 mod talk;
@@ -226,14 +230,32 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
     }
 }
 
+fn command_needs_quiet_media(line: &str) -> bool {
+    let body = line.trim().trim_start_matches('/');
+    let (name, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    let rest = rest.trim();
+    match complete::canonical_command(name) {
+        "new" | "sessions" | "resume" | "workflow" => true,
+        "trust" | "commit" | "pr" => rest == "confirm",
+        "login" => !rest.is_empty() && rest != "setup",
+        "profile" | "model" => !rest.is_empty(),
+        "settings" => rest.split_whitespace().nth(1).is_some(),
+        "plan" => matches!(rest, "" | "approve" | "exit"),
+        "permissions" => crate::policy::PermissionMode::parse(rest).is_some(),
+        _ => false,
+    }
+}
+
 fn command_waits_for_switch(line: &str) -> bool {
-    matches!(
-        line.trim_start()
-            .trim_start_matches('/')
-            .split_whitespace()
-            .next(),
-        Some("model" | "login" | "profile")
-    )
+    // A candidate uses the current config/session leaf. Allow only commands
+    // with no state-changing effects to pass a pending switch.
+    let body = line.trim_start().trim_start_matches('/');
+    let (name, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    match complete::canonical_command(name) {
+        "help" | "copy" | "quit" | "debug" => false,
+        "permissions" if matches!(rest.trim(), "why" | "rules") => false,
+        _ => true,
+    }
 }
 
 /// Key bindings, shown by `/help` after the generated command list.
@@ -304,6 +326,7 @@ enum BgEvent {
         direction: crate::media::audio::DeviceDirection,
         result: std::result::Result<crate::media::audio_devices::DeviceScan, String>,
     },
+    ConfirmedGit(confirmed_git::Completion),
     /// A project file index built off the event loop.
     Files {
         root: PathBuf,
@@ -315,6 +338,16 @@ enum BgEvent {
     Rebuilt {
         switch: Switch,
         result: std::result::Result<app::PreparedRebuild, String>,
+    },
+    /// Both explicit-login probes finished; no session or disk changes yet.
+    LoginPrepared {
+        generation: u64,
+        result: std::result::Result<Box<commands::PreparedLogin>, String>,
+    },
+    Session(sessions::Completion),
+    ProjectPrepared {
+        switch: Switch,
+        result: std::result::Result<Box<PreparedProject>, String>,
     },
     /// A running turn asks the user to approve one call.
     Permission(permission::PendingAsk),
@@ -354,14 +387,39 @@ enum Switch {
     Model(String),
     Profile(String),
     Credential(&'static str, u64),
+    Setting(&'static str, u64),
+    Login(u64),
+    Permission(ModeChange),
+    Git(&'static str),
+    Session(sessions::Action),
+    Project(ProjectChange, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModeChange {
+    mode: crate::policy::PermissionMode,
+    plan: Option<&'static str>,
+    // None: session only. Some(true): remove persisted key (restore default).
+    // Some(false): save the explicit mode selected in Settings.
+    persist: Option<bool>,
 }
 
 impl Switch {
     fn label(&self) -> String {
         match self {
+            Switch::Git(action) => format!("Running /{action} confirmation…"),
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
-            Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
+            Switch::Credential(key, _) | Switch::Setting(key, _) => {
+                format!("Checking {key} · not saved yet…")
+            }
+            Switch::Login(_) => "Checking provider · not saved yet…".into(),
+            Switch::Session(action) => action.label().into(),
+            Switch::Project(ProjectChange::Workflow(name), _) => {
+                format!("Preparing workflow {name}…")
+            }
+            Switch::Project(ProjectChange::Trust, _) => "Loading trusted project…".into(),
+            Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
 }
@@ -689,12 +747,19 @@ struct Jobs {
     /// Background work reports here; the event loop takes the receiver.
     bg_tx: UnboundedSender<BgEvent>,
     bg_rx: Option<UnboundedReceiver<BgEvent>>,
-    /// A model or profile switch in flight.
+    /// A configuration switch in flight.
     switching: Option<Switch>,
+    /// Stop preparing an unpublished runtime when the user quits.
+    session_task: Option<tokio_util::sync::CancellationToken>,
     /// Credential destination and exact field pending an off-thread rebuild.
     credential_edit: Option<settings::PendingCredential>,
-    credential_task: Option<tokio::task::AbortHandle>,
-    credential_generation: u64,
+    setting_edit: Option<settings::PendingSetting>,
+    /// Latest cancellable connection or scalar-setting preparation.
+    config_edit_task: Option<tokio::task::AbortHandle>,
+    config_edit_generation: u64,
+    confirmed_git: Option<confirmed_git::Job>,
+    project_generation: u64,
+    workflow_retry: Option<project_switch::WorkflowRetry>,
     /// One cancellable device-capability child, reaped before process exit.
     settings_device_job: Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)>,
     /// An `/init` draft in flight; Esc cancels it.
@@ -870,9 +935,14 @@ impl App {
                 bg_tx,
                 bg_rx: Some(bg_rx),
                 switching: None,
+                session_task: None,
                 credential_edit: None,
-                credential_task: None,
-                credential_generation: 0,
+                setting_edit: None,
+                config_edit_task: None,
+                config_edit_generation: 0,
+                confirmed_git: None,
+                project_generation: 0,
+                workflow_retry: None,
                 settings_device_job: None,
                 init_job: None,
                 bonk_job: None,
@@ -1054,7 +1124,9 @@ impl App {
 
     async fn handle_bg(&mut self, event: BgEvent) {
         match event {
+            BgEvent::ConfirmedGit(event) => self.finish_confirmed_git(event),
             BgEvent::Provider(event) => self.provider_event(event),
+            BgEvent::Session(done) => self.finish_session_job(done),
             BgEvent::Files { root, scan, files } => {
                 let current = self.core().map(|core| core.paths.cwd.clone());
                 if scan != self.completion.files_scan || current.as_deref() != Some(root.as_path())
@@ -1109,19 +1181,44 @@ impl App {
             BgEvent::OmniPlaybackOpened { generation, result } => {
                 self.playback_opened(generation, result);
             }
+            BgEvent::LoginPrepared { generation, result } => {
+                if self.jobs.switching != Some(Switch::Login(generation)) {
+                    return;
+                }
+                self.jobs.switching = None;
+                self.jobs.config_edit_task = None;
+                self.finish_explicit_login(result);
+            }
+            BgEvent::ProjectPrepared { switch, result } => {
+                self.finish_project_switch(switch, result);
+            }
             BgEvent::Rebuilt { switch, result } => {
                 if let Switch::Credential(key, _) = &switch {
                     if self.jobs.switching.as_ref() != Some(&switch) {
                         return;
                     }
                     self.jobs.switching = None;
-                    self.jobs.credential_task = None;
+                    self.jobs.config_edit_task = None;
                     if let Some(edit) = self.jobs.credential_edit.take() {
                         self.finish_credential_edit(key, edit, result);
                     }
                     return;
                 }
+                if self.jobs.switching.as_ref() != Some(&switch) {
+                    return;
+                }
                 self.jobs.switching = None;
+                if let Switch::Setting(key, _) = switch {
+                    self.jobs.config_edit_task = None;
+                    if let Some(edit) = self.jobs.setting_edit.take() {
+                        self.finish_setting_edit(key, edit, result);
+                    }
+                    return;
+                }
+                if let Switch::Permission(change) = switch {
+                    self.finish_permission_switch(change, result);
+                    return;
+                }
                 let result = result.and_then(|prepared| {
                     let current = self
                         .core()
@@ -1139,7 +1236,15 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) => unreachable!("handled above"),
+                            Switch::Credential(..)
+                            | Switch::Setting(..)
+                            | Switch::Login(..)
+                            | Switch::Permission(..)
+                            | Switch::Git(..)
+                            | Switch::Session(_)
+                            | Switch::Project(..) => {
+                                unreachable!("handled above")
+                            }
                         };
                         self.set_notice(format!("{what} failed: {error}"), Role::Error);
                         self.finish_settings_switch();
@@ -1174,7 +1279,15 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) => unreachable!("handled above"),
+                    Switch::Credential(..)
+                    | Switch::Setting(..)
+                    | Switch::Login(..)
+                    | Switch::Permission(..)
+                    | Switch::Git(..)
+                    | Switch::Session(_)
+                    | Switch::Project(..) => {
+                        unreachable!("handled above")
+                    }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
                         Ok(_) => {
                             self.config.default_profile = name.clone();
@@ -1201,9 +1314,15 @@ impl App {
         let tx = self.jobs.bg_tx.clone();
         self.set_notice(switch.label(), Role::Muted);
         self.jobs.switching = Some(switch.clone());
-        let credential = matches!(&switch, Switch::Credential(..));
+        let cancellable = matches!(&switch, Switch::Credential(..) | Switch::Setting(..));
         let task = tokio::spawn(async move {
-            let result = app::prepare_rebuild(&old, config).await.map_err(|error| {
+            let prepared = match &switch {
+                Switch::Permission(change) => {
+                    app::prepare_permission_rebuild(&old, config, change.mode).await
+                }
+                _ => app::prepare_rebuild(&old, config).await,
+            };
+            let result = prepared.map_err(|error| {
                 if matches!(&switch, Switch::Credential(..)) {
                     "Could not prepare the connection. Nothing was saved or applied.".into()
                 } else {
@@ -1212,8 +1331,8 @@ impl App {
             });
             let _ = tx.send(BgEvent::Rebuilt { switch, result });
         });
-        if credential {
-            self.jobs.credential_task = Some(task.abort_handle());
+        if cancellable {
+            self.jobs.config_edit_task = Some(task.abort_handle());
         }
     }
 
@@ -1337,9 +1456,10 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        let warnings = match runtime.session.lock() {
+        let warnings = match runtime.session.try_lock() {
             Ok(session) => session.warnings.clone(),
-            Err(poison) => poison.into_inner().warnings.clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return, // retry on the next tick
+            Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner().warnings.clone(),
         };
         if warnings.len() <= self.warnings_seen {
             return;
@@ -1357,15 +1477,23 @@ impl App {
     }
 
     fn refresh_session_blocks(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            let mut session = runtime.session.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = session.fsync();
+        }
+        self.refresh_synced_session_blocks();
+    }
+
+    /// The caller that just synchronized a receipt does not sync it twice.
+    fn refresh_synced_session_blocks(&mut self) {
         let Some(runtime) = &self.runtime else {
             return;
         };
         let blocks = {
-            let mut session = match runtime.session.lock() {
+            let session = match runtime.session.lock() {
                 Ok(session) => session,
                 Err(poison) => poison.into_inner(),
             };
-            let _ = session.fsync();
             self.plan = plan_snapshot(&session);
             render::blocks_from_session_after(&session, self.turn.floor_seq)
         };
@@ -1426,7 +1554,7 @@ impl App {
         }));
     }
 
-    fn update_from_core(&mut self) {
+    fn update_from_core(&mut self, used_tokens: u32) {
         if self.guarded_talk_picker().is_some() {
             self.overlay.modal = None;
         }
@@ -1448,7 +1576,7 @@ impl App {
         if let Ok(session) = runtime.session.lock() {
             self.header.session = short_session_id(&session.id);
         }
-        self.telemetry.used_tokens = estimate_used(&runtime.core);
+        self.telemetry.used_tokens = used_tokens;
         self.header.used = self.telemetry.used_tokens;
         self.sync_banner();
         self.install_asker();
@@ -1528,7 +1656,9 @@ impl App {
             self.input.completion_selected,
         );
         if raw == render::ComposerContact::Command
-            && (self.turn.turn_active || self.jobs.switching.is_some())
+            && (self.turn.turn_active
+                || self.jobs.switching.is_some()
+                || self.talk_media.busy_for_switch())
             && let Some(held) = self.held_command(self.enter_completion().as_ref())
         {
             return held;
@@ -1968,7 +2098,7 @@ impl App {
         let Some(runtime) = &self.runtime else {
             return Vec::new();
         };
-        let (session_path, session_id) = match runtime.session.lock() {
+        let (session_path, session_id) = match runtime.session.try_lock() {
             Ok(session) => (
                 session
                     .path
@@ -1977,7 +2107,10 @@ impl App {
                     .unwrap_or_else(|| "(ephemeral)".into()),
                 session.id.clone(),
             ),
-            Err(poison) => {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                ("busy".into(), self.header.session.clone())
+            }
+            Err(std::sync::TryLockError::Poisoned(poison)) => {
                 let session = poison.into_inner();
                 (
                     session
@@ -2497,6 +2630,9 @@ impl App {
     }
 
     async fn shutdown(&mut self) {
+        if let Some(cancel) = self.jobs.session_task.take() {
+            cancel.cancel();
+        }
         if let Some((cancel, mut job)) = self.jobs.settings_device_job.take() {
             cancel.cancel();
             if tokio::time::timeout(Duration::from_secs(2), &mut job)

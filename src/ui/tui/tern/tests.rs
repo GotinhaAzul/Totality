@@ -338,6 +338,20 @@ async fn stale_permission_click_or_send_cannot_answer_a_new_request() {
     assert!(matches!(rx.await.unwrap(), AskAnswer::Deny));
 }
 #[tokio::test]
+async fn tern_projects_an_edited_draft_while_the_session_writer_is_held() {
+    let (_dir, mut app) = super::super::tests::test_app().await;
+    let (release, writer) = super::super::tests::held_writer(&app);
+    app.tick_timers(false);
+    app.handle_key(press(KeyCode::Char('z'))).await;
+    let (doc, focus) = document(&app, &caps());
+    assert_eq!(focus.as_deref(), Some("editor"));
+    assert!(serde_json::to_string(&doc).unwrap().contains("z"));
+    assert_eq!(app.input.text(), "z");
+    release.send(()).expect("Tern blocked on the writer");
+    writer.join().unwrap();
+}
+
+#[tokio::test]
 async fn surface_uses_real_state_and_never_treats_output_as_markup() {
     let (_dir, mut app) = super::super::tests::test_app().await;
     app.transcript.clear_view();

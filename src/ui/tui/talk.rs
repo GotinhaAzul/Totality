@@ -207,6 +207,11 @@ impl TalkMedia {
         self.capture.is_some() || self.playback.is_some()
     }
 
+    /// A backend may finish before its last PCM frame has been played.
+    pub(super) fn busy_for_switch(&self) -> bool {
+        self.active() || self.is_output_open()
+    }
+
     pub(super) fn active(&self) -> bool {
         self.capture.is_some()
             || self.mic_connecting
@@ -2051,6 +2056,72 @@ mod tests {
         };
         assert_eq!(pcm, vec![3; 320]);
         assert!(matches!(rx.recv().await, Some(OmniAudioInput::Commit)));
+    }
+
+    #[tokio::test]
+    async fn project_switch_preserves_media_even_after_turn_and_from_picker() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        app.run_command("/workflow").await;
+        assert!(matches!(app.overlay.modal, Some(ModalData::Picker(_))));
+        let core = app.core().unwrap().clone();
+        app.talk.enabled = true;
+        // Realtime output can still drain after the turn flag is cleared.
+        app.talk_media.output_open = true;
+        assert!(!app.turn.turn_active);
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.output_open);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(s, ..)| s.contains("Finish current work"))
+        );
+        app.run_command("/trust confirm").await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.output_open);
+        app.talk_media.output_open = false;
+        app.talk_media.mic_opening = true;
+        app.run_command("/workflow coding").await;
+        assert!(app.jobs.switching.is_none() && app.talk.enabled && app.talk_media.mic_opening);
+        assert!(!app.header.trust && !app.options.trust && !app.config.trust);
+        assert!(Arc::ptr_eq(&core, app.core().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn command_switches_preserve_draining_audio_and_the_submitted_draft() {
+        let (_dir, mut app) = super::super::tests::test_app().await;
+        let core = app.core().unwrap().clone();
+        let mode = core.permissions.mode();
+        app.talk.enabled = true;
+        app.talk_media.output_open = true;
+        app.talk_media.pending.push_back(PcmFrame {
+            sample_rate: 24000,
+            samples: vec![1, 2, 3],
+        });
+        for cmd in [
+            "/new",
+            "/resume other",
+            "/sessions",
+            "/commit confirm",
+            "/pr confirm",
+            "/plan approve",
+            "/permissions accept-edits",
+            "/login http://127.0.0.1:9",
+            "/settings omni.output_audio false",
+            "/workflow coding",
+            "/trust confirm",
+        ] {
+            app.input.set_text(cmd);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .await;
+            assert_eq!(app.input.text(), cmd, "draft after Enter for {cmd}");
+            // Picker and direct dispatch cannot rely on the composer guard alone.
+            app.run_command(cmd).await;
+            assert!(app.talk.enabled && !app.talk_media.playback_muted, "{cmd}");
+            assert_eq!(app.talk_media.pending.len(), 1, "{cmd}");
+            assert!(app.jobs.switching.is_none(), "{cmd}");
+            assert!(Arc::ptr_eq(&core, app.core().unwrap()), "{cmd}");
+            assert_eq!(core.permissions.mode(), mode);
+        }
     }
 
     #[tokio::test]

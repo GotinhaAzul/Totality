@@ -9,6 +9,11 @@ use crate::ui::settings_view::{
     SettingChoice, SettingText, SettingsClick, SettingsModal, SettingsPanel, SettingsRow, placement,
 };
 
+pub(super) struct PendingSetting {
+    value: Option<toml::Value>,
+    setting: &'static Setting,
+}
+
 pub(super) struct PendingCredential {
     snapshot: crate::settings::credential_binding::Snapshot,
     value: Option<toml::Value>,
@@ -452,6 +457,19 @@ impl App {
         self.overlay.modal = Some(ModalData::Settings(view));
     }
 
+    pub(super) fn finish_permission_settings_switch(&mut self, saved: bool) {
+        if saved {
+            self.finish_settings_switch();
+        } else if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
+            // Retain the editor and its original draft after a rejected
+            // preparation or failed save, just like credential validation.
+            view.notice = self
+                .notice
+                .as_ref()
+                .map(|(text, role, _)| (text.clone(), *role));
+        }
+    }
+
     async fn save_settings_panel(
         &mut self,
         view: &mut SettingsModal,
@@ -533,7 +551,7 @@ impl App {
     }
     pub(super) async fn settings_click(&mut self, view: &mut SettingsModal, click: SettingsClick) {
         if self.jobs.switching.is_some() {
-            if click == SettingsClick::Back && self.cancel_credential_edit() {
+            if click == SettingsClick::Back && self.cancel_config_edit() {
                 view.notice = self
                     .notice
                     .as_ref()
@@ -689,6 +707,13 @@ impl App {
     /// Validate, apply to the running session, then save to the global
     /// config. Nothing is saved when the value cannot be applied.
     pub(super) async fn settings_set(&mut self, setting: &'static Setting, raw: &str) -> bool {
+        if self.jobs.switching.is_some() {
+            self.set_notice(
+                "A configuration change is still loading; retry when it finishes.",
+                Role::Warning,
+            );
+            return false;
+        }
         let value = match settings::parse(setting, raw, &self.config) {
             Ok(value) => value,
             Err(error) => {
@@ -696,6 +721,17 @@ impl App {
                 return false;
             }
         };
+        if setting.apply == Apply::Rebuild
+            && (self.turn.turn_active
+                || self.talk_media.active()
+                || self.talk_media.is_output_open())
+        {
+            self.set_notice(
+                "Finish current work before changing the configuration.",
+                Role::Warning,
+            );
+            return false;
+        }
         let bound = settings::credential_binding::is_binding(setting.key);
         if bound && (!self.talk_setup_available() || self.talk_media.is_output_open()) {
             self.set_notice(
@@ -786,9 +822,9 @@ impl App {
                 value,
                 setting,
             });
-            self.jobs.credential_generation = self.jobs.credential_generation.wrapping_add(1);
+            self.jobs.config_edit_generation = self.jobs.config_edit_generation.wrapping_add(1);
             self.spawn_rebuild(
-                Switch::Credential(setting.key, self.jobs.credential_generation),
+                Switch::Credential(setting.key, self.jobs.config_edit_generation),
                 next,
             );
             return false;
@@ -860,19 +896,34 @@ impl App {
                 self.reset_talk_media();
             }
             Apply::Rebuild => {
-                if let Err(error) = self.rebuild_core_with(next).await {
-                    self.set_notice(
-                        format!("{}: not applied, not saved: {error:#}", setting.key),
-                        Role::Error,
-                    );
-                    return false;
-                }
+                // Credential edits already use their stricter CAS path above.
+                // Other settings also prepare their provider/surface/prompt
+                // away from the event loop, and persist only after commit.
+                self.jobs.setting_edit = Some(PendingSetting { value, setting });
+                self.jobs.config_edit_generation = self.jobs.config_edit_generation.wrapping_add(1);
+                self.spawn_rebuild(
+                    Switch::Setting(setting.key, self.jobs.config_edit_generation),
+                    next,
+                );
+                return false;
             }
             Apply::Permission => {
                 let mode = next.permissions.mode;
                 let Some(core) = self.core().cloned() else {
                     return false;
                 };
+                let current = core.permissions.mode();
+                if current != mode
+                    && (current == crate::policy::PermissionMode::Plan
+                        || mode == crate::policy::PermissionMode::Plan)
+                {
+                    self.spawn_permission_switch(ModeChange {
+                        mode,
+                        plan: (mode == crate::policy::PermissionMode::Plan).then_some("entered"),
+                        persist: Some(value.is_none()),
+                    });
+                    return false;
+                }
                 let previous = std::mem::replace(&mut self.config, next);
                 if core.permissions.mode() != mode {
                     // Entering plan mode also filters the tools.
@@ -942,19 +993,24 @@ impl App {
         }
     }
 
-    pub(super) fn cancel_credential_edit(&mut self) -> bool {
-        if !matches!(self.jobs.switching, Some(Switch::Credential(..))) {
-            return false;
-        }
-        if let Some(task) = self.jobs.credential_task.take() {
+    pub(super) fn cancel_config_edit(&mut self) -> bool {
+        let notice = match self.jobs.switching {
+            Some(Switch::Credential(..)) => {
+                "Credential check cancelled · draft kept, nothing saved or applied"
+            }
+            Some(Switch::Setting(..)) => {
+                "Setting check cancelled · draft kept, nothing saved or applied"
+            }
+            Some(Switch::Login(..)) => "Login cancelled · nothing saved or applied",
+            _ => return false,
+        };
+        if let Some(task) = self.jobs.config_edit_task.take() {
             task.abort();
         }
         self.jobs.credential_edit = None;
+        self.jobs.setting_edit = None;
         self.jobs.switching = None;
-        self.set_notice(
-            "Credential check cancelled · draft kept, nothing saved or applied",
-            Role::Muted,
-        );
+        self.set_notice(notice, Role::Muted);
         if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
             view.notice = self
                 .notice
@@ -962,6 +1018,71 @@ impl App {
                 .map(|(text, role, _)| (text.clone(), *role));
         }
         true
+    }
+
+    pub(super) fn finish_setting_edit(
+        &mut self,
+        key: &str,
+        edit: PendingSetting,
+        result: std::result::Result<app::PreparedRebuild, String>,
+    ) {
+        let setting = edit.setting;
+        let result = result.and_then(|prepared| {
+            let current = self.core().ok_or("No running configuration")?;
+            let skills = indexed_skill_choices(prepared.skills());
+            let core = prepared
+                .commit(current)
+                .map_err(|error| format!("{error:#}"))?;
+            Ok((core, skills))
+        });
+        let saved = match result {
+            Ok((core, skills)) => {
+                self.apply_core(core);
+                self.completion.completion_sources.skills = skills;
+                self.completion.completion_sources.endpoint = self.config.model.endpoint.clone();
+                self.completion.completion_sources.profiles = self
+                    .config
+                    .profiles
+                    .iter()
+                    .map(|(name, data)| {
+                        (name.clone(), data.description.clone().unwrap_or_default())
+                    })
+                    .collect();
+                self.completion.completion_cache.replace(None);
+                let applied =
+                    settings::display(setting, settings::current(&self.config, setting).as_ref());
+                let path = self.core().unwrap().paths.config_file();
+                match Config::save_key(&path, setting.key, edit.value, setting.is_secret()) {
+                    Ok(()) => {
+                        let notes = self.setting_notes(setting);
+                        if notes.is_empty() {
+                            self.set_notice(format!("{key} = {applied} (saved)"), Role::Success);
+                        } else {
+                            self.set_notice(
+                                format!("{key} = {applied} (saved; {})", notes.join("; ")),
+                                Role::Warning,
+                            );
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        self.set_notice(
+                            format!("{key} = {applied} for this session; not saved: {error:#}"),
+                            Role::Warning,
+                        );
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                self.set_notice(
+                    format!("{key}: not applied, not saved: {error}"),
+                    Role::Error,
+                );
+                false
+            }
+        };
+        self.finish_setting_panel(key, saved);
     }
 
     pub(super) fn finish_credential_edit(
@@ -1013,7 +1134,13 @@ impl App {
                 false
             }
         };
-        if matches!(&self.overlay.modal, Some(ModalData::Settings(view)) if view.panel.as_ref().and_then(SettingsPanel::key) == Some(key))
+        self.finish_setting_panel(key, saved);
+    }
+
+    fn finish_setting_panel(&mut self, key: &str, saved: bool) {
+        if matches!(&self.overlay.modal, Some(ModalData::Settings(view)) if
+            view.panel.as_ref().and_then(SettingsPanel::key) == Some(key) ||
+            (view.panel.is_none() && view.selected_row().is_some_and(|row| row.key == key)))
             && let Some(ModalData::Settings(mut view)) = self.overlay.modal.take()
         {
             if saved {

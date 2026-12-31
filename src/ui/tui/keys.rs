@@ -253,9 +253,12 @@ impl App {
         }
 
         self.talk.invalidate_buttons();
-        // Cancel the outstanding credential check before the idle modal
+        // Cancel the outstanding connection or setting check before the idle modal
         // consumes either gesture as a generic Back/Reset action.
-        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_credential_edit() {
+        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.interrupt_confirmed_git() {
+            return;
+        }
+        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_config_edit() {
             return;
         }
         // Ctrl+C still interrupts active turns/media; in an idle settings
@@ -360,7 +363,7 @@ impl App {
         }
         if self.turn.turn_active {
             if self.turn.cancelling {
-                self.quit = true;
+                self.request_git_safe_quit();
             } else {
                 self.cancel_turn();
             }
@@ -379,7 +382,7 @@ impl App {
             .quit_armed
             .is_some_and(|at| at.elapsed() <= QUIT_CONFIRM_WINDOW)
         {
-            self.quit = true;
+            self.request_git_safe_quit();
         } else {
             self.quit_armed = Some(Instant::now());
             self.set_notice("press Ctrl+C again to exit", Role::Warning);
@@ -391,7 +394,7 @@ impl App {
     fn handle_quit_key(&mut self, key: &KeyEvent) -> bool {
         if ctrl_char(key, 'd') {
             if self.input.is_empty() && !self.turn.turn_active {
-                self.quit = true;
+                self.request_git_safe_quit();
             }
             true
         } else if ctrl_char(key, 'l') {
@@ -445,6 +448,13 @@ impl App {
     /// View toggles: Ctrl+T reasoning, Ctrl+O tool output, Alt+P plan.
     fn handle_toggle_key(&mut self, key: &KeyEvent) -> bool {
         if ctrl_char(key, 't') {
+            if self.jobs.switching.is_some() {
+                self.set_notice(
+                    "Finish the pending configuration change before saving display settings.",
+                    Role::Muted,
+                );
+                return true;
+            }
             let show = !self.config.ui.show_reasoning;
             self.config.ui.show_reasoning = show;
             self.transcript.set_show_reasoning(show);
@@ -645,7 +655,10 @@ impl App {
         &self,
         completion: Option<&(usize, String)>,
     ) -> Option<render::ComposerContact> {
-        if !self.turn.turn_active && self.jobs.switching.is_none() {
+        if !self.turn.turn_active
+            && self.jobs.switching.is_none()
+            && !self.talk_media.busy_for_switch()
+        {
             return None;
         }
         let mut text = self.input.text();
@@ -658,8 +671,13 @@ impl App {
         }
         if self.turn.turn_active && (text.contains('\n') || !runs_during_turn(&text)) {
             Some(render::ComposerContact::BlockedTurn)
-        } else if self.jobs.switching.is_some() && command_waits_for_switch(&text) {
+        } else if self.jobs.switching.is_some()
+            && command_waits_for_switch(&text)
+            && !self.git_cancel_matches(&text)
+        {
             Some(render::ComposerContact::BlockedSwitch)
+        } else if self.talk_media.busy_for_switch() && command_needs_quiet_media(&text) {
+            Some(render::ComposerContact::BlockedMedia)
         } else {
             None
         }
@@ -1047,7 +1065,7 @@ impl App {
             && let Some(item) = view.items.get(view.selected)
         {
             let path = item.path.clone();
-            self.switch_session(path).await;
+            self.start_session_job(sessions::Action::Pick(path));
             return Some(ModalFlow::Consumed);
         }
         None

@@ -2,6 +2,35 @@ use super::*;
 use ratatui::backend::TestBackend;
 use ratatui_textarea::TextArea;
 
+/// Keep a disposable writer held until a frame has been drawn. The timeout
+/// only unwinds a regression instead of leaving the test runner deadlocked.
+pub(super) fn held_writer(app: &App) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let session = app.core().unwrap().session.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (ready, held) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = session.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    });
+    held.recv().unwrap();
+    (release, writer)
+}
+
+#[tokio::test]
+async fn classic_repaints_and_edits_while_the_session_writer_is_held() {
+    let (_dir, mut app) = test_app().await;
+    app.debug = true;
+    let (release, writer) = held_writer(&app);
+    app.tick_timers(false);
+    app.handle_key(key(KeyCode::Char('z'))).await;
+    let mut screen = EmulatedScreen::new(100, 32);
+    screen.frame(&mut app, "busy session");
+    assert_eq!(app.input.text(), "z");
+    release.send(()).expect("Classic blocked on the writer");
+    writer.join().unwrap();
+}
+
 #[tokio::test]
 async fn disconnected_enter_keeps_a_multiline_draft_out_of_the_transcript() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,6 +528,7 @@ async fn prepared_switch_is_recorded_only_when_installed() {
         permissions_before
     );
 
+    app.jobs.switching = Some(Switch::Model("m".into()));
     app.handle_bg(BgEvent::Rebuilt {
         switch: Switch::Model("m".into()),
         result: Ok(prepared),
@@ -1263,7 +1293,8 @@ async fn new_and_resume_switch_sessions() {
                 .with("source", "--yolo"),
         ))
         .unwrap();
-    app.command_new().await;
+    app.run_command("/new").await;
+    app.settle().await;
     assert_eq!(session_path(&app), first);
 
     // State the user set up counts as use even before the first message,
@@ -1283,12 +1314,14 @@ async fn new_and_resume_switch_sessions() {
             content: "first session message".into(),
         }))
         .unwrap();
-    app.command_new().await;
+    app.run_command("/new").await;
+    app.settle().await;
     let second = session_path(&app);
     assert_ne!(second, first);
 
     // /resume lists only the other sessions; /resume last reopens the first.
-    app.command_resume("").await;
+    app.run_command("/resume").await;
+    app.settle().await;
     match &app.overlay.modal {
         Some(ModalData::Sessions(view)) => {
             assert_eq!(view.items.len(), 1);
@@ -1298,7 +1331,8 @@ async fn new_and_resume_switch_sessions() {
         _ => panic!("expected the sessions picker"),
     }
     app.overlay.modal = None;
-    app.command_resume("last").await;
+    app.run_command("/resume last").await;
+    app.settle().await;
     assert_eq!(session_path(&app), first);
 }
 
@@ -1455,6 +1489,7 @@ async fn model_commit_uses_the_prepared_prompt_skill_snapshot_not_a_second_scan(
         "---\nname: later-disk-edit\ndescription: Changed after prepare\n---\nBody\n",
     )
     .unwrap();
+    app.jobs.switching = Some(Switch::Model("m".into()));
     app.handle_bg(BgEvent::Rebuilt {
         switch: Switch::Model("m".into()),
         result: Ok(prepared),
@@ -1492,7 +1527,7 @@ async fn fresh_runtime_supersedes_pending_model_scan_without_startup_listing() {
     // A replacement runtime can lack a listing (e.g. a transient startup
     // failure). Its background scan must not join the previous runtime's.
     app.runtime.as_mut().unwrap().startup_models = None;
-    app.after_session_switch();
+    app.warm_models();
     assert!(app.completion.models_pending);
     assert_ne!(app.completion.models_scan, old_scan);
     assert!(app.completion.completion_sources.models.is_empty());
@@ -1554,6 +1589,23 @@ async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshe
     );
 
     // Submit exactly as the shared Classic/Tern keyboard handler does.
+    app.input.set_text("/approve");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("unknown command /approve")
+    );
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture")
+    );
+
     app.input.set_text("/login");
     app.handle_key(key(KeyCode::Enter)).await;
     assert!(app.transcript_text().contains("status: logged in"));
@@ -1587,6 +1639,284 @@ async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshe
     );
 }
 
+async fn held_settings_endpoint() -> (
+    String,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hold = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let observed = requested.clone();
+    let lock = hold.clone();
+    let wake = release.clone();
+    let router = axum::Router::new().fallback(move || {
+        let lock = lock.clone();
+        let wake = wake.clone();
+        let observed = observed.clone();
+        async move {
+            if lock.load(Ordering::SeqCst) {
+                observed.notify_one();
+                wake.notified().await;
+            }
+            axum::Json(
+                serde_json::json!({"object":"list", "data":[{"id":"m","max_model_len":32768}]}),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (endpoint, hold, release, requested)
+}
+
+#[tokio::test]
+async fn explicit_login_key_does_not_wait_for_held_provider() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let old = app.core().unwrap().clone();
+    hold.store(true, Ordering::SeqCst);
+    app.input
+        .set_text(&format!("/login {endpoint} m fixture-login-secret"));
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        app.handle_key(key(KeyCode::Enter)),
+    )
+    .await
+    .expect("login key processing awaited the held provider");
+    assert!(app.jobs.switching.is_some());
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "model.endpoint"
+    ));
+    app.input.set_text("unsent draft");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "unsent draft");
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), app.settle())
+        .await
+        .unwrap();
+    assert_eq!(app.config.model.endpoint, endpoint);
+    assert_eq!(app.config.model.api_key, "fixture-login-secret");
+    assert_eq!(app.input.text(), "unsent draft");
+    assert!(!app.transcript_text().contains("fixture-login-secret"));
+    assert!(!format!("{:?}", app.input.history()).contains("fixture-login-secret"));
+}
+
+#[tokio::test]
+async fn scalar_rebuild_key_does_not_wait_for_held_provider() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let old = app.core().unwrap().clone();
+    hold.store(true, Ordering::SeqCst);
+    app.input.set_text("/settings budgets.idle_budget 13");
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        app.handle_key(key(KeyCode::Enter)),
+    )
+    .await
+    .expect("setting key processing awaited the held provider");
+    assert!(app.jobs.switching.is_some());
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "budgets.idle_budget"
+    ));
+    app.input.set_text("unsent draft");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert_eq!(app.input.text(), "unsent draft");
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), app.settle())
+        .await
+        .unwrap();
+    assert_eq!(app.config.budgets.idle_budget, 13);
+    assert_eq!(app.core().unwrap().config.budgets.idle_budget, 13);
+    assert!(Config::file_sets_key(
+        &old.paths.config_file(),
+        "budgets.idle_budget"
+    ));
+    assert_eq!(app.input.text(), "unsent draft");
+}
+
+#[tokio::test]
+async fn explicit_login_rejects_changed_saved_binding_during_probe() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let path = old.paths.config_file();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    Config::save_key(
+        &path,
+        "model.endpoint",
+        Some(old.config.model.endpoint.clone().into()),
+        false,
+    )
+    .unwrap();
+    Config::save_key(
+        &path,
+        "model.api_key",
+        Some("old-fixture".to_owned().into()),
+        true,
+    )
+    .unwrap();
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m new-fixture"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    Config::save_key(
+        &path,
+        "model.api_key",
+        Some("other-instance-key".to_owned().into()),
+        true,
+    )
+    .unwrap();
+    let edited = std::fs::read(&path).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+    let log = app.transcript_text();
+    assert!(log.contains("Credential destination changed"), "{log}");
+    assert!(!log.contains("new-fixture") && !log.contains("other-instance-key"));
+}
+
+#[tokio::test]
+async fn explicit_login_save_failure_keeps_original_connection_and_cancel_invalidates_result() {
+    use std::sync::atomic::Ordering;
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let path = old.paths.config_file();
+    Config::save_key(&path, "ui.bell", Some(false.into()), false).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m fixture-key"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(app.transcript_text().contains("not applied, not saved"));
+    fs2::FileExt::unlock(&lock).unwrap();
+
+    hold.store(true, Ordering::SeqCst);
+    app.run_command(&format!("/login {endpoint} m fixture-key"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    app.handle_key(key(KeyCode::Esc)).await;
+    assert!(app.jobs.switching.is_none());
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    // The next valid setting change must not see the cancelled login land.
+    app.run_command("/settings budgets.idle_budget 14").await;
+    app.settle().await;
+    assert_eq!(app.config.model.endpoint, old.config.model.endpoint);
+    assert!(app.config.model.api_key.is_empty());
+    assert_eq!(app.config.budgets.idle_budget, 14);
+    assert!(!Config::file_sets_key(&path, "model.api_key"));
+}
+
+#[tokio::test]
+async fn ordinary_setting_save_failure_reports_session_only_and_keeps_disk() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, hold, release, requested) = held_settings_endpoint().await;
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let path = app.core().unwrap().paths.config_file();
+    Config::save_key(&path, "budgets.idle_budget", Some(8.into()), false).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    hold.store(true, Ordering::SeqCst);
+    app.run_command("/settings budgets.idle_budget 13").await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    app.settle().await;
+    assert_eq!(app.config.budgets.idle_budget, 13);
+    assert_eq!(app.core().unwrap().config.budgets.idle_budget, 13);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("for this session; not saved")
+    );
+    fs2::FileExt::unlock(&lock).unwrap();
+    app.run_command("/settings budgets.idle_budget 14").await;
+    app.settle().await;
+    assert_eq!(app.config.budgets.idle_budget, 14);
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["budgets"]["idle_budget"].as_integer(), Some(14));
+}
+
+#[tokio::test]
+async fn explicit_login_rejects_server_reflected_key_as_model_id() {
+    let (_dir, mut app) = test_app().await;
+    let old = app.core().unwrap().clone();
+    let endpoint = model_endpoint(&["fixture-reflected-key"]).await;
+    app.run_command(&format!("/login {endpoint} m fixture-reflected-key"))
+        .await;
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert!(!app.transcript_text().contains("fixture-reflected-key"));
+    assert!(
+        !app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("fixture-reflected-key")
+    );
+    assert!(!Config::file_sets_key(
+        &old.paths.config_file(),
+        "model.api_key"
+    ));
+}
+
 #[tokio::test]
 async fn same_endpoint_login_supersedes_old_model_probe() {
     let (_dir, mut app) = test_app().await;
@@ -1595,6 +1925,7 @@ async fn same_endpoint_login_supersedes_old_model_probe() {
     let old_scan = app.completion.models_scan;
     app.command_login(&format!("{endpoint} m replacement-key"))
         .await;
+    app.settle().await;
     assert_eq!(app.config.model.api_key, "replacement-key");
     app.command_model("").await;
     app.handle_bg(BgEvent::Models {
@@ -1622,6 +1953,7 @@ async fn failed_login_keeps_startup_model_choices() {
     assert!(!app.completion.models_pending);
     let candidate = model_endpoint(&["beta"]).await;
     app.command_login(&format!("{candidate} missing")).await;
+    app.settle().await;
     app.command_model("").await;
     let Some(ModalData::Picker(p)) = &app.overlay.modal else {
         panic!("expected cached model choices");
@@ -1653,6 +1985,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     // /login validates the endpoint, selects the named model, and saves.
     let base = model_endpoint(&["alpha", "beta"]).await;
     app.command_login(&format!("{base} beta")).await;
+    app.settle().await;
     assert!(app.header.logged_in);
     assert_eq!(app.header.model, "beta");
     assert_eq!(app.config.model.endpoint, base);
@@ -1698,6 +2031,7 @@ async fn login_configures_a_model_and_model_command_lists_choices() {
     // replaces the previous endpoint's selection.
     let single = model_endpoint(&["only-model"]).await;
     app.command_login(&single).await;
+    app.settle().await;
     assert_eq!(app.header.model, "only-model");
     let saved = std::fs::read_to_string(&config_path).unwrap();
     let parsed: toml::Value = toml::from_str(&saved).unwrap();
@@ -1716,12 +2050,254 @@ fn tool_names(app: &App) -> Vec<&'static str> {
 }
 
 #[tokio::test]
+async fn plan_switch_keys_do_not_wait_for_held_provider() {
+    use crate::policy::PermissionMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lock = hold.clone();
+    let wake = release.clone();
+    let router = axum::Router::new().fallback(move || {
+        let lock = lock.clone();
+        let wake = wake.clone();
+        async move {
+            if lock.load(Ordering::SeqCst) {
+                wake.notified().await;
+            }
+            axum::Json(
+                serde_json::json!({"object":"list", "data":[{"id":"m","max_model_len":32768}]}),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+
+    for (command, old, new) in [
+        ("/plan", PermissionMode::Ask, PermissionMode::Plan),
+        ("/plan approve", PermissionMode::Plan, PermissionMode::Ask),
+        ("/plan", PermissionMode::Ask, PermissionMode::Plan),
+        (
+            "/permissions deny-all",
+            PermissionMode::Plan,
+            PermissionMode::DenyAll,
+        ),
+    ] {
+        hold.store(true, Ordering::SeqCst);
+        app.input.set_text(command);
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            app.handle_key(key(KeyCode::Enter)),
+        )
+        .await
+        .expect("key processing awaited the held provider");
+        assert_eq!(app.core().unwrap().permissions.mode(), old);
+        assert!(app.jobs.switching.is_some());
+        assert!(!app.open_decision().await);
+        // Even a stale direct y-confirm cannot change permissions during
+        // preparation, and a native talk setup cannot open a device.
+        app.overlay.pending_mode_confirm = Some(PermissionMode::Yolo);
+        app.handle_key(key(KeyCode::Char('y'))).await;
+        assert_eq!(app.core().unwrap().permissions.mode(), old);
+        assert!(!app.talk_setup_available());
+        app.command_talk_setup();
+        assert!(app.overlay.modal.is_none());
+        app.run_command("/talk").await;
+        assert!(!app.talk.enabled);
+        assert_eq!(
+            tool_names(&app).contains(&"write"),
+            old != PermissionMode::Plan
+        );
+        app.input.set_text("draft stays in prompt");
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert_eq!(app.input.text(), "draft stays in prompt");
+        assert!(!app.turn.turn_active);
+        app.input.set_text("");
+        hold.store(false, Ordering::SeqCst);
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), app.settle())
+            .await
+            .unwrap();
+        assert_eq!(app.core().unwrap().permissions.mode(), new);
+        assert_eq!(
+            tool_names(&app).contains(&"write"),
+            new != PermissionMode::Plan
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_switch_status_rejection_and_errors_never_grant_trust() {
+    let (_dir, mut app) = test_app().await;
+    let current = app.core().unwrap().clone();
+    let project = current.paths.project_dir();
+    let workflows = project.join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("mine.toml"),
+        "name = 'mine'\nprompt = 'play.md'\n",
+    )
+    .unwrap();
+    std::fs::write(workflows.join("play.md"), "project-only marker").unwrap();
+    std::fs::write(project.join("config.toml"), "[").unwrap();
+    let mode = current.permissions.mode();
+    let leaf = session_of(&app).active_leaf_id();
+    for command in ["/trust", "/trust maybe", "/workflow mine", "/trust confirm"] {
+        app.run_command(command).await;
+        if matches!(command, "/trust" | "/trust maybe") {
+            assert!(app.jobs.switching.is_none());
+        }
+        app.settle().await;
+        assert!(Arc::ptr_eq(app.core().unwrap(), &current), "{command}");
+        assert!(!app.config.trust && !app.options.trust && !app.header.trust);
+        assert_eq!(session_of(&app).active_leaf_id(), leaf);
+        assert_eq!(current.permissions.mode(), mode);
+    }
+    std::fs::write(project.join("config.toml"), "").unwrap();
+    app.run_command("/trust confirm").await;
+    assert!(!app.config.trust && !app.options.trust && !app.header.trust);
+    app.settle().await;
+    assert!(app.config.trust && app.options.trust && app.header.trust);
+    assert!(
+        app.completion
+            .completion_sources
+            .workflows
+            .iter()
+            .any(|(name, _)| name == "mine")
+    );
+    app.run_command("/workflow mine").await;
+    app.settle().await;
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|(msg, ..)| msg == "workflow mine started"),
+        "{:?}",
+        app.notice
+    );
+    assert!(session_of(&app).branch_entries().iter().any(
+        |entry| matches!(&entry.kind, EntryKind::User(u) if u.content == "project-only marker")
+    ));
+}
+
+#[tokio::test]
+async fn project_switch_rejects_a_leaf_changed_after_the_initial_gesture() {
+    let (_dir, mut app) = test_app().await;
+    let current = app.core().unwrap().clone();
+    let mode = current.permissions.mode();
+    for command in ["/workflow coding", "/trust confirm"] {
+        app.run_command(command).await;
+        assert!(app.jobs.switching.is_some());
+        let changed = session_of(&app)
+            .append(EntryKind::User(UserData {
+                content: "concurrent fixture edit".into(),
+                attachments: Vec::new(),
+            }))
+            .unwrap()
+            .id;
+        app.settle().await;
+        assert!(Arc::ptr_eq(app.core().unwrap(), &current));
+        assert_eq!(
+            session_of(&app).active_leaf_id().as_deref(),
+            Some(changed.as_str())
+        );
+        assert_eq!(current.permissions.mode(), mode);
+        assert!(!app.options.trust && !app.header.trust && !app.config.trust);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(msg, ..)| msg.contains("session changed")),
+            "{:?}",
+            app.notice
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_plan_approval_preserves_mode_tools_and_pending_plan() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/permissions accept-edits").await;
+    app.run_command("/plan").await;
+    app.settle().await;
+    let old = app.core().unwrap().clone();
+    let mode = old.permissions.mode();
+    let tools = tool_names(&app);
+    let entries = session_of(&app).tree.len();
+    let change = ModeChange {
+        mode: PermissionMode::AcceptEdits,
+        plan: Some("approved"),
+        persist: None,
+    };
+    app.jobs.switching = Some(Switch::Permission(change.clone()));
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Permission(change),
+        result: Err("fixture preparation failed".into()),
+    })
+    .await;
+    assert_eq!(mode, PermissionMode::Plan);
+    assert_eq!(old.permissions.mode(), mode);
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(tool_names(&app), tools);
+    assert_eq!(session_of(&app).tree.len(), entries);
+    assert!(app.jobs.switching.is_none());
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("fixture preparation failed")
+    );
+    // A real prepared candidate also has to reject a stale session leaf
+    // before it can restore the old permission level or record approval.
+    let prepared =
+        app::prepare_permission_rebuild(&old, app.config.clone(), PermissionMode::AcceptEdits)
+            .await
+            .unwrap();
+    assert_eq!(old.permissions.mode(), PermissionMode::Plan);
+    session_of(&app)
+        .append(EntryKind::Custom(crate::session::CustomData::new(
+            "fixture-stale-leaf",
+        )))
+        .unwrap();
+    let entries = session_of(&app).tree.len();
+    let change = ModeChange {
+        mode: PermissionMode::AcceptEdits,
+        plan: Some("approved"),
+        persist: None,
+    };
+    app.jobs.switching = Some(Switch::Permission(change.clone()));
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Permission(change),
+        result: Ok(prepared),
+    })
+    .await;
+    assert_eq!(old.permissions.mode(), PermissionMode::Plan);
+    assert_eq!(tool_names(&app), tools);
+    assert_eq!(session_of(&app).tree.len(), entries);
+    assert!(app.notice.as_ref().unwrap().0.contains("session changed"));
+    app.run_command("/plan approve").await;
+    app.settle().await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        PermissionMode::AcceptEdits
+    );
+    assert!(tool_names(&app).contains(&"write"));
+}
+
+#[tokio::test]
 async fn plan_approve_restores_exactly_the_prior_tool_set() {
     let (_dir, mut app) = test_app().await;
     let before = tool_names(&app);
     assert!(before.contains(&"write"));
 
     app.run_command("/plan").await;
+    app.settle().await;
     let planning = tool_names(&app);
     for removed in ["write", "edit", "patch", "undo", "bg"] {
         assert!(!planning.contains(&removed), "{removed} in {planning:?}");
@@ -1757,6 +2333,7 @@ async fn plan_approve_restores_exactly_the_prior_tool_set() {
     .unwrap();
 
     app.run_command("/plan approve").await;
+    app.settle().await;
     assert_eq!(tool_names(&app), before);
     assert_eq!(
         app.core().unwrap().permissions.mode(),
@@ -1777,7 +2354,9 @@ async fn plan_approve_restores_exactly_the_prior_tool_set() {
 
     // /plan exit also restores the tools and discards the plan.
     app.run_command("/plan").await;
+    app.settle().await;
     app.run_command("/plan exit").await;
+    app.settle().await;
     assert_eq!(tool_names(&app), before);
 }
 
@@ -1790,6 +2369,7 @@ async fn permissions_command_sets_levels_and_yolo_needs_a_key() {
     assert_eq!(mode(&app), PermissionMode::Ask);
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(mode(&app), PermissionMode::DenyAll);
     assert!(
         app.footer()
@@ -1808,6 +2388,7 @@ async fn permissions_command_sets_levels_and_yolo_needs_a_key() {
     );
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(mode(&app), PermissionMode::DenyAll);
 
     app.run_command("/permissions normal").await;
@@ -1853,9 +2434,11 @@ async fn permissions_command_leaves_plan_and_restores_the_tools() {
     let (_dir, mut app) = test_app().await;
     let before = tool_names(&app);
     app.run_command("/plan").await;
+    app.settle().await;
     assert!(!tool_names(&app).contains(&"write"));
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(
         app.core().unwrap().permissions.mode(),
         PermissionMode::DenyAll
@@ -3014,6 +3597,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.overlay.modal = None;
 
     app.run_command("/settings review always").await;
+    app.settle().await;
     assert_eq!(app.config.review, crate::config::ReviewMode::Always);
     assert_eq!(
         app.core().unwrap().config.review,
@@ -3023,6 +3607,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.run_command("/settings ui.bell false").await;
     assert!(!app.config.ui.bell);
     app.run_command("/settings budgets.idle_budget 12").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().config.budgets.idle_budget, 12);
 
     let path = dir.path().join("config").join("config.toml");
@@ -3033,6 +3618,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
 
     // `-` restores the default and drops the key from the file.
     app.run_command("/settings budgets.idle_budget -").await;
+    app.settle().await;
     assert_eq!(app.config.budgets.idle_budget, 8);
     assert!(!Config::file_sets_key(&path, "budgets.idle_budget"));
 
@@ -3048,6 +3634,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     app.run_command("/settings gates.todo_plan").await;
     app.handle_modal_key(key(KeyCode::Down)).await;
     app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert_eq!(
         app.config.gates.todo_plan,
         crate::config::TodoPlanMode::Require
@@ -3067,6 +3654,7 @@ async fn settings_lists_every_key_and_saves_a_change_to_the_global_config() {
     };
     assert_eq!(list.selected_row().unwrap().key, "format.on_edit");
     app.handle_modal_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert!(!app.config.format.on_edit);
     assert!(
         matches!(&app.overlay.modal, Some(ModalData::Settings(list)) if list.selected_row().unwrap().key == "format.on_edit")
@@ -3670,6 +4258,7 @@ fn capture_decision(app: &mut App, name: &str) -> String {
 async fn contextual_plan_decision_shows_steps_and_keeps_draft() {
     let (_dir, mut app) = test_app().await;
     app.run_command("/plan").await;
+    app.settle().await;
     app.core()
         .unwrap()
         .session
@@ -3706,6 +4295,7 @@ async fn contextual_plan_decision_shows_steps_and_keeps_draft() {
     capture_decision(&mut app, "02-plan-review");
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert_eq!(
         app.core().unwrap().permissions.mode(),
         crate::policy::PermissionMode::Ask
@@ -3725,6 +4315,21 @@ fn seed_decision_repo(app: &App) -> std::path::PathBuf {
     std::fs::write(cwd.join("src-note.txt"), "Persist one entry per save.\n").unwrap();
     assert!(crate::tools::git::git(&cwd, &["add", "src-note.txt"]).ok);
     cwd
+}
+
+async fn complete_confirmed_git(app: &mut App) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        assert!(
+            app.jobs.confirmed_git.is_some(),
+            "an explicit confirmation was dispatched"
+        );
+        while app.jobs.confirmed_git.is_some() {
+            let event = app.jobs.bg_rx.as_mut().unwrap().recv().await.unwrap();
+            app.handle_bg(event).await;
+        }
+    })
+    .await
+    .expect("confirmed Git worker returned to the UI");
 }
 
 #[tokio::test]
@@ -3781,6 +4386,7 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     assert!(crate::tools::git::git(&cwd, &["add", "src-note.txt"]).ok);
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(app.transcript_text().contains("staged changes differ"));
 
@@ -3795,6 +4401,7 @@ async fn contextual_commit_decision_edits_then_rechecks_the_index() {
     capture_decision(&mut app, "03-commit-review");
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_ne!(
         crate::tools::git::head(&cwd),
         before,
@@ -3827,13 +4434,16 @@ async fn commit_decision_stays_bound_to_its_branch_even_when_heads_match() {
     );
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(app.transcript_text().contains("branch differs"));
     assert!(crate::tools::git::git(&cwd, &["checkout", "--detach", "HEAD"]).ok);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert!(crate::tools::git::git(&cwd, &["checkout", "main"]).ok);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     assert_ne!(crate::tools::git::head(&cwd), before);
 }
 
@@ -3891,6 +4501,7 @@ async fn reopened_commit_decision_never_substitutes_the_live_index_for_its_stat(
         .unwrap();
     let before = crate::tools::git::head(&cwd);
     app.run_command("/commit confirm").await;
+    complete_confirmed_git(&mut app).await;
     app.run_command("/commit edit Borrow current files").await;
     assert_eq!(crate::tools::git::head(&cwd), before);
     assert_eq!(
@@ -4063,6 +4674,7 @@ async fn the_permission_setting_switches_plan_mode_now() {
     use crate::policy::PermissionMode;
     let (_dir, mut app) = test_app().await;
     app.run_command("/settings permissions.mode plan").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Plan);
     assert_eq!(app.config.permissions.mode, PermissionMode::Plan);
     let writes = |app: &App| {
@@ -4071,8 +4683,51 @@ async fn the_permission_setting_switches_plan_mode_now() {
     };
     assert!(!writes(&app), "plan mode hides the writing tools");
     app.run_command("/settings permissions.mode normal").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Ask);
     assert!(writes(&app));
+}
+
+#[tokio::test]
+async fn permission_setting_failed_save_reports_session_only_and_keeps_disk() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    let path = app.core().unwrap().paths.config_file();
+    Config::save_key(
+        &path,
+        "permissions.mode",
+        Some("normal".to_owned().into()),
+        false,
+    )
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    app.run_command("/settings permissions.mode plan").await;
+    assert!(app.jobs.switching.is_some());
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("config.toml.edit.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    app.settle().await;
+    assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Plan);
+    assert_eq!(app.config.permissions.mode, PermissionMode::Plan);
+    assert!(!tool_names(&app).contains(&"write"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (notice, role, _) = app.notice.as_ref().unwrap();
+    assert!(notice.contains("for this session; not saved"), "{notice}");
+    assert_eq!(*role, Role::Warning);
+    fs2::FileExt::unlock(&lock).unwrap();
+    app.run_command("/settings permissions.mode accept-edits")
+        .await;
+    app.settle().await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        PermissionMode::AcceptEdits
+    );
+    assert!(tool_names(&app).contains(&"write"));
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["permissions"]["mode"].as_str(), Some("accept-edits"));
 }
 
 #[tokio::test]
@@ -4088,12 +4743,14 @@ async fn a_dash_restores_settings_that_have_their_own_command() {
     app.settle().await;
     assert_eq!(app.config.profile_name(), "strict");
     app.run_command("/settings default_profile -").await;
+    app.settle().await;
     assert_eq!(app.config.profile_name(), default.profile_name());
     // The running model stays until the next launch; the saved choice goes.
     let file = app.core().unwrap().paths.config_file();
     let value = Some(toml::Value::String("pinned".into()));
     Config::save_key(&file, "model.model", value, false).unwrap();
     app.run_command("/settings model.model -").await;
+    app.settle().await;
     assert!(!std::fs::read_to_string(&file).unwrap().contains("pinned"));
     assert_eq!(app.config.model.model, "m");
 }
@@ -5103,4 +5760,54 @@ async fn voice_captions_default_hidden_then_saved_and_chat_retains_words() {
             .contents()
             .contains("Typed response fixture")
     );
+}
+
+#[tokio::test]
+async fn session_switch_failure_keeps_previous_writer_history_and_unsent_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = project_paths(dir.path());
+    let mut config = Config::builtin();
+    config.model.endpoint = model_endpoint(&["m"]).await;
+    config.model.model = "m".into();
+    let runtime = app::create_runtime(config, paths.clone(), RuntimeOptions::default())
+        .await
+        .unwrap();
+    let mut app = App::new(runtime, ui_options()).unwrap();
+    let live = app.core().unwrap().clone();
+    let original = session_of(&app).path.clone().unwrap();
+    session_of(&app)
+        .append(EntryKind::User(UserData {
+            content: "synthetic original history".into(),
+            attachments: Vec::new(),
+        }))
+        .unwrap();
+    app.refresh_session_blocks();
+    let before = std::fs::read(&original).unwrap();
+    let invalid = paths.session_file("malformed");
+    std::fs::write(&invalid, b"invalid UTF-8: \xff\n").unwrap();
+    app.input.set_text("unsent draft\nkept verbatim");
+    app.start_session_job(sessions::Action::Pick(invalid.clone()));
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    assert_eq!(session_of(&app).path.as_ref(), Some(&original));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"invalid UTF-8: \xff\n");
+    assert_eq!(app.input.text(), "unsent draft\nkept verbatim");
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("current session kept")
+    );
+    assert!(!app.quit && app.fatal.is_none());
+    assert!(crate::session::SessionStore::open(&original).is_err());
+
+    // Selecting the already active row must not try to take its lock again.
+    app.start_session_job(sessions::Action::Pick(original.clone()));
+    app.settle().await;
+    assert!(Arc::ptr_eq(app.core().unwrap(), &live));
+    assert_eq!(app.notice.as_ref().unwrap().0, "already in this session");
+    assert_eq!(std::fs::read(&original).unwrap(), before);
 }
