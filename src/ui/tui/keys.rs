@@ -253,9 +253,9 @@ impl App {
         }
 
         self.talk.invalidate_buttons();
-        // Cancel the outstanding credential check before the idle modal
+        // Cancel the outstanding connection or setting check before the idle modal
         // consumes either gesture as a generic Back/Reset action.
-        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_credential_edit() {
+        if (key.code == KeyCode::Esc || ctrl_char(&key, 'c')) && self.cancel_config_edit() {
             return;
         }
         // Ctrl+C still interrupts active turns/media; in an idle settings

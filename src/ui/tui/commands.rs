@@ -3,6 +3,16 @@
 
 use super::*;
 
+// Never Debug this value: the proposed connection and the CAS snapshot
+// contain credentials. It travels only through the private background event.
+pub(super) struct PreparedLogin {
+    prepared: app::PreparedRebuild,
+    models: Vec<String>,
+    connection: crate::config::ModelConfig,
+    binding: crate::settings::credential_binding::Snapshot,
+    write_key: bool,
+}
+
 impl App {
     pub(super) async fn run_command(&mut self, text: &str) {
         let body = text.trim().trim_start_matches('/');
@@ -363,7 +373,22 @@ impl App {
             );
             return;
         }
-        let endpoint = normalize_endpoint(endpoint);
+        if self.jobs.switching.is_some() || self.turn.turn_active || self.talk_media.active() {
+            self.set_notice(
+                "Finish current work before changing the connection.",
+                Role::Warning,
+            );
+            return;
+        }
+        // Same credential-free URL validation as the provider wizard. Do not
+        // include an invalid URL (which may itself contain a key) in notices.
+        let endpoint = match crate::ui::provider_setup::endpoint(endpoint) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.set_notice(error, Role::Error);
+                return;
+            }
+        };
         let mut candidate = self.config.clone();
         let endpoint_changed = crate::provider::endpoint_urls(&candidate.model.endpoint).api
             != crate::provider::endpoint_urls(&endpoint).api;
@@ -414,88 +439,101 @@ impl App {
             }
         };
 
-        let models = match probe_endpoint_models(&candidate.model).await {
-            Ok(models) => models,
-            Err(error) => {
-                self.transcript.push_note(
-                    "login",
-                    format!(
-                        "cannot log in to {endpoint}: {error}\n\nStart the inference server and retry, or check the endpoint URL."
-                    ),
-                    true,
-                );
-                self.set_notice(format!("login failed: {error}"), Role::Error);
-                return;
-            }
-        };
-
-        if candidate.model.model.trim().is_empty() {
-            match models.as_slice() {
-                [only] => candidate.model.model = only.clone(),
-                [] => {
-                    self.transcript.push_note(
-                        "login",
-                        format!(
-                            "{endpoint} reports no models.\nLoad a model, or pass its id: /login <endpoint> <model>"
-                        ),
-                        true,
-                    );
-                    self.set_notice("login failed: endpoint reports no models", Role::Error);
-                    return;
-                }
-                _ => {
-                    self.transcript.push_note(
-                        "login",
-                        format!(
-                            "{endpoint} exposes multiple models:\n{}\n\nChoose one: /login <endpoint> <model>",
-                            models.join("\n")
-                        ),
-                        true,
-                    );
-                    self.set_notice("login failed: choose a model", Role::Error);
-                    return;
-                }
-            }
-        } else if !models.is_empty()
-            && !models
-                .iter()
-                .any(|available| available == candidate.model.model.trim())
+        if !candidate.model.model.is_empty()
+            && !super::provider_setup::valid_model(&candidate.model.model, &candidate.model.api_key)
         {
-            self.transcript.push_note(
-                "login",
-                format!(
-                    "{endpoint} has no model {:?}. Available:\n{}\n\nRetry with: /login <endpoint> <model>",
-                    candidate.model.model,
-                    models.join("\n")
-                ),
-                true,
+            self.set_notice(
+                "Invalid model ID. Nothing was saved or applied.",
+                Role::Error,
             );
-            self.set_notice("login failed: model not found", Role::Error);
             return;
         }
 
-        let connection = candidate.model.clone();
-        let result = app::prepare_rebuild(&core, candidate)
-            .await
-            .and_then(|prepared| {
-                let current = self.core().context("No running configuration")?;
-                prepared.commit_with(current, || binding.save_connection(&connection, write_key))
-            });
-        let rebuilt = match result {
-            Ok(rebuilt) => rebuilt,
+        // The endpoint probe and rebuild are deliberately both off the UI
+        // thread. Candidate listing, config, and session receipts are never
+        // published until the original destination snapshot commits.
+        self.jobs.config_edit_generation = self.jobs.config_edit_generation.wrapping_add(1);
+        let generation = self.jobs.config_edit_generation;
+        let switch = Switch::Login(generation);
+        self.set_notice(switch.label(), Role::Muted);
+        self.jobs.switching = Some(switch);
+        let tx = self.jobs.bg_tx.clone();
+        let task = tokio::spawn(async move {
+            let result = async {
+                // Do not surface arbitrary server-controlled error text.
+                binding.check_current().map_err(|error| format!("{error:#}"))?;
+                let models = probe_endpoint_models(&candidate.model).await
+                    .map_err(|_| "Cannot list models. Check the server URL, credential and connectivity.".to_owned())?;
+                if models.iter().any(|id| !super::provider_setup::valid_model(id, &candidate.model.api_key)) {
+                    return Err("The server returned an invalid model listing. Nothing changed.".into());
+                }
+                if candidate.model.model.trim().is_empty() {
+                    match models.as_slice() {
+                        [only] => candidate.model.model = only.clone(),
+                        [] => return Err("Endpoint reports no models. Load a model or pass its ID.".into()),
+                        _ => return Err(format!("Endpoint exposes multiple models:\n{}\nChoose one with /login <endpoint> <model>.", models.join("\n"))),
+                    }
+                } else if !models.is_empty() && !models.iter().any(|id| id == candidate.model.model.trim()) {
+                    return Err(format!("Model not found. Available models:\n{}", models.join("\n")));
+                }
+                let connection = candidate.model.clone();
+                let prepared = app::prepare_rebuild(&core, candidate).await
+                    .map_err(|_| "Could not prepare the connection. Nothing was saved or applied.".to_owned())?;
+                Ok(Box::new(PreparedLogin { prepared, models, connection, binding, write_key }))
+            }.await;
+            let _ = tx.send(BgEvent::LoginPrepared { generation, result });
+        });
+        self.jobs.config_edit_task = Some(task.abort_handle());
+    }
+
+    pub(super) fn finish_explicit_login(
+        &mut self,
+        result: std::result::Result<Box<PreparedLogin>, String>,
+    ) {
+        let result = result.and_then(|candidate| {
+            let current = self.core().ok_or("No running configuration")?;
+            let PreparedLogin {
+                prepared,
+                models,
+                connection,
+                binding,
+                write_key,
+            } = *candidate;
+            let skills = indexed_skill_choices(prepared.skills());
+            let rebuilt = prepared
+                .commit_with(current, || binding.save_connection(&connection, write_key))
+                .map_err(|error| format!("{error:#}"))?;
+            Ok((rebuilt, models, skills))
+        });
+        let (rebuilt, models, skills) = match result {
+            Ok(result) => result,
             Err(error) => {
-                self.set_notice(
+                self.transcript.push_note(
+                    "login",
                     format!("login failed · not applied, not saved: {error}"),
+                    true,
+                );
+                self.set_notice(
+                    "Login failed · not applied, not saved; see login details",
                     Role::Error,
                 );
                 return;
             }
         };
         self.apply_core(rebuilt);
-        // Only publish the candidate listing after the connection commits.
         self.install_models(models);
         self.completion.completion_sources.endpoint = self.config.model.endpoint.clone();
+        self.completion.completion_sources.skills = skills;
+        self.completion.completion_sources.profiles = self
+            .config
+            .profiles
+            .iter()
+            .map(|(name, data)| (name.clone(), data.description.clone().unwrap_or_default()))
+            .collect();
+        self.completion.completion_cache.replace(None);
+        let endpoint = &self.config.model.endpoint;
         let model = self.config.model.model.clone();
+        let path = self.core().unwrap().paths.config_file();
         let key_state = if self.config.model.api_key.is_empty() {
             "not set"
         } else {
