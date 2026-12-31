@@ -499,6 +499,7 @@ async fn prepared_switch_is_recorded_only_when_installed() {
         permissions_before
     );
 
+    app.jobs.switching = Some(Switch::Model("m".into()));
     app.handle_bg(BgEvent::Rebuilt {
         switch: Switch::Model("m".into()),
         result: Ok(prepared),
@@ -1455,6 +1456,7 @@ async fn model_commit_uses_the_prepared_prompt_skill_snapshot_not_a_second_scan(
         "---\nname: later-disk-edit\ndescription: Changed after prepare\n---\nBody\n",
     )
     .unwrap();
+    app.jobs.switching = Some(Switch::Model("m".into()));
     app.handle_bg(BgEvent::Rebuilt {
         switch: Switch::Model("m".into()),
         result: Ok(prepared),
@@ -1554,6 +1556,23 @@ async fn bare_login_enter_keeps_completion_sources_and_mutating_command_refreshe
     );
 
     // Submit exactly as the shared Classic/Tern keyboard handler does.
+    app.input.set_text("/approve");
+    app.handle_key(key(KeyCode::Enter)).await;
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("unknown command /approve")
+    );
+    assert!(
+        !app.completion
+            .completion_sources
+            .skills
+            .iter()
+            .any(|(name, _)| name == "login-refresh-fixture")
+    );
+
     app.input.set_text("/login");
     app.handle_key(key(KeyCode::Enter)).await;
     assert!(app.transcript_text().contains("status: logged in"));
@@ -1716,12 +1735,129 @@ fn tool_names(app: &App) -> Vec<&'static str> {
 }
 
 #[tokio::test]
+async fn plan_switch_keys_do_not_wait_for_held_provider() {
+    use crate::policy::PermissionMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lock = hold.clone();
+    let wake = release.clone();
+    let router = axum::Router::new().fallback(move || {
+        let lock = lock.clone();
+        let wake = wake.clone();
+        async move {
+            if lock.load(Ordering::SeqCst) {
+                wake.notified().await;
+            }
+            axum::Json(
+                serde_json::json!({"object":"list", "data":[{"id":"m","max_model_len":32768}]}),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config = Config::builtin();
+    config.model.endpoint = endpoint;
+    config.model.model = "m".into();
+    let runtime = runtime_no_session(config, project_paths(dir.path())).await;
+    let mut app = App::new(runtime, ui_options()).unwrap();
+
+    for (command, old, new) in [
+        ("/plan", PermissionMode::Ask, PermissionMode::Plan),
+        ("/plan approve", PermissionMode::Plan, PermissionMode::Ask),
+        ("/plan", PermissionMode::Ask, PermissionMode::Plan),
+        (
+            "/permissions deny-all",
+            PermissionMode::Plan,
+            PermissionMode::DenyAll,
+        ),
+    ] {
+        hold.store(true, Ordering::SeqCst);
+        app.input.set_text(command);
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            app.handle_key(key(KeyCode::Enter)),
+        )
+        .await
+        .expect("key processing awaited the held provider");
+        assert_eq!(app.core().unwrap().permissions.mode(), old);
+        assert!(app.jobs.switching.is_some());
+        assert_eq!(
+            tool_names(&app).contains(&"write"),
+            old != PermissionMode::Plan
+        );
+        app.input.set_text("draft stays in prompt");
+        app.handle_key(key(KeyCode::Enter)).await;
+        assert_eq!(app.input.text(), "draft stays in prompt");
+        assert!(!app.turn.turn_active);
+        app.input.set_text("");
+        hold.store(false, Ordering::SeqCst);
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), app.settle())
+            .await
+            .unwrap();
+        assert_eq!(app.core().unwrap().permissions.mode(), new);
+        assert_eq!(
+            tool_names(&app).contains(&"write"),
+            new != PermissionMode::Plan
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_plan_approval_preserves_mode_tools_and_pending_plan() {
+    use crate::policy::PermissionMode;
+    let (_dir, mut app) = test_app().await;
+    app.run_command("/permissions accept-edits").await;
+    app.run_command("/plan").await;
+    app.settle().await;
+    let old = app.core().unwrap().clone();
+    let mode = old.permissions.mode();
+    let tools = tool_names(&app);
+    let entries = session_of(&app).tree.len();
+    let change = ModeChange {
+        mode: PermissionMode::AcceptEdits,
+        plan: Some("approved"),
+        persist: None,
+    };
+    app.jobs.switching = Some(Switch::Permission(change.clone()));
+    app.handle_bg(BgEvent::Rebuilt {
+        switch: Switch::Permission(change),
+        result: Err("fixture preparation failed".into()),
+    })
+    .await;
+    assert_eq!(mode, PermissionMode::Plan);
+    assert_eq!(old.permissions.mode(), mode);
+    assert!(Arc::ptr_eq(app.core().unwrap(), &old));
+    assert_eq!(tool_names(&app), tools);
+    assert_eq!(session_of(&app).tree.len(), entries);
+    assert!(app.jobs.switching.is_none());
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("fixture preparation failed")
+    );
+    app.run_command("/plan approve").await;
+    app.settle().await;
+    assert_eq!(
+        app.core().unwrap().permissions.mode(),
+        PermissionMode::AcceptEdits
+    );
+    assert!(tool_names(&app).contains(&"write"));
+}
+
+#[tokio::test]
 async fn plan_approve_restores_exactly_the_prior_tool_set() {
     let (_dir, mut app) = test_app().await;
     let before = tool_names(&app);
     assert!(before.contains(&"write"));
 
     app.run_command("/plan").await;
+    app.settle().await;
     let planning = tool_names(&app);
     for removed in ["write", "edit", "patch", "undo", "bg"] {
         assert!(!planning.contains(&removed), "{removed} in {planning:?}");
@@ -1757,6 +1893,7 @@ async fn plan_approve_restores_exactly_the_prior_tool_set() {
     .unwrap();
 
     app.run_command("/plan approve").await;
+    app.settle().await;
     assert_eq!(tool_names(&app), before);
     assert_eq!(
         app.core().unwrap().permissions.mode(),
@@ -1777,7 +1914,9 @@ async fn plan_approve_restores_exactly_the_prior_tool_set() {
 
     // /plan exit also restores the tools and discards the plan.
     app.run_command("/plan").await;
+    app.settle().await;
     app.run_command("/plan exit").await;
+    app.settle().await;
     assert_eq!(tool_names(&app), before);
 }
 
@@ -1790,6 +1929,7 @@ async fn permissions_command_sets_levels_and_yolo_needs_a_key() {
     assert_eq!(mode(&app), PermissionMode::Ask);
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(mode(&app), PermissionMode::DenyAll);
     assert!(
         app.footer()
@@ -1808,6 +1948,7 @@ async fn permissions_command_sets_levels_and_yolo_needs_a_key() {
     );
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(mode(&app), PermissionMode::DenyAll);
 
     app.run_command("/permissions normal").await;
@@ -1853,9 +1994,11 @@ async fn permissions_command_leaves_plan_and_restores_the_tools() {
     let (_dir, mut app) = test_app().await;
     let before = tool_names(&app);
     app.run_command("/plan").await;
+    app.settle().await;
     assert!(!tool_names(&app).contains(&"write"));
 
     app.run_command("/permissions deny-all").await;
+    app.settle().await;
     assert_eq!(
         app.core().unwrap().permissions.mode(),
         PermissionMode::DenyAll
@@ -3670,6 +3813,7 @@ fn capture_decision(app: &mut App, name: &str) -> String {
 async fn contextual_plan_decision_shows_steps_and_keeps_draft() {
     let (_dir, mut app) = test_app().await;
     app.run_command("/plan").await;
+    app.settle().await;
     app.core()
         .unwrap()
         .session
@@ -3706,6 +3850,7 @@ async fn contextual_plan_decision_shows_steps_and_keeps_draft() {
     capture_decision(&mut app, "02-plan-review");
     app.handle_key(key(KeyCode::Down)).await;
     app.handle_key(key(KeyCode::Enter)).await;
+    app.settle().await;
     assert_eq!(
         app.core().unwrap().permissions.mode(),
         crate::policy::PermissionMode::Ask
@@ -4063,6 +4208,7 @@ async fn the_permission_setting_switches_plan_mode_now() {
     use crate::policy::PermissionMode;
     let (_dir, mut app) = test_app().await;
     app.run_command("/settings permissions.mode plan").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Plan);
     assert_eq!(app.config.permissions.mode, PermissionMode::Plan);
     let writes = |app: &App| {
@@ -4071,6 +4217,7 @@ async fn the_permission_setting_switches_plan_mode_now() {
     };
     assert!(!writes(&app), "plan mode hides the writing tools");
     app.run_command("/settings permissions.mode normal").await;
+    app.settle().await;
     assert_eq!(app.core().unwrap().permissions.mode(), PermissionMode::Ask);
     assert!(writes(&app));
 }

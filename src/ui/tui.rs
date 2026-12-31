@@ -227,13 +227,15 @@ pub(crate) fn runs_during_turn(line: &str) -> bool {
 }
 
 fn command_waits_for_switch(line: &str) -> bool {
-    matches!(
-        line.trim_start()
-            .trim_start_matches('/')
-            .split_whitespace()
-            .next(),
-        Some("model" | "login" | "profile")
-    )
+    // A candidate uses the current config/session leaf. Allow only commands
+    // with no state-changing effects to pass a pending switch.
+    let body = line.trim_start().trim_start_matches('/');
+    let (name, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    match complete::canonical_command(name) {
+        "help" | "copy" | "quit" | "debug" => false,
+        "permissions" if matches!(rest.trim(), "why" | "rules") => false,
+        _ => true,
+    }
 }
 
 /// Key bindings, shown by `/help` after the generated command list.
@@ -354,6 +356,16 @@ enum Switch {
     Model(String),
     Profile(String),
     Credential(&'static str, u64),
+    Permission(ModeChange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModeChange {
+    mode: crate::policy::PermissionMode,
+    plan: Option<&'static str>,
+    // None: session only. Some(true): remove persisted key (restore default).
+    // Some(false): save the explicit mode selected in Settings.
+    persist: Option<bool>,
 }
 
 impl Switch {
@@ -362,6 +374,7 @@ impl Switch {
             Switch::Model(name) => format!("Switching to {name}…"),
             Switch::Profile(name) => format!("Loading profile {name}…"),
             Switch::Credential(key, _) => format!("Checking {key} · not saved yet…"),
+            Switch::Permission(change) => format!("Preparing {} mode…", change.mode.label()),
         }
     }
 }
@@ -1121,7 +1134,14 @@ impl App {
                     }
                     return;
                 }
+                if self.jobs.switching.as_ref() != Some(&switch) {
+                    return;
+                }
                 self.jobs.switching = None;
+                if let Switch::Permission(change) = switch {
+                    self.finish_permission_switch(change, result);
+                    return;
+                }
                 let result = result.and_then(|prepared| {
                     let current = self
                         .core()
@@ -1139,7 +1159,9 @@ impl App {
                         let what = match &switch {
                             Switch::Model(_) => "model change",
                             Switch::Profile(_) => "profile change",
-                            Switch::Credential(..) => unreachable!("handled above"),
+                            Switch::Credential(..) | Switch::Permission(..) => {
+                                unreachable!("handled above")
+                            }
                         };
                         self.set_notice(format!("{what} failed: {error}"), Role::Error);
                         self.finish_settings_switch();
@@ -1174,7 +1196,9 @@ impl App {
                             .unwrap_or_default();
                         self.set_notice(format!("model: {name}{window}"), Role::Success);
                     }
-                    Switch::Credential(..) => unreachable!("handled above"),
+                    Switch::Credential(..) | Switch::Permission(..) => {
+                        unreachable!("handled above")
+                    }
                     Switch::Profile(name) => match self.persist_default_profile(&name) {
                         Ok(_) => {
                             self.config.default_profile = name.clone();
@@ -1203,7 +1227,13 @@ impl App {
         self.jobs.switching = Some(switch.clone());
         let credential = matches!(&switch, Switch::Credential(..));
         let task = tokio::spawn(async move {
-            let result = app::prepare_rebuild(&old, config).await.map_err(|error| {
+            let prepared = match &switch {
+                Switch::Permission(change) => {
+                    app::prepare_permission_rebuild(&old, config, change.mode).await
+                }
+                _ => app::prepare_rebuild(&old, config).await,
+            };
+            let result = prepared.map_err(|error| {
                 if matches!(&switch, Switch::Credential(..)) {
                     "Could not prepare the connection. Nothing was saved or applied.".into()
                 } else {

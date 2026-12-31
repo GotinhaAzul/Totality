@@ -127,7 +127,27 @@ impl App {
             }
             other => self.unknown_command(other),
         }
-        self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"), false);
+        // Read-only commands, unknown commands and permission decisions do
+        // not discover new themes/workflows/skills. A successful background
+        // rebuild installs the skill index it actually used.
+        if self.jobs.switching.is_none()
+            && matches!(
+                complete::canonical_command(name),
+                "new"
+                    | "resume"
+                    | "sessions"
+                    | "trust"
+                    | "workflow"
+                    | "profile"
+                    | "settings"
+                    | "login"
+                    | "init"
+                    | "theme"
+                    | "skill"
+            )
+        {
+            self.refresh_completion_sources(matches!(name, "new" | "resume" | "sessions"), false);
+        }
     }
 
     pub(super) fn command_help(&mut self, topic: &str) {
@@ -578,7 +598,7 @@ impl App {
         };
         let permissions = core.permissions.clone();
         let in_plan = permissions.mode() == crate::policy::PermissionMode::Plan;
-        let (status, notice) = match rest.trim() {
+        let (mode, plan) = match rest.trim() {
             "" if in_plan => {
                 let plan = core
                     .session
@@ -599,31 +619,13 @@ impl App {
                 self.transcript.push_note("plan", text, false);
                 return;
             }
-            "" => {
-                permissions.enter_plan();
-                (
-                    None,
-                    "plan mode: read-only tools; the next turn must produce a todo plan",
-                )
-            }
+            "" => (crate::policy::PermissionMode::Plan, Some("entered")),
             "approve" | "exit" if !in_plan => {
                 self.set_notice("plan mode is not active; /plan enters it", Role::Muted);
                 return;
             }
-            "approve" => {
-                permissions.leave_plan();
-                (
-                    Some("approved"),
-                    "plan approved: the previous mode and tools are back",
-                )
-            }
-            "exit" => {
-                permissions.leave_plan();
-                (
-                    Some("discarded"),
-                    "plan discarded: the previous mode and tools are back",
-                )
-            }
+            "approve" => (permissions.mode_after_plan(), Some("approved")),
+            "exit" => (permissions.mode_after_plan(), Some("discarded")),
             _ => {
                 self.set_notice(
                     find_command("plan")
@@ -634,30 +636,124 @@ impl App {
                 return;
             }
         };
+        self.spawn_permission_switch(ModeChange {
+            mode,
+            plan,
+            persist: None,
+        });
+    }
+
+    pub(super) fn spawn_permission_switch(&mut self, change: ModeChange) {
         let mut config = self.config.clone();
-        config.permissions.mode = permissions.mode();
-        if let Err(error) = self.rebuild_core_with(config).await {
-            // Keep the mode and tool set consistent: undo the switch.
-            if status.is_some() {
-                permissions.enter_plan();
-            } else {
+        config.permissions.mode = change.mode;
+        self.spawn_rebuild(Switch::Permission(change), config);
+    }
+
+    pub(super) fn finish_permission_switch(
+        &mut self,
+        change: ModeChange,
+        result: std::result::Result<app::PreparedRebuild, String>,
+    ) {
+        use crate::policy::PermissionMode;
+        let result = result.and_then(|prepared| {
+            let current = self.core().ok_or("no running configuration")?;
+            let skills = indexed_skill_choices(prepared.skills());
+            prepared
+                .commit(current)
+                .map(|core| (core, skills))
+                .map_err(|e| format!("{e:#}"))
+        });
+        let (core, skills) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.set_notice(format!("permission change failed: {error}"), Role::Error);
+                self.finish_permission_settings_switch(false);
+                return;
+            }
+        };
+        // Candidate and session were validated. Mode and tool surface become
+        // visible together, with no await or event processing between them.
+        let permissions = &core.permissions;
+        if change.mode == PermissionMode::Plan {
+            permissions.enter_plan();
+        } else {
+            if permissions.mode() == PermissionMode::Plan {
                 permissions.leave_plan();
             }
-            self.set_notice(format!("/plan failed: {error}"), Role::Error);
-            return;
+            permissions.set_mode(change.mode);
         }
         if let Ok(mut session) = core.session.lock() {
-            let entry = match status {
-                Some(status) => crate::tools::todo::plan_entry(&session, status),
-                None => crate::session::CustomData::new("permission-mode")
-                    .with("mode", "plan")
-                    .with("source", "/plan"),
+            let entry = match change.plan {
+                Some("approved" | "discarded") => {
+                    crate::tools::todo::plan_entry(&session, change.plan.unwrap())
+                }
+                _ => crate::session::CustomData::new("permission-mode")
+                    .with("mode", change.mode.label())
+                    .with(
+                        "source",
+                        if change.plan.is_some() {
+                            "/plan"
+                        } else {
+                            "/permissions"
+                        },
+                    ),
             };
             if let Err(error) = session.append(EntryKind::Custom(entry)) {
-                tracing::warn!(%error, "cannot record the plan-mode change");
+                tracing::warn!(%error, "cannot record the permission-mode change");
             }
         }
-        self.set_notice(notice, Role::Success);
+        self.apply_core(core);
+        self.completion.completion_sources.skills = skills;
+        self.completion.completion_cache.replace(None);
+        if change.mode.explicit_only() && change.plan.is_none() {
+            self.transcript.push_note(
+                "session warning",
+                format!("{}: {}", change.mode.label(), change.mode.description()),
+                false,
+            );
+        }
+        let notice = match change.plan {
+            Some("entered") => {
+                "plan mode: read-only tools; the next turn must produce a todo plan".to_owned()
+            }
+            Some("approved") => "plan approved: the previous mode and tools are back".to_owned(),
+            Some("discarded") => "plan discarded: the previous mode and tools are back".to_owned(),
+            _ => format!(
+                "permissions: {} — {}",
+                change.mode.label(),
+                change.mode.description()
+            ),
+        };
+        self.set_notice(
+            notice,
+            if change.mode.explicit_only() && change.plan.is_none() {
+                Role::Warning
+            } else {
+                Role::Success
+            },
+        );
+        let mut saved = true;
+        if let Some(reset) = change.persist {
+            let path = self.core().unwrap().paths.config_file();
+            let value = (!reset).then(|| toml::Value::String(change.mode.label().to_owned()));
+            match Config::save_key(&path, "permissions.mode", value, false) {
+                Ok(()) => self.set_notice(
+                    format!("permissions.mode = {} (saved)", change.mode.label()),
+                    Role::Success,
+                ),
+                Err(error) => {
+                    saved = false;
+                    self.set_notice(
+                        format!(
+                            "permissions.mode = {} for this session; not saved: {error:#}",
+                            change.mode.label()
+                        ),
+                        Role::Warning,
+                    );
+                }
+            }
+        }
+        self.finish_permission_settings_switch(saved);
     }
 
     /// `/permissions`: pick or set what runs without asking. Levels are
@@ -784,22 +880,17 @@ impl App {
             );
             return;
         }
-        let left_plan = previous == crate::policy::PermissionMode::Plan;
-        let plan_fallback = if left_plan {
-            permissions.leave_plan()
-        } else {
-            None
-        };
-        permissions.set_mode(mode);
-        if left_plan {
-            // Plan mode filtered the tool set at rebuild; bring it back.
-            if let Err(error) = self.rebuild_core_with(self.config.clone()).await {
-                permissions.set_mode(plan_fallback.unwrap_or_default());
-                permissions.enter_plan();
-                self.set_notice(format!("/permissions failed: {error}"), Role::Error);
-                return;
-            }
+        if previous == crate::policy::PermissionMode::Plan
+            || mode == crate::policy::PermissionMode::Plan
+        {
+            self.spawn_permission_switch(ModeChange {
+                mode,
+                plan: None,
+                persist: None,
+            });
+            return;
         }
+        permissions.set_mode(mode);
         if let Ok(mut session) = core.session.lock() {
             let entry = crate::session::CustomData::new("permission-mode")
                 .with("mode", mode.label())

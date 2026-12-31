@@ -92,7 +92,7 @@ impl ComposerContact {
                 "Enter reveals paste",
             ),
             Self::BlockedSwitch => ("Switch in progress · command stays here", "Switching"),
-            Self::Switching => ("Model switching · draft stays here", "Switching"),
+            Self::Switching => ("Change pending · draft stays here", "Switching"),
             Self::Realtime => ("Realtime active · draft stays here", "Realtime active"),
             Self::NoModel => ("Use /login for connection details", "/login"),
         };

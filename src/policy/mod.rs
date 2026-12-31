@@ -815,6 +815,14 @@ impl Permissions {
         true
     }
 
+    /// Inspect the restore target without changing the live permission state.
+    pub(crate) fn mode_after_plan(&self) -> PermissionMode {
+        self.before_plan
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_default()
+    }
+
     /// Leave plan mode and restore the mode it replaced. Returns the restored
     /// mode, or `None` when plan mode was not active.
     pub fn leave_plan(&self) -> Option<PermissionMode> {
@@ -956,7 +964,15 @@ impl Permissions {
         tools: Vec<Arc<dyn crate::tools::Tool>>,
         registry: &crate::tools::ToolRegistry,
     ) -> Vec<Arc<dyn crate::tools::Tool>> {
-        if self.mode() != PermissionMode::Plan {
+        Self::filter_tools_for_mode(self.mode(), tools, registry)
+    }
+
+    pub(crate) fn filter_tools_for_mode(
+        mode: PermissionMode,
+        tools: Vec<Arc<dyn crate::tools::Tool>>,
+        registry: &crate::tools::ToolRegistry,
+    ) -> Vec<Arc<dyn crate::tools::Tool>> {
+        if mode != PermissionMode::Plan {
             return tools;
         }
         let mut kept: Vec<_> = tools

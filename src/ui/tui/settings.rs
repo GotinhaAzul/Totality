@@ -452,6 +452,19 @@ impl App {
         self.overlay.modal = Some(ModalData::Settings(view));
     }
 
+    pub(super) fn finish_permission_settings_switch(&mut self, saved: bool) {
+        if saved {
+            self.finish_settings_switch();
+        } else if let Some(ModalData::Settings(view)) = &mut self.overlay.modal {
+            // Retain the editor and its original draft after a rejected
+            // preparation or failed save, just like credential validation.
+            view.notice = self
+                .notice
+                .as_ref()
+                .map(|(text, role, _)| (text.clone(), *role));
+        }
+    }
+
     async fn save_settings_panel(
         &mut self,
         view: &mut SettingsModal,
@@ -873,6 +886,18 @@ impl App {
                 let Some(core) = self.core().cloned() else {
                     return false;
                 };
+                let current = core.permissions.mode();
+                if current != mode
+                    && (current == crate::policy::PermissionMode::Plan
+                        || mode == crate::policy::PermissionMode::Plan)
+                {
+                    self.spawn_permission_switch(ModeChange {
+                        mode,
+                        plan: (mode == crate::policy::PermissionMode::Plan).then_some("entered"),
+                        persist: Some(value.is_none()),
+                    });
+                    return false;
+                }
                 let previous = std::mem::replace(&mut self.config, next);
                 if core.permissions.mode() != mode {
                     // Entering plan mode also filters the tools.
