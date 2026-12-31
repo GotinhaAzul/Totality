@@ -1446,6 +1446,11 @@ pub(crate) fn commit_approved_payload(
     prepare_commit(cwd, &message, subject_max).map_err(|err| err.content)?;
     check_commit_snapshot(cwd, open)?;
     claim()?;
+    // Claiming an approval may block on the session writer and durable I/O.
+    // A change during that interval is not covered by the user's preview.
+    // Keep normal git commit semantics (including hooks), and fail closed
+    // before invoking Git if either the branch or the staged patch changed.
+    check_commit_snapshot(cwd, open)?;
     make_commit(cwd, &message)
 }
 
@@ -2089,6 +2094,35 @@ mod tests {
     fn commit_all(dir: &Path, subject: &str) {
         assert!(git(dir, &["add", "-A"]).ok);
         assert!(git(dir, &["commit", "-q", "--allow-empty", "-m", subject]).ok);
+    }
+
+    #[test]
+    fn approved_commit_rechecks_staging_after_the_durable_claim() {
+        require_git!();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        repo(cwd);
+        commit_all(cwd, "Initial");
+        let base = head(cwd);
+        let file = cwd.join("notes.txt");
+        std::fs::write(&file, "approved content\n").unwrap();
+        assert!(git(cwd, &["add", "notes.txt"]).ok);
+        let preview = commit_payload(cwd, "Update notes").unwrap();
+        let result = commit_approved_payload(cwd, &preview, 72, || {
+            std::fs::write(&file, "later edit\n").unwrap();
+            assert!(git(cwd, &["add", "notes.txt"]).ok);
+            Ok(())
+        });
+        assert!(
+            result
+                .err()
+                .is_some_and(|why| why.contains("staged changes differ"))
+        );
+        assert_eq!(head(cwd), base, "nothing should have been committed");
+        assert_eq!(
+            git(cwd, &["show", ":notes.txt"]).stdout.trim_end(),
+            "later edit"
+        );
     }
 
     fn call(ctx: &ToolContext, config: &GitConfig, args: Value) -> ToolResult {
